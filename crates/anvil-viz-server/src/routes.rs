@@ -1,19 +1,144 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anvil_categorizer::{OutboundDestination, OutboundFacts, OutboundItem, OutboundKind};
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::bridge::{BurstConfigDto, LiveBridge};
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_allowed_studio_origin(origin: &HeaderValue) -> bool {
+    let Ok(raw) = origin.to_str() else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("http://localhost")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://[::1]")
+        || lower.starts_with("tauri://localhost")
+        || lower.starts_with("https://tauri.localhost")
+    {
+        return true;
+    }
+    if let Ok(extra) = std::env::var("ANVIL_VIZ_ALLOWED_ORIGINS") {
+        for allowed in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if lower == allowed.to_ascii_lowercase() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn studio_request_authorized(
+    path: &str,
+    method: &Method,
+    remote_ip: Option<std::net::IpAddr>,
+    provided_token: Option<&str>,
+    valid_tokens: &[String],
+) -> bool {
+    let is_protected = path.starts_with("/api/") || path == "/ws";
+    if !is_protected || path == "/api/health" || *method == Method::OPTIONS {
+        return true;
+    }
+    if remote_ip.is_none_or(|ip| ip.is_loopback()) {
+        return true;
+    }
+    if let Some(token) = provided_token {
+        return valid_tokens
+            .iter()
+            .any(|expected| constant_time_eq(token.as_bytes(), expected.as_bytes()));
+    }
+    false
+}
+
+/// ANV-04: Require authenticated bearer token on non-loopback Studio API and WebSocket requests.
+/// Loopback callers (127.0.0.1 / ::1) retain frictionless local access, while private-network
+/// or external clients must present the configured admin/viz token.
+async fn studio_remote_auth_guard(
+    req: axum::extract::Request,
+    next: Next,
+) -> axum::response::Response {
+    let path = req.uri().path();
+    let remote_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+
+    let provided_token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            req.uri().query().and_then(|q| {
+                q.split('&').find_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    (k == "token" && !v.trim().is_empty()).then(|| v.trim().to_string())
+                })
+            })
+        });
+
+    let valid_tokens: Vec<String> = [
+        "ANVIL_ADMIN_TOKEN",
+        "ANVIL_VIZ_TOKEN",
+        "ANVIL_DAEMON_TOKEN",
+        "ANVIL_AGENTD_TOKEN",
+    ]
+    .into_iter()
+    .filter_map(|k| std::env::var(k).ok())
+    .map(|v| v.trim().to_string())
+    .filter(|v| !v.is_empty())
+    .collect();
+
+    if studio_request_authorized(
+        path,
+        req.method(),
+        remote_ip,
+        provided_token.as_deref(),
+        &valid_tokens,
+    ) {
+        return next.run(req).await;
+    }
+
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "ok": false,
+            "error": "Remote Studio access requires authentication (provide Authorization: Bearer <ANVIL_ADMIN_TOKEN> or access from localhost)."
+        })),
+    )
+        .into_response()
+}
 
 pub fn build_router(bridge: LiveBridge) -> Router {
     build_router_with_static_dir(bridge, None)
@@ -21,9 +146,22 @@ pub fn build_router(bridge: LiveBridge) -> Router {
 
 pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathBuf>) -> Router {
     let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            is_allowed_studio_origin(origin)
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+        ]);
 
     let router = Router::new()
         .route("/api/health", get(health))
@@ -76,6 +214,20 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/simulations/caveman-parallel/start", post(start_caveman_parallel_simulation))
         .route("/api/simulations/hazy-sites-redesign/start", post(start_hazy_sites_redesign_simulation))
         .route("/api/simulations/stop", post(stop_simulation))
+        .route("/api/simulations/exit-isolation", post(exit_simulation_isolation))
+        .route("/api/devices", get(list_devices))
+        .route("/api/devices/pair", post(create_pairing_code))
+        .route("/api/devices/{id}/scopes", post(update_device_scopes))
+        .route("/api/devices/{id}/revoke", post(revoke_device))
+        .route("/api/sessions", get(list_active_sessions))
+        .route("/api/sessions/{id}/disconnect", post(disconnect_session))
+        .route("/api/cluster/reconcile", post(reconcile_cluster))
+        .route("/api/workspace/conflicts", get(list_workspace_sync_conflicts))
+        .route(
+            "/api/workspace/conflicts/{id}/resolve",
+            post(resolve_workspace_sync_conflict),
+        )
+        .route("/api/chat/retry", post(retry_message_processing))
         .route("/api/messages", post(ingest_message))
         .route("/api/messages/flush", post(flush_burst))
         .route("/api/messages/config", post(update_burst_config))
@@ -154,6 +306,7 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/resources", get(inspect_resources))
         .route("/api/reset", post(reset_all))
         .route("/ws", get(ws_upgrade))
+        .layer(middleware::from_fn(studio_remote_auth_guard))
         .layer(cors)
         .with_state(bridge);
 
@@ -195,12 +348,14 @@ async fn no_cache_html_shell(
 
 async fn health(State(bridge): State<LiveBridge>) -> Json<Value> {
     let daemon_health = bridge.daemon_health().await;
+    let runtime_mode = bridge.runtime_mode().await;
     Json(json!({
         "ok": true,
         "service": "anvil-viz-server",
         "daemon_attached": bridge.is_daemon_attached(),
         "daemon": daemon_health,
         "llm_status": bridge.llm_status(),
+        "runtime_mode": runtime_mode,
     }))
 }
 
@@ -601,6 +756,248 @@ async fn stop_simulation(State(bridge): State<LiveBridge>) -> Json<Value> {
     Json(json!({ "ok": true, "simulation": status }))
 }
 
+#[derive(Deserialize, Default)]
+struct ExitIsolationReq {
+    #[serde(default)]
+    delete_sim_profile: bool,
+}
+
+async fn exit_simulation_isolation(
+    State(bridge): State<LiveBridge>,
+    body: Option<Json<ExitIsolationReq>>,
+) -> impl IntoResponse {
+    let delete_sim = body.map(|Json(b)| b.delete_sim_profile).unwrap_or(false);
+    match bridge.exit_simulation_isolation(delete_sim).await {
+        Ok(mode) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "runtime_mode": mode })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn list_devices(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.list_devices().await {
+        Ok(devices) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "devices": devices })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct CreatePairingCodeReq {
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    surface: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    scopes: Vec<anvil_protocol::AuthScope>,
+}
+
+async fn create_pairing_code(
+    State(bridge): State<LiveBridge>,
+    body: Option<Json<CreatePairingCodeReq>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let label = req
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Remote Device")
+        .to_string();
+    let surface = req
+        .surface
+        .as_deref()
+        .map(anvil_protocol::ClientSurface::parse_loose)
+        .unwrap_or(anvil_protocol::ClientSurface::Mobile);
+    let ttl_secs = req.ttl_secs.unwrap_or(300).clamp(30, 3600);
+    match bridge
+        .create_pairing_code(label, surface, ttl_secs, req.scopes)
+        .await
+    {
+        Ok(info) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "pairing": info })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateDeviceScopesReq {
+    scopes: Vec<anvil_protocol::AuthScope>,
+}
+
+async fn update_device_scopes(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateDeviceScopesReq>,
+) -> impl IntoResponse {
+    match bridge.update_device_scopes(&id, req.scopes).await {
+        Ok(device) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "device": device })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn revoke_device(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match bridge.revoke_device(&id).await {
+        Ok(message) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "message": message })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn list_active_sessions(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.list_active_sessions().await {
+        Ok(sessions) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "sessions": sessions })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn disconnect_session(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match bridge.disconnect_session(&id).await {
+        Ok(message) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "message": message })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReconcileClusterReq {
+    strategy: anvil_protocol::ReconciliationStrategy,
+}
+
+async fn reconcile_cluster(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<ReconcileClusterReq>,
+) -> impl IntoResponse {
+    match bridge.reconcile_cluster(req.strategy).await {
+        Ok(summary) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "reconciliation": summary })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ConflictsQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+async fn list_workspace_sync_conflicts(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<ConflictsQuery>,
+) -> impl IntoResponse {
+    match bridge.list_workspace_sync_conflicts(q.project_id).await {
+        Ok(conflicts) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "conflicts": conflicts })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ResolveConflictReq {
+    resolution: anvil_protocol::WorkspaceSyncResolution,
+}
+
+async fn resolve_workspace_sync_conflict(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+    Json(req): Json<ResolveConflictReq>,
+) -> impl IntoResponse {
+    match bridge
+        .resolve_workspace_sync_conflict(&id, req.resolution)
+        .await
+    {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "result": result })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct RetryMessageReq {
+    message_id: String,
+    #[serde(default)]
+    destination: Option<String>,
+}
+
+async fn retry_message_processing(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<RetryMessageReq>,
+) -> impl IntoResponse {
+    match bridge
+        .retry_message_processing(&req.message_id, req.destination)
+        .await
+    {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "result": result })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
 #[derive(Deserialize)]
 struct MessageReq {
     content: String,
@@ -614,6 +1011,8 @@ struct MessageReq {
     target_worker: Option<String>,
     #[serde(default)]
     destination: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 async fn ingest_message(
@@ -628,11 +1027,12 @@ async fn ingest_message(
             req.origin_node,
             req.target_worker,
             req.destination,
+            req.idempotency_key,
         )
         .await
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
     }
 }
 
@@ -700,9 +1100,14 @@ async fn search_chat_archive(
     }
 }
 
-async fn flush_burst(State(bridge): State<LiveBridge>) -> Json<Value> {
-    bridge.flush_burst().await;
-    Json(json!({ "ok": true }))
+async fn flush_burst(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.flush_burst().await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
 }
 
 async fn update_burst_config(
@@ -987,6 +1392,10 @@ async fn init_scratch_workspace(
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct SyncWorkspaceReq {
     project_id: String,
@@ -997,6 +1406,10 @@ struct SyncWorkspaceReq {
     target_path: Option<String>,
     #[serde(default)]
     promote_primary: bool,
+    #[serde(default)]
+    force_overwrite: bool,
+    #[serde(default = "default_true")]
+    create_backup_ref: bool,
 }
 
 async fn sync_workspace(
@@ -1004,12 +1417,14 @@ async fn sync_workspace(
     Json(req): Json<SyncWorkspaceReq>,
 ) -> impl IntoResponse {
     match bridge
-        .sync_workspace(
+        .sync_workspace_with_options(
             req.project_id,
             req.target_worker,
             req.source_worker,
             req.target_path,
             req.promote_primary,
+            req.force_overwrite,
+            req.create_backup_ref,
         )
         .await
     {
@@ -1017,7 +1432,14 @@ async fn sync_workspace(
             StatusCode::OK,
             Json(json!({ "ok": true, "report": report })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => {
+            let status = if err.to_ascii_lowercase().contains("conflict") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "ok": false, "error": err })))
+        }
     }
 }
 
@@ -1594,9 +2016,17 @@ async fn publish_outbound(
     }
 }
 
-async fn flush_outbound(State(bridge): State<LiveBridge>) -> Json<Value> {
-    let delivered = bridge.flush_outbound().await;
-    Json(json!({ "ok": true, "delivered_count": delivered.len() }))
+async fn flush_outbound(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.flush_outbound().await {
+        Ok(delivered) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "delivered_count": delivered.len() })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
 }
 
 async fn run_queue_receipts_demo(State(bridge): State<LiveBridge>) -> impl IntoResponse {
@@ -1897,6 +2327,10 @@ struct CaptureSnapshotReq {
     description: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    incremental: bool,
+    #[serde(default)]
+    base_snapshot_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2020,14 +2454,20 @@ async fn capture_snapshot(
     Json(req): Json<CaptureSnapshotReq>,
 ) -> impl IntoResponse {
     match bridge
-        .capture_snapshot(req.name, req.description, req.tags)
+        .capture_snapshot_with_options(
+            req.name,
+            req.description,
+            req.tags,
+            req.incremental,
+            req.base_snapshot_id,
+        )
         .await
     {
         Ok(snapshot) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "snapshot": snapshot })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
     }
 }
 
@@ -2078,10 +2518,16 @@ async fn delete_snapshot(
 
 async fn reset_all(State(bridge): State<LiveBridge>) -> impl IntoResponse {
     match bridge.reset().await {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Ok(recovery_snapshot_id) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "recovery_snapshot_id": recovery_snapshot_id,
+            })),
+        ),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err })),
+            Json(json!({ "ok": false, "error": err })),
         ),
     }
 }
@@ -2431,5 +2877,54 @@ async fn handle_ws(mut socket: WebSocket, bridge: LiveBridge) {
                 }
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod anv04_studio_auth_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn anv04_studio_guard_rejects_unauthenticated_private_lan_and_allows_loopback_or_valid_token() {
+        let lan_ip = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
+        let tailscale_ip = Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 12)));
+        let loopback_v4 = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let loopback_v6 = Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        let tokens = vec!["secret-admin-tok".to_string()];
+
+        // 1. Private-LAN & overlay non-loopback clients WITHOUT token are denied on /api/* and /ws!
+        assert!(!studio_request_authorized("/api/state", &Method::GET, lan_ip, None, &tokens));
+        assert!(!studio_request_authorized("/api/reset", &Method::POST, lan_ip, None, &tokens));
+        assert!(!studio_request_authorized("/ws", &Method::GET, tailscale_ip, None, &tokens));
+        assert!(!studio_request_authorized(
+            "/api/devices",
+            &Method::GET,
+            lan_ip,
+            Some("wrong-token"),
+            &tokens
+        ));
+
+        // 2. Non-loopback client WITH matching bearer token IS allowed.
+        assert!(studio_request_authorized(
+            "/api/state",
+            &Method::GET,
+            lan_ip,
+            Some("secret-admin-tok"),
+            &tokens
+        ));
+        assert!(studio_request_authorized(
+            "/ws",
+            &Method::GET,
+            tailscale_ip,
+            Some("secret-admin-tok"),
+            &tokens
+        ));
+
+        // 3. Loopback callers retain local access, and /api/health remains readable.
+        assert!(studio_request_authorized("/api/state", &Method::GET, loopback_v4, None, &tokens));
+        assert!(studio_request_authorized("/api/reset", &Method::POST, loopback_v6, None, &tokens));
+        assert!(studio_request_authorized("/api/health", &Method::GET, lan_ip, None, &tokens));
     }
 }

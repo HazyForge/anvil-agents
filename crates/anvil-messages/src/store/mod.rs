@@ -36,6 +36,10 @@ pub trait HistoryStore: Send + Sync {
     /// Total number of raw messages stored on the history stack.
     async fn count(&self) -> Result<u64>;
 
+    /// Bulk-restore persisted messages atomically while preserving their exact `seq` values and
+    /// advancing the sequence counter past the highest restored `seq`.
+    async fn bulk_restore(&self, messages: Vec<StoredMessage>) -> Result<()>;
+
     /// Register (or update the title of) a persistent chat stack (`destination`) so starting a new
     /// chat immediately isolates its active stack while older chats remain queryable.
     async fn register_chat_stack(

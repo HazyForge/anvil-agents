@@ -13,13 +13,16 @@ use std::time::{Duration, Instant};
 
 use anvil_projects::{ClusterNodeSummary, WorkerId};
 use anvil_protocol::{
-    ClusterStatus, EventCursor, FailoverPolicy, MeshLocalEndpoint, MeshProviderKind, NodeId,
-    NodeIdentity, NodePlatform, NodeRole, PeerHeartbeatRequest, PeerHeartbeatResponse, PeerInfo,
-    PeerVoteRequest, PeerVoteResponse, WorkspaceHostStatus,
+    ClusterHealthState, ClusterStatus, EventCursor, FailoverPolicy, MeshLocalEndpoint,
+    MeshProviderKind, NodeId, NodeIdentity, NodePlatform, NodeRole, PeerHeartbeatRequest,
+    PeerHeartbeatResponse, PeerInfo, PeerVoteRequest, PeerVoteResponse, ReconciliationSummaryDto,
+    WorkspaceHostStatus,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use crate::event_log::DaemonStore;
+
+const DEFAULT_LEADER_LEASE_DURATION: Duration = Duration::from_secs(4);
 
 #[derive(Debug)]
 struct LeadershipState {
@@ -27,6 +30,12 @@ struct LeadershipState {
     term: u64,
     voted_for: Option<NodeId>,
     last_leader_contact: Instant,
+    lease_valid_until: Option<Instant>,
+    lease_valid_until_utc: Option<DateTime<Utc>>,
+    missed_quorum_rounds: u32,
+    cluster_health: ClusterHealthState,
+    degraded_reason: Option<String>,
+    pending_reconciliation: Option<ReconciliationSummaryDto>,
     peers_by_id: HashMap<NodeId, PeerInfo>,
     peers_by_addr: HashMap<String, NodeId>,
     online_nodes: HashSet<NodeId>,
@@ -92,6 +101,12 @@ impl LeadershipController {
                 term: if single_node { initial_term } else { persisted_term },
                 voted_for: initial_voted_for,
                 last_leader_contact: Instant::now(),
+                lease_valid_until: None,
+                lease_valid_until_utc: None,
+                missed_quorum_rounds: 0,
+                cluster_health: ClusterHealthState::Healthy,
+                degraded_reason: None,
+                pending_reconciliation: None,
                 peers_by_id: HashMap::new(),
                 peers_by_addr: HashMap::new(),
                 online_nodes,
@@ -143,6 +158,201 @@ impl LeadershipController {
 
     pub fn is_leader(&self) -> bool {
         self.state.read().expect("leadership lock").role.is_leader()
+    }
+
+    /// True if this node is a 3+ node cluster or explicitly configured for `FailoverPolicy::Quorum`,
+    /// meaning strict continuing majority quorum is mandatory to elect or remain a writable leader (`ANV-07`).
+    pub fn requires_quorum(&self) -> bool {
+        let total = self.total_known_nodes();
+        if total <= 1 {
+            return false;
+        }
+        if total >= 3 {
+            return true;
+        }
+        matches!(self.failover_policy, FailoverPolicy::Quorum)
+    }
+
+    /// Minimum voting nodes (including self) required for valid leadership authority.
+    pub fn quorum_size(&self) -> usize {
+        let total = self.total_known_nodes();
+        if total <= 1 {
+            1
+        } else if self.requires_quorum() {
+            (total / 2) + 1
+        } else {
+            1
+        }
+    }
+
+    /// Count of voting nodes currently considered online (self + online peers).
+    pub fn reachable_voting_nodes(&self) -> usize {
+        let guard = self.state.read().expect("leadership lock");
+        1 + guard
+            .peers_by_id
+            .values()
+            .filter(|p| p.online && p.node_id != self.self_node.node_id)
+            .count()
+    }
+
+    /// True ONLY when this node is Leader AND holds valid continuing quorum authority (and has no
+    /// unresolved split-brain reconciliation pending). All mutating RPCs and autonomous execution
+    /// loops MUST gate on this rather than raw `is_leader()` (`ANV-07`).
+    pub fn is_writable_leader(&self) -> bool {
+        let requires_quorum = self.requires_quorum();
+        let guard = self.state.read().expect("leadership lock");
+        if !guard.role.is_leader() {
+            return false;
+        }
+        if guard.pending_reconciliation.is_some() {
+            return false;
+        }
+        if matches!(
+            guard.cluster_health,
+            ClusterHealthState::PartitionedSuspended
+                | ClusterHealthState::DegradedNoQuorum
+                | ClusterHealthState::Reconciling
+        ) {
+            return false;
+        }
+        if requires_quorum {
+            match guard.lease_valid_until {
+                Some(until) => Instant::now() <= until,
+                None => false,
+            }
+        } else {
+            true
+        }
+    }
+
+    /// Current cluster health state (`Healthy`, `DegradedNoQuorum`, `PartitionedSuspended`, `Reconciling`).
+    pub fn cluster_health(&self) -> ClusterHealthState {
+        let requires_quorum = self.requires_quorum();
+        let guard = self.state.read().expect("leadership lock");
+        if guard.pending_reconciliation.is_some() {
+            return ClusterHealthState::Reconciling;
+        }
+        if requires_quorum
+            && guard.role.is_leader()
+            && guard.lease_valid_until.is_none_or(|until| Instant::now() > until)
+        {
+            return ClusterHealthState::PartitionedSuspended;
+        }
+        guard.cluster_health
+    }
+
+    /// Check if this leader's continuing quorum lease has expired and step down immediately if so.
+    /// Returns `true` when this call stepped down from `Leader`.
+    pub fn enforce_leader_lease(&self) -> bool {
+        if !self.requires_quorum() {
+            return false;
+        }
+        let total = self.total_known_nodes();
+        let quorum = self.quorum_size();
+        let mut guard = self.state.write().expect("leadership lock");
+        if !guard.role.is_leader() {
+            return false;
+        }
+        let expired = guard
+            .lease_valid_until
+            .is_none_or(|until| Instant::now() > until);
+        if !expired {
+            return false;
+        }
+        let reachable = 1
+            + guard
+                .peers_by_id
+                .values()
+                .filter(|p| p.online && p.node_id != self.self_node.node_id)
+                .count();
+        guard.role = NodeRole::Electing { term: guard.term };
+        guard.lease_valid_until = None;
+        guard.lease_valid_until_utc = None;
+        guard.cluster_health = ClusterHealthState::PartitionedSuspended;
+        guard.degraded_reason = Some(format!(
+            "Leader lease expired without quorum ({reachable}/{total} voting nodes reachable, need {quorum}); writes and conflicting execution suspended"
+        ));
+        true
+    }
+
+    /// Record the outcome of one Leader heartbeat round to enforce continuing quorum authority (`ANV-07`).
+    ///
+    /// `acks_including_self` is `1 + number of peers that accepted the heartbeat in our current term`.
+    /// Returns `(stepped_down, health_changed)`.
+    pub fn record_leader_heartbeat_round(
+        &self,
+        acks_including_self: usize,
+        lease_duration: Duration,
+    ) -> (bool, bool) {
+        let total = self.total_known_nodes();
+        let quorum = self.quorum_size();
+        let requires_quorum = self.requires_quorum();
+        let lease_dur = lease_duration.max(Duration::from_millis(400));
+
+        let mut guard = self.state.write().expect("leadership lock");
+        if !guard.role.is_leader() {
+            return (false, false);
+        }
+
+        let prev_health = guard.cluster_health;
+        if !requires_quorum || acks_including_self >= quorum {
+            guard.missed_quorum_rounds = 0;
+            guard.lease_valid_until = Some(Instant::now() + lease_dur);
+            guard.lease_valid_until_utc =
+                chrono::Duration::from_std(lease_dur).ok().map(|d| Utc::now() + d);
+            if guard.pending_reconciliation.is_none() {
+                guard.cluster_health = ClusterHealthState::Healthy;
+                guard.degraded_reason = None;
+            }
+            return (false, guard.cluster_health != prev_health);
+        }
+
+        // Quorum was NOT reached in this heartbeat round!
+        guard.missed_quorum_rounds = guard.missed_quorum_rounds.saturating_add(1);
+        let lease_expired = guard
+            .lease_valid_until
+            .is_none_or(|until| Instant::now() > until);
+        if lease_expired || guard.missed_quorum_rounds >= 2 {
+            guard.role = NodeRole::Electing { term: guard.term };
+            guard.lease_valid_until = None;
+            guard.lease_valid_until_utc = None;
+            guard.cluster_health = ClusterHealthState::PartitionedSuspended;
+            guard.degraded_reason = Some(format!(
+                "Lost continuing quorum authority ({acks_including_self}/{total} reachable, need {quorum}); stepped down and suspended writes"
+            ));
+            return (true, true);
+        }
+
+        // First missed round before lease expires: warn degraded but don't renew lease.
+        guard.degraded_reason = Some(format!(
+            "Quorum heartbeat degraded ({acks_including_self}/{total} reachable, need {quorum}); lease expiring"
+        ));
+        (false, false)
+    }
+
+    /// Record pending split-brain / partition divergence requiring explicit operator reconciliation (`ANV-07`).
+    pub fn set_pending_reconciliation(&self, summary: ReconciliationSummaryDto) {
+        let mut guard = self.state.write().expect("leadership lock");
+        guard.cluster_health = ClusterHealthState::Reconciling;
+        guard.degraded_reason = Some(summary.reason.clone());
+        guard.pending_reconciliation = Some(summary);
+    }
+
+    pub fn pending_reconciliation(&self) -> Option<ReconciliationSummaryDto> {
+        self.state
+            .read()
+            .expect("leadership lock")
+            .pending_reconciliation
+            .clone()
+    }
+
+    pub fn clear_pending_reconciliation(&self) {
+        let mut guard = self.state.write().expect("leadership lock");
+        guard.pending_reconciliation = None;
+        if guard.role.is_leader() || matches!(guard.role, NodeRole::Follower { .. }) {
+            guard.cluster_health = ClusterHealthState::Healthy;
+            guard.degraded_reason = None;
+        }
     }
 
     pub fn current_term(&self) -> u64 {
@@ -342,8 +552,28 @@ impl LeadershipController {
         reachable_peers: usize,
         highest_seen_term: u64,
     ) -> Option<u64> {
+        self.complete_election_with_lease(
+            election_term,
+            votes_granted,
+            reachable_peers,
+            highest_seen_term,
+            DEFAULT_LEADER_LEASE_DURATION,
+        )
+    }
+
+    /// Evaluate votes collected during `election_term` and grant an initial quorum-backed lease.
+    pub fn complete_election_with_lease(
+        &self,
+        election_term: u64,
+        votes_granted: usize,
+        reachable_peers: usize,
+        highest_seen_term: u64,
+        lease_duration: Duration,
+    ) -> Option<u64> {
         let policy = self.effective_failover_policy();
         let total_nodes = self.total_known_nodes();
+        let requires_quorum = self.requires_quorum();
+        let quorum = self.quorum_size();
         let mut guard = self.state.write().expect("leadership lock");
 
         if highest_seen_term > guard.term {
@@ -352,6 +582,8 @@ impl LeadershipController {
             guard.role = NodeRole::Electing {
                 term: highest_seen_term,
             };
+            guard.lease_valid_until = None;
+            guard.lease_valid_until_utc = None;
             let _ = self.store.save_election_state(guard.term, None);
             return None;
         }
@@ -359,25 +591,42 @@ impl LeadershipController {
             return None;
         }
 
-        let won = match policy {
-            FailoverPolicy::Quorum => votes_granted * 2 > total_nodes,
-            FailoverPolicy::Availability | FailoverPolicy::Auto => {
-                // Win if we hold global majority OR all other peers are unreachable/down
-                // OR we hold majority of currently reachable nodes (survivor failover!).
-                votes_granted * 2 > total_nodes
-                    || reachable_peers == 0
-                    || votes_granted * 2 > (reachable_peers + 1)
-            }
+        // ANV-07: In any 3+ node cluster (or explicit Quorum policy), strict majority quorum is
+        // unconditionally required so partitioned minorities can NEVER promote a second leader.
+        let won = if requires_quorum || matches!(policy, FailoverPolicy::Quorum) {
+            votes_granted >= quorum && votes_granted * 2 > total_nodes
+        } else {
+            // 1–2 node personal Availability/Auto mode: surviving peer may promote itself.
+            votes_granted * 2 > total_nodes
+                || reachable_peers == 0
+                || votes_granted * 2 > (reachable_peers + 1)
         };
 
         if won {
+            let lease_dur = lease_duration.max(Duration::from_millis(400));
             guard.role = NodeRole::Leader {
                 term: election_term,
                 elected_at: Utc::now(),
             };
             guard.last_leader_contact = Instant::now();
+            guard.missed_quorum_rounds = 0;
+            guard.lease_valid_until = Some(Instant::now() + lease_dur);
+            guard.lease_valid_until_utc =
+                chrono::Duration::from_std(lease_dur).ok().map(|d| Utc::now() + d);
+            if guard.pending_reconciliation.is_none() {
+                guard.cluster_health = ClusterHealthState::Healthy;
+                guard.degraded_reason = None;
+            }
             Some(election_term)
         } else {
+            guard.lease_valid_until = None;
+            guard.lease_valid_until_utc = None;
+            if requires_quorum && guard.pending_reconciliation.is_none() {
+                guard.cluster_health = ClusterHealthState::DegradedNoQuorum;
+                guard.degraded_reason = Some(format!(
+                    "No majority quorum ({votes_granted}/{total_nodes} votes, need {quorum}); cluster suspended in read-only degraded mode"
+                ));
+            }
             None
         }
     }
@@ -516,6 +765,13 @@ impl LeadershipController {
                 leader_addr: leader_addr.clone(),
             };
             guard.last_leader_contact = Instant::now();
+            guard.lease_valid_until = None;
+            guard.lease_valid_until_utc = None;
+            guard.missed_quorum_rounds = 0;
+            if guard.pending_reconciliation.is_none() {
+                guard.cluster_health = ClusterHealthState::Healthy;
+                guard.degraded_reason = None;
+            }
             role_changed = prev_leader.as_ref() != Some(&req.leader_id) || prev_term != req.term;
 
             guard.online_nodes.insert(req.leader_id.clone());
@@ -592,10 +848,15 @@ impl LeadershipController {
         mesh_provider: Option<MeshProviderKind>,
         state_epoch: u64,
     ) -> Option<PeerHeartbeatRequest> {
+        let quorum_size = self.quorum_size();
         let guard = self.state.read().expect("leadership lock");
         if !guard.role.is_leader() {
             return None;
         }
+        let lease_duration_ms = guard
+            .lease_valid_until
+            .map(|until| until.saturating_duration_since(Instant::now()).as_millis() as u64)
+            .unwrap_or(DEFAULT_LEADER_LEASE_DURATION.as_millis() as u64);
         Some(PeerHeartbeatRequest {
             term: guard.term,
             leader_id: self.self_node.node_id.clone(),
@@ -607,6 +868,8 @@ impl LeadershipController {
             mesh_provider,
             leader_platform: guard.self_platform.clone(),
             state_epoch,
+            quorum_size,
+            lease_duration_ms,
         })
     }
 
@@ -626,6 +889,8 @@ impl LeadershipController {
             guard.voted_for = None;
             guard.role = NodeRole::Electing { term: ack.term };
             guard.last_leader_contact = Instant::now();
+            guard.lease_valid_until = None;
+            guard.lease_valid_until_utc = None;
             let _ = self.store.save_election_state(guard.term, None);
             stepped_down = true;
         }
@@ -760,9 +1025,26 @@ impl LeadershipController {
         head_cursor: EventCursor,
         mesh: MeshLocalEndpoint,
     ) -> ClusterStatus {
+        let total_voting_nodes = self.total_known_nodes();
+        let quorum_size = self.quorum_size();
+        let requires_quorum = self.requires_quorum();
+        let writable = self.is_writable_leader();
+        let cluster_health = self.cluster_health();
         let guard = self.state.read().expect("leadership lock");
         let mut peers: Vec<PeerInfo> = guard.peers_by_id.values().cloned().collect();
         peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        let reachable_voting_nodes = 1
+            + peers
+                .iter()
+                .filter(|p| p.online && p.node_id != self.self_node.node_id)
+                .count();
+        let has_quorum = if !requires_quorum {
+            true
+        } else if guard.role.is_leader() {
+            writable
+        } else {
+            reachable_voting_nodes >= quorum_size
+        };
         let (leader_id, leader_addr) = match &guard.role {
             NodeRole::Leader { .. } => (
                 Some(self.self_node.node_id.clone()),
@@ -774,6 +1056,15 @@ impl LeadershipController {
                 ..
             } => (Some(leader_id.clone()), leader_addr.clone()),
             NodeRole::Electing { .. } => (None, None),
+        };
+        let effective_writable = match &guard.role {
+            NodeRole::Leader { .. } => writable,
+            NodeRole::Follower { .. } => {
+                guard.pending_reconciliation.is_none()
+                    && !cluster_health.is_degraded()
+                    && has_quorum
+            }
+            NodeRole::Electing { .. } => false,
         };
         ClusterStatus {
             self_node: self.self_node.clone(),
@@ -788,6 +1079,15 @@ impl LeadershipController {
             self_platform: guard.self_platform.clone(),
             self_harnesses: guard.self_harnesses.clone(),
             peers,
+            cluster_health,
+            quorum_size,
+            reachable_voting_nodes,
+            total_voting_nodes,
+            has_quorum,
+            writable: effective_writable,
+            lease_valid_until: guard.lease_valid_until_utc,
+            degraded_reason: guard.degraded_reason.clone(),
+            pending_reconciliation: guard.pending_reconciliation.clone(),
         }
     }
 }

@@ -327,6 +327,62 @@ pub struct PeerInfo {
     pub platform: NodePlatform,
 }
 
+/// High-level cluster quorum and write-authority state exposed to clients and Studio.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterHealthState {
+    /// Cluster has valid leadership authority (single-node or active majority quorum).
+    #[default]
+    Healthy,
+    /// Cluster lacks a voting majority; writes and conflicting execution are suspended.
+    DegradedNoQuorum,
+    /// Former leader lost continuing quorum authority during a partition and stepped down / fenced writes.
+    PartitionedSuspended,
+    /// Connectivity returned after divergence; explicit operator reconciliation is pending.
+    Reconciling,
+}
+
+impl ClusterHealthState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::DegradedNoQuorum => "degraded_no_quorum",
+            Self::PartitionedSuspended => "partitioned_suspended",
+            Self::Reconciling => "reconciling",
+        }
+    }
+
+    pub fn is_degraded(self) -> bool {
+        !matches!(self, Self::Healthy)
+    }
+}
+
+/// Explicit operator action to reconcile a node whose local log diverged during a partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciliationStrategy {
+    /// Save a local recovery snapshot of diverged state, then adopt the authoritative leader's state.
+    BackupAndAdoptLeader,
+    /// Immediately adopt the authoritative leader's state (discarding local diverged tail).
+    AdoptLeader,
+    /// Mark the divergence report reviewed/cleared once resolved.
+    Acknowledge,
+}
+
+/// Summary of diverged cluster state requiring explicit reconciliation after a partition heals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconciliationSummaryDto {
+    pub detected_at: DateTime<Utc>,
+    pub local_term: u64,
+    pub local_seq: u64,
+    pub leader_id: NodeId,
+    pub leader_term: u64,
+    pub leader_seq: u64,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_snapshot_id: Option<String>,
+}
+
 /// Full cluster view returned by `GetClusterStatus` and `GET /v1/cluster`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterStatus {
@@ -348,4 +404,30 @@ pub struct ClusterStatus {
     pub self_harnesses: Vec<String>,
     #[serde(default)]
     pub peers: Vec<PeerInfo>,
+    #[serde(default)]
+    pub cluster_health: ClusterHealthState,
+    #[serde(default = "default_one")]
+    pub quorum_size: usize,
+    #[serde(default = "default_one")]
+    pub reachable_voting_nodes: usize,
+    #[serde(default = "default_one")]
+    pub total_voting_nodes: usize,
+    #[serde(default = "default_node_true")]
+    pub has_quorum: bool,
+    #[serde(default = "default_node_true")]
+    pub writable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_valid_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reconciliation: Option<ReconciliationSummaryDto>,
+}
+
+fn default_one() -> usize {
+    1
+}
+
+fn default_node_true() -> bool {
+    true
 }

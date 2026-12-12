@@ -348,6 +348,64 @@ impl HistoryStore for SqliteHistoryStore {
         .await
     }
 
+    async fn bulk_restore(&self, mut messages: Vec<StoredMessage>) -> Result<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        messages.sort_by_key(|m| m.seq);
+        let fts_enabled = self.fts_enabled;
+        self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            {
+                let mut insert_msg = tx
+                    .prepare(
+                        "INSERT OR REPLACE INTO history_messages
+                            (seq, id, sender, content, created_at, metadata_json, destination)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )
+                    .map_err(sqlite_err)?;
+                let mut upsert_stack = tx
+                    .prepare(
+                        "INSERT INTO chat_stacks (destination, title, created_at, updated_at)
+                         VALUES (?1, '', ?2, ?2)
+                         ON CONFLICT(destination) DO UPDATE SET
+                           created_at = CASE WHEN excluded.created_at < chat_stacks.created_at THEN excluded.created_at ELSE chat_stacks.created_at END,
+                           updated_at = CASE WHEN excluded.updated_at > chat_stacks.updated_at THEN excluded.updated_at ELSE chat_stacks.updated_at END",
+                    )
+                    .map_err(sqlite_err)?;
+                for stored in &messages {
+                    let dest = stored.destination();
+                    let metadata_json = serde_json::to_string(&stored.metadata)?;
+                    let created_at_str = stored.created_at.to_rfc3339();
+                    insert_msg
+                        .execute(params![
+                            stored.seq as i64,
+                            stored.id.as_str(),
+                            stored.sender.as_str(),
+                            &stored.content,
+                            &created_at_str,
+                            &metadata_json,
+                            dest,
+                        ])
+                        .map_err(sqlite_err)?;
+                    upsert_stack
+                        .execute(params![dest, &created_at_str])
+                        .map_err(sqlite_err)?;
+                }
+            }
+            if fts_enabled {
+                tx.execute(
+                    "INSERT INTO history_messages_fts(history_messages_fts) VALUES('rebuild')",
+                    [],
+                )
+                .map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn register_chat_stack(
         &self,
         destination: &str,

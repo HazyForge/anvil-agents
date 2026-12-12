@@ -1798,6 +1798,8 @@ impl RuntimeProjectHumanTrierBridge {
                     project_id: Some(req.project_id.to_string()),
                     model: configured_model,
                     error: err.to_string(),
+                    destination: None,
+                    message_ids: Vec::new(),
                 });
                 Err(err.to_string())
             }

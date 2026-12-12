@@ -746,6 +746,12 @@ pub enum VizEvent {
         worker_id: String,
         harness: String,
         model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_access: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_sandbox: Option<String>,
         ownership: String,
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -769,6 +775,8 @@ pub enum VizEvent {
         worker_id: String,
         harness: String,
         model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_model: Option<String>,
         mode: String,
         work_ids: Vec<String>,
         prompt_preview: String,

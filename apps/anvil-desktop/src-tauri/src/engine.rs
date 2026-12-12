@@ -469,6 +469,34 @@ impl DesktopEngine {
         message_id: String,
     ) -> Result<DesktopSnapshot, String> {
         let conn = self.active_connection()?;
+        let is_post_ingest = {
+            let guard = self.store.lock().unwrap();
+            let dest = guard.active_destination.clone();
+            guard.is_post_ingest_processing_failure(&dest, &message_id)
+        };
+        if is_post_ingest {
+            let dest = {
+                let mut guard = self.store.lock().unwrap();
+                let dest = guard.active_destination.clone();
+                guard.mark_processing_retrying(&dest, &message_id);
+                dest
+            };
+            self.emit_and_sync_tray(app);
+            transport::call_rpc(
+                &self.http,
+                &conn.base_url,
+                conn.bearer_token.as_deref(),
+                ClientRequest::RetryMessageProcessing {
+                    message_id,
+                    destination: Some(dest),
+                },
+                None,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            self.emit_and_sync_tray(app);
+            return Ok(self.snapshot());
+        }
         let (dest, worker, content, idem) = {
             let mut guard = self.store.lock().unwrap();
             let dest = guard.active_destination.clone();
@@ -648,7 +676,7 @@ impl DesktopEngine {
             conn.bearer_token.as_deref(),
             ClientRequest::SteerWork {
                 project_id,
-                work_item_id,
+                work_item_id: Some(work_item_id),
                 note,
             },
             None,
@@ -671,7 +699,7 @@ impl DesktopEngine {
             conn.bearer_token.as_deref(),
             ClientRequest::CancelWork {
                 project_id,
-                work_item_id,
+                work_item_id: Some(work_item_id),
                 reason,
             },
             None,
@@ -1383,11 +1411,17 @@ pub fn spawn_daemon_loop(app: AppHandle, engine: Arc<DesktopEngine>) {
                                         }
                                         engine.emit_and_sync_tray(&app);
                                         if needs_rehydrate {
-                                            let _ = engine.hydrate_active(&app, &conn).await;
+                                            // ANV-09: Discard stale WS subscription & rehydrate cleanly for new profile!
+                                            switched_profile = true;
+                                            let _ = ws.close(None).await;
+                                            break;
                                         }
                                     }
-                                    DaemonWireFrame::ReplayComplete { head_cursor, .. } => {
-                                        engine.store.lock().unwrap().mark_replay_complete(head_cursor);
+                                    DaemonWireFrame::ReplayProgress { .. } => {}
+                                    DaemonWireFrame::ReplayComplete { head_cursor, complete, .. } => {
+                                        if complete {
+                                            engine.store.lock().unwrap().mark_replay_complete(head_cursor);
+                                        }
                                         engine.emit_and_sync_tray(&app);
                                     }
                                     DaemonWireFrame::Pong { .. } | DaemonWireFrame::HelloAck { .. } => {}

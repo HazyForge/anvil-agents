@@ -520,3 +520,112 @@ for raw in sys.stdin:
     adapter.shutdown_project(&pid).await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn anv11_codex_restarts_idle_worker_for_explicit_model_and_rejects_busy_mismatch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-codex-anv11-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ws = tmp.join("ws");
+    let contracts = tmp.join("contracts");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+
+    let model_log = tmp.join("started_models.log");
+    let mock_bin = tmp.join("mock-codex-model");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys, time
+
+model_log = {model_log:?}
+active_model = "default"
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"serverInfo":{{"name":"mock-codex","version":"1.0"}}}}}}), flush=True)
+    elif method == "thread/start":
+        active_model = params.get("model") or "default"
+        with open(model_log, "a", encoding="utf-8") as f:
+            f.write(active_model + "\n")
+        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"thread":{{"id":"thr-" + active_model, "model": active_model}}}}}}), flush=True)
+    elif method == "turn/start":
+        prompt = ""
+        for item in params.get("input") or []:
+            prompt += item.get("text", "")
+        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"turn":{{"id":"turn-1"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"turn/started","params":{{"turn":{{"id":"turn-1"}}}}}}), flush=True)
+        if "STAY_BUSY" in prompt:
+            # Stay busy briefly so the caller can test busy model mismatch rejection.
+            time.sleep(2.0)
+        print(json.dumps({{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"id":"m1","type":"agentMessage","text":"model=" + active_model}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}), flush=True)
+"#,
+        model_log = model_log.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = CodexLocalAdapter::new(contracts).with_codex_binary(&mock_bin);
+    let pid = ProjectId::new("anv11-model-proj");
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    // 1. Start idle mock Codex worker on Model A ("gpt-5.3-codex").
+    let snap_a = adapter
+        .ensure_managed_thread(&pid, &binding, "gpt-5.3-codex")
+        .await
+        .expect("start model A");
+    assert_eq!(snap_a.model, "gpt-5.3-codex");
+    assert_eq!(snap_a.requested_model.as_deref(), Some("gpt-5.3-codex"));
+    assert_ne!(snap_a.status, anvil_projects::ThreadStatus::Busy);
+
+    // 2. Request explicit Model B ("gpt-5.4-codex") on the idle worker -> MUST restart with Model B!
+    let snap_b = adapter
+        .ensure_managed_thread(&pid, &binding, "gpt-5.4-codex")
+        .await
+        .expect("restart idle worker for model B");
+    assert_eq!(
+        snap_b.model, "gpt-5.4-codex",
+        "ANV-11: idle mock Codex worker must restart on requested model B instead of silently reusing model A"
+    );
+    assert_eq!(snap_b.requested_model.as_deref(), Some("gpt-5.4-codex"));
+    assert_ne!(
+        snap_a.thread_id, snap_b.thread_id,
+        "ANV-11: restarted worker must allocate a fresh thread for the new model"
+    );
+
+    let started_models: Vec<String> = std::fs::read_to_string(&model_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        started_models,
+        vec!["gpt-5.3-codex".to_string(), "gpt-5.4-codex".to_string()]
+    );
+
+    // 3. While BUSY on Model B, requesting incompatible Model C MUST fail loudly instead of silently reusing Model B!
+    adapter
+        .dispatch(&pid, anvil_workers::DispatchMode::Prompt, "STAY_BUSY")
+        .await
+        .expect("start busy turn on model B");
+    let busy_err = adapter
+        .ensure_managed_thread(&pid, &binding, "gpt-6.2-sol")
+        .await;
+    assert!(
+        busy_err.is_err(),
+        "ANV-11: busy worker on gpt-5.4-codex must refuse incompatible model gpt-6.2-sol, got {busy_err:?}"
+    );
+
+    adapter.shutdown_project(&pid).await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

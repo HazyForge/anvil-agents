@@ -1,4 +1,6 @@
 import type {
+  ActiveSessionDto,
+  AuthScope,
   AvailableSkillInfo,
   BrowserHandoffFrameDto,
   BrowserHandoffInput,
@@ -26,12 +28,15 @@ import type {
   LocalDirBrowseListing,
   OpenInEditorResult,
   OpsCodeRunDto,
+  PairedDeviceDto,
+  PairingCodeDto,
   ProfileCatalogDto,
   ProfileSeedMode,
   ProjectMetaSnapshot,
   ProjectPropertiesSnapshot,
   QuestionAnswer,
   QuestionPromptWidget,
+  ReconciliationStrategy,
   RecordedSimulation,
   RuntimeProfileDto,
   RuntimeSnapshotDto,
@@ -39,12 +44,15 @@ import type {
   ScheduledTaskSnapshot,
   ServerWireMsg,
   SimulationStatus,
+  StudioRuntimeModeDto,
   SubscriptionQuotasSnapshot,
   AgentProfileSnapshot,
   StackLeaseSnapshot,
   TrackedThreadSnapshot,
   WorkspaceBindingSnapshot,
   WorkspaceEvidenceSnapshot,
+  WorkspaceSyncConflictDto,
+  WorkspaceSyncResolution,
   WorktreeViz,
 } from "./types";
 
@@ -109,7 +117,8 @@ export const bridgeApi = {
     source_surface?: string,
     origin_node?: string,
     target_worker?: string | null,
-    destination?: string | null
+    destination?: string | null,
+    idempotency_key?: string | null
   ) =>
     postJson("/api/messages", {
       content,
@@ -117,6 +126,12 @@ export const bridgeApi = {
       ...(source_surface ? { source_surface } : {}),
       ...(origin_node ? { origin_node } : {}),
       ...(target_worker ? { target_worker } : {}),
+      ...(destination ? { destination } : {}),
+      ...(idempotency_key ? { idempotency_key } : {}),
+    }),
+  retryMessageProcessing: (message_id: string, destination?: string | null) =>
+    postJson<{ ok: boolean; result: Record<string, unknown> }>("/api/chat/retry", {
+      message_id,
       ...(destination ? { destination } : {}),
     }),
   listChats: (limit = 50) =>
@@ -221,6 +236,8 @@ export const bridgeApi = {
     name?: string;
     description?: string;
     tags?: string[];
+    incremental?: boolean;
+    base_snapshot_id?: string | null;
   }) =>
     postJson<{ ok: boolean; snapshot: RuntimeSnapshotDto }>(
       "/api/snapshots/capture",
@@ -283,7 +300,55 @@ export const bridgeApi = {
     postJson<{ ok: boolean; simulation: SimulationStatus }>("/api/simulations/hazy-sites-redesign/start"),
   stopSimulation: () =>
     postJson<{ ok: boolean; simulation: SimulationStatus }>("/api/simulations/stop"),
+  exitSimulationIsolation: (delete_sim_profile = false) =>
+    postJson<{ ok: boolean; runtime_mode: StudioRuntimeModeDto }>(
+      "/api/simulations/exit-isolation",
+      { delete_sim_profile }
+    ),
   getSimulationStatus: () => getJson<SimulationStatus>("/api/simulations/status"),
+  listDevices: () => getJson<{ ok: boolean; devices: PairedDeviceDto[] }>("/api/devices"),
+  createPairingCode: (opts?: {
+    label?: string;
+    surface?: string;
+    ttl_secs?: number;
+    scopes?: AuthScope[];
+  }) => postJson<{ ok: boolean; pairing: PairingCodeDto }>("/api/devices/pair", opts ?? {}),
+  updateDeviceScopes: (device_id: string, scopes: AuthScope[]) =>
+    postJson<{ ok: boolean; device: PairedDeviceDto }>(
+      `/api/devices/${encodeURIComponent(device_id)}/scopes`,
+      { scopes }
+    ),
+  revokeDevice: (device_id: string) =>
+    postJson<{ ok: boolean; message: string }>(
+      `/api/devices/${encodeURIComponent(device_id)}/revoke`,
+      {}
+    ),
+  listActiveSessions: () =>
+    getJson<{ ok: boolean; sessions: ActiveSessionDto[] }>("/api/sessions"),
+  disconnectSession: (session_id: string) =>
+    postJson<{ ok: boolean; message: string }>(
+      `/api/sessions/${encodeURIComponent(session_id)}/disconnect`,
+      {}
+    ),
+  listWorkspaceSyncConflicts: (project_id?: string | null) =>
+    getJson<{ ok: boolean; conflicts: WorkspaceSyncConflictDto[] }>(
+      project_id
+        ? `/api/workspace/conflicts?project_id=${encodeURIComponent(project_id)}`
+        : "/api/workspace/conflicts"
+    ),
+  resolveWorkspaceSyncConflict: (
+    conflict_id: string,
+    resolution: WorkspaceSyncResolution
+  ) =>
+    postJson<{ ok: boolean; result: Record<string, unknown> }>(
+      `/api/workspace/conflicts/${encodeURIComponent(conflict_id)}/resolve`,
+      { resolution }
+    ),
+  reconcileCluster: (strategy: ReconciliationStrategy) =>
+    postJson<{ ok: boolean; reconciliation: Record<string, unknown> }>(
+      "/api/cluster/reconcile",
+      { strategy }
+    ),
   registerProject: (id: string, name: string, summary: string, default_agent = "codex") =>
     postJson("/api/projects", { id, name, summary, default_agent }),
   enqueueWork: (project_id: string, title: string, priority = 0) =>
@@ -338,7 +403,8 @@ export const bridgeApi = {
     project_id: string,
     target_worker: string,
     promote_primary = true,
-    source_worker?: string
+    source_worker?: string,
+    opts?: { force_overwrite?: boolean; create_backup_ref?: boolean }
   ) =>
     postJson<{
       ok: boolean;
@@ -361,6 +427,10 @@ export const bridgeApi = {
       target_worker,
       source_worker: source_worker || null,
       promote_primary,
+      ...(opts?.force_overwrite !== undefined ? { force_overwrite: opts.force_overwrite } : {}),
+      ...(opts?.create_backup_ref !== undefined
+        ? { create_backup_ref: opts.create_backup_ref }
+        : {}),
     }),
   dismissGitRepo: (project_id: string) =>
     postJson("/api/projects/workspace/dismiss", { project_id }),
@@ -699,5 +769,6 @@ export const bridgeApi = {
       `/api/questions/${encodeURIComponent(promptId)}/dismiss`,
       { reason }
     ),
-  reset: () => postJson("/api/reset"),
+  reset: () =>
+    postJson<{ ok: boolean; recovery_snapshot_id?: string | null }>("/api/reset"),
 };

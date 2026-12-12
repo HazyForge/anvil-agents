@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anvil_projects::{
-    ContextPolicy, HarnessKind, LeaseAccess, ProjectId, ThreadStatus, TrackedThread, WorkerId,
-    WorkspaceBinding,
+    ContextPolicy, EffectiveLaunchPermissions, HarnessKind, LeaseAccess, ProjectId, ThreadStatus,
+    TrackedThread, WorkerId, WorkspaceBinding,
 };
 use async_trait::async_trait;
+use chrono::Utc;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -250,6 +251,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         project_id: &ProjectId,
         scope: BuilderLaunchScope,
     ) -> Result<()> {
+        validate_agy_launch_scope(&scope)?;
         self.launch_scopes
             .write()
             .await
@@ -347,12 +349,31 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .get(project_id)
             .cloned()
             .unwrap_or_default();
+        validate_agy_launch_scope(&scope)?;
 
+        let mut allow_conversation_resume = true;
         let existing = self.processes.read().await.get(project_id).cloned();
         if let Some(existing) = existing {
-            let same_ws = existing.state.read().await.workspace_path == binding.path;
+            let (same_ws, same_model, is_busy, current_model, current_requested) = {
+                let st = existing.state.read().await;
+                let same_ws = st.workspace_path == binding.path;
+                let existing_req = st
+                    .requested_model
+                    .as_deref()
+                    .map(normalize_agy_model)
+                    .unwrap_or_else(|| normalize_agy_model(&st.model));
+                let same_model = existing_req == agy_model;
+                (
+                    same_ws,
+                    same_model,
+                    st.is_busy,
+                    st.model.clone(),
+                    st.requested_model.clone(),
+                )
+            };
             let same_scope = !existing.launch_scope.requires_respawn_compared_to(&scope);
-            if same_ws && same_scope && existing.is_alive().await {
+            let alive = existing.is_alive().await;
+            if same_ws && same_scope && same_model && alive {
                 let st = existing.state.read().await;
                 let mut t = TrackedThread::new_managed(
                     st.thread_id.clone(),
@@ -362,6 +383,8 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                     st.session_ref.clone(),
                     st.model.clone(),
                 );
+                t.requested_model = st.requested_model.clone();
+                t.effective_permissions = st.effective_permissions.clone();
                 t.status = if st.is_busy {
                     ThreadStatus::Busy
                 } else {
@@ -372,6 +395,18 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 t.updated_at = st.updated_at;
                 return Ok(t);
             }
+            if alive && is_busy {
+                return Err(WorkerError::Process(format!(
+                    "agy worker for project `{project_id}` is busy on model `{current_model}` (requested `{}`) with access `{}`; refusing incompatible request for model `{agy_model}` with access `{}`",
+                    current_requested.as_deref().unwrap_or(current_model.as_str()),
+                    existing.launch_scope.access.as_str(),
+                    scope.access.as_str(),
+                )));
+            }
+            if !same_model || !same_scope || !same_ws {
+                allow_conversation_resume = false;
+                self.last_session_ids.write().await.remove(project_id);
+            }
             existing.shutdown().await;
             self.processes.write().await.remove(project_id);
         }
@@ -381,12 +416,15 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
         }
 
-        let resume_session_id = self
-            .last_session_ids
-            .read()
-            .await
-            .get(project_id)
-            .and_then(|(ws, sid)| (ws == &binding.path).then(|| sid.clone()));
+        let resume_session_id = if allow_conversation_resume {
+            self.last_session_ids
+                .read()
+                .await
+                .get(project_id)
+                .and_then(|(ws, sid)| (ws == &binding.path).then(|| sid.clone()))
+        } else {
+            None
+        };
 
         let mut cmd = Command::new(&self.agy_binary);
         cmd.arg("--input-format")
@@ -399,12 +437,14 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             cmd.arg("--disable-slash-commands");
         }
         if scope.access == LeaseAccess::ReadOnly {
-            cmd.arg("--sandbox");
-        } else if let Some(ref mode) = self.mode {
-            cmd.arg("--mode").arg(mode);
-        }
-        if self.skip_permissions {
-            cmd.arg("--dangerously-skip-permissions");
+            cmd.arg("--mode").arg("plan").arg("--sandbox");
+        } else {
+            if let Some(ref mode) = self.mode {
+                cmd.arg("--mode").arg(mode);
+            }
+            if self.skip_permissions {
+                cmd.arg("--dangerously-skip-permissions");
+            }
         }
         if let Some(ref sid) = resume_session_id {
             cmd.arg("--conversation").arg(sid);
@@ -439,13 +479,38 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .clone()
             .unwrap_or_else(|| format!("agy-{project_id}"));
 
-        let runtime_state = ManagedRuntimeState::new(
+        let effective_permissions = EffectiveLaunchPermissions {
+            requested_access: scope.access,
+            effective_access: scope.access,
+            sandbox_mode: if scope.access.is_read_only() {
+                "read-only-sandbox".to_string()
+            } else {
+                "read-write".to_string()
+            },
+            permission_mode: if scope.access.is_read_only() {
+                "plan".to_string()
+            } else if self.skip_permissions {
+                "skip-permissions".to_string()
+            } else {
+                self.mode.clone().unwrap_or_else(|| "default".to_string())
+            },
+            enforced_allowed_tools: Vec::new(),
+            enforced_disallowed_tools: Vec::new(),
+            enforced_context_policy: scope.context_policy,
+            enforced_owned_paths: scope.owned_paths.clone(),
+            enforced_by_worker_id: self.worker_id.to_string(),
+            acknowledged_at: Utc::now(),
+        };
+
+        let mut runtime_state = ManagedRuntimeState::new(
             HarnessKind::Agy,
             initial_tid,
             resume_session_id.unwrap_or_else(|| binding.path.clone()),
-            agy_model,
+            agy_model.clone(),
             binding.path.clone(),
         );
+        runtime_state.requested_model = Some(agy_model);
+        runtime_state.effective_permissions = Some(effective_permissions);
         let state = Arc::new(RwLock::new(runtime_state));
 
         let contract_path = self.project_contract_path(project_id);
@@ -505,6 +570,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             worker_id: self.worker_id.clone(),
             harness_kind: HarnessKind::Agy,
             model: st.model.clone(),
+            requested_model: st.requested_model.clone(),
             session_ref: st.session_ref.clone(),
         });
 
@@ -516,6 +582,8 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             st.session_ref.clone(),
             st.model.clone(),
         );
+        tracked.requested_model = st.requested_model.clone();
+        tracked.effective_permissions = st.effective_permissions.clone();
         tracked.status = ThreadStatus::Idle;
         tracked.rolling_summary = st.rolling_summary();
         Ok(tracked)
@@ -771,6 +839,16 @@ async fn format_turn_with_contract_delta(
     format!("{header}\n{latest}\n---\n{message}")
 }
 
+fn validate_agy_launch_scope(scope: &BuilderLaunchScope) -> Result<()> {
+    if !scope.allowed_tools.is_empty() || !scope.disallowed_tools.is_empty() {
+        return Err(WorkerError::InvalidArgument(format!(
+            "agy harness cannot enforce custom tool allow/deny lists (allowed={:?}, disallowed={:?}); refusing launch",
+            scope.allowed_tools, scope.disallowed_tools
+        )));
+    }
+    Ok(())
+}
+
 struct AgyReaderCtx {
     project_id: ProjectId,
     worker_id: WorkerId,
@@ -857,12 +935,14 @@ fn spawn_agy_stdout_reader(
                 (st.thread_id.clone(), changed_thread)
             };
             if let Some((new_tid, new_ref, new_model)) = announced_new_thread {
+                let req_model = ctx.state.read().await.requested_model.clone();
                 let _ = ctx.events_tx.send(CanonicalThreadEvent::ThreadStarted {
                     project_id: ctx.project_id.clone(),
                     thread_id: new_tid,
                     worker_id: ctx.worker_id.clone(),
                     harness_kind: HarnessKind::Agy,
                     model: new_model,
+                    requested_model: req_model,
                     session_ref: new_ref,
                 });
             }

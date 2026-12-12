@@ -55,13 +55,14 @@ pub trait WorkerHarnessAdapter: Send + Sync {
 
     /// Configure the low-pollution launch isolation & skill-composition scope (`LeaseAccess`,
     /// `ContextPolicy`, composed `skills`, tool allow/deny lists) for `project_id`'s managed thread.
+    ///
+    /// Adapters MUST enforce every requested restriction or return an explicit error refusing
+    /// unenforceable restrictions (no silent no-op fallback).
     async fn configure_launch_scope(
         &self,
-        _project_id: &ProjectId,
-        _scope: BuilderLaunchScope,
-    ) -> Result<()> {
-        Ok(())
-    }
+        project_id: &ProjectId,
+        scope: BuilderLaunchScope,
+    ) -> Result<()>;
 
     /// Run a read-only, ephemeral side-thread consultation inside `binding` without disturbing the
     /// active managed builder thread.

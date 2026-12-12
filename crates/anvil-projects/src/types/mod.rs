@@ -27,9 +27,9 @@ pub use work_item::{
     is_human_trier_agent,
 };
 pub use worker::{
-    ContextPolicy, DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT, HarnessEventRecord,
-    HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseConflict, LeaseState, NewHarnessEvent,
-    ProjectProperties, PropertyState, StackLease, ThreadOwnership, ThreadStatus, TrackedThread,
-    WorkerId, WorkspaceBinding, WorkspaceReplica, lease_scope_paths_overlap,
-    normalize_lease_scope_path,
+    ContextPolicy, DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT,
+    EffectiveLaunchPermissions, HarnessEventRecord, HarnessKind, LOCAL_WORKER_ID, LeaseAccess,
+    LeaseConflict, LeaseState, NewHarnessEvent, ProjectProperties, PropertyState, StackLease,
+    ThreadOwnership, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding, WorkspaceReplica,
+    lease_scope_paths_overlap, normalize_lease_scope_path,
 };

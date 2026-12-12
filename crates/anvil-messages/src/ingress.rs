@@ -68,6 +68,13 @@ impl MessageIngress {
         Ok(stored)
     }
 
+    /// Re-enqueue an already-persisted [`StoredMessage`] into the burst pipeline without inserting
+    /// a duplicate record in [`HistoryStore`] (used for non-duplicating processing retries, `ANV-13`).
+    pub async fn requeue_stored(&self, stored: StoredMessage) -> Result<()> {
+        self.burst.push(stored)?;
+        Ok(())
+    }
+
     /// Convenience helper for user text messages.
     pub async fn ingest_user(&self, content: impl Into<String>) -> Result<StoredMessage> {
         self.ingest(InboundMessage::user(content)).await

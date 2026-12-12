@@ -233,6 +233,10 @@ export interface DesktopChatMessage {
   source_surface?: string | null;
   delivery_state: "sending" | "sent" | "failed";
   idempotency_key?: string | null;
+  processing_error?: string | null;
+  failed_stage?: string | null;
+  actionable_hint?: string | null;
+  retryable?: boolean;
   created_at_ms: number;
 }
 
@@ -240,7 +244,8 @@ export type ChatActivityState =
   | { state: "idle" }
   | { state: "buffering"; count: number }
   | { state: "thinking"; summary: string }
-  | { state: "composing" };
+  | { state: "composing" }
+  | { state: "failed"; stage: string; summary: string; message_ids?: string[] };
 
 export interface PendingReplyItem {
   seq: number;
@@ -411,7 +416,8 @@ export interface DesktopOpsRun {
 }
 
 export interface RuntimeProfileDto {
-  profile_id: string;
+  id: string;
+  profile_id?: string;
   name: string;
   description: string;
   tags: string[];

@@ -681,6 +681,8 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     cluster: null,
     health: null,
     targetWorker: null,
+    activeProfileId: "main",
+    draftsByProfile: new Map(),
     phase: "disconnected",
   };
 
@@ -1459,6 +1461,22 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         retry.textContent = "Retry";
         retry.onclick = () => sendOptimistic(m.content, m.localId, m.idempotency_key);
         meta.appendChild(retry);
+      } else if (m.processingError) {
+        meta.innerHTML = `<span style="color:#fca5a5;">Failed (${escapeHtml(m.failedStage || "processing")}): ${escapeHtml(m.processingError)}</span>`;
+        if (m.actionableHint) {
+          const hint = document.createElement("div");
+          hint.style.cssText = "font-size:11px;color:var(--muted);margin-top:2px;";
+          hint.textContent = m.actionableHint;
+          meta.appendChild(hint);
+        }
+        if (m.retryable !== false) {
+          const retry = document.createElement("button");
+          retry.className = "retry-btn";
+          retry.type = "button";
+          retry.textContent = "Retry";
+          retry.onclick = () => retryProcessing(m.message_id);
+          meta.appendChild(retry);
+        }
       } else {
         const badges = [timeStr];
         if (!isUser && m.project_id) badges.push(m.project_id);
@@ -1817,6 +1835,28 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       if (ev.requires_reply) refreshPending();
     } else if (ev.event === "chat_activity_changed") {
       setActivity(ev.activity);
+    } else if (ev.event === "message_processing_failed") {
+      setActivity({ state: "idle" });
+      const ids = Array.isArray(ev.message_ids) ? ev.message_ids : [];
+      for (const mid of ids) {
+        const entry = state.entries.get(mid);
+        if (entry) {
+          entry.processingError = ev.error || "Processing failed";
+          entry.failedStage = ev.stage || "categorization";
+          entry.actionableHint = ev.actionable_hint || "";
+          entry.retryable = ev.retryable !== false;
+        }
+      }
+      renderTimeline(false);
+    } else if (ev.event === "message_processing_retrying") {
+      const entry = state.entries.get(ev.message_id);
+      if (entry) {
+        entry.processingError = null;
+        entry.failedStage = null;
+        entry.actionableHint = null;
+      }
+      setActivity({ state: "buffering", count: 1 });
+      renderTimeline(false);
     } else if (ev.event === "pending_reply_resolved") {
       state.pendingReplies = state.pendingReplies.filter((p) => p.message_id !== ev.message_id);
       renderPending();
@@ -1826,10 +1866,20 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       state.goalDispatches.set(ev.dispatch.id, ev.dispatch);
       renderTimeline(false);
     } else if (ev.event === "runtime_state_loaded") {
+      const inp = $("msg-input");
+      if (inp) state.draftsByProfile.set(state.activeProfileId, inp.value || "");
+      const nextProfile = ev.active_profile_id || "main";
+      state.activeProfileId = nextProfile;
+      if (inp) inp.value = state.draftsByProfile.get(nextProfile) || "";
       state.entries.clear();
       state.opsRuns.clear();
       state.handoffs.clear();
       state.goalDispatches.clear();
+      state.pendingReplies = [];
+      state.headCursor = { term: 0, seq: 0 };
+      state.oldestSeq = null;
+      state.hasMore = false;
+      setActivity({ state: "idle" });
       closeHandoffModal();
       hydrateAndConnect();
     } else if (ev.event === "ops_code_started") {
@@ -1929,6 +1979,32 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     }
   }
 
+  async function retryProcessing(messageId) {
+    const entry = state.entries.get(messageId);
+    if (entry) {
+      entry.processingError = null;
+      entry.failedStage = null;
+      entry.actionableHint = null;
+    }
+    setActivity({ state: "buffering", count: 1 });
+    renderTimeline(false);
+    try {
+      await apiRpc({
+        op: "retry_message_processing",
+        message_id: messageId,
+        destination: DEST,
+      });
+    } catch (err) {
+      setActivity({ state: "idle" });
+      if (entry) {
+        entry.processingError = String(err.message || err);
+        entry.failedStage = "categorization";
+        entry.retryable = true;
+      }
+      renderTimeline(false);
+    }
+  }
+
   async function refreshPending() {
     try {
       const data = await apiGet(`/v1/chat/pending?destination=${encodeURIComponent(DEST)}`);
@@ -1954,6 +2030,16 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       ]);
       state.health = health;
       state.cluster = cluster;
+      if (health && health.active_profile_id) {
+        const inp = $("msg-input");
+        if (inp && health.active_profile_id !== state.activeProfileId) {
+          state.draftsByProfile.set(state.activeProfileId, inp.value || "");
+          state.activeProfileId = health.active_profile_id;
+          inp.value = state.draftsByProfile.get(state.activeProfileId) || "";
+        } else {
+          state.activeProfileId = health.active_profile_id;
+        }
+      }
       state.headCursor = page.head_cursor || health.head_cursor || { term: 0, seq: 0 };
       state.hasMore = !!page.has_more;
       state.oldestSeq = page.oldest_seq || null;
@@ -2020,8 +2106,16 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         }));
       } else if (frame.frame === "event") {
         handleEnvelope(frame.envelope);
+      } else if (frame.frame === "replay_progress") {
+        setActivity({
+          state: "thinking",
+          summary: `Syncing events (${frame.replayed_count || 0}/${frame.total_to_replay || "?"})…`,
+        });
       } else if (frame.frame === "replay_complete" && frame.head_cursor) {
-        if (frame.head_cursor.seq > state.headCursor.seq) state.headCursor = frame.head_cursor;
+        if (frame.complete !== false && frame.head_cursor.seq > state.headCursor.seq) {
+          state.headCursor = frame.head_cursor;
+        }
+        setActivity({ state: "idle" });
         renderTopology();
       } else if (frame.frame === "response" && frame.ok === false && frame.error?.code === "unauthorized") {
         setPhase("disconnected");

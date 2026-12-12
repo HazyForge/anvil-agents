@@ -54,6 +54,38 @@ impl WasmMobileChatReducer {
         self.store.set_selected_worker(worker);
     }
 
+    pub fn set_draft(&mut self, text: String) {
+        self.store.set_draft(text);
+    }
+
+    pub fn apply_replay_progress(
+        &mut self,
+        replayed_count: u64,
+        total_to_replay: u64,
+        last_replayed_seq: u64,
+    ) {
+        self.store
+            .apply_replay_progress(replayed_count, total_to_replay, last_replayed_seq);
+    }
+
+    pub fn apply_replay_complete(
+        &mut self,
+        term: u64,
+        seq: u64,
+        last_replayed_seq: u64,
+        complete: bool,
+    ) -> bool {
+        self.store.apply_replay_complete(
+            EventCursor::new(term, seq),
+            last_replayed_seq,
+            complete,
+        )
+    }
+
+    pub fn mark_processing_retrying(&mut self, message_id: String) -> bool {
+        self.store.mark_processing_retrying(&message_id)
+    }
+
     pub fn set_loading_history(&mut self, loading: bool) {
         self.store.is_loading_history = loading;
     }

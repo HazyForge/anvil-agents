@@ -5,15 +5,17 @@
 //! remote server) while streaming canonical builder events (`ToolStarted`, `ToolFinished`,
 //! `PlanUpdated`, `AgentSettled`) and verbatim `RawHarnessEmit` records back over WebSocket.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anvil_projects::{HarnessKind, ProjectId, TrackedThread, WorkerId, WorkspaceBinding};
 use anvil_runtime::AnvilRuntime;
 use anvil_workers::{
-    BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode, ExternalSessionSummary,
-    HarnessCapabilities, REMOTE_SCRATCH_PREFIX, RawHarnessEmit, Result as WorkerResult,
-    ThreadSnapshot, WorkerError, WorkerHarnessAdapter, WorkspaceCheckResult, WorkspaceEvidence,
+    BuilderLaunchScope, BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode,
+    ExternalSessionSummary, HarnessCapabilities, REMOTE_SCRATCH_PREFIX, RawHarnessEmit,
+    Result as WorkerResult, ThreadSnapshot, WorkerError, WorkerHarnessAdapter,
+    WorkspaceCheckResult, WorkspaceEvidence,
 };
 use async_trait::async_trait;
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket as AxumWebSocket};
@@ -56,6 +58,11 @@ pub enum PeerWorkerRpcRequest {
         project_id: ProjectId,
         contract_markdown: String,
     },
+    ConfigureLaunchScope {
+        harness: HarnessKind,
+        project_id: ProjectId,
+        scope: BuilderLaunchScope,
+    },
     ConsultSideThread {
         harness: HarnessKind,
         binding: WorkspaceBinding,
@@ -73,6 +80,8 @@ pub enum PeerWorkerRpcRequest {
         project_id: ProjectId,
         binding: WorkspaceBinding,
         model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_scope: Option<BuilderLaunchScope>,
     },
     Dispatch {
         harness: HarnessKind,
@@ -221,6 +230,19 @@ pub async fn execute_peer_worker_rpc(
                 Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
             }
         }
+        PeerWorkerRpcRequest::ConfigureLaunchScope {
+            harness,
+            project_id,
+            scope,
+        } => {
+            match workers
+                .configure_launch_scope(&project_id, &local_wid, harness, scope)
+                .await
+            {
+                Ok(()) => PeerWorkerRpcResponse::ok_val(true),
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
         PeerWorkerRpcRequest::ConsultSideThread {
             harness,
             mut binding,
@@ -261,14 +283,28 @@ pub async fn execute_peer_worker_rpc(
             project_id,
             mut binding,
             model,
+            launch_scope,
         } => {
-            binding.worker_id = local_wid;
+            binding.worker_id = local_wid.clone();
+            if let Some(scope) = launch_scope
+                && let Err(e) = workers
+                    .configure_launch_scope(&project_id, &local_wid, harness, scope)
+                    .await
+            {
+                return PeerWorkerRpcResponse::err(format!(
+                    "remote worker '{}' refused launch permissions: {e}",
+                    self_wid
+                ));
+            }
             match workers
                 .ensure_managed_thread(&project_id, &binding, harness, &model)
                 .await
             {
                 Ok(mut tracked) => {
-                    tracked.worker_id = self_wid;
+                    tracked.worker_id = self_wid.clone();
+                    if let Some(ref mut perms) = tracked.effective_permissions {
+                        perms.enforced_by_worker_id = self_wid.to_string();
+                    }
                     PeerWorkerRpcResponse::ok_val(tracked)
                 }
                 Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
@@ -512,6 +548,7 @@ pub struct RemotePeerWorkerAdapter {
     cluster_token: Option<String>,
     http: reqwest::Client,
     caps: RwLock<HarnessCapabilities>,
+    launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
     /// Live event relay is attached ONLY on the primary adapter per peer so `WorkerRegistry::register`
     /// never fans out duplicate copies of the same remote worker event.
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
@@ -553,6 +590,7 @@ impl RemotePeerWorkerAdapter {
             cluster_token,
             http,
             caps: RwLock::new(default_caps),
+            launch_scopes: RwLock::new(HashMap::new()),
             events_tx,
             raw_events_tx,
             _relay_guard: relay_if_primary,
@@ -694,6 +732,25 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
         Ok(())
     }
 
+    async fn configure_launch_scope(
+        &self,
+        project_id: &ProjectId,
+        scope: BuilderLaunchScope,
+    ) -> WorkerResult<()> {
+        let _: bool = self
+            .call_rpc(PeerWorkerRpcRequest::ConfigureLaunchScope {
+                harness: self.harness_kind,
+                project_id: project_id.clone(),
+                scope: scope.clone(),
+            })
+            .await?;
+        self.launch_scopes
+            .write()
+            .await
+            .insert(project_id.clone(), scope);
+        Ok(())
+    }
+
     async fn consult_side_thread(
         &self,
         binding: &WorkspaceBinding,
@@ -730,13 +787,42 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
         binding: &WorkspaceBinding,
         model: &str,
     ) -> WorkerResult<TrackedThread> {
-        self.call_rpc(PeerWorkerRpcRequest::EnsureManagedThread {
-            harness: self.harness_kind,
-            project_id: project_id.clone(),
-            binding: binding.clone(),
-            model: model.to_string(),
-        })
-        .await
+        let requested_scope = self
+            .launch_scopes
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default();
+        let tracked: TrackedThread = self
+            .call_rpc(PeerWorkerRpcRequest::EnsureManagedThread {
+                harness: self.harness_kind,
+                project_id: project_id.clone(),
+                binding: binding.clone(),
+                model: model.to_string(),
+                launch_scope: Some(requested_scope.clone()),
+            })
+            .await?;
+        let verification = match tracked.effective_permissions.as_ref() {
+            Some(perms) => perms.verify_matches(
+                requested_scope.access,
+                requested_scope.context_policy,
+                &requested_scope.allowed_tools,
+                &requested_scope.disallowed_tools,
+            ),
+            None => Err(format!(
+                "remote worker '{}' did not acknowledge effective launch permissions",
+                self.worker_id
+            )),
+        };
+        if let Err(reason) = verification {
+            let _ = self.shutdown_project(project_id).await;
+            return Err(WorkerError::Process(format!(
+                "remote worker '{}' failed launch permission acknowledgment: {reason}",
+                self.worker_id
+            )));
+        }
+        Ok(tracked)
     }
 
     async fn dispatch(

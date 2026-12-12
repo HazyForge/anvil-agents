@@ -253,6 +253,7 @@ async fn pairing_codes_device_tokens_revocation_and_notification_hooks() {
                     label: "iPhone".into(),
                     surface: ClientSurface::Mobile,
                     ttl_secs: 300,
+                    scopes: Vec::new(),
                 },
             },
             false,
@@ -277,6 +278,7 @@ async fn pairing_codes_device_tokens_revocation_and_notification_hooks() {
                     label: "iPhone".into(),
                     surface: ClientSurface::Mobile,
                     ttl_secs: 300,
+                    scopes: Vec::new(),
                 },
             },
             true,
@@ -542,6 +544,8 @@ async fn snapshot_replication_leader_failover_and_host_offline_handling() {
             leader_platform: Default::default(),
             mesh_provider: Some(MeshProviderKind::NetBird),
             state_epoch: 0,
+            lease_duration_ms: 8_000,
+            quorum_size: 1,
         },
         EventCursor::ZERO,
         Some(MeshProviderKind::NetBird),
@@ -1068,6 +1072,13 @@ async fn builder_runtime_error_updates_tracked_thread_and_wakes_pm_once_for_dupl
         ) -> anvil_workers::Result<()> {
             Ok(())
         }
+        async fn configure_launch_scope(
+            &self,
+            _project_id: &ProjectId,
+            _scope: anvil_workers::BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
         async fn consult_side_thread(
             &self,
             _binding: &WorkspaceBinding,
@@ -1097,6 +1108,8 @@ async fn builder_runtime_error_updates_tracked_thread_and_wakes_pm_once_for_dupl
                 harness_kind: HarnessKind::Codex,
                 session_ref: binding.path.clone(),
                 model: model.to_string(),
+                requested_model: Some(model.to_string()),
+                effective_permissions: None,
                 ownership: ThreadOwnership::Managed,
                 status: ThreadStatus::Busy,
                 active_tool: None,
@@ -2560,6 +2573,13 @@ async fn structured_question_prompts_pm_auto_answer_builder_proxy_and_anvil_nati
         ) -> anvil_workers::Result<()> {
             Ok(())
         }
+        async fn configure_launch_scope(
+            &self,
+            _project_id: &ProjectId,
+            _scope: anvil_workers::BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
         async fn consult_side_thread(
             &self,
             _binding: &WorkspaceBinding,
@@ -3200,4 +3220,591 @@ async fn follower_replicates_schedules_models_and_clean_profile_switches_and_rec
     follower.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir_leader);
     let _ = std::fs::remove_dir_all(&dir_follower);
+}
+
+#[tokio::test]
+async fn anv03_unbounded_snapshot_100005_messages_incremental_and_recoverable_restore() {
+    use anvil_messages::{MessageId, Sender, StoredMessage};
+    use anvil_protocol::{DaemonEventEnvelope, ProfileSeedMode};
+    use std::collections::BTreeMap;
+
+    let dir = temp_dir("anv03-unbounded");
+    let rt = AnvilRuntime::start(test_config(Some(dir.clone()), "node-anv03"))
+        .await
+        .expect("start runtime");
+
+    // Seed 100,005 persisted messages + 25,005 durable events directly (exact ANV-03 reproduction scale)
+    // using bulk transaction helpers so the test runs in ~1s while exercising real SQLite & snapshot I/O.
+    let now = chrono::Utc::now();
+    let msg_count: usize = 100_005;
+    let mut bulk_msgs = Vec::with_capacity(msg_count);
+    for i in 1..=msg_count {
+        let mut meta = BTreeMap::new();
+        meta.insert("destination".to_string(), serde_json::json!("local_chat"));
+        bulk_msgs.push(StoredMessage {
+            seq: i as u64,
+            id: MessageId::new(format!("msg-{i:06}")),
+            sender: Sender::User,
+            content: format!("m{i}"),
+            created_at: now,
+            metadata: meta,
+        });
+    }
+    rt.history()
+        .bulk_restore(bulk_msgs)
+        .await
+        .expect("bulk restore 100,005 messages");
+
+    let event_count: usize = 25_005;
+    let mut bulk_events = Vec::with_capacity(event_count);
+    for i in 1..=event_count {
+        bulk_events.push(DaemonEventEnvelope {
+            cursor: EventCursor::new(1, i as u64),
+            timestamp: now,
+            origin_node: NodeId::new("node-anv03"),
+            topic: SubscriptionTopic::Chat,
+            destination: Some("local_chat".into()),
+            event: DaemonEvent::UserMessageAccepted {
+                message_id: format!("msg-{i:06}"),
+                history_seq: i as u64,
+                sender: "user".into(),
+                destination: "local_chat".into(),
+                content: format!("m{i}"),
+                source_surface: Some(ClientSurface::Cli),
+                idempotency_key: None,
+            },
+        });
+    }
+    rt.store()
+        .insert_replicated_events_batch(&bulk_events)
+        .expect("bulk insert 25,005 events");
+
+    assert_eq!(rt.history().count().await.unwrap(), msg_count as u64);
+    assert_eq!(rt.store().count_events().unwrap() as usize, event_count);
+
+    // 1. Switch to a fresh blank profile -> triggers full unbounded snapshot of `main`, then switch back!
+    rt.create_profile(
+        "Profile B".into(),
+        None,
+        vec![],
+        ProfileSeedMode::Blank,
+        None,
+        None,
+        true,
+    )
+    .await
+    .expect("create & switch to profile B");
+    assert_eq!(rt.history().count().await.unwrap(), 0);
+    assert!(
+        rt.store().count_events().unwrap() < 10,
+        "blank profile should only have fresh profile bootstrap events"
+    );
+
+    rt.switch_profile(anvil_protocol::DEFAULT_PROFILE_ID)
+        .await
+        .expect("switch back to main");
+    assert_eq!(
+        rt.history().count().await.unwrap(),
+        msg_count as u64,
+        "ANV-03: ALL 100,005 messages must survive profile switch with zero truncation"
+    );
+    assert!(
+        rt.store().count_events().unwrap() as usize >= event_count,
+        "ANV-03: ALL 25,005 historical events must survive profile switch with zero truncation (got {})",
+        rt.store().count_events().unwrap()
+    );
+
+    // 2. Capture full base snapshot, append 2 new messages, then capture an INCREMENTAL snapshot!
+    let base_snap = rt
+        .capture_snapshot_with_options(
+            Some("Base 100k".into()),
+            None,
+            vec!["base".into()],
+            false,
+            None,
+        )
+        .await
+        .expect("capture base snapshot");
+    assert!(!base_snap.incremental);
+
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "inc-1".into(),
+                idempotency_key: Some("inc-k1".into()),
+                request: ClientRequest::SendMessage {
+                    content: "incremental message A".into(),
+                    sender: None,
+                    destination: Some("local_chat".into()),
+                    source_surface: Some(ClientSurface::Cli),
+                    target_worker: None,
+                },
+            },
+            true,
+        )
+        .await;
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "inc-2".into(),
+                idempotency_key: Some("inc-k2".into()),
+                request: ClientRequest::SendMessage {
+                    content: "incremental message B".into(),
+                    sender: None,
+                    destination: Some("local_chat".into()),
+                    source_surface: Some(ClientSurface::Cli),
+                    target_worker: None,
+                },
+            },
+            true,
+        )
+        .await;
+
+    let inc_snap = rt
+        .capture_snapshot_with_options(
+            Some("Delta +2".into()),
+            None,
+            vec!["delta".into()],
+            true,
+            Some(base_snap.id.clone()),
+        )
+        .await
+        .expect("capture incremental snapshot");
+    assert!(
+        inc_snap.incremental,
+        "ANV-03: incremental snapshot flag must be set"
+    );
+    assert_eq!(
+        inc_snap.parent_snapshot_id.as_deref(),
+        Some(base_snap.id.as_str()),
+        "ANV-03: incremental snapshot must link parent snapshot"
+    );
+    assert!(
+        inc_snap.size_bytes < base_snap.size_bytes / 10,
+        "ANV-03: incremental delta ({} bytes) must be far smaller than full base ({} bytes)",
+        inc_snap.size_bytes,
+        base_snap.size_bytes
+    );
+
+    // Switch to Profile B (empty), then restore the incremental snapshot -> full 100,007 messages materialized!
+    rt.switch_profile("profile-b")
+        .await
+        .expect("switch to profile-b");
+    rt.restore_snapshot(&inc_snap.id, false)
+        .await
+        .expect("restore incremental snapshot");
+    assert_eq!(
+        rt.history().count().await.unwrap(),
+        (msg_count + 2) as u64,
+        "ANV-03: restoring incremental snapshot must materialize full 100,007 messages"
+    );
+
+    // 3. Corrupt snapshot file on disk -> restoration MUST fail checksum verification AND leave live state intact!
+    let corrupt_snap = rt
+        .capture_snapshot_with_options(Some("Corrupt Me".into()), None, vec![], false, None)
+        .await
+        .expect("capture snapshot to corrupt");
+    let snap_path = dir.join("snapshots").join(format!("{}.json", corrupt_snap.id));
+    let raw = std::fs::read_to_string(&snap_path).expect("read snapshot json");
+    let mut json_val: serde_json::Value = serde_json::from_str(&raw).expect("parse snapshot json");
+    json_val["meta"]["checksum_sha256"] = serde_json::json!("0000000000000000000000000000000000000000000000000000000000000000");
+    std::fs::write(&snap_path, serde_json::to_string(&json_val).unwrap()).unwrap();
+
+    let restore_err = rt.restore_snapshot(&corrupt_snap.id, false).await;
+    assert!(
+        restore_err.is_err(),
+        "ANV-03: corrupt snapshot restore must fail checksum verification"
+    );
+    assert_eq!(
+        rt.history().count().await.unwrap(),
+        (msg_count + 2) as u64,
+        "ANV-03: failed restoration must leave existing live history untouched & recoverable"
+    );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn anv06_atomic_goal_cancellation_parent_delete_and_duplicate_dispatch_prevention() {
+    use anvil_projects::Project;
+    use anvil_protocol::{
+        GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode, GoalDispatchDto,
+        GoalDispatchStatus,
+    };
+
+    let dir = temp_dir("anv06-goal-cancel");
+    let rt = AnvilRuntime::start(test_config(Some(dir.clone()), "node-anv06"))
+        .await
+        .expect("start runtime");
+    rt.registry()
+        .register_project(Project::new("demo-anv06", "Demo ANV06"))
+        .await
+        .unwrap();
+
+    let make_goal = |id: &str| GlobalGoalDto {
+        id: id.into(),
+        title: format!("Goal {id}"),
+        description: "Test goal".into(),
+        kind: GlobalGoalKind::Evergreen,
+        status: GlobalGoalStatus::Active,
+        priority: 10,
+        target_projects: vec!["demo-anv06".into()],
+        excluded_projects: Vec::new(),
+        preferred_providers: Vec::new(),
+        preferred_harnesses: Vec::new(),
+        autonomy: GoalAutonomyMode::PreFlightVeto,
+        cooldown_secs: 600,
+        last_dispatched_at: None,
+        dispatch_count: 0,
+        completed_count: 0,
+        vetoed_count: 0,
+        progress_notes: Vec::new(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+
+    let make_dispatch = |id: &str, goal_id: &str| GoalDispatchDto {
+        id: id.into(),
+        goal_id: goal_id.into(),
+        goal_title: format!("Goal {goal_id}"),
+        project_id: "demo-anv06".into(),
+        title: format!("Task {id}"),
+        prompt: "Run audit".into(),
+        provider: "openai-codex".into(),
+        window_id: None,
+        required_harness: "codex".into(),
+        required_model: None,
+        remaining_percent_at_plan: Some(90.0),
+        reset_after_secs_at_plan: Some(3600),
+        rationale: "test".into(),
+        status: GoalDispatchStatus::PendingVeto,
+        created_at: chrono::Utc::now(),
+        execute_at: Some(chrono::Utc::now() - chrono::Duration::seconds(5)),
+        dispatched_at: None,
+        resolved_at: None,
+        resolution_note: None,
+        work_item_id: None,
+        signal_id: None,
+    };
+
+    // 1. Vetoed goal dispatch CANNOT execute even if ExecuteGoalDispatchNow is called immediately.
+    rt.upsert_global_goal(make_goal("goal-veto")).unwrap();
+    rt.store()
+        .upsert_goal_dispatch(&make_dispatch("gd-veto-1", "goal-veto"))
+        .unwrap();
+    let vetoed = rt
+        .veto_goal_dispatch("gd-veto-1", Some("operator cancelled".into()))
+        .await
+        .expect("veto dispatch");
+    assert_eq!(vetoed.status, GoalDispatchStatus::Vetoed);
+
+    let exec_vetoed = rt.execute_goal_dispatch_now("gd-veto-1").await;
+    assert!(
+        exec_vetoed.is_err(),
+        "ANV-06: vetoed goal dispatch must never execute, got {exec_vetoed:?}"
+    );
+    assert!(
+        rt.registry()
+            .project_stack(&anvil_projects::ProjectId::new("demo-anv06"))
+            .await
+            .unwrap()
+            .queued
+            .is_empty(),
+        "vetoed dispatch must not enqueue work"
+    );
+
+    // 2. Deleting parent Global Goal atomically cancels pending dispatches so they cannot execute.
+    rt.upsert_global_goal(make_goal("goal-del")).unwrap();
+    rt.store()
+        .upsert_goal_dispatch(&make_dispatch("gd-del-1", "goal-del"))
+        .unwrap();
+    assert!(rt.delete_global_goal("goal-del").unwrap());
+
+    let after_del = rt
+        .store()
+        .get_goal_dispatch("gd-del-1")
+        .unwrap()
+        .expect("dispatch record retained as cancelled");
+    assert_eq!(
+        after_del.status,
+        GoalDispatchStatus::Vetoed,
+        "ANV-06: deleting parent goal must atomically cancel/veto pending dispatches"
+    );
+    assert!(
+        rt.execute_goal_dispatch_now("gd-del-1").await.is_err(),
+        "ANV-06: dispatch whose parent goal was deleted must refuse execution"
+    );
+
+    // 3. Concurrent atomic claim prevents duplicate dispatches (exactly 1 winner out of 8).
+    rt.upsert_global_goal(make_goal("goal-race")).unwrap();
+    rt.store()
+        .upsert_goal_dispatch(&make_dispatch("gd-race-1", "goal-race"))
+        .unwrap();
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let store = rt.store().clone();
+        handles.push(tokio::spawn(async move {
+            store
+                .claim_goal_dispatch_for_execution(
+                    "gd-race-1",
+                    chrono::Utc::now(),
+                    &format!("sig-race-{i}"),
+                )
+                .unwrap()
+        }));
+    }
+    let mut winners = 0usize;
+    for h in handles {
+        if matches!(
+            h.await.unwrap(),
+            anvil_runtime::event_log::GoalDispatchClaimOutcome::Claimed(_)
+        ) {
+            winners += 1;
+        }
+    }
+    assert_eq!(
+        winners, 1,
+        "ANV-06: atomic claim must permit exactly 1 execution winner across concurrent attempts"
+    );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn anv07_quorum_lease_fences_partitioned_leader_and_requires_explicit_reconciliation() {
+    use anvil_protocol::{ClusterHealthState, ReconciliationStrategy, ReconciliationSummaryDto};
+
+    let dir = temp_dir("anv07-quorum");
+    let mut cfg = test_config(Some(dir.clone()), "node-a");
+    cfg.failover_policy = FailoverPolicy::Quorum;
+    cfg.static_peers = vec![
+        "http://127.0.0.1:19901".into(),
+        "http://127.0.0.1:19902".into(),
+    ];
+    let rt = AnvilRuntime::start(cfg).await.expect("start 3-node quorum runtime");
+
+    // Promote node-a to Leader with valid 3-node quorum (3/3 votes -> writable!).
+    let vote_req = rt.leadership().begin_election(EventCursor::ZERO);
+    let elected = rt.leadership().complete_election_with_lease(
+        vote_req.term,
+        3,
+        2,
+        vote_req.term,
+        Duration::from_millis(600),
+    );
+    assert!(elected.is_some());
+    let (stepped, _) = rt
+        .leadership()
+        .record_leader_heartbeat_round(3, Duration::from_millis(600));
+    assert!(!stepped);
+    assert!(rt.leadership().is_writable_leader());
+    assert_eq!(rt.leadership().cluster_health(), ClusterHealthState::Healthy);
+
+    // Simulate partition isolating node-a (only 1/3 voting nodes reachable -> below quorum of 2).
+    // Two missed quorum heartbeat rounds MUST fence writes and suspend conflicting execution!
+    let _ = rt
+        .leadership()
+        .record_leader_heartbeat_round(1, Duration::from_millis(100));
+    let (stepped_down, _) = rt
+        .leadership()
+        .record_leader_heartbeat_round(1, Duration::from_millis(100));
+    assert!(
+        stepped_down || !rt.leadership().is_writable_leader(),
+        "ANV-07: isolated leader without quorum must lose write authority"
+    );
+    assert!(
+        !rt.leadership().is_writable_leader(),
+        "ANV-07: partitioned leader must NOT accept writes"
+    );
+    assert!(
+        matches!(
+            rt.leadership().cluster_health(),
+            ClusterHealthState::PartitionedSuspended | ClusterHealthState::DegradedNoQuorum
+        ),
+        "ANV-07: cluster health must report degraded/partitioned state, got {:?}",
+        rt.leadership().cluster_health()
+    );
+
+    // Attempting a mutating SendMessage RPC while partitioned MUST be rejected!
+    let write_resp = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "part-write".into(),
+                idempotency_key: None,
+                request: ClientRequest::SendMessage {
+                    content: "must not commit during partition".into(),
+                    sender: None,
+                    destination: Some("local_chat".into()),
+                    source_surface: Some(ClientSurface::Cli),
+                    target_worker: None,
+                },
+            },
+            true,
+        )
+        .await;
+    match write_resp {
+        DaemonWireFrame::Response { ok: false, .. } => {}
+        other => panic!("ANV-07: expected partitioned leader to reject write, got {other:?}"),
+    }
+
+    // Simulate split-brain divergence detected upon reconnection -> requires explicit reconciliation.
+    rt.leadership().set_pending_reconciliation(ReconciliationSummaryDto {
+        detected_at: chrono::Utc::now(),
+        local_term: 2,
+        local_seq: 14,
+        leader_id: NodeId::new("node-b"),
+        leader_term: 3,
+        leader_seq: 18,
+        reason: "Divergent log term detected after 3-node partition healed".into(),
+        recovery_snapshot_id: None,
+    });
+    assert_eq!(
+        rt.leadership().cluster_health(),
+        ClusterHealthState::Reconciling
+    );
+    assert!(rt.leadership().pending_reconciliation().is_some());
+
+    // Explicit reconciliation clears the pending conflict cleanly.
+    let _msg = rt
+        .reconcile_cluster(ReconciliationStrategy::Acknowledge)
+        .await
+        .expect("explicit reconciliation");
+    assert!(
+        rt.leadership().pending_reconciliation().is_none(),
+        "ANV-07: explicit reconciliation must resolve pending_reconciliation"
+    );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn anv13_unavailable_provider_stops_buffering_emits_failed_stage_and_retries_without_duplication() {
+    use anvil_protocol::{ChatActivityState, ChatProcessingStage};
+
+    let dir = temp_dir("anv13-chat-err");
+    let mut cfg = test_config(Some(dir.clone()), "node-anv13");
+    cfg.enable_live_llm = false;
+    cfg.burst_config.quiet_window = Duration::from_millis(50);
+    cfg.burst_config.max_window = Duration::from_millis(120);
+    let rt = AnvilRuntime::start(cfg).await.expect("start runtime");
+
+    let mut ev_rx = rt.subscribe();
+
+    // 1. Send message while LLM provider is unavailable (`enable_live_llm = false`).
+    let send_resp = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "anv13-send".into(),
+                idempotency_key: Some("anv13-key-1".into()),
+                request: ClientRequest::SendMessage {
+                    content: "Please check deployment status".into(),
+                    sender: None,
+                    destination: Some("local_chat".into()),
+                    source_surface: Some(ClientSurface::Mobile),
+                    target_worker: None,
+                },
+            },
+            true,
+        )
+        .await;
+    let msg_id = match send_resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::MessageAccepted { message_id, .. }),
+            ..
+        } => message_id,
+        other => panic!("expected MessageAccepted, got {other:?}"),
+    };
+
+    // 2. Wait for burst flush -> verify buffering clears to Idle AND MessageProcessingFailed is emitted!
+    let mut saw_idle = false;
+    let mut saw_failed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && !(saw_idle && saw_failed) {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, ev_rx.recv()).await {
+            Ok(Ok(env)) => match env.event {
+                DaemonEvent::ChatActivityChanged {
+                    activity: ChatActivityState::Idle,
+                    ..
+                } => saw_idle = true,
+                DaemonEvent::MessageProcessingFailed {
+                    message_ids,
+                    stage,
+                    error,
+                    actionable_hint,
+                    retryable,
+                    ..
+                } => {
+                    assert!(
+                        message_ids.contains(&msg_id),
+                        "failed event must reference original message_id"
+                    );
+                    assert_eq!(stage, ChatProcessingStage::Categorization);
+                    assert!(!error.trim().is_empty());
+                    assert!(!actionable_hint.trim().is_empty());
+                    assert!(retryable);
+                    saw_failed = true;
+                }
+                _ => {}
+            },
+            _ => break,
+        }
+    }
+    assert!(
+        saw_idle,
+        "ANV-13: chat activity must leave Buffering and settle to Idle when provider is unavailable"
+    );
+    assert!(
+        saw_failed,
+        "ANV-13: durable MessageProcessingFailed with stage & hint must be emitted"
+    );
+    assert_eq!(
+        rt.history().count().await.unwrap(),
+        1u64,
+        "ANV-13: original message must be preserved in history"
+    );
+
+    // 3. RetryMessageProcessing must emit MessageProcessingRetrying and NOT duplicate the StoredMessage!
+    let retry_resp = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "anv13-retry".into(),
+                idempotency_key: None,
+                request: ClientRequest::RetryMessageProcessing {
+                    message_id: msg_id.clone(),
+                    destination: Some("local_chat".into()),
+                },
+            },
+            true,
+        )
+        .await;
+    match retry_resp {
+        DaemonWireFrame::Response { ok: true, .. } => {}
+        other => panic!("ANV-13: expected RetryMessageProcessing ok, got {other:?}"),
+    }
+
+    let mut saw_retrying = false;
+    let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < retry_deadline && !saw_retrying {
+        let rem = retry_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Ok(env)) = tokio::time::timeout(rem, ev_rx.recv()).await
+            && let DaemonEvent::MessageProcessingRetrying { message_id, .. } = env.event
+            && message_id == msg_id
+        {
+            saw_retrying = true;
+        }
+    }
+    assert!(saw_retrying, "ANV-13: expected MessageProcessingRetrying event");
+    assert_eq!(
+        rt.history().count().await.unwrap(),
+        1u64,
+        "ANV-13: retrying a failed message MUST NOT duplicate the stored user message"
+    );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

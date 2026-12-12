@@ -1,4 +1,4 @@
-use anvil_projects::{HarnessKind, ProjectId, WorkerId};
+use anvil_projects::{EffectiveLaunchPermissions, HarnessKind, ProjectId, WorkerId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +86,8 @@ pub enum CanonicalThreadEvent {
         worker_id: WorkerId,
         harness_kind: HarnessKind,
         model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_model: Option<String>,
         session_ref: String,
     },
     TurnStarted {
@@ -198,6 +200,10 @@ pub struct ThreadSnapshot {
     pub worker_id: WorkerId,
     pub harness_kind: HarnessKind,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_permissions: Option<EffectiveLaunchPermissions>,
     pub session_ref: String,
     pub is_busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -25,6 +25,10 @@ pub enum CategorizerEvent {
         model: Option<String>,
         message_count: usize,
         preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        message_ids: Vec<String>,
     },
     /// Real LLM returned validated structured `CutBurst` clauses.
     BurstCategorized { cut_burst: CutBurst },
@@ -70,6 +74,10 @@ pub enum CategorizerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        message_ids: Vec<String>,
     },
     /// Real `harness::Hook::before_tool` fired when a Project AI Agent invoked a stack-organizing tool.
     ProjectToolCallStarted {
@@ -116,6 +124,8 @@ pub enum CategorizerEvent {
         worker_id: String,
         harness: String,
         model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_model: Option<String>,
         mode: String,
         work_ids: Vec<String>,
         prompt_preview: String,
@@ -241,5 +251,9 @@ pub enum CategorizerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        message_ids: Vec<String>,
     },
 }

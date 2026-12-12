@@ -18,6 +18,8 @@ pub enum RuntimeError {
     NotFound(String),
     #[error("not leader: {0}")]
     NotLeader(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("runtime error: {0}")]
     Internal(String),
 }

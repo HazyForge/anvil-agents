@@ -797,6 +797,18 @@ export interface ProjectPropertiesSnapshot {
   default_skills?: string[];
 }
 
+export interface EffectiveLaunchPermissionsSnapshot {
+  requested_access: string;
+  effective_access: string;
+  sandbox_mode: string;
+  permission_mode: string;
+  enforced_allowed_tools: string[];
+  enforced_allowed_commands: string[];
+  enforced_owned_paths: string[];
+  enforcement_notes?: string[];
+  acknowledged_by?: string;
+}
+
 export interface TrackedThreadSnapshot {
   thread_id: string;
   project_id: string;
@@ -804,6 +816,8 @@ export interface TrackedThreadSnapshot {
   harness_kind: string;
   session_ref: string;
   model: string;
+  requested_model?: string | null;
+  effective_permissions?: EffectiveLaunchPermissionsSnapshot | null;
   ownership: "managed" | "external";
   status: string;
   active_tool?: string | null;
@@ -1133,6 +1147,18 @@ export interface DaemonHealthSnapshot {
   platform?: NodePlatformSnapshot;
 }
 
+export type ClusterHealthState =
+  | "healthy"
+  | "degraded_no_quorum"
+  | "partitioned_suspended"
+  | "reconciling"
+  | string;
+
+export type ReconciliationStrategy =
+  | "backup_and_adopt_leader"
+  | "adopt_leader"
+  | "acknowledge_local";
+
 export interface DaemonClusterSnapshot {
   self_node: {
     node_id: string;
@@ -1147,6 +1173,14 @@ export interface DaemonClusterSnapshot {
     term: number;
     seq: number;
   };
+  health_state?: ClusterHealthState;
+  writable?: boolean;
+  quorum_size?: number;
+  reachable_voters?: number;
+  total_voters?: number;
+  lease_remaining_ms?: number | null;
+  pending_reconciliation?: boolean;
+  divergence_reason?: string | null;
   mesh: {
     provider: string;
     online: boolean;
@@ -1165,6 +1199,88 @@ export interface DaemonClusterSnapshot {
     harnesses?: string[];
     platform?: NodePlatformSnapshot;
   }>;
+}
+
+export type AuthScope = "view" | "execute" | "admin";
+
+export interface PairedDeviceDto {
+  device_id: string;
+  label: string;
+  surface: string;
+  token_prefix?: string;
+  scopes: AuthScope[];
+  created_at: string;
+  last_seen_at?: string | null;
+  revoked?: boolean;
+}
+
+export interface PairingCodeDto {
+  code: string;
+  label: string;
+  surface: string;
+  scopes: AuthScope[];
+  expires_at: string;
+}
+
+export interface ActiveSessionDto {
+  session_id: string;
+  device_id?: string | null;
+  device_label: string;
+  surface: string;
+  transport: string;
+  remote_addr?: string | null;
+  scopes: AuthScope[];
+  connected_at: string;
+  last_activity_at: string;
+}
+
+export interface WorkspaceSyncConflictFileDto {
+  path: string;
+  status: string;
+  side: string;
+  detail?: string | null;
+}
+
+export interface WorkspaceSyncConflictDto {
+  conflict_id: string;
+  project_id: string;
+  source_worker: string;
+  target_worker: string;
+  target_path: string;
+  branch?: string | null;
+  source_head_commit?: string | null;
+  target_head_commit?: string | null;
+  baseline_commit?: string | null;
+  target_commits_ahead: number;
+  reason: string;
+  files: WorkspaceSyncConflictFileDto[];
+  detected_at: string;
+}
+
+export type WorkspaceSyncResolution =
+  | "keep_destination"
+  | "backup_target_and_apply_source"
+  | "sync_destination_to_source"
+  | "overwrite_target";
+
+export type StudioRuntimeModeDto =
+  | { kind: "live" }
+  | {
+      kind: "simulation";
+      simulation_name: string;
+      isolated_profile_id?: string | null;
+      previous_profile_id?: string | null;
+      previous_profile_name?: string | null;
+    };
+
+export interface ChatProcessingFailureDto {
+  message_id: string;
+  destination: string;
+  stage: string;
+  error: string;
+  actionable_hint?: string | null;
+  retryable: boolean;
+  retrying: boolean;
 }
 
 export interface OpsCodeChunkDto {
@@ -1389,12 +1505,15 @@ export type ServerWireMsg =
       global_context_prompt: string;
       global_context: GlobalProjectContextSnapshot;
       llm_status: LlmProviderStatus;
+      runtime_mode?: StudioRuntimeModeDto;
       ops_runs?: OpsCodeRunDto[];
       browser_handoffs?: BrowserHandoffSessionDto[];
       composable_contexts?: ComposableContext[];
       scheduled_tasks?: ScheduledTaskSnapshot[];
       building_models?: Record<string, string>;
       profiles_catalog?: ProfileCatalogDto | null;
+      workspace_sync_conflicts?: WorkspaceSyncConflictDto[];
+      chat_processing_failures?: ChatProcessingFailureDto[];
     }
   | {
       kind: "event";
@@ -1417,6 +1536,18 @@ export type ServerWireMsg =
   | {
       kind: "config_updated";
       burst_config: BurstConfigDto;
+    }
+  | {
+      kind: "runtime_mode_updated";
+      runtime_mode: StudioRuntimeModeDto;
+    }
+  | {
+      kind: "workspace_sync_conflicts_updated";
+      conflicts: WorkspaceSyncConflictDto[];
+    }
+  | {
+      kind: "chat_processing_updated";
+      failures: ChatProcessingFailureDto[];
     }
   | {
       kind: "cluster_updated";
@@ -1505,9 +1636,16 @@ export interface SavedRecordingMeta {
   total_tokens?: number;
 }
 
+export interface SimulationExpectationDto {
+  id: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
 export interface SimulationStatus {
   running: boolean;
-  state: "idle" | "running" | "completed" | "failed" | "stopped" | string;
+  state: "idle" | "running" | "completed" | "partial" | "failed" | "timed_out" | "stopped" | string;
   act: number;
   total_acts: number;
   phase: string;
@@ -1515,6 +1653,9 @@ export interface SimulationStatus {
   finished_at_unix_ms?: number | null;
   event_count: number;
   error?: string | null;
+  expectations?: SimulationExpectationDto[];
+  failed_expectations?: string[];
+  recording_id?: string | null;
 }
 
 export interface QuotaWindowDto {

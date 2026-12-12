@@ -137,23 +137,13 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
                                     topics
                                 };
                                 let after_seq = since.map(|c| c.seq).unwrap_or(0);
-                                let mut last_replayed = after_seq;
-                                if let Ok(missed) = mesh.runtime().store().events_after(
-                                    after_seq,
+                                let last_replayed = stream_paginated_replay(
+                                    mesh.runtime(),
                                     &resolved_topics,
                                     destination.as_deref(),
-                                    2000,
-                                ) {
-                                    for env in missed {
-                                        last_replayed = last_replayed.max(env.cursor.seq);
-                                        let _ = out_tx.send(DaemonWireFrame::Event { envelope: env });
-                                    }
-                                }
-                                let head = mesh.runtime().head_cursor();
-                                let _ = out_tx.send(DaemonWireFrame::ReplayComplete {
-                                    subscribed_topics: resolved_topics.clone(),
-                                    head_cursor: head,
-                                });
+                                    after_seq,
+                                    &out_tx,
+                                );
                                 active_sub = Some(ActiveSubscription {
                                     topics: resolved_topics,
                                     destination,
@@ -187,7 +177,11 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
                 match ev_res {
                     Ok(env) => {
                         if let Some(sub) = &mut active_sub {
-                            if matches!(env.event, anvil_protocol::DaemonEvent::RuntimeReset) {
+                            if matches!(
+                                env.event,
+                                anvil_protocol::DaemonEvent::RuntimeReset
+                                    | anvil_protocol::DaemonEvent::RuntimeStateLoaded { .. }
+                            ) {
                                 sub.min_seq = 0;
                             }
                             if env.cursor.seq > 0 && env.cursor.seq <= sub.min_seq && env.event.is_durable() {
@@ -203,7 +197,17 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(sub) = &mut active_sub {
+                            sub.min_seq = backfill_lagged_events(
+                                mesh.runtime(),
+                                &sub.topics,
+                                sub.destination.as_deref(),
+                                sub.min_seq,
+                                &out_tx,
+                            );
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -212,4 +216,135 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
 
     drop(out_tx);
     let _ = writer_task.await;
+}
+
+/// Canonical paginated replay streamer shared by UDS and WebSocket transports (`ANV-08`).
+///
+/// Streams ALL matching durable events strictly after `after_seq` across as many 500-event pages
+/// as needed (never truncating at 2,000), emitting `ReplayProgress` between pages and sending
+/// `ReplayComplete` only once every matching event up to `head_cursor` has been queued.
+pub(crate) fn stream_paginated_replay(
+    runtime: &anvil_runtime::AnvilRuntime,
+    topics: &[SubscriptionTopic],
+    destination: Option<&str>,
+    after_seq: u64,
+    out_tx: &mpsc::UnboundedSender<DaemonWireFrame>,
+) -> u64 {
+    const PAGE_SIZE: usize = 500;
+    let mut cursor_seq = after_seq;
+    let mut last_replayed = after_seq;
+    let mut replayed_count = 0u64;
+    let mut total_to_replay: Option<u64> = None;
+    let mut final_head = runtime.head_cursor();
+    let mut complete = true;
+
+    for _ in 0..10_000 {
+        let Ok(page) = runtime
+            .store()
+            .events_after_paginated(cursor_seq, topics, destination, PAGE_SIZE)
+        else {
+            complete = false;
+            break;
+        };
+        if total_to_replay.is_none() {
+            total_to_replay = Some(page.total_matching);
+        }
+        final_head = page.head_cursor;
+        for env in page.events {
+            last_replayed = last_replayed.max(env.cursor.seq);
+            replayed_count = replayed_count.saturating_add(1);
+            if out_tx.send(DaemonWireFrame::Event { envelope: env }).is_err() {
+                return last_replayed;
+            }
+        }
+        if page.has_more {
+            let total = total_to_replay.unwrap_or(replayed_count).max(replayed_count);
+            if out_tx
+                .send(DaemonWireFrame::ReplayProgress {
+                    replayed_count,
+                    total_to_replay: total,
+                    last_replayed_seq: last_replayed,
+                    head_cursor: final_head,
+                })
+                .is_err()
+            {
+                return last_replayed;
+            }
+            if page.next_after_seq <= cursor_seq {
+                break;
+            }
+            cursor_seq = page.next_after_seq;
+            continue;
+        }
+        // Check if additional durable events arrived while streaming earlier pages.
+        let latest_head = runtime.head_cursor();
+        final_head = latest_head;
+        if latest_head.seq > cursor_seq && latest_head.seq > last_replayed {
+            cursor_seq = last_replayed;
+            let Ok(tail_check) = runtime
+                .store()
+                .events_after_paginated(cursor_seq, topics, destination, PAGE_SIZE)
+            else {
+                break;
+            };
+            if !tail_check.events.is_empty() {
+                for env in tail_check.events {
+                    last_replayed = last_replayed.max(env.cursor.seq);
+                    replayed_count = replayed_count.saturating_add(1);
+                    if out_tx.send(DaemonWireFrame::Event { envelope: env }).is_err() {
+                        return last_replayed;
+                    }
+                }
+                if tail_check.has_more && tail_check.next_after_seq > cursor_seq {
+                    cursor_seq = tail_check.next_after_seq;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
+    let _ = out_tx.send(DaemonWireFrame::ReplayComplete {
+        subscribed_topics: topics.to_vec(),
+        head_cursor: final_head,
+        replayed_count,
+        last_replayed_seq: last_replayed,
+        complete,
+    });
+    last_replayed
+}
+
+/// Automatically recover durable events dropped when the in-memory broadcast channel lagged (`ANV-08`).
+pub(crate) fn backfill_lagged_events(
+    runtime: &anvil_runtime::AnvilRuntime,
+    topics: &[SubscriptionTopic],
+    destination: Option<&str>,
+    after_seq: u64,
+    out_tx: &mpsc::UnboundedSender<DaemonWireFrame>,
+) -> u64 {
+    const PAGE_SIZE: usize = 500;
+    let mut cursor_seq = after_seq;
+    let mut last_delivered = after_seq;
+    for _ in 0..10_000 {
+        let Ok(page) = runtime
+            .store()
+            .events_after_paginated(cursor_seq, topics, destination, PAGE_SIZE)
+        else {
+            break;
+        };
+        if page.events.is_empty() {
+            break;
+        }
+        for env in page.events {
+            last_delivered = last_delivered.max(env.cursor.seq);
+            if out_tx.send(DaemonWireFrame::Event { envelope: env }).is_err() {
+                return last_delivered;
+            }
+        }
+        if !page.has_more || page.next_after_seq <= cursor_seq {
+            break;
+        }
+        cursor_seq = page.next_after_seq;
+    }
+    last_delivered
 }

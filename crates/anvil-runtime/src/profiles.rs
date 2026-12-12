@@ -10,18 +10,20 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anvil_projects::{DEFAULT_BUILDER_MODEL, HarnessKind, Project};
 use anvil_protocol::{
     BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, DaemonEvent,
-    DaemonEventEnvelope, EventCursor, NodeId, PeerRuntimeSnapshot, ProfileCatalogDto,
-    ProfileStateSummary, RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionTopic,
-    WorkspaceHostStatus,
+    DaemonEventEnvelope, EventCursor, GoalDirectorConfigDto, NodeId, PeerRuntimeSnapshot,
+    PendingReplyItem, ProfileCatalogDto, ProfileStateSummary, ReplicatedKbDoc, RuntimeProfileDto,
+    RuntimeSnapshotDto, SubscriptionTopic, WorkspaceHostStatus,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{Result, RuntimeError};
@@ -32,6 +34,81 @@ struct ProfileIndexFile {
     profiles: Vec<RuntimeProfileDto>,
 }
 
+/// Compact incremental delta payload storing only new tail messages & events relative to a parent snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncrementalSnapshotDelta {
+    pub parent_snapshot_id: String,
+    pub base_message_count: usize,
+    pub base_event_count: usize,
+    pub term: u64,
+    pub seq: u64,
+    #[serde(default)]
+    pub state_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_name: Option<String>,
+    pub origin_node: NodeId,
+    pub captured_at: DateTime<Utc>,
+    #[serde(default)]
+    pub added_messages_json: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub added_events: Vec<DaemonEventEnvelope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_stacks_json: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub projects_json: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub work_items_json: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub leases_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harness_events_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub watermarks: BTreeMap<String, String>,
+    #[serde(default)]
+    pub kb_docs: Vec<ReplicatedKbDoc>,
+    #[serde(default)]
+    pub pending_replies: Vec<PendingReplyItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_profiles_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub composable_contexts_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub building_models: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_config: Option<BurstConfigSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub global_goals_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goal_dispatches_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_director_config: Option<GoalDirectorConfigDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub question_prompts_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idempotency_keys_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_message_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_event_count: Option<u64>,
+}
+
+/// On-disk record for an immutable snapshot (full or incremental delta, backward-compatible with legacy full files).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskRuntimeSnapshot {
+    pub meta: RuntimeSnapshotDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<PeerRuntimeSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<IncrementalSnapshotDelta>,
+}
+
+/// Verified materialized immutable snapshot returned by [`ProfileCatalogStore::load_snapshot`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredRuntimeSnapshot {
     pub meta: RuntimeSnapshotDto,
@@ -44,8 +121,8 @@ struct CatalogInner {
     profiles: Vec<RuntimeProfileDto>,
     /// In-memory cache/backing for profile checkpoints (authoritative when `data_dir` is `None`).
     profile_states: HashMap<String, PeerRuntimeSnapshot>,
-    /// In-memory cache/backing for immutable snapshots (authoritative when `data_dir` is `None`).
-    snapshots: HashMap<String, StoredRuntimeSnapshot>,
+    /// In-memory cache/backing for immutable snapshots (full or incremental delta).
+    snapshots: HashMap<String, DiskRuntimeSnapshot>,
 }
 
 /// Thread-safe persistent (or in-memory) catalog for Anvil runtime Profiles and Snapshots.
@@ -65,7 +142,7 @@ impl ProfileCatalogStore {
 
         let mut active_profile_id = DEFAULT_PROFILE_ID.to_string();
         let mut profiles: Vec<RuntimeProfileDto> = Vec::new();
-        let mut snapshots: HashMap<String, StoredRuntimeSnapshot> = HashMap::new();
+        let mut snapshots: HashMap<String, DiskRuntimeSnapshot> = HashMap::new();
 
         if let Some(ref pdir) = profiles_dir {
             fs::create_dir_all(pdir)?;
@@ -92,7 +169,7 @@ impl ProfileCatalogStore {
                     let Ok(raw) = fs::read_to_string(&path) else {
                         continue;
                     };
-                    let Ok(mut stored) = serde_json::from_str::<StoredRuntimeSnapshot>(&raw) else {
+                    let Ok(mut stored) = serde_json::from_str::<DiskRuntimeSnapshot>(&raw) else {
                         continue;
                     };
                     if stored.meta.size_bytes == 0 {
@@ -452,6 +529,34 @@ impl ProfileCatalogStore {
         source_profile_name: String,
         state: PeerRuntimeSnapshot,
     ) -> Result<RuntimeSnapshotDto> {
+        self.save_snapshot_with_options(
+            name,
+            description,
+            tags,
+            source_profile_id,
+            source_profile_name,
+            state,
+            false,
+            None,
+        )
+    }
+
+    /// Save a new immutable snapshot (either full or incremental delta against `base_snapshot_id`),
+    /// computing and persisting a canonical SHA-256 checksum for integrity verification (`ANV-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_snapshot_with_options(
+        &self,
+        name: Option<String>,
+        description: Option<String>,
+        tags: Vec<String>,
+        source_profile_id: String,
+        source_profile_name: String,
+        state: PeerRuntimeSnapshot,
+        incremental: bool,
+        base_snapshot_id: Option<String>,
+    ) -> Result<RuntimeSnapshotDto> {
+        verify_snapshot_completeness(&state)?;
+        let checksum_sha256 = compute_snapshot_sha256(&state)?;
         let now = Utc::now();
         let display_name = name
             .map(|s| s.trim().to_string())
@@ -465,12 +570,40 @@ impl ProfileCatalogStore {
             });
         let summary = summarize_snapshot(&state);
 
+        // If incremental was requested, resolve a parent snapshot (explicit or latest from same profile)
+        // and verify append-only prefix compatibility before emitting a delta file.
+        let mut resolved_delta: Option<(String, IncrementalSnapshotDelta)> = None;
+        if incremental {
+            let candidate_base_id = match base_snapshot_id {
+                Some(ref raw_id) if !raw_id.trim().is_empty() => Some(validate_slug(raw_id)?),
+                _ => {
+                    let g = self.inner.lock().expect("profile catalog lock");
+                    g.snapshots
+                        .values()
+                        .filter(|s| s.meta.source_profile_id == source_profile_id)
+                        .max_by_key(|s| s.meta.captured_at)
+                        .map(|s| s.meta.id.clone())
+                }
+            };
+            if let Some(base_id) = candidate_base_id
+                && let Ok(base_stored) = self.load_snapshot(&base_id)
+                && let Some(delta) = build_incremental_delta(&base_id, &base_stored.state, &state)
+            {
+                resolved_delta = Some((base_id, delta));
+            }
+        }
+
         let mut g = self.inner.lock().expect("profile catalog lock");
         let existing_ids: HashSet<&str> = g.snapshots.keys().map(String::as_str).collect();
         let base_slug = sanitize_slug(&display_name, "snap");
         let id = deduplicate_slug(&base_slug, &existing_ids);
 
-        let mut stored = StoredRuntimeSnapshot {
+        let (parent_snapshot_id, is_incremental, disk_state, disk_delta) = match resolved_delta {
+            Some((pid, delta)) => (Some(pid), true, None, Some(delta)),
+            None => (None, false, Some(state), None),
+        };
+
+        let mut stored = DiskRuntimeSnapshot {
             meta: RuntimeSnapshotDto {
                 id: id.clone(),
                 name: display_name,
@@ -481,8 +614,13 @@ impl ProfileCatalogStore {
                 captured_at: now,
                 size_bytes: 0,
                 summary,
+                checksum_sha256: Some(checksum_sha256),
+                parent_snapshot_id,
+                incremental: is_incremental,
+                verified: true,
             },
-            state,
+            state: disk_state,
+            delta: disk_delta,
         };
 
         let size_bytes = if let Some(ref dir) = self.snapshots_dir {
@@ -496,17 +634,21 @@ impl ProfileCatalogStore {
         Ok(meta)
     }
 
-    /// Load an immutable snapshot by ID (does not modify or remove it).
+    /// Load, materialize (walking any incremental parent chain), and verify an immutable snapshot by ID.
     pub fn load_snapshot(&self, snapshot_id: &str) -> Result<StoredRuntimeSnapshot> {
+        let mut visited = HashSet::new();
+        self.load_snapshot_recursive(snapshot_id, &mut visited)
+    }
+
+    fn load_disk_snapshot(&self, snapshot_id: &str) -> Result<DiskRuntimeSnapshot> {
         let valid_id = validate_slug(snapshot_id)?;
         if let Some(ref dir) = self.snapshots_dir {
             let path = dir.join(format!("{valid_id}.json"));
             if path.is_file() {
                 let raw = fs::read_to_string(&path)?;
-                let mut parsed: StoredRuntimeSnapshot =
-                    serde_json::from_str(&raw).map_err(|e| {
-                        RuntimeError::Storage(format!("corrupt snapshot '{valid_id}': {e}"))
-                    })?;
+                let mut parsed: DiskRuntimeSnapshot = serde_json::from_str(&raw).map_err(|e| {
+                    RuntimeError::Storage(format!("corrupt snapshot '{valid_id}': {e}"))
+                })?;
                 if parsed.meta.size_bytes == 0 {
                     parsed.meta.size_bytes = raw.len() as u64;
                 }
@@ -518,6 +660,44 @@ impl ProfileCatalogStore {
             .get(&valid_id)
             .cloned()
             .ok_or_else(|| RuntimeError::NotFound(format!("snapshot '{valid_id}' not found")))
+    }
+
+    fn load_snapshot_recursive(
+        &self,
+        snapshot_id: &str,
+        visited: &mut HashSet<String>,
+    ) -> Result<StoredRuntimeSnapshot> {
+        let valid_id = validate_slug(snapshot_id)?;
+        if !visited.insert(valid_id.clone()) {
+            return Err(RuntimeError::Storage(format!(
+                "cyclic incremental snapshot chain detected at '{valid_id}'"
+            )));
+        }
+        let disk = self.load_disk_snapshot(&valid_id)?;
+        let materialized = if let Some(full) = disk.state {
+            full
+        } else if let Some(delta) = disk.delta {
+            let parent = self.load_snapshot_recursive(&delta.parent_snapshot_id, visited)?;
+            apply_incremental_delta(parent.state, delta)?
+        } else {
+            return Err(RuntimeError::Storage(format!(
+                "snapshot '{valid_id}' has neither full state nor incremental delta"
+            )));
+        };
+
+        verify_snapshot_completeness(&materialized)?;
+        if let Some(ref expected_sha) = disk.meta.checksum_sha256 {
+            let actual_sha = compute_snapshot_sha256(&materialized)?;
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                return Err(RuntimeError::Storage(format!(
+                    "snapshot '{valid_id}' failed SHA-256 integrity check (expected {expected_sha}, got {actual_sha})"
+                )));
+            }
+        }
+        Ok(StoredRuntimeSnapshot {
+            meta: disk.meta,
+            state: materialized,
+        })
     }
 
     /// Update snapshot metadata (name, description, tags) without mutating its captured state.
@@ -557,9 +737,35 @@ impl ProfileCatalogStore {
         Ok(stored.meta.clone())
     }
 
-    /// Permanently delete a saved snapshot.
+    /// Permanently delete a saved snapshot, first promoting any direct incremental child snapshots
+    /// into standalone full snapshots so no child restore point is ever orphaned (`ANV-03`).
     pub fn delete_snapshot(&self, snapshot_id: &str) -> Result<bool> {
         let valid_id = validate_slug(snapshot_id)?;
+        let dependent_children: Vec<String> = {
+            let g = self.inner.lock().expect("profile catalog lock");
+            g.snapshots
+                .values()
+                .filter(|s| s.meta.parent_snapshot_id.as_deref() == Some(valid_id.as_str()))
+                .map(|s| s.meta.id.clone())
+                .collect()
+        };
+        for child_id in dependent_children {
+            let materialized = self.load_snapshot(&child_id)?;
+            let mut promoted = DiskRuntimeSnapshot {
+                meta: materialized.meta,
+                state: Some(materialized.state),
+                delta: None,
+            };
+            promoted.meta.parent_snapshot_id = None;
+            promoted.meta.incremental = false;
+            if let Some(ref dir) = self.snapshots_dir {
+                let size = write_json_atomic(&dir.join(format!("{child_id}.json")), &promoted)?;
+                promoted.meta.size_bytes = size;
+            }
+            let mut g = self.inner.lock().expect("profile catalog lock");
+            g.snapshots.insert(child_id, promoted);
+        }
+
         let mut g = self.inner.lock().expect("profile catalog lock");
         let removed = g.snapshots.remove(&valid_id).is_some();
         if let Some(ref dir) = self.snapshots_dir {
@@ -675,7 +881,153 @@ pub fn build_empty_snapshot(
         global_goals_json: Vec::new(),
         goal_dispatches_json: Vec::new(),
         goal_director_config: None,
+        question_prompts_json: Vec::new(),
+        idempotency_keys_json: Vec::new(),
+        expected_message_count: Some(0),
+        expected_event_count: Some(0),
     }
+}
+
+/// Verify snapshot internal consistency and completeness counts before switching or restoring (`ANV-03`).
+pub fn verify_snapshot_completeness(snap: &PeerRuntimeSnapshot) -> Result<()> {
+    if let Some(expected_msgs) = snap.expected_message_count
+        && snap.messages_json.len() as u64 != expected_msgs
+    {
+        return Err(RuntimeError::Storage(format!(
+            "snapshot completeness check failed: expected {expected_msgs} messages, found {}",
+            snap.messages_json.len()
+        )));
+    }
+    if let Some(expected_events) = snap.expected_event_count
+        && snap.events.len() as u64 != expected_events
+    {
+        return Err(RuntimeError::Storage(format!(
+            "snapshot completeness check failed: expected {expected_events} events, found {}",
+            snap.events.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Compute a deterministic SHA-256 hex digest over a [`PeerRuntimeSnapshot`].
+pub fn compute_snapshot_sha256(snap: &PeerRuntimeSnapshot) -> Result<String> {
+    let bytes = serde_json::to_vec(snap)
+        .map_err(|e| RuntimeError::Storage(format!("serialize snapshot for checksum: {e}")))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn build_incremental_delta(
+    base_id: &str,
+    base: &PeerRuntimeSnapshot,
+    next: &PeerRuntimeSnapshot,
+) -> Option<IncrementalSnapshotDelta> {
+    if next.messages_json.len() < base.messages_json.len()
+        || next.events.len() < base.events.len()
+    {
+        return None;
+    }
+    // Verify append-only prefix match on both messages and events before storing as a delta.
+    if next.messages_json[..base.messages_json.len()] != base.messages_json[..] {
+        return None;
+    }
+    if next.events[..base.events.len()] != base.events[..] {
+        return None;
+    }
+    Some(IncrementalSnapshotDelta {
+        parent_snapshot_id: base_id.to_string(),
+        base_message_count: base.messages_json.len(),
+        base_event_count: base.events.len(),
+        term: next.term,
+        seq: next.seq,
+        state_epoch: next.state_epoch,
+        active_profile_id: next.active_profile_id.clone(),
+        active_profile_name: next.active_profile_name.clone(),
+        origin_node: next.origin_node.clone(),
+        captured_at: next.captured_at,
+        added_messages_json: next.messages_json[base.messages_json.len()..].to_vec(),
+        added_events: next.events[base.events.len()..].to_vec(),
+        chat_stacks_json: next.chat_stacks_json.clone(),
+        projects_json: next.projects_json.clone(),
+        work_items_json: next.work_items_json.clone(),
+        leases_json: next.leases_json.clone(),
+        threads_json: next.threads_json.clone(),
+        harness_events_json: next.harness_events_json.clone(),
+        watermarks: next.watermarks.clone(),
+        kb_docs: next.kb_docs.clone(),
+        pending_replies: next.pending_replies.clone(),
+        schedules_json: next.schedules_json.clone(),
+        agent_profiles_json: next.agent_profiles_json.clone(),
+        composable_contexts_json: next.composable_contexts_json.clone(),
+        building_models: next.building_models.clone(),
+        burst_config: next.burst_config,
+        global_goals_json: next.global_goals_json.clone(),
+        goal_dispatches_json: next.goal_dispatches_json.clone(),
+        goal_director_config: next.goal_director_config.clone(),
+        question_prompts_json: next.question_prompts_json.clone(),
+        idempotency_keys_json: next.idempotency_keys_json.clone(),
+        expected_message_count: next.expected_message_count,
+        expected_event_count: next.expected_event_count,
+    })
+}
+
+fn apply_incremental_delta(
+    mut base: PeerRuntimeSnapshot,
+    delta: IncrementalSnapshotDelta,
+) -> Result<PeerRuntimeSnapshot> {
+    if base.messages_json.len() != delta.base_message_count
+        || base.events.len() != delta.base_event_count
+    {
+        return Err(RuntimeError::Storage(format!(
+            "incremental snapshot parent '{}' count mismatch (msgs {}/{}, events {}/{})",
+            delta.parent_snapshot_id,
+            base.messages_json.len(),
+            delta.base_message_count,
+            base.events.len(),
+            delta.base_event_count
+        )));
+    }
+    base.messages_json.extend(delta.added_messages_json);
+    base.events.extend(delta.added_events);
+    Ok(PeerRuntimeSnapshot {
+        term: delta.term,
+        seq: delta.seq,
+        state_epoch: delta.state_epoch,
+        active_profile_id: delta.active_profile_id,
+        active_profile_name: delta.active_profile_name,
+        origin_node: delta.origin_node,
+        captured_at: delta.captured_at,
+        messages_json: base.messages_json,
+        chat_stacks_json: delta.chat_stacks_json,
+        projects_json: delta.projects_json,
+        work_items_json: delta.work_items_json,
+        leases_json: delta.leases_json,
+        threads_json: delta.threads_json,
+        harness_events_json: delta.harness_events_json,
+        watermarks: delta.watermarks,
+        kb_docs: delta.kb_docs,
+        events: base.events,
+        pending_replies: delta.pending_replies,
+        schedules_json: delta.schedules_json,
+        agent_profiles_json: delta.agent_profiles_json,
+        composable_contexts_json: delta.composable_contexts_json,
+        building_models: delta.building_models,
+        burst_config: delta.burst_config,
+        global_goals_json: delta.global_goals_json,
+        goal_dispatches_json: delta.goal_dispatches_json,
+        goal_director_config: delta.goal_director_config,
+        question_prompts_json: delta.question_prompts_json,
+        idempotency_keys_json: delta.idempotency_keys_json,
+        expected_message_count: delta.expected_message_count,
+        expected_event_count: delta.expected_event_count,
+    })
 }
 
 /// Construct the canonical 3-project seeded fixture [`PeerRuntimeSnapshot`] (`hazy-trade`,
@@ -745,6 +1097,8 @@ pub fn build_seeded_fixtures_snapshot(
     snap.seq = events.len() as u64;
     snap.projects_json = projects_json;
     snap.events = events;
+    snap.expected_event_count = Some(snap.events.len() as u64);
+    snap.expected_message_count = Some(0);
     snap
 }
 
@@ -823,7 +1177,7 @@ fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<u64> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let payload = serde_json::to_vec_pretty(value)
+    let payload = serde_json::to_vec(value)
         .map_err(|e| RuntimeError::Storage(format!("serialize {}: {e}", target.display())))?;
     let size = payload.len() as u64;
     let file_name = target
@@ -834,7 +1188,11 @@ fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<u64> {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-    fs::write(&tmp, &payload)?;
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&payload)?;
+        f.sync_all()?;
+    }
     fs::rename(&tmp, target)?;
     Ok(size)
 }

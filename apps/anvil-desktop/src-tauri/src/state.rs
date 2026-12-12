@@ -68,6 +68,14 @@ pub struct DesktopChatMessage {
     pub delivery_state: DeliveryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processing_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actionable_hint: Option<String>,
+    #[serde(default)]
+    pub retryable: bool,
     pub created_at_ms: i64,
 }
 
@@ -543,6 +551,10 @@ impl DesktopStateStore {
             source_surface: Some(ClientSurface::Desktop.as_label().to_string()),
             delivery_state: DeliveryState::Sending,
             idempotency_key: Some(idem.clone()),
+            processing_error: None,
+            failed_stage: None,
+            actionable_hint: None,
+            retryable: false,
             created_at_ms: Utc::now().timestamp_millis(),
         };
         let tl = self.timelines.entry(destination.to_string()).or_default();
@@ -610,6 +622,25 @@ impl DesktopStateStore {
         Some((content, idem))
     }
 
+    pub fn is_post_ingest_processing_failure(&self, destination: &str, message_id: &str) -> bool {
+        self.timelines
+            .get(destination)
+            .and_then(|tl| tl.messages_by_id.get(message_id))
+            .is_some_and(|m| m.processing_error.is_some() && m.seq > 0)
+    }
+
+    pub fn mark_processing_retrying(&mut self, destination: &str, message_id: &str) {
+        if let Some(tl) = self.timelines.get_mut(destination) {
+            if let Some(m) = tl.messages_by_id.get_mut(message_id) {
+                m.processing_error = None;
+                m.failed_stage = None;
+                m.actionable_hint = None;
+                m.retryable = false;
+            }
+            tl.activity = ChatActivityState::Buffering { count: 1 };
+        }
+    }
+
     pub fn apply_envelope(&mut self, env: DaemonEventEnvelope) -> Vec<NotificationEvent> {
         let mut notifications = Vec::new();
         let live = self.replay_complete;
@@ -659,6 +690,10 @@ impl DesktopStateStore {
                         source_surface: source_surface.map(|s| s.as_label().to_string()),
                         delivery_state: DeliveryState::Sent,
                         idempotency_key,
+                        processing_error: None,
+                        failed_stage: None,
+                        actionable_hint: None,
+                        retryable: false,
                         created_at_ms: ts_ms,
                     },
                 );
@@ -698,6 +733,10 @@ impl DesktopStateStore {
                         source_surface: None,
                         delivery_state: DeliveryState::Sent,
                         idempotency_key: None,
+                        processing_error: None,
+                        failed_stage: None,
+                        actionable_hint: None,
+                        retryable: false,
                         created_at_ms: ts_ms,
                     },
                 );
@@ -968,6 +1007,7 @@ impl DesktopStateStore {
                 status,
                 active_tool,
                 rolling_summary,
+                ..
             } => {
                 let run_key = format!("{project_id}:{thread_id}");
                 let resolved_worker = resolve_worker_id(&worker_id, &origin_node);
@@ -1293,12 +1333,72 @@ impl DesktopStateStore {
                 self.unread_by_destination.clear();
                 self.notified_keys.clear();
             }
+            DaemonEvent::MessageProcessingFailed {
+                message_ids,
+                destination,
+                stage,
+                error,
+                actionable_hint,
+                retryable,
+                ..
+            } => {
+                let tl = self.timelines.entry(destination).or_default();
+                tl.activity = ChatActivityState::Idle;
+                let stage_str = stage.as_str().to_string();
+                let mut attached = false;
+                for mid in &message_ids {
+                    if let Some(msg) = tl.messages_by_id.get_mut(mid) {
+                        msg.processing_error = Some(error.clone());
+                        msg.failed_stage = Some(stage_str.clone());
+                        msg.actionable_hint = Some(actionable_hint.clone());
+                        msg.retryable = retryable;
+                        attached = true;
+                    }
+                }
+                if !attached
+                    && let Some(latest_user) = tl
+                        .messages_by_id
+                        .values_mut()
+                        .filter(|m| m.sender_kind == SenderKind::User)
+                        .max_by_key(|m| (m.seq, m.created_at_ms))
+                {
+                    latest_user.processing_error = Some(error);
+                    latest_user.failed_stage = Some(stage_str);
+                    latest_user.actionable_hint = Some(actionable_hint);
+                    latest_user.retryable = retryable;
+                }
+            }
+            DaemonEvent::MessageProcessingRetrying {
+                message_id,
+                destination,
+                ..
+            } => {
+                let tl = self.timelines.entry(destination).or_default();
+                if let Some(msg) = tl.messages_by_id.get_mut(&message_id) {
+                    msg.processing_error = None;
+                    msg.failed_stage = None;
+                    msg.actionable_hint = None;
+                    msg.retryable = false;
+                }
+                tl.activity = ChatActivityState::Buffering { count: 1 };
+            }
             DaemonEvent::RuntimeStateLoaded {
                 active_profile_id,
                 active_profile_name,
                 state_epoch,
                 ..
             } => {
+                // ANV-09: Clear all conversation/project/run state and reset cursor before rehydrating!
+                self.head_cursor = EventCursor::ZERO;
+                self.timelines.clear();
+                self.pending_replies.clear();
+                self.projects.clear();
+                self.work_items.clear();
+                self.runs.clear();
+                self.pm_inboxes.clear();
+                self.ops_runs.clear();
+                self.unread_by_destination.clear();
+                self.notified_keys.clear();
                 if let Some(ref mut h) = self.health {
                     h.active_profile_id = Some(active_profile_id);
                     h.active_profile_name = Some(active_profile_name);
@@ -1617,6 +1717,10 @@ fn upsert_timeline_entry(tl: &mut DestinationTimeline, entry: ChatTimelineEntry)
             source_surface: entry.source_surface.map(|s| s.as_label().to_string()),
             delivery_state: DeliveryState::Sent,
             idempotency_key: None,
+            processing_error: None,
+            failed_stage: None,
+            actionable_hint: None,
+            retryable: false,
             created_at_ms: entry.created_at.timestamp_millis(),
         },
     );
@@ -1831,6 +1935,9 @@ mod tests {
                 worker_id: "local".into(),
                 harness: "pi".into(),
                 model: "gemini-4-neon".into(),
+                requested_model: None,
+                effective_access: None,
+                effective_sandbox: None,
                 status: "running".into(),
                 active_tool: Some("cargo test".into()),
                 rolling_summary: "Running tests".into(),
@@ -1844,6 +1951,9 @@ mod tests {
                 worker_id: "local".into(),
                 harness: "pi".into(),
                 model: "gemini-4-neon".into(),
+                requested_model: None,
+                effective_access: None,
+                effective_sandbox: None,
                 status: "completed".into(),
                 active_tool: None,
                 rolling_summary: "All 14 tests passed".into(),

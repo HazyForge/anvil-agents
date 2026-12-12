@@ -188,7 +188,9 @@ impl ProjectStore for InMemoryProjectStore {
         let guard = self.inner.read().await;
         let mut list = guard.leases.get(project_id).cloned().unwrap_or_default();
         list.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-        list.truncate(limit.max(1));
+        if limit > 0 {
+            list.truncate(limit);
+        }
         Ok(list)
     }
 

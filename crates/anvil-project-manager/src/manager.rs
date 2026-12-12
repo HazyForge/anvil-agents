@@ -1639,7 +1639,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         Some(harness.as_str()),
                                     )
                                     .await;
-                                    let _ = w
+                                    if let Err(err) = w
                                         .configure_launch_scope(
                                             &pid,
                                             &binding.worker_id,
@@ -1650,9 +1650,16 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                                 skills: composed.skill_names(),
                                                 allowed_tools: Vec::new(),
                                                 disallowed_tools: Vec::new(),
+                                                owned_paths: lease.owned_paths.clone(),
                                             },
                                         )
-                                        .await;
+                                        .await
+                                    {
+                                        return Ok(ToolOutput::error(format!(
+                                            "worker refused lease launch permissions for {harness} on `{}`: {err}",
+                                            binding.worker_id
+                                        )));
+                                    }
                                     sync_all_active_stack_contracts(&reg, w, &pid, binding, Some(harness))
                                         .await;
                                 }
@@ -4906,6 +4913,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             project_id: Some(project_id.to_string()),
                             model: configured_model,
                             error: e.to_string(),
+                            destination: None,
+                            message_ids: Vec::new(),
                         });
                         Err(e)
                     }
@@ -5172,6 +5181,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             project_id: Some(project_id.to_string()),
                             model: configured_model,
                             error: e.to_string(),
+                            destination: None,
+                            message_ids: Vec::new(),
                         });
                         Err(e)
                     }
@@ -5295,6 +5306,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             project_id: Some(project_id.to_string()),
                             model: configured_model,
                             error: e.to_string(),
+                            destination: None,
+                            message_ids: Vec::new(),
                         });
                         Err(e)
                     }
@@ -5568,6 +5581,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                                 project_id: Some(project_id.to_string()),
                                 model: configured_model,
                                 error: e.to_string(),
+                                destination: None,
+                                message_ids: Vec::new(),
                             });
                             Err(e)
                         }
@@ -5695,6 +5710,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                                 project_id: Some(project_id.to_string()),
                                 model: configured_model,
                                 error: e.to_string(),
+                                destination: None,
+                                message_ids: Vec::new(),
                             });
                             Err(e)
                         }
@@ -6093,22 +6110,45 @@ async fn dispatch_to_builder(
     {
         let desired_wid = workers.resolve_worker_id(req_worker_raw).await;
         if !workers.is_same_worker(&desired_wid, &base_binding.worker_id).await {
-            let existing_target_path = proj
+            let existing_target_replica = proj
                 .properties
                 .replica_for_worker(desired_wid.as_str())
                 .or_else(|| proj.properties.replica_for_worker(req_worker_raw))
-                .map(|r| r.path.clone());
+                .cloned();
+            let existing_target_path = existing_target_replica.as_ref().map(|r| r.path.clone());
+            let repl_opts = anvil_workers::WorkspaceReplicationOptions {
+                baseline_head: existing_target_replica
+                    .as_ref()
+                    .and_then(|r| r.head_commit.clone()),
+                baseline_tree_oid: existing_target_replica
+                    .as_ref()
+                    .and_then(|r| r.working_tree_oid.clone()),
+                force_overwrite: false,
+                create_backup_ref: false,
+            };
             match workers
-                .replicate_workspace(
+                .replicate_workspace_with_options(
                     pid,
                     &base_binding.worker_id,
                     &base_binding.path,
                     &desired_wid,
                     existing_target_path.as_deref(),
+                    repl_opts,
                 )
                 .await
             {
                 Ok(report) => {
+                    if let Some(conflict) = report.conflict {
+                        return Ok(ToolOutput::error(format!(
+                            "WORKSPACE SYNC CONFLICT ({}): {} — destination `{}:{}` has independent changes ({} file(s), {} commit(s) ahead). Inspect and resolve the conflict in Studio before dispatching.",
+                            conflict.conflict_id,
+                            conflict.reason,
+                            conflict.target_label,
+                            conflict.target_path,
+                            conflict.files.len(),
+                            conflict.destination_commits_ahead
+                        )));
+                    }
                     let sync_gen = proj.properties.next_sync_generation();
                     let src_label = workers.worker_label_for(&report.source_worker).await;
                     let src_rep = WorkspaceReplica {
@@ -6120,6 +6160,7 @@ async fn dispatch_to_builder(
                         sync_commit: report.sync_commit.clone(),
                         has_dirty_snapshot: report.has_dirty_snapshot,
                         sync_generation: sync_gen,
+                        working_tree_oid: report.working_tree_oid.clone(),
                         last_synced_at: chrono::Utc::now(),
                     };
                     let dst_rep = WorkspaceReplica {
@@ -6131,6 +6172,7 @@ async fn dispatch_to_builder(
                         sync_commit: report.sync_commit.clone(),
                         has_dirty_snapshot: report.has_dirty_snapshot,
                         sync_generation: sync_gen,
+                        working_tree_oid: report.working_tree_oid.clone(),
                         last_synced_at: chrono::Utc::now(),
                     };
                     let _ = reg.record_workspace_replica(pid, src_rep, false).await;
@@ -6244,6 +6286,14 @@ async fn dispatch_to_builder(
                     && !req_m.trim().is_empty()
                 {
                     let req_m = req_m.trim().to_string();
+                    if let Some(ref prev_m) = enforced_model
+                        && !prev_m.eq_ignore_ascii_case(&req_m)
+                    {
+                        return Ok(ToolOutput::error(format!(
+                            "HARD CONSTRAINT CONFLICT: work items [{}] require different models (`{prev_m}` vs `{req_m}`) — dispatch them separately.",
+                            work_ids.join(", ")
+                        )));
+                    }
                     if let Some(ref explicit_m) = target.model
                         && !explicit_m.trim().eq_ignore_ascii_case(&req_m)
                     {
@@ -6471,6 +6521,7 @@ async fn dispatch_to_builder(
             skills: composed_for_builder.skill_names(),
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
+            owned_paths: lease.owned_paths.clone(),
         }
     } else {
         BuilderLaunchScope {
@@ -6481,11 +6532,32 @@ async fn dispatch_to_builder(
             skills: composed_for_builder.skill_names(),
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
+            owned_paths: target.owned_paths.clone().unwrap_or_default(),
         }
     };
-    let _ = workers
-        .configure_launch_scope(pid, &binding.worker_id, harness, launch_scope)
+    if let Err(e) = workers
+        .configure_launch_scope(pid, &binding.worker_id, harness, launch_scope.clone())
+        .await
+    {
+        rollback_failed_dispatch(
+            reg,
+            workers,
+            pid,
+            &base_binding,
+            harness,
+            &newly_activated_work_ids,
+            active_lease.as_ref(),
+            prior_lease.as_ref(),
+            &format!("worker refused launch permissions: {e}"),
+        )
         .await;
+        return Ok(ToolOutput::error(format!(
+            "worker `{}` refused requested launch permissions for {harness} (access={}, context={}): {e} (lease & work items rolled back to queued)",
+            binding.worker_id,
+            launch_scope.access.as_str(),
+            launch_scope.context_policy.as_str(),
+        )));
+    }
 
     let mut tracked = match workers
         .ensure_managed_thread(pid, &binding, harness, &model)
@@ -6511,6 +6583,41 @@ async fn dispatch_to_builder(
             )));
         }
     };
+
+    // Verify worker explicitly acknowledged effective launch permissions matching requested restrictions.
+    let perm_check = match tracked.effective_permissions.as_ref() {
+        Some(perms) => perms.verify_matches(
+            launch_scope.access,
+            launch_scope.context_policy,
+            &launch_scope.allowed_tools,
+            &launch_scope.disallowed_tools,
+        ),
+        None => Err(format!(
+            "worker '{}' did not acknowledge effective_permissions for {harness} launch",
+            binding.worker_id
+        )),
+    };
+    if let Err(perm_err) = perm_check {
+        if let Ok(adapter) = workers.adapter_for(&binding.worker_id, harness).await {
+            let _ = adapter.shutdown_project(pid).await;
+        }
+        rollback_failed_dispatch(
+            reg,
+            workers,
+            pid,
+            &base_binding,
+            harness,
+            &newly_activated_work_ids,
+            active_lease.as_ref(),
+            prior_lease.as_ref(),
+            &format!("permission verification failed: {perm_err}"),
+        )
+        .await;
+        return Ok(ToolOutput::error(format!(
+            "REFUSED EXECUTION — permission acknowledgment failed on `{}` ({harness}): {perm_err} (lease & work items rolled back to queued)",
+            binding.worker_id
+        )));
+    }
 
     let lease_info = active_lease
         .as_ref()
@@ -6560,6 +6667,7 @@ async fn dispatch_to_builder(
                 worker_id: binding.worker_id.to_string(),
                 harness: harness.to_string(),
                 model: tracked.model.clone(),
+                requested_model: tracked.requested_model.clone().or_else(|| Some(model.clone())),
                 mode: mode.as_str().to_string(),
                 work_ids: work_ids.clone(),
                 prompt_preview: truncate_str(&prompt, 180),

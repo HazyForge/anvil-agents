@@ -31,6 +31,8 @@ pub struct BuilderLaunchScope {
     pub allowed_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disallowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_paths: Vec<String>,
 }
 
 impl Default for BuilderLaunchScope {
@@ -41,6 +43,7 @@ impl Default for BuilderLaunchScope {
             skills: Vec::new(),
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
+            owned_paths: Vec::new(),
         }
     }
 }
@@ -54,6 +57,7 @@ impl BuilderLaunchScope {
             || self.context_policy != other.context_policy
             || self.allowed_tools != other.allowed_tools
             || self.disallowed_tools != other.disallowed_tools
+            || self.owned_paths != other.owned_paths
     }
 }
 
@@ -421,6 +425,7 @@ pub fn stage_codex_ephemeral_isolated_home(managed_root: &Path) -> Result<PathBu
         skills: Vec::new(),
         allowed_tools: Vec::new(),
         disallowed_tools: Vec::new(),
+        owned_paths: Vec::new(),
     };
     stage_codex_isolated_home_at(&staged, &scope, None)
 }
@@ -548,6 +553,7 @@ mod tests {
                 skills: vec!["lean4-spec".into()],
                 allowed_tools: Vec::new(),
                 disallowed_tools: Vec::new(),
+                owned_paths: Vec::new(),
             };
             let staged =
                 stage_codex_isolated_home(&managed, &ProjectId::new("demo"), &scope, &ws).unwrap();

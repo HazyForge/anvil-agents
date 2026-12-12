@@ -87,9 +87,10 @@ pub use workspace::{
     verify_local_workspace,
 };
 pub use workspace_sync::{
-    AppliedPathArchive, AppliedRepoBundle, DEFAULT_MAX_PATH_ARCHIVE_BYTES, ExportedPathArchive,
-    ExportedRepoBundle, LocalRepoSyncState, PathSyncReport, WorkspaceReplicationPort,
-    WorkspaceReplicationReport, apply_local_path_archive, apply_local_repo_bundle,
+    AppliedPathArchive, AppliedRepoBundle, ApplyRepoBundleOptions, DEFAULT_MAX_PATH_ARCHIVE_BYTES,
+    ExportedPathArchive, ExportedRepoBundle, LocalRepoSyncState, PathSyncReport,
+    WorkspaceReplicationOptions, WorkspaceReplicationPort, WorkspaceReplicationReport,
+    apply_local_path_archive, apply_local_repo_bundle, apply_local_repo_bundle_with_options,
     decode_bundle_base64, export_local_path_archive, export_local_repo_bundle,
     inspect_local_repo_state, sanitize_sync_ref_segment,
 };

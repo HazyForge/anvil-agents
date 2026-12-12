@@ -2947,6 +2947,7 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
         dispatched_on: Arc<std::sync::Mutex<Vec<(String, String)>>>,
         ev_tx: broadcast::Sender<CanonicalThreadEvent>,
         raw_tx: broadcast::Sender<RawHarnessEmit>,
+        last_scope: std::sync::Mutex<Option<anvil_workers::BuilderLaunchScope>>,
     }
 
     #[async_trait]
@@ -3002,6 +3003,14 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
         ) -> anvil_workers::Result<()> {
             Ok(())
         }
+        async fn configure_launch_scope(
+            &self,
+            _project_id: &ProjectId,
+            scope: anvil_workers::BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            *self.last_scope.lock().unwrap() = Some(scope);
+            Ok(())
+        }
         async fn consult_side_thread(
             &self,
             _binding: &WorkspaceBinding,
@@ -3024,6 +3033,7 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
             binding: &WorkspaceBinding,
             model: &str,
         ) -> anvil_workers::Result<TrackedThread> {
+            let scope = self.last_scope.lock().unwrap().clone().unwrap_or_default();
             Ok(TrackedThread {
                 thread_id: format!("codex-{project_id}-mac"),
                 project_id: project_id.clone(),
@@ -3031,6 +3041,19 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
                 harness_kind: HarnessKind::Codex,
                 session_ref: binding.path.clone(),
                 model: model.to_string(),
+                requested_model: Some(model.to_string()),
+                effective_permissions: Some(anvil_projects::EffectiveLaunchPermissions {
+                    requested_access: scope.access,
+                    effective_access: scope.access,
+                    sandbox_mode: "workspace-write".into(),
+                    permission_mode: "stub".into(),
+                    enforced_allowed_tools: scope.allowed_tools,
+                    enforced_disallowed_tools: scope.disallowed_tools,
+                    enforced_context_policy: scope.context_policy,
+                    enforced_owned_paths: scope.owned_paths,
+                    enforced_by_worker_id: self.worker_id.to_string(),
+                    acknowledged_at: chrono::Utc::now(),
+                }),
                 ownership: ThreadOwnership::Managed,
                 status: ThreadStatus::Idle,
                 active_tool: None,
@@ -3086,13 +3109,14 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
     }
     #[async_trait]
     impl WorkspaceReplicationPort for RecordingReplicator {
-        async fn replicate_workspace(
+        async fn replicate_workspace_with_options(
             &self,
             project_id: &ProjectId,
             source_worker: &WorkerId,
             source_path: &str,
             target_worker: &WorkerId,
             _target_path: Option<&str>,
+            _options: anvil_workers::WorkspaceReplicationOptions,
         ) -> anvil_workers::Result<WorkspaceReplicationReport> {
             self.calls.lock().unwrap().push((
                 project_id.to_string(),
@@ -3109,11 +3133,15 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
                 branch: Some("main".into()),
                 head_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
                 sync_commit: Some("fedcba9876543210fedcba9876543210fedcba98".into()),
+                working_tree_oid: None,
                 has_dirty_snapshot: true,
                 bytes_transferred: 1842,
                 incremental: false,
                 skipped_up_to_date: false,
+                skipped_no_op: false,
                 restored_files_count: 2,
+                backup_ref: None,
+                conflict: None,
             })
         }
     }
@@ -3167,6 +3195,7 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
             dispatched_on: Arc::clone(&dispatched),
             ev_tx: ev_tx_stub,
             raw_tx: raw_tx_stub,
+            last_scope: std::sync::Mutex::new(None),
         }))
         .await;
 
@@ -3347,6 +3376,13 @@ async fn failed_builder_start_rolls_back_active_work_item_and_releases_phantom_l
             &self,
             _project_id: &ProjectId,
             _contract_markdown: &str,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(
+            &self,
+            _project_id: &ProjectId,
+            _scope: anvil_workers::BuilderLaunchScope,
         ) -> anvil_workers::Result<()> {
             Ok(())
         }
@@ -4191,6 +4227,96 @@ async fn project_manager_queues_batched_human_trier_review_among_stack_tasks_gua
     );
     assert_eq!(stack_active.queued.len(), 1);
     assert_eq!(stack_active.queued[0].id, wi4.id);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn anv11_incompatible_required_models_cannot_share_batch_dispatch() {
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-pm-anv11-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("model-batch-guard");
+    registry
+        .register_project(
+            Project::new("model-batch-guard", "Model Batch Guard")
+                .with_summary("Test incompatible model batch rejection")
+                .with_workspace(
+                    WorkspaceBinding::local(tmp.to_string_lossy().to_string())
+                        .with_git_verified(true),
+                ),
+        )
+        .await
+        .unwrap();
+
+    let wi1 = registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Task A", "Use model A")
+                .with_agent("codex")
+                .with_required_model("gpt-5.3-codex"),
+        )
+        .await
+        .unwrap();
+    let wi2 = registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Task B", "Use model B")
+                .with_agent("codex")
+                .with_required_model("gpt-5.4-codex"),
+        )
+        .await
+        .unwrap();
+
+    let workers = WorkerRegistry::with_local_defaults(tmp.join("contracts")).await;
+    let mock = MockModel::new()
+        .with_tool_call(
+            "tc_bad_batch",
+            "feed_builder",
+            json!({
+                "work_ids": [wi1.id.as_str(), wi2.id.as_str()],
+                "prompt": "Run both incompatible model tasks together",
+                "harness": "codex"
+            }),
+        )
+        .with_text("Understood, I must dispatch incompatible models separately.");
+
+    let org = HarnessProjectOrganizer::new(mock.clone()).with_workers(workers);
+    let (ev_tx, _) = broadcast::channel(32);
+    let _ = org
+        .handle_trigger(
+            ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid.clone(),
+                reason: "test_incompatible_model_batch".into(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+
+    let tool_msgs = &mock.recorded_requests()[1].messages;
+    assert!(
+        tool_msgs.iter().any(|m| {
+            m.content.contains("MODEL COMPATIBILITY GUARD")
+                || m.content.contains("incompatible")
+                || m.content.contains("gpt-5.3-codex") && m.content.contains("gpt-5.4-codex")
+        }),
+        "ANV-11: feed_builder must reject batching tasks with incompatible required_model: {tool_msgs:?}"
+    );
+    let stack = registry.project_stack(&pid).await.unwrap();
+    assert!(
+        stack.active.is_none() && stack.queued.len() == 2,
+        "ANV-11: both tasks must remain queued after rejected incompatible batch dispatch"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -199,6 +199,7 @@ export const App: React.FC = () => {
           ) : (
             <ChatView
               snapshot={snapshot}
+              onDraftChange={(text) => controller.setDraft(text)}
               onSend={(text) => void controller.sendMessage(text)}
               onRetry={(localId) => void controller.retryFailedMessage(localId)}
               onReplyPending={(id, choice) => void controller.replyToPending(id, choice)}

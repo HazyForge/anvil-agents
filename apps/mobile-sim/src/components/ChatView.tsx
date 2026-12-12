@@ -4,6 +4,7 @@ import { QueueReceiptCard } from "./QueueReceiptCard";
 
 interface ChatViewProps {
   snapshot: MobileChatSnapshot;
+  onDraftChange: (text: string) => void;
   onSend: (text: string) => void;
   onRetry: (localId: string) => void;
   onReplyPending: (messageId: string, choice: string) => void;
@@ -33,6 +34,7 @@ function renderInlineMarkdown(text: string): React.ReactNode[] {
 /** 1:1 visual equivalent of `ChatView.swift`. */
 export const ChatView: React.FC<ChatViewProps> = ({
   snapshot,
+  onDraftChange,
   onSend,
   onRetry,
   onReplyPending,
@@ -41,7 +43,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onRefresh,
   onUnpair,
 }) => {
-  const [draft, setDraft] = useState("");
+  const draft = snapshot.draft_text ?? "";
   const [showInfo, setShowInfo] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -75,7 +77,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       : "err";
 
   const activityText =
-    snapshot.activity.kind === "idle"
+    snapshot.activity.kind === "idle" || snapshot.activity.kind === "failed"
       ? null
       : snapshot.activity.kind === "buffering"
       ? `Buffering burst (${snapshot.activity.count})…`
@@ -89,7 +91,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     e.preventDefault();
     if (!draft.trim()) return;
     onSend(draft);
-    setDraft("");
+    onDraftChange("");
   };
 
   return (
@@ -101,7 +103,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <span className={`ios-status-dot ${dotClass}`} />
             <span className="ios-nav-title">Anvil Agents</span>
           </div>
-          <div className="ios-nav-subtitle">{subtitle}</div>
+          <div className="ios-nav-subtitle">
+            {subtitle}
+            {snapshot.active_profile_name ? ` · ${snapshot.active_profile_name}` : ""}
+          </div>
         </div>
         <button
           type="button"
@@ -141,6 +146,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
               )}
             </div>
           ))}
+        </div>
+      )}
+
+      {snapshot.sync_progress?.is_syncing && (
+        <div className="ios-activity-pill">
+          <span className="ios-spinner" />
+          <span>
+            Syncing events ({snapshot.sync_progress.replayed_count}/
+            {snapshot.sync_progress.total_to_replay || "?"})…
+          </span>
         </div>
       )}
 
@@ -209,6 +224,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         Retry
                       </button>
                     </>
+                  ) : msg.processing_error ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: isUser ? "flex-end" : "flex-start" }}>
+                      <span className="err-text">
+                        Processing failed{msg.failed_stage ? ` (${msg.failed_stage})` : ""}:{" "}
+                        {msg.processing_error}
+                      </span>
+                      {msg.actionable_hint && (
+                        <span style={{ fontSize: 11, opacity: 0.85 }}>{msg.actionable_hint}</span>
+                      )}
+                      {msg.retryable !== false && (
+                        <button
+                          type="button"
+                          className="ios-retry-btn"
+                          onClick={() => onRetry(msg.id)}
+                        >
+                          Retry (no duplicate)
+                        </button>
+                      )}
+                    </div>
                   ) : (
                     <span>
                       {timeStr}
@@ -264,7 +298,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         <input
           className="ios-composer-input"
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => onDraftChange(e.target.value)}
           placeholder="Message Anvil…"
         />
         <button

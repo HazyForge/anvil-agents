@@ -15,9 +15,9 @@ set -euo pipefail
 #    automatically joins the `ubuntu-wsl` Leader on port 4181.
 
 BINARY_SRC=""
-LEADER_URL="http://10.0.0.83:4180"
-ADVERTISE_URL="http://10.0.0.83:4181"
-HTTP_BIND="0.0.0.0:4181"
+LEADER_URL="http://127.0.0.1:4180"
+ADVERTISE_URL="http://127.0.0.1:4181"
+HTTP_BIND="127.0.0.1:4181"
 NODE_LABEL="archlinux"
 DATA_DIR="/var/lib/anvil-agentd"
 SOCKET_PATH="/run/anvil-agentd.sock"
@@ -99,6 +99,10 @@ else
   echo "[4/5] Preserving existing $DATA_DIR state (pass --fresh-start to wipe stale DBs)."
 fi
 
+if [[ -f /mnt/wsl/anvil-stage/cluster-secrets.env ]]; then
+  install -m 0600 /mnt/wsl/anvil-stage/cluster-secrets.env /etc/anvil-agentd-secrets.env
+fi
+
 echo "[5/5] Installing and starting /etc/systemd/system/anvil-agentd.service..."
 cat > /etc/systemd/system/anvil-agentd.service <<EOF
 [Unit]
@@ -110,7 +114,8 @@ Wants=network-online.target
 Type=simple
 Environment=HOME=/root
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/local/bin/anvil-agentd run --data-dir ${DATA_DIR} --socket ${SOCKET_PATH} --http-bind ${HTTP_BIND} --advertise ${ADVERTISE_URL} --node-label ${NODE_LABEL} --mesh static --failover availability --auth-mode local --peer ${LEADER_URL}
+EnvironmentFile=-/etc/anvil-agentd-secrets.env
+ExecStart=/usr/local/bin/anvil-agentd run --data-dir ${DATA_DIR} --socket ${SOCKET_PATH} --http-bind ${HTTP_BIND} --advertise ${ADVERTISE_URL} --node-label ${NODE_LABEL} --mesh static --failover auto --auth-mode paired --peer ${LEADER_URL}
 Restart=always
 RestartSec=2
 

@@ -256,6 +256,42 @@ pub struct PendingReplyItem {
     pub resolved: bool,
 }
 
+/// Pipeline stage at which chat message processing failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatProcessingStage {
+    Ingress,
+    Buffering,
+    Categorization,
+    Routing,
+    Responder,
+    Delivery,
+}
+
+impl ChatProcessingStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ingress => "ingress",
+            Self::Buffering => "buffering",
+            Self::Categorization => "categorization",
+            Self::Routing => "routing",
+            Self::Responder => "responder",
+            Self::Delivery => "delivery",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Ingress => "Message Ingress",
+            Self::Buffering => "Burst Buffering",
+            Self::Categorization => "Categorization (LLM Provider)",
+            Self::Routing => "Lane Routing",
+            Self::Responder => "Response Generation",
+            Self::Delivery => "Outbound Delivery",
+        }
+    }
+}
+
 /// Lightweight real-time chat indicator for mobile/TUI clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -264,6 +300,12 @@ pub enum ChatActivityState {
     Buffering { count: usize },
     Thinking { summary: String },
     Composing,
+    Failed {
+        stage: ChatProcessingStage,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        message_ids: Vec<String>,
+    },
 }
 
 /// Summary of one persisted chat stack (`destination`) returned by `ListChats` / `CreateChat`.

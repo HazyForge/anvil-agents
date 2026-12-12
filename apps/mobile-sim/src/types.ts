@@ -9,7 +9,8 @@ export type MobileChatActivity =
   | { kind: "idle" }
   | { kind: "buffering"; count: number }
   | { kind: "thinking"; summary: string }
-  | { kind: "composing" };
+  | { kind: "composing" }
+  | { kind: "failed"; stage: string; summary: string };
 
 export type MobileDeliveryState =
   | { kind: "sending" }
@@ -48,6 +49,10 @@ export interface MobileChatMessage {
   requires_reply: boolean;
   delivery_state: MobileDeliveryState;
   idempotency_key: string | null;
+  processing_error?: string | null;
+  failed_stage?: string | null;
+  actionable_hint?: string | null;
+  retryable?: boolean;
   created_at_epoch_ms: number;
 }
 
@@ -94,15 +99,27 @@ export interface MobileWorkerHost {
   harnesses: string[];
 }
 
+export interface MobileSyncProgress {
+  replayed_count: number;
+  total_to_replay: number;
+  last_replayed_seq: number;
+  is_syncing: boolean;
+}
+
 export interface MobileChatSnapshot {
   connection_phase: MobileConnectionPhase;
   server_url: string;
   destination: string;
   device_label: string | null;
+  active_profile_id: string;
+  active_profile_name: string;
+  state_epoch: number;
+  draft_text: string;
   cluster: MobileClusterSummary | null;
   available_workers: MobileWorkerHost[];
   selected_worker: string | null;
   activity: MobileChatActivity;
+  sync_progress?: MobileSyncProgress | null;
   messages: MobileChatMessage[];
   pending_replies: MobilePendingReply[];
   has_more_history: boolean;

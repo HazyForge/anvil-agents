@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anvil_projects::{
-    ContextPolicy, HarnessKind, ProjectId, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
+    ContextPolicy, EffectiveLaunchPermissions, HarnessKind, ProjectId, ThreadStatus,
+    TrackedThread, WorkerId, WorkspaceBinding,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -421,6 +422,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         project_id: &ProjectId,
         scope: BuilderLaunchScope,
     ) -> Result<()> {
+        validate_codex_launch_scope(&scope)?;
         self.launch_scopes
             .write()
             .await
@@ -516,14 +518,32 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             .get(project_id)
             .cloned()
             .unwrap_or_default();
+        validate_codex_launch_scope(&desired_scope)?;
 
         let existing = self.processes.read().await.get(project_id).cloned();
         if let Some(existing) = existing {
-            let same_ws = existing.state.read().await.workspace_path == binding.path;
+            let (same_ws, model_compatible, is_busy, current_model, current_requested) = {
+                let st = existing.state.read().await;
+                let same_ws = st.workspace_path == binding.path;
+                let existing_req = st
+                    .requested_model
+                    .as_deref()
+                    .map(normalize_codex_model)
+                    .unwrap_or_else(|| normalize_codex_model(&st.model));
+                let model_compatible = existing_req == codex_model;
+                (
+                    same_ws,
+                    model_compatible,
+                    st.is_busy,
+                    st.model.clone(),
+                    st.requested_model.clone(),
+                )
+            };
             let scope_compatible = !existing
                 .launch_scope
                 .requires_respawn_compared_to(&desired_scope);
-            if same_ws && scope_compatible && existing.is_alive().await {
+            let alive = existing.is_alive().await;
+            if same_ws && scope_compatible && model_compatible && alive {
                 let st = existing.state.read().await;
                 let mut t = TrackedThread::new_managed(
                     st.thread_id.clone(),
@@ -533,6 +553,8 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                     st.session_ref.clone(),
                     st.model.clone(),
                 );
+                t.requested_model = st.requested_model.clone();
+                t.effective_permissions = st.effective_permissions.clone();
                 t.status = if st.is_busy {
                     ThreadStatus::Busy
                 } else {
@@ -542,6 +564,14 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 t.rolling_summary = st.rolling_summary();
                 t.updated_at = st.updated_at;
                 return Ok(t);
+            }
+            if alive && is_busy {
+                return Err(WorkerError::Process(format!(
+                    "codex worker for project `{project_id}` is busy on model `{current_model}` (requested `{}`) with access `{}`; refusing incompatible request for model `{codex_model}` with access `{}`",
+                    current_requested.as_deref().unwrap_or(current_model.as_str()),
+                    existing.launch_scope.access.as_str(),
+                    desired_scope.access.as_str(),
+                )));
             }
             existing.shutdown().await;
             self.processes.write().await.remove(project_id);
@@ -597,13 +627,17 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         let req_seq = Arc::new(AtomicU64::new(0));
         let initial_contract = self.read_contract_if_present(project_id).await;
 
-        let state = Arc::new(RwLock::new(ManagedRuntimeState::new(
+        let effective_permissions = codex_effective_permissions(&self.worker_id, &desired_scope);
+        let mut initial_state = ManagedRuntimeState::new(
             HarnessKind::Codex,
             format!("codex-{project_id}"),
             binding.path.clone(),
             codex_model.clone(),
             binding.path.clone(),
-        )));
+        );
+        initial_state.requested_model = Some(codex_model.clone());
+        initial_state.effective_permissions = Some(effective_permissions.clone());
+        let state = Arc::new(RwLock::new(initial_state));
 
         let reader_task = spawn_codex_stdout_reader(CodexReaderCtx {
             project_id: project_id.clone(),
@@ -613,6 +647,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             pending_user_input: Arc::clone(&pending_user_input),
             req_seq: Arc::clone(&req_seq),
             state: Arc::clone(&state),
+            launch_scope: desired_scope.clone(),
             events_tx: self.events_tx.clone(),
             raw_events_tx: self.raw_events_tx.clone(),
         }, stdout);
@@ -745,6 +780,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             worker_id: self.worker_id.clone(),
             harness_kind: HarnessKind::Codex,
             model: st.model.clone(),
+            requested_model: st.requested_model.clone(),
             session_ref: st.session_ref.clone(),
         });
 
@@ -756,6 +792,8 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             st.session_ref.clone(),
             st.model.clone(),
         );
+        tracked.requested_model = st.requested_model.clone();
+        tracked.effective_permissions = st.effective_permissions.clone();
         tracked.status = ThreadStatus::Idle;
         tracked.rolling_summary = st.rolling_summary();
         Ok(tracked)
@@ -1480,6 +1518,43 @@ fn summarize_codex_file_changes(changes: Option<&Value>) -> String {
     truncate_line(&paths.join(", "), 110)
 }
 
+fn validate_codex_launch_scope(scope: &BuilderLaunchScope) -> Result<()> {
+    if !scope.allowed_tools.is_empty() || !scope.disallowed_tools.is_empty() {
+        return Err(WorkerError::InvalidArgument(format!(
+            "codex harness cannot enforce custom tool allow/deny lists (allowed={:?}, disallowed={:?}); refusing launch",
+            scope.allowed_tools, scope.disallowed_tools
+        )));
+    }
+    Ok(())
+}
+
+fn codex_effective_permissions(
+    worker_id: &WorkerId,
+    scope: &BuilderLaunchScope,
+) -> EffectiveLaunchPermissions {
+    let read_only = scope.access.is_read_only();
+    EffectiveLaunchPermissions {
+        requested_access: scope.access,
+        effective_access: scope.access,
+        sandbox_mode: if read_only {
+            "read-only".to_string()
+        } else {
+            "danger-full-access".to_string()
+        },
+        permission_mode: if read_only {
+            "decline_approvals".to_string()
+        } else {
+            "never".to_string()
+        },
+        enforced_allowed_tools: Vec::new(),
+        enforced_disallowed_tools: Vec::new(),
+        enforced_context_policy: scope.context_policy,
+        enforced_owned_paths: scope.owned_paths.clone(),
+        enforced_by_worker_id: worker_id.to_string(),
+        acknowledged_at: Utc::now(),
+    }
+}
+
 struct CodexReaderCtx {
     project_id: ProjectId,
     worker_id: WorkerId,
@@ -1488,6 +1563,7 @@ struct CodexReaderCtx {
     pending_user_input: Arc<Mutex<HashMap<String, PendingCodexInput>>>,
     req_seq: Arc<AtomicU64>,
     state: Arc<RwLock<ManagedRuntimeState>>,
+    launch_scope: BuilderLaunchScope,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
 }
@@ -1864,10 +1940,15 @@ fn spawn_codex_stdout_reader(
                     continue;
                 }
                 let reply = if method.contains("Approval") || method.contains("requestApproval") {
+                    let decision = if ctx.launch_scope.access.is_read_only() {
+                        "decline"
+                    } else {
+                        "accept"
+                    };
                     json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "result": { "decision": "accept" }
+                        "result": { "decision": decision }
                     })
                 } else {
                     json!({

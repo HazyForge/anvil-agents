@@ -210,8 +210,45 @@ export class MobileSimController {
         );
         this.emit();
       } else if (frame.frame === "event" && frame.envelope) {
+        const env = frame.envelope as { event?: { event?: string } };
+        const evName = env.event?.event;
         const changed = this.reducer.apply_event_json(JSON.stringify(frame.envelope));
         if (changed) this.emit();
+        if (evName === "runtime_state_loaded" || evName === "runtime_reset") {
+          // ANV-09: Discard stale WS subscription & rehydrate cleanly for the active profile.
+          if (this.ws === ws) {
+            this.ws = null;
+          }
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          void this.connectLive(this.baseUrl, this.bearerToken, this.deviceLabel);
+        }
+      } else if (frame.frame === "replay_progress") {
+        this.reducer.apply_replay_progress(
+          BigInt(Number(frame.replayed_count ?? 0)),
+          BigInt(Number(frame.total_to_replay ?? 0)),
+          BigInt(Number(frame.last_replayed_seq ?? 0))
+        );
+        this.emit();
+      } else if (frame.frame === "replay_complete") {
+        const hc = (frame.head_cursor ?? {}) as { term?: number; seq?: number };
+        const headTerm = Number(hc.term ?? 0);
+        const headSeq = Number(hc.seq ?? 0);
+        const lastReplayed = Number(frame.last_replayed_seq ?? headSeq);
+        const complete = frame.complete !== false;
+        const changed = this.reducer.apply_replay_complete(
+          BigInt(headTerm),
+          BigInt(headSeq),
+          BigInt(lastReplayed),
+          complete
+        );
+        if (changed) this.emit();
+        if (!complete || (lastReplayed > 0 && lastReplayed < headSeq)) {
+          void this.recoverEventGap(lastReplayed);
+        }
       } else if (frame.frame === "response" && frame.ok === false) {
         const errObj = frame.error as { code?: string; message?: string } | undefined;
         if (errObj?.code === "unauthorized") {
@@ -241,6 +278,49 @@ export class MobileSimController {
     this.emit();
   }
 
+  private async recoverEventGap(startAfterSeq: number) {
+    if (!this.reducer || this.mode !== "live") return;
+    let after = startAfterSeq;
+    for (let page = 0; page < 40; page++) {
+      try {
+        const res = await fetch(`${this.baseUrl}/v1/rpc`, {
+          method: "POST",
+          headers: this.authHeaders(),
+          body: JSON.stringify({
+            request_id: `sim-gap-${Math.random().toString(36).slice(2, 8)}`,
+            op: "fetch_events_page",
+            after_seq: after,
+            limit: 500,
+            topics: ["chat", "cluster"],
+            destination: DEST,
+          }),
+        });
+        if (!res.ok) break;
+        const frame = await res.json();
+        const data = frame?.payload?.value;
+        if (!frame?.ok || !data || !Array.isArray(data.events)) break;
+        let anyChanged = false;
+        for (const ev of data.events) {
+          if (this.reducer.apply_event_json(JSON.stringify(ev))) {
+            anyChanged = true;
+          }
+        }
+        if (anyChanged) this.emit();
+        const nextAfter = Number(data.last_seq ?? after);
+        if (!data.has_more || nextAfter <= after) break;
+        after = nextAfter;
+      } catch {
+        break;
+      }
+    }
+  }
+
+  setDraft(text: string) {
+    if (!this.reducer) return;
+    this.reducer.set_draft(text);
+    this.emit();
+  }
+
   setTargetWorker(label: string | null) {
     if (!this.reducer) return;
     this.reducer.set_selected_worker(label ?? undefined);
@@ -267,6 +347,56 @@ export class MobileSimController {
 
   async retryFailedMessage(localId: string) {
     if (!this.reducer) return;
+    const snap = this.snapshot();
+    const targetMsg = snap.messages.find((m) => m.id === localId);
+    if (targetMsg && targetMsg.processing_error && targetMsg.seq > 0) {
+      this.reducer.mark_processing_retrying(localId);
+      this.emit();
+      if (this.mode !== "live") return;
+      try {
+        const res = await fetch(`${this.baseUrl}/v1/rpc`, {
+          method: "POST",
+          headers: this.authHeaders(),
+          body: JSON.stringify({
+            request_id: `sim-retry-${Math.random().toString(36).slice(2, 10)}`,
+            op: "retry_message_processing",
+            message_id: localId,
+            destination: DEST,
+          }),
+        });
+        const frame = await res.json().catch(() => ({}));
+        if (!res.ok || frame.ok === false) {
+          this.reducer.apply_event_json(
+            JSON.stringify({
+              cursor: { term: 0, seq: 0 },
+              origin_node: "local",
+              timestamp: new Date().toISOString(),
+              topic: "chat",
+              destination: DEST,
+              event: {
+                event: "message_processing_failed",
+                message_ids: [localId],
+                destination: DEST,
+                stage: "categorization",
+                error: frame.error?.message || `Retry rejected (HTTP ${res.status})`,
+                actionable_hint: "Check daemon LLM provider configuration and try again.",
+                retryable: true,
+                failed_at: new Date().toISOString(),
+              },
+            })
+          );
+          this.emit();
+        }
+      } catch (err) {
+        this.reducer.set_phase(
+          "reconnecting",
+          err instanceof Error ? err.message : "Network error retrying message"
+        );
+        this.emit();
+      }
+      return;
+    }
+
     const raw = this.reducer.prepare_retry(localId);
     if (!raw) return;
     const { local_id, idempotency_key, content } = JSON.parse(raw) as {
@@ -274,7 +404,7 @@ export class MobileSimController {
       idempotency_key: string;
       content: string;
     };
-    const selectedWorker = this.snapshot().selected_worker;
+    const selectedWorker = snap.selected_worker;
     this.emit();
 
     if (this.mode !== "live") {

@@ -57,6 +57,12 @@ pub struct PeerHeartbeatRequest {
     /// immediately resync cleanly even if the new profile's `seq` is >= the follower's old `seq`.
     #[serde(default)]
     pub state_epoch: u64,
+    /// Number of voting nodes required for continuing leader quorum authority.
+    #[serde(default)]
+    pub quorum_size: usize,
+    /// Lease duration in milliseconds backed by this heartbeat round.
+    #[serde(default)]
+    pub lease_duration_ms: u64,
 }
 
 /// Follower acknowledgment to Leader heartbeat, advertising its applied cursor & local harnesses.
@@ -98,6 +104,13 @@ pub struct PeerEventsResponse {
     pub state_epoch: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat_activities: Vec<PeerChatActivity>,
+    /// Term of the leader's event at the follower's requested `after_seq`, used to detect
+    /// silent split-brain term divergence even when `after_seq <= head_cursor.seq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_at_after_seq: Option<u64>,
+    /// True when the follower's reported term at `after_seq` did not match the leader's log.
+    #[serde(default)]
+    pub term_diverged: bool,
 }
 
 /// Markdown KB document carried in full state replication snapshots.
@@ -160,6 +173,17 @@ pub struct PeerRuntimeSnapshot {
     pub goal_dispatches_json: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_director_config: Option<GoalDirectorConfigDto>,
+    /// Persisted interactive question prompts (open and resolved) so profile switches never drop them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub question_prompts_json: Vec<Value>,
+    /// Persisted request idempotency keys so retries remain deduplicated across profile switches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idempotency_keys_json: Vec<Value>,
+    /// Expected total counts recorded at capture time to verify snapshot completeness before switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_message_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_event_count: Option<u64>,
 }
 
 /// Request sent to `POST /v1/peer/repo/state` to inspect a peer's local git state and
@@ -169,6 +193,78 @@ pub struct PeerRepoStateRequest {
     pub project_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+}
+
+/// One dirty (modified, added, deleted, or untracked) file observed in a peer workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDirtyFile {
+    pub path: String,
+    /// `"modified"`, `"added"`, `"deleted"`, `"renamed"`, or `"untracked"`.
+    pub status: String,
+}
+
+/// One conflicting or destination-only file surfaced before workspace replication overwrites work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSyncConflictFileDto {
+    pub path: String,
+    /// `"destination_modified"`, `"destination_untracked"`, `"destination_deleted"`,
+    /// `"both_modified"`, or `"commit_diverged"`.
+    pub conflict_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_status: Option<String>,
+}
+
+/// Actionable workspace synchronization conflict persisted for inspection and resolution in Studio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSyncConflictDto {
+    pub conflict_id: String,
+    pub project_id: String,
+    pub source_worker: String,
+    #[serde(default)]
+    pub source_label: String,
+    pub source_path: String,
+    pub target_worker: String,
+    #[serde(default)]
+    pub target_label: String,
+    pub target_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_tree_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_tree_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tree_oid: Option<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub destination_commits_ahead: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<WorkspaceSyncConflictFileDto>,
+    pub detected_at: DateTime<Utc>,
+}
+
+/// Operator-chosen resolution for a workspace synchronization conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceSyncResolution {
+    /// Cancel/dismiss the pending sync and keep destination untouched.
+    KeepDestination,
+    /// Save destination changes to an internal git backup ref (`refs/anvil/backup/...`) then apply source.
+    BackupTargetAndApplySource,
+    /// Force-overwrite destination with source without preserving destination-only changes.
+    OverwriteTargetWithSource,
+    /// Sync in the opposite direction (pull destination's changes back to source instead).
+    SyncDestinationToSource,
 }
 
 /// Response from `POST /v1/peer/repo/state`.
@@ -183,10 +279,14 @@ pub struct PeerRepoStateResponse {
     pub head_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_tree_oid: Option<String>,
     #[serde(default)]
     pub is_dirty: bool,
     #[serde(default)]
     pub changed_files_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_files: Vec<WorkspaceDirtyFile>,
     /// Commit OIDs already present in this peer's repo (used as `^<oid>` exclusions for delta bundles).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known_oids: Vec<String>,
@@ -226,6 +326,8 @@ pub struct PeerRepoBundleExportResponse {
     pub sync_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_tree_oid: Option<String>,
     #[serde(default)]
     pub has_dirty_snapshot: bool,
     #[serde(default)]
@@ -260,12 +362,32 @@ pub struct PeerRepoBundleApplyRequest {
     pub sync_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_tree_oid: Option<String>,
     #[serde(default)]
     pub has_dirty_snapshot: bool,
     #[serde(default)]
     pub empty_repo: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bundle_base64: String,
+    /// Source working tree OID (used to detect identical no-op syncs without touching destination disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_tree_oid: Option<String>,
+    /// Last-synced baseline `HEAD` commit on target (if known) to detect destination-only commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_head: Option<String>,
+    /// Last-synced baseline working tree OID on target (if known) to detect destination-only edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_tree_oid: Option<String>,
+    /// True when the operator explicitly approved overwriting divergent destination state.
+    #[serde(default)]
+    pub force_overwrite: bool,
+    /// When overwriting divergent destination state, save destination state to a backup git ref first.
+    #[serde(default)]
+    pub create_backup_ref: bool,
+    /// True when the export produced a 0-byte no-op delta (source refs already exist on target).
+    #[serde(default)]
+    pub skipped_up_to_date: bool,
 }
 
 /// Response from `POST /v1/peer/repo/apply`.
@@ -279,10 +401,18 @@ pub struct PeerRepoBundleApplyResponse {
     pub head_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_tree_oid: Option<String>,
     #[serde(default)]
     pub dirty_restored: bool,
     #[serde(default)]
     pub restored_files_count: usize,
+    #[serde(default)]
+    pub skipped_no_op: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<WorkspaceSyncConflictDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -713,6 +843,10 @@ pub struct TelemetryThresholdBreach {
 pub struct PeerForwardRequest {
     pub origin_peer: NodeId,
     pub frame: ClientRequestFrame,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caller_scopes: Vec<crate::AuthScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_device_id: Option<String>,
 }
 
 /// Response returned from Leader back to Follower for a forwarded client request.

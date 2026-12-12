@@ -3,7 +3,6 @@ import SwiftUI
 struct ChatView: View {
     let store: ChatStore
 
-    @State private var draftText = ""
     @State private var showInfoSheet = false
     @State private var showLiveIso = false
     @FocusState private var composerFocused: Bool
@@ -119,11 +118,14 @@ struct ChatView: View {
                 }
 
                 ComposerBarView(
-                    text: $draftText,
+                    text: Binding(
+                        get: { store.draftText },
+                        set: { store.setDraft($0) }
+                    ),
                     isFocused: $composerFocused,
                     onSend: {
-                        let outgoing = draftText
-                        draftText = ""
+                        let outgoing = store.draftText
+                        store.setDraft("")
                         store.sendMessage(outgoing)
                     }
                 )
@@ -393,18 +395,36 @@ private struct MessageMetaFooter: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.orange)
             case .sent:
-                Text(formattedTime)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                if let project = message.projectId, !project.isEmpty {
-                    Text("· \(project)")
+                if let procErr = message.processingError, !procErr.isEmpty {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("Failed (\(message.failedStage ?? "processing")): \(procErr)")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                        if let hint = message.actionableHint, !hint.isEmpty {
+                            Text(hint)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        if message.retryable {
+                            Button("Retry", action: onRetry)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                } else {
+                    Text(formattedTime)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                }
-                if message.requiresReply {
-                    Text("· awaiting reply")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
+                    if let project = message.projectId, !project.isEmpty {
+                        Text("· \(project)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    if message.requiresReply {
+                        Text("· awaiting reply")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
                 }
             }
         }
@@ -451,6 +471,8 @@ private struct ActivityPillView: View {
             return summary.isEmpty ? "Thinking…" : "Thinking: \(summary)"
         case .composing:
             return "Composing reply…"
+        case .failed:
+            return nil
         }
     }
 }

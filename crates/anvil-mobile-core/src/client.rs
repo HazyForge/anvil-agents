@@ -214,11 +214,71 @@ impl AnvilMobileClient {
         );
     }
 
-    /// Retry a previously failed optimistic send using its original `idempotency_key`.
+    /// Persist the unsent draft text under the currently active profile (isolated across profile switches).
+    pub fn set_draft(&self, text: String) {
+        {
+            let mut st = self.store.lock().expect("mobile store lock");
+            st.set_draft(text);
+        }
+        self.emit_snapshot();
+    }
+
+    /// Retry a previously failed optimistic send OR a post-ingest message whose LLM processing failed
+    /// (without duplicating the message in daemon history).
     pub fn retry_failed_message(&self, local_id: String) {
         let Some((base_url, token, destination)) = self.active_target() else {
             return;
         };
+        let is_post_ingest = {
+            let st = self.store.lock().expect("mobile store lock");
+            st.is_post_ingest_processing_failure(&local_id)
+        };
+        if is_post_ingest {
+            {
+                let mut st = self.store.lock().expect("mobile store lock");
+                st.mark_processing_retrying(&local_id);
+            }
+            self.emit_snapshot();
+            let http = self.http.clone();
+            let store = Arc::clone(&self.store);
+            let observer = Arc::clone(&self.observer);
+            self.rt.spawn(async move {
+                let res = rpc_call(
+                    &http,
+                    &base_url,
+                    &token,
+                    ClientRequest::RetryMessageProcessing {
+                        message_id: local_id.clone(),
+                        destination: Some(destination),
+                    },
+                    None,
+                )
+                .await;
+                if let Err(err) = res {
+                    let snap = {
+                        let mut st = store.lock().expect("mobile store lock");
+                        st.activity = crate::types::MobileChatActivity::Idle;
+                        st.last_error = Some(err.to_string());
+                        st.snapshot()
+                    };
+                    notify_observer(&observer, snap);
+                } else if let Ok(DaemonWireFrame::Response {
+                    ok: false,
+                    error: Some(err),
+                    ..
+                }) = res
+                {
+                    let snap = {
+                        let mut st = store.lock().expect("mobile store lock");
+                        st.activity = crate::types::MobileChatActivity::Idle;
+                        st.last_error = Some(err.message);
+                        st.snapshot()
+                    };
+                    notify_observer(&observer, snap);
+                }
+            });
+            return;
+        }
         let (prepared, target_worker) = {
             let mut st = self.store.lock().expect("mobile store lock");
             (st.prepare_retry(&local_id), st.selected_worker.clone())
@@ -658,6 +718,7 @@ async fn run_connection_loop(
                 let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
                 ping_interval.tick().await;
 
+                let mut immediate_rehydrate = false;
                 loop {
                     tokio::select! {
                         _ = shutdown_rx.changed() => {
@@ -674,16 +735,54 @@ async fn run_connection_loop(
                                 Some(Ok(WsMessage::Text(raw))) => {
                                     if let Ok(frame) = serde_json::from_str::<DaemonWireFrame>(&raw) {
                                         let mut changed = false;
+                                        let mut needs_rehydrate = false;
+                                        let mut gap_after_seq: Option<u64> = None;
                                         match frame {
                                             DaemonWireFrame::Event { envelope } => {
+                                                let is_state_swap = matches!(
+                                                    envelope.event,
+                                                    anvil_protocol::DaemonEvent::RuntimeStateLoaded { .. }
+                                                        | anvil_protocol::DaemonEvent::RuntimeReset
+                                                );
                                                 let mut st = store.lock().expect("mobile store lock");
                                                 changed = st.apply_event(&envelope);
+                                                if is_state_swap {
+                                                    needs_rehydrate = true;
+                                                }
                                             }
-                                            DaemonWireFrame::ReplayComplete { head_cursor, .. } => {
+                                            DaemonWireFrame::ReplayProgress {
+                                                replayed_count,
+                                                total_to_replay,
+                                                last_replayed_seq,
+                                                ..
+                                            } => {
                                                 let mut st = store.lock().expect("mobile store lock");
-                                                if head_cursor.seq > st.head_cursor.seq {
-                                                    st.head_cursor = head_cursor;
-                                                    changed = true;
+                                                st.apply_replay_progress(
+                                                    replayed_count,
+                                                    total_to_replay,
+                                                    last_replayed_seq,
+                                                );
+                                                changed = true;
+                                            }
+                                            DaemonWireFrame::ReplayComplete {
+                                                head_cursor,
+                                                last_replayed_seq,
+                                                complete,
+                                                ..
+                                            } => {
+                                                let mut st = store.lock().expect("mobile store lock");
+                                                changed = st.apply_replay_complete(
+                                                    head_cursor,
+                                                    last_replayed_seq,
+                                                    complete,
+                                                );
+                                                if !complete
+                                                    || (last_replayed_seq > 0
+                                                        && last_replayed_seq < head_cursor.seq)
+                                                {
+                                                    gap_after_seq = Some(
+                                                        last_replayed_seq.max(st.head_cursor.seq),
+                                                    );
                                                 }
                                             }
                                             _ => {}
@@ -691,6 +790,70 @@ async fn run_connection_loop(
                                         if changed {
                                             let snap = store.lock().expect("mobile store lock").snapshot();
                                             notify_observer(&observer, snap);
+                                        }
+                                        if let Some(mut after) = gap_after_seq {
+                                            // ANV-08: Paginate any remaining missed events via FetchEventsPage.
+                                            loop {
+                                                let Ok(DaemonWireFrame::Response {
+                                                    ok: true,
+                                                    payload: Some(ClientResponsePayload::Json(v)),
+                                                    ..
+                                                }) = rpc_call(
+                                                    &http,
+                                                    &base_url,
+                                                    &token,
+                                                    ClientRequest::FetchEventsPage {
+                                                        after_seq: after,
+                                                        limit: 500,
+                                                        topics: vec![
+                                                            anvil_protocol::SubscriptionTopic::Chat,
+                                                            anvil_protocol::SubscriptionTopic::Cluster,
+                                                        ],
+                                                        destination: Some(destination.clone()),
+                                                    },
+                                                    None,
+                                                )
+                                                .await
+                                                else {
+                                                    break;
+                                                };
+                                                let events: Vec<anvil_protocol::DaemonEventEnvelope> = v
+                                                    .get("events")
+                                                    .cloned()
+                                                    .and_then(|arr| serde_json::from_value(arr).ok())
+                                                    .unwrap_or_default();
+                                                let has_more = v
+                                                    .get("has_more")
+                                                    .and_then(|b| b.as_bool())
+                                                    .unwrap_or(false);
+                                                let next_after = v
+                                                    .get("last_seq")
+                                                    .and_then(|n| n.as_u64())
+                                                    .unwrap_or(after);
+                                                let mut any = false;
+                                                {
+                                                    let mut st = store.lock().expect("mobile store lock");
+                                                    for ev in &events {
+                                                        if st.apply_event(ev) {
+                                                            any = true;
+                                                        }
+                                                    }
+                                                }
+                                                if any {
+                                                    let snap = store.lock().expect("mobile store lock").snapshot();
+                                                    notify_observer(&observer, snap);
+                                                }
+                                                if !has_more || next_after <= after {
+                                                    break;
+                                                }
+                                                after = next_after;
+                                            }
+                                        }
+                                        if needs_rehydrate {
+                                            // ANV-09: Discard stale subscription & rehydrate immediately for the new profile.
+                                            immediate_rehydrate = true;
+                                            let _ = ws.close(None).await;
+                                            break;
                                         }
                                     }
                                 }
@@ -706,6 +869,9 @@ async fn run_connection_loop(
                             }
                         }
                     }
+                }
+                if immediate_rehydrate {
+                    continue;
                 }
             }
             Err(MobileClientError::Unauthorized { message }) => {

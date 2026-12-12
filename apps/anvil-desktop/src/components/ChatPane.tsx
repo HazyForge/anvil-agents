@@ -75,7 +75,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onAnswerQuestion,
   onDismissQuestion,
 }) => {
-  const [draft, setDraft] = useState("");
+  const [draftsByProfile, setDraftsByProfile] = useState<Record<string, string>>({});
+  const runtimeProfileKey = `${snapshot.health?.active_profile_id ?? snapshot.profile_catalog?.active_profile_id ?? "main"}:${snapshot.active_destination}`;
+  const draft = draftsByProfile[runtimeProfileKey] ?? "";
+  const setDraft = (next: string) =>
+    setDraftsByProfile((prev) => ({ ...prev, [runtimeProfileKey]: next }));
   const [sending, setSending] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -456,9 +460,28 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                               Failed · Retry
                             </button>
                           )}
-                          {msg.delivery_state === "sent" && (
+                          {msg.delivery_state === "sent" && msg.processing_error ? (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 3, alignItems: "flex-end" }}>
+                              <span style={{ color: "#f87171", fontSize: 12 }}>
+                                Processing failed{msg.failed_stage ? ` (${msg.failed_stage})` : ""}:{" "}
+                                {msg.processing_error}
+                              </span>
+                              {msg.actionable_hint && (
+                                <span style={{ fontSize: 11, opacity: 0.8 }}>{msg.actionable_hint}</span>
+                              )}
+                              {msg.retryable !== false && (
+                                <button
+                                  type="button"
+                                  className="retry-link"
+                                  onClick={() => void onRetryMessage(msg.id)}
+                                >
+                                  Retry (no duplicate)
+                                </button>
+                              )}
+                            </div>
+                          ) : msg.delivery_state === "sent" ? (
                             <span>{formatMsgTime(msg.created_at_ms)}</span>
-                          )}
+                          ) : null}
                         </div>
                       </div>
                     ) : (

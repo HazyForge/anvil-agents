@@ -3579,6 +3579,7 @@ impl IsoSceneEngine {
                 status,
                 active_tool,
                 rolling_summary,
+                ..
             } => {
                 let raw_is_local = worker_id.trim().is_empty()
                     || worker_id.trim().eq_ignore_ascii_case("local");
@@ -3751,6 +3752,7 @@ impl IsoSceneEngine {
                 work_ids,
                 prompt_preview,
                 disposition,
+                ..
             } => {
                 let canonical_wid = self.canonical_worker_key(&worker_id);
                 let proj = self.ensure_project(&project_id, tick);

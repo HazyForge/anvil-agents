@@ -1,30 +1,34 @@
 //! Authenticated HTTP + WebSocket transport for mobile apps (chat slice), remote TUIs,
 //! desktop apps, Iso Studio, and peer-to-peer daemon replication & election RPCs.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anvil_protocol::{
-    BrowserHandoffInput, ClientRequest, ClientRequestFrame, ClientResponsePayload, ClientSurface,
-    DaemonWireFrame, PeerBrowserRpcRequest, PeerEventsResponse, PeerForwardRequest,
-    PeerForwardResponse, PeerFsApplyRequest, PeerFsApplyResponse, PeerFsDiffRequest,
-    PeerFsDiffResponse, PeerFsExportRequest, PeerFsExportResponse, PeerFsTreeRequest,
-    PeerFsTreeResponse, PeerHeartbeatRequest, PeerRepoBundleApplyRequest,
-    PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
-    PeerRepoStateRequest, PeerRepoStateResponse, PeerTelemetryRequest, PeerVoteRequest,
-    QuestionAnswerDto, SubscriptionTopic, WireError, WireErrorCode,
+    ActiveSessionDto, AuthScope, BrowserHandoffInput, ClientRequest, ClientRequestFrame,
+    ClientResponsePayload, ClientSurface, DaemonWireFrame, PeerBrowserRpcRequest,
+    PeerEventsResponse, PeerForwardRequest, PeerForwardResponse, PeerFsApplyRequest,
+    PeerFsApplyResponse, PeerFsDiffRequest, PeerFsDiffResponse, PeerFsExportRequest,
+    PeerFsExportResponse, PeerFsTreeRequest, PeerFsTreeResponse, PeerHeartbeatRequest,
+    PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest,
+    PeerRepoBundleExportResponse, PeerRepoStateRequest, PeerRepoStateResponse,
+    PeerTelemetryRequest, PeerVoteRequest, QuestionAnswerDto, SubscriptionTopic, WireError,
+    WireErrorCode,
 };
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::config::DaemonAuthMode;
 use crate::mobile_web::{
@@ -42,47 +46,91 @@ pub struct HttpState {
     pub admin_token: Option<String>,
     pub auth_mode: DaemonAuthMode,
     pub allow_unauthenticated_loopback: bool,
+    pub pair_failures: Arc<Mutex<HashMap<IpAddr, (u32, Instant)>>>,
 }
 
-fn is_local_or_private_ip(ip: IpAddr) -> bool {
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let len_diff = ab.len() ^ bb.len();
+    let max_len = ab.len().max(bb.len());
+    let mut diff = len_diff;
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                // CGNAT / Tailscale / NetBird overlay space (100.64.0.0/10)
-                || (a == 100 && (64..=127).contains(&b))
-        }
+        IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_local_or_private_ip(IpAddr::V4(v4));
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || (seg0 & 0xfe00) == 0xfc00 // Unique Local Address (fc00::/7)
-                || (seg0 & 0xffc0) == 0xfe80 // Link-local (fe80::/10)
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
     }
 }
 
+/// ANV-04: Never grant unauthenticated access to non-loopback / LAN / private-network clients.
+/// Only loopback (`127.0.0.1` / `::1`) is eligible for unauthenticated local access when not in `Strict` mode.
 fn allows_unauthenticated_client(state: &HttpState, remote: SocketAddr) -> bool {
+    if !is_loopback_ip(remote.ip()) {
+        return false;
+    }
     match state.auth_mode {
-        DaemonAuthMode::Local => is_local_or_private_ip(remote.ip()),
-        DaemonAuthMode::Paired => state.allow_unauthenticated_loopback && remote.ip().is_loopback(),
+        DaemonAuthMode::Local => true,
+        DaemonAuthMode::Paired => state.allow_unauthenticated_loopback,
         DaemonAuthMode::Strict => false,
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClientAuthLevel {
-    Admin,
-    PairedDevice,
+#[derive(Debug, Clone)]
+struct AuthenticatedCaller {
+    scopes: Vec<AuthScope>,
+    device_id: Option<String>,
+    device_label: String,
+    surface: ClientSurface,
+    auth_kind: &'static str,
+}
+
+fn is_allowed_cors_origin(origin: &HeaderValue, advertise_origin: Option<&str>) -> bool {
+    let Ok(raw) = origin.to_str() else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("http://localhost:")
+        || lower == "http://localhost"
+        || lower.starts_with("http://127.0.0.1:")
+        || lower == "http://127.0.0.1"
+        || lower.starts_with("http://[::1]:")
+        || lower == "http://[::1]"
+        || lower.starts_with("https://localhost:")
+        || lower == "https://localhost"
+        || lower == "tauri://localhost"
+        || lower == "https://tauri.localhost"
+    {
+        return true;
+    }
+    if let Some(adv) = advertise_origin
+        && lower == adv.to_ascii_lowercase()
+    {
+        return true;
+    }
+    false
 }
 
 pub fn build_http_router(state: HttpState) -> Router {
+    let adv_origin = state
+        .mesh
+        .runtime()
+        .leadership()
+        .self_advertise_addr()
+        .map(|s| s.trim_end_matches('/').to_string());
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
+            is_allowed_cors_origin(origin, adv_origin.as_deref())
+        }))
         .allow_methods(Any)
         .allow_headers(Any);
 
@@ -94,9 +142,19 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/mobile/favicon.png", get(mobile_favicon_png))
         .route("/mobile/icon-192.png", get(mobile_icon_192_png))
         .route("/favicon.png", get(mobile_favicon_png))
-        // Public health & one-time pairing claim
+        // Public health & rate-limited one-time pairing claim
         .route("/v1/health", get(health))
         .route("/v1/pair/claim", post(claim_pairing_code))
+        // Admin connected-device & active remote session management (ANV-04)
+        .route("/v1/devices", get(list_devices_http))
+        .route("/v1/pair/code", post(create_pairing_code_http))
+        .route("/v1/devices/{id}/scopes", post(update_device_scopes_http))
+        .route("/v1/devices/{id}/revoke", post(revoke_device_http))
+        .route("/v1/sessions", get(list_active_sessions_http))
+        .route(
+            "/v1/sessions/{id}/disconnect",
+            post(disconnect_session_http),
+        )
         // Authenticated client endpoints (Mobile, TUI, Desktop, Studio)
         .route("/v1/cluster", get(cluster_status))
         .route("/v1/mesh/peers", get(discover_mesh_peers))
@@ -195,31 +253,48 @@ fn authorize_client(
     remote: SocketAddr,
     headers: &HeaderMap,
     query_token: Option<&str>,
-) -> Result<ClientAuthLevel, StatusCode> {
+) -> Result<AuthenticatedCaller, StatusCode> {
     if let Some(tok) = extract_bearer(headers, query_token) {
         if state
             .admin_token
             .as_deref()
-            .is_some_and(|expected| expected == tok)
+            .is_some_and(|expected| constant_time_eq(expected, &tok))
         {
-            return Ok(ClientAuthLevel::Admin);
+            return Ok(AuthenticatedCaller {
+                scopes: AuthScope::full_admin(),
+                device_id: None,
+                device_label: "Admin Token".to_string(),
+                surface: ClientSurface::Cli,
+                auth_kind: "admin",
+            });
         }
-        if state
+        if let Some(device) = state
             .mesh
             .runtime()
             .store()
             .verify_device_token(&tok)
             .ok()
             .flatten()
-            .is_some()
         {
-            return Ok(ClientAuthLevel::PairedDevice);
+            return Ok(AuthenticatedCaller {
+                scopes: device.scopes,
+                device_id: Some(device.device_id),
+                device_label: device.label,
+                surface: device.surface,
+                auth_kind: "paired_device",
+            });
         }
         return Err(StatusCode::UNAUTHORIZED);
     }
 
     if allows_unauthenticated_client(state, remote) {
-        return Ok(ClientAuthLevel::Admin);
+        return Ok(AuthenticatedCaller {
+            scopes: AuthScope::full_admin(),
+            device_id: None,
+            device_label: "Loopback Local".to_string(),
+            surface: ClientSurface::Studio,
+            auth_kind: "loopback",
+        });
     }
 
     Err(StatusCode::UNAUTHORIZED)
@@ -240,7 +315,7 @@ fn authorize_peer(state: &HttpState, headers: &HeaderMap) -> Result<(), StatusCo
                 .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
                 .map(str::trim)
         });
-    if supplied == Some(expected) {
+    if supplied.is_some_and(|s| constant_time_eq(s, expected)) {
         Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
@@ -250,8 +325,12 @@ fn authorize_peer(state: &HttpState, headers: &HeaderMap) -> Result<(), StatusCo
 async fn health(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Json<Value> {
-    let h = state.mesh.runtime().health().await;
+    let mut h = state.mesh.runtime().health().await;
+    if let Ok(caller) = authorize_client(&state, remote, &headers, None) {
+        h.auth_scopes = caller.scopes;
+    }
     let mut val = serde_json::to_value(h).unwrap_or_else(|_| json!({"ok": true}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("auth_mode".to_string(), json!(state.auth_mode.as_str()));
@@ -274,21 +353,337 @@ struct ClaimPairingReq {
 
 async fn claim_pairing_code(
     State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
     Json(body): Json<ClaimPairingReq>,
 ) -> impl IntoResponse {
+    // ANV-04: Brute-force rate limiting on pairing code redemption (max 10 failures / 5 min per IP).
+    {
+        let mut guard = state.pair_failures.lock().expect("pair_failures lock");
+        if let Some((fails, since)) = guard.get(&remote.ip()).copied() {
+            if since.elapsed() < Duration::from_secs(300) && fails >= 10 {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "error": "too many failed pairing attempts; try again later" })),
+                );
+            }
+            if since.elapsed() >= Duration::from_secs(300) {
+                guard.remove(&remote.ip());
+            }
+        }
+    }
+
     match state
         .mesh
         .runtime()
         .store()
         .claim_pairing_code(&body.code, body.label, body.surface)
     {
-        Ok(claimed) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(claimed).unwrap_or_else(|_| json!({}))),
+        Ok(claimed) => {
+            if let Ok(mut guard) = state.pair_failures.lock() {
+                guard.remove(&remote.ip());
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(claimed).unwrap_or_else(|_| json!({}))),
+            )
+        }
+        Err(err) => {
+            if let Ok(mut guard) = state.pair_failures.lock() {
+                let entry = guard
+                    .entry(remote.ip())
+                    .or_insert_with(|| (0, Instant::now()));
+                if entry.1.elapsed() >= Duration::from_secs(300) {
+                    *entry = (1, Instant::now());
+                } else {
+                    entry.0 = entry.0.saturating_add(1);
+                }
+            }
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": err.to_string() })),
+            )
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CreatePairingCodeHttpBody {
+    label: String,
+    #[serde(default)]
+    surface: ClientSurface,
+    #[serde(default = "default_pair_ttl")]
+    ttl_secs: u64,
+    #[serde(default)]
+    scopes: Vec<AuthScope>,
+}
+
+fn default_pair_ttl() -> u64 {
+    300
+}
+
+#[derive(Deserialize)]
+struct UpdateScopesHttpBody {
+    scopes: Vec<AuthScope>,
+}
+
+async fn list_devices_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(c) => c,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-list-devices".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::ListDevices,
+    };
+    let resp = state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await;
+    match resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::Devices { devices }),
+            ..
+        } => (StatusCode::OK, Json(json!({ "devices": devices }))),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
+            if err.code == WireErrorCode::Unauthorized {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
+            Json(json!({ "error": err.message })),
         ),
-        Err(err) => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": err.to_string() })),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected list_devices response" })),
+        ),
+    }
+}
+
+async fn create_pairing_code_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<CreatePairingCodeHttpBody>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(c) => c,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-create-pair-code".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::CreatePairingCode {
+            label: body.label,
+            surface: body.surface,
+            ttl_secs: body.ttl_secs,
+            scopes: body.scopes,
+        },
+    };
+    let resp = state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await;
+    match resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::PairingCode(code)),
+            ..
+        } => (
+            StatusCode::OK,
+            Json(serde_json::to_value(code).unwrap_or_else(|_| json!({}))),
+        ),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
+            if err.code == WireErrorCode::Unauthorized {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            Json(json!({ "error": err.message })),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected create_pairing_code response" })),
+        ),
+    }
+}
+
+async fn update_device_scopes_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(body): Json<UpdateScopesHttpBody>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(c) => c,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-update-device-scopes".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::UpdateDeviceScopes {
+            device_id,
+            scopes: body.scopes,
+        },
+    };
+    let resp = state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await;
+    match resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::Device(device)),
+            ..
+        } => (StatusCode::OK, Json(json!({ "device": device }))),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
+            match err.code {
+                WireErrorCode::Unauthorized => StatusCode::FORBIDDEN,
+                WireErrorCode::NotFound => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_REQUEST,
+            },
+            Json(json!({ "error": err.message })),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected update_device_scopes response" })),
+        ),
+    }
+}
+
+async fn revoke_device_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(c) => c,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-revoke-device".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::RevokeDevice { device_id },
+    };
+    let resp = state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await;
+    match resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::Ack { message }),
+            ..
+        } => (StatusCode::OK, Json(json!({ "ok": true, "message": message }))),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
+            match err.code {
+                WireErrorCode::Unauthorized => StatusCode::FORBIDDEN,
+                WireErrorCode::NotFound => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_REQUEST,
+            },
+            Json(json!({ "error": err.message })),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected revoke_device response" })),
+        ),
+    }
+}
+
+async fn list_active_sessions_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(c) => c,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-list-sessions".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::ListActiveSessions,
+    };
+    let resp = state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await;
+    match resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ActiveSessions { sessions }),
+            ..
+        } => (StatusCode::OK, Json(json!({ "sessions": sessions }))),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
+            if err.code == WireErrorCode::Unauthorized {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
+            Json(json!({ "error": err.message })),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected list_sessions response" })),
+        ),
+    }
+}
+
+async fn disconnect_session_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, None) {
+        Ok(c) => c,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-disconnect-session".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::DisconnectSession { session_id },
+    };
+    let resp = state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await;
+    match resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::Ack { message }),
+            ..
+        } => (StatusCode::OK, Json(json!({ "ok": true, "message": message }))),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
+            match err.code {
+                WireErrorCode::Unauthorized => StatusCode::FORBIDDEN,
+                WireErrorCode::NotFound => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_REQUEST,
+            },
+            Json(json!({ "error": err.message })),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected disconnect_session response" })),
         ),
     }
 }
@@ -327,11 +722,13 @@ async fn rpc_handler(
     Json(frame): Json<ClientRequestFrame>,
 ) -> impl IntoResponse {
     let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(level) => level,
+        Ok(caller) => caller,
         Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
     };
-    let trusted_admin = auth == ClientAuthLevel::Admin;
-    let resp = state.mesh.execute_or_forward(frame, trusted_admin).await;
+    let resp = state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await;
     (
         StatusCode::OK,
         Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
@@ -470,7 +867,7 @@ async fn answer_question_http(
     };
     let resp = state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await;
     match resp {
         DaemonWireFrame::Response {
@@ -523,7 +920,7 @@ async fn dismiss_question_http(
     };
     let resp = state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await;
     match resp {
         DaemonWireFrame::Response {
@@ -574,7 +971,7 @@ async fn list_chats(
     };
     let resp = state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await;
     match resp {
         DaemonWireFrame::Response {
@@ -618,7 +1015,7 @@ async fn create_chat(
     };
     let resp = state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await;
     match resp {
         DaemonWireFrame::Response {
@@ -673,7 +1070,7 @@ async fn search_chat_archive(
     };
     let resp = state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await;
     match resp {
         DaemonWireFrame::Response {
@@ -710,7 +1107,7 @@ async fn list_profiles(
     };
     let resp = state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await;
     match resp {
         DaemonWireFrame::Response {
@@ -781,14 +1178,42 @@ async fn handle_ws(
     mut socket: WebSocket,
     state: Arc<HttpState>,
     remote: SocketAddr,
-    mut auth_level: Option<ClientAuthLevel>,
+    mut caller: Option<AuthenticatedCaller>,
 ) {
     let mut sub_rx = state.mesh.runtime().subscribe();
     let mut active_sub: Option<WsSubscription> = None;
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<DaemonWireFrame>();
+    let session_id = format!("ws-{}", uuid::Uuid::new_v4().simple());
+    let (disconnect_tx, mut disconnect_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut disconnect_tx_opt = Some(disconnect_tx);
+    let mut session_registered = false;
+
+    if let Some(ref c) = caller {
+        let now = Utc::now();
+        state.mesh.runtime().register_active_session(
+            ActiveSessionDto {
+                session_id: session_id.clone(),
+                transport: "ws".to_string(),
+                device_id: c.device_id.clone(),
+                device_label: c.device_label.clone(),
+                surface: c.surface.clone(),
+                remote_addr: remote.to_string(),
+                auth_kind: c.auth_kind.to_string(),
+                scopes: c.scopes.clone(),
+                connected_at: now,
+                last_seen_at: now,
+            },
+            disconnect_tx_opt.take(),
+        );
+        session_registered = true;
+    }
 
     loop {
         tokio::select! {
+            _ = &mut disconnect_rx => {
+                let _ = socket.send(Message::Close(None)).await;
+                break;
+            }
             Some(frame) = out_rx.recv() => {
                 if let Ok(text) = serde_json::to_string(&frame)
                     && socket.send(Message::Text(text.into())).await.is_err()
@@ -800,7 +1225,12 @@ async fn handle_ws(
                 match ev_res {
                     Ok(env) => {
                         if let Some(sub) = &mut active_sub {
-                            if matches!(env.event, anvil_protocol::DaemonEvent::RuntimeReset) {
+                            // ANV-09: Reset min_seq on BOTH RuntimeReset and RuntimeStateLoaded!
+                            if matches!(
+                                env.event,
+                                anvil_protocol::DaemonEvent::RuntimeReset
+                                    | anvil_protocol::DaemonEvent::RuntimeStateLoaded { .. }
+                            ) {
                                 sub.min_seq = 0;
                             }
                             if env.cursor.seq > 0 && env.cursor.seq <= sub.min_seq && env.event.is_durable() {
@@ -814,7 +1244,18 @@ async fn handle_ws(
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    // ANV-08: Automatically backfill lagged durable events from SQLite.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(sub) = &mut active_sub {
+                            sub.min_seq = crate::uds::backfill_lagged_events(
+                                state.mesh.runtime(),
+                                &sub.topics,
+                                sub.destination.as_deref(),
+                                sub.min_seq,
+                                &out_tx,
+                            );
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -833,37 +1274,94 @@ async fn handle_ws(
                         };
 
                         // Authenticate via `Hello.token` if not already authenticated via HTTP header/query.
-                        if let ClientRequest::Hello { ref token, .. } = frame.request {
-                            if auth_level.is_none() {
+                        if let ClientRequest::Hello { ref token, ref client, .. } = frame.request {
+                            if caller.is_none() {
                                 if let Some(tok) = token.as_deref() {
-                                    if state.admin_token.as_deref() == Some(tok) {
-                                        auth_level = Some(ClientAuthLevel::Admin);
-                                    } else if state.mesh.runtime().store().verify_device_token(tok).ok().flatten().is_some() {
-                                        auth_level = Some(ClientAuthLevel::PairedDevice);
+                                    if state
+                                        .admin_token
+                                        .as_deref()
+                                        .is_some_and(|expected| constant_time_eq(expected, tok))
+                                    {
+                                        caller = Some(AuthenticatedCaller {
+                                            scopes: AuthScope::full_admin(),
+                                            device_id: None,
+                                            device_label: client.client_id.clone(),
+                                            surface: client.surface.clone(),
+                                            auth_kind: "admin",
+                                        });
+                                    } else if let Some(device) = state
+                                        .mesh
+                                        .runtime()
+                                        .store()
+                                        .verify_device_token(tok)
+                                        .ok()
+                                        .flatten()
+                                    {
+                                        caller = Some(AuthenticatedCaller {
+                                            scopes: device.scopes,
+                                            device_id: Some(device.device_id),
+                                            device_label: device.label,
+                                            surface: device.surface,
+                                            auth_kind: "paired_device",
+                                        });
                                     }
                                 } else if allows_unauthenticated_client(&state, remote) {
-                                    auth_level = Some(ClientAuthLevel::Admin);
+                                    caller = Some(AuthenticatedCaller {
+                                        scopes: AuthScope::full_admin(),
+                                        device_id: None,
+                                        device_label: client.client_id.clone(),
+                                        surface: client.surface.clone(),
+                                        auth_kind: "loopback",
+                                    });
                                 }
                             }
-                            if auth_level.is_none() {
+                            let Some(ref c) = caller else {
                                 let _ = out_tx.send(DaemonWireFrame::err(
                                     frame.request_id,
                                     WireError::new(WireErrorCode::Unauthorized, "missing or invalid device bearer token"),
                                 ));
                                 continue;
+                            };
+                            if !session_registered {
+                                let now = Utc::now();
+                                state.mesh.runtime().register_active_session(
+                                    ActiveSessionDto {
+                                        session_id: session_id.clone(),
+                                        transport: "ws".to_string(),
+                                        device_id: c.device_id.clone(),
+                                        device_label: c.device_label.clone(),
+                                        surface: client.surface.clone(),
+                                        remote_addr: remote.to_string(),
+                                        auth_kind: c.auth_kind.to_string(),
+                                        scopes: c.scopes.clone(),
+                                        connected_at: now,
+                                        last_seen_at: now,
+                                    },
+                                    disconnect_tx_opt.take(),
+                                );
+                                session_registered = true;
+                            } else {
+                                state.mesh.runtime().touch_active_session(&session_id);
                             }
-                            let ack = state.mesh.runtime().execute_request(frame, false).await;
+                            let ack = state
+                                .mesh
+                                .runtime()
+                                .execute_request_with_scopes(frame, &c.scopes, c.device_id.as_deref())
+                                .await;
                             let _ = out_tx.send(ack);
                             continue;
                         }
 
-                        let Some(level) = auth_level else {
+                        let Some(ref c) = caller else {
                             let _ = out_tx.send(DaemonWireFrame::err(
                                 frame.request_id,
                                 WireError::new(WireErrorCode::Unauthorized, "unauthorized: send Hello with valid token or Authorization header"),
                             ));
                             continue;
                         };
+                        if session_registered {
+                            state.mesh.runtime().touch_active_session(&session_id);
+                        }
 
                         match frame.request {
                             ClientRequest::Subscribe {
@@ -877,22 +1375,13 @@ async fn handle_ws(
                                     topics
                                 };
                                 let after_seq = since.map(|c| c.seq).unwrap_or(0);
-                                let mut last_seq = after_seq;
-                                if let Ok(missed) = state.mesh.runtime().store().events_after(
-                                    after_seq,
+                                let last_seq = crate::uds::stream_paginated_replay(
+                                    state.mesh.runtime(),
                                     &resolved,
                                     destination.as_deref(),
-                                    2000,
-                                ) {
-                                    for env in missed {
-                                        last_seq = last_seq.max(env.cursor.seq);
-                                        let _ = out_tx.send(DaemonWireFrame::Event { envelope: env });
-                                    }
-                                }
-                                let _ = out_tx.send(DaemonWireFrame::ReplayComplete {
-                                    subscribed_topics: resolved.clone(),
-                                    head_cursor: state.mesh.runtime().head_cursor(),
-                                });
+                                    after_seq,
+                                    &out_tx,
+                                );
                                 active_sub = Some(WsSubscription {
                                     topics: resolved,
                                     destination,
@@ -909,9 +1398,25 @@ async fn handle_ws(
                                 ));
                             }
                             _ => {
+                                let live_scopes = if c.device_id.is_some() {
+                                    state
+                                        .mesh
+                                        .runtime()
+                                        .list_active_sessions()
+                                        .into_iter()
+                                        .find(|s| s.session_id == session_id)
+                                        .map(|s| s.scopes)
+                                        .unwrap_or_else(|| c.scopes.clone())
+                                } else {
+                                    c.scopes.clone()
+                                };
                                 let resp = state
                                     .mesh
-                                    .execute_or_forward(frame, level == ClientAuthLevel::Admin)
+                                    .execute_or_forward_with_scopes(
+                                        frame,
+                                        &live_scopes,
+                                        c.device_id.as_deref(),
+                                    )
                                     .await;
                                 let _ = out_tx.send(resp);
                             }
@@ -927,6 +1432,9 @@ async fn handle_ws(
                 }
             }
         }
+    }
+    if session_registered {
+        state.mesh.runtime().unregister_active_session(&session_id);
     }
 }
 
@@ -1011,6 +1519,8 @@ async fn peer_heartbeat(
 struct PeerEventsQuery {
     #[serde(default)]
     after_seq: u64,
+    #[serde(default)]
+    after_seq_term: Option<u64>,
     #[serde(default = "default_peer_events_limit")]
     limit: usize,
     #[serde(default)]
@@ -1032,8 +1542,13 @@ async fn peer_events(
     let rt = state.mesh.runtime();
     let head_cursor = rt.head_cursor();
     let state_epoch = rt.state_epoch();
+    let term_at_after_seq = rt.store().event_term_at_seq(q.after_seq).ok().flatten();
+    let term_diverged = q.after_seq > 0
+        && q.after_seq_term
+            .is_some_and(|ft| term_at_after_seq.is_some_and(|lt| lt != ft));
     let snapshot_required = q.after_seq > head_cursor.seq
-        || q.state_epoch.is_some_and(|e| e != state_epoch);
+        || q.state_epoch.is_some_and(|e| e != state_epoch)
+        || term_diverged;
     let chat_activities = rt.active_chat_activities();
     match rt.store().all_events_after(q.after_seq, q.limit) {
         Ok(events) => {
@@ -1045,6 +1560,8 @@ async fn peer_events(
                 snapshot_required,
                 state_epoch,
                 chat_activities,
+                term_at_after_seq,
+                term_diverged,
             };
             (
                 StatusCode::OK,
@@ -1086,7 +1603,14 @@ async fn peer_forward(
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
     let rt = state.mesh.runtime();
-    let response = rt.execute_request(req.frame, false).await;
+    let scopes = if req.caller_scopes.is_empty() {
+        vec![AuthScope::View]
+    } else {
+        req.caller_scopes
+    };
+    let response = rt
+        .execute_request_with_scopes(req.frame, &scopes, req.caller_device_id.as_deref())
+        .await;
     let body = PeerForwardResponse {
         handled_by: rt.identity().node_id.clone(),
         term: rt.leadership().current_term(),
@@ -1189,10 +1713,9 @@ async fn call_browser_rpc_for_client(
     request: ClientRequest,
 ) -> (StatusCode, Json<Value>) {
     let auth = match authorize_client(state, remote, headers, token) {
-        Ok(lvl) => lvl,
+        Ok(c) => c,
         Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
     };
-    let trusted_local = auth == ClientAuthLevel::Admin;
     let frame = ClientRequestFrame {
         request_id: format!("http-brw-{}", uuid::Uuid::new_v4().simple()),
         idempotency_key: None,
@@ -1200,7 +1723,7 @@ async fn call_browser_rpc_for_client(
     };
     match state
         .mesh
-        .execute_or_forward(frame, trusted_local)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await
     {
         DaemonWireFrame::Response {
@@ -1381,8 +1904,10 @@ async fn peer_repo_state(
                 branch: st.branch,
                 head_commit: st.head_commit,
                 sync_commit: st.sync_commit,
+                working_tree_oid: st.working_tree_oid,
                 is_dirty: st.is_dirty,
                 changed_files_count: st.changed_files_count,
+                dirty_files: st.dirty_files,
                 known_oids: st.known_oids,
             };
             (
@@ -1429,6 +1954,7 @@ async fn peer_repo_export(
                 head_commit: exp.head_commit,
                 sync_ref: exp.sync_ref,
                 sync_commit: exp.sync_commit,
+                working_tree_oid: exp.working_tree_oid,
                 has_dirty_snapshot: exp.has_dirty_snapshot,
                 empty_repo: exp.empty_repo,
                 incremental: exp.incremental,
@@ -1451,6 +1977,7 @@ async fn peer_repo_export(
                 head_commit: None,
                 sync_ref: None,
                 sync_commit: None,
+                working_tree_oid: None,
                 has_dirty_snapshot: false,
                 empty_repo: false,
                 incremental: false,
@@ -1486,8 +2013,12 @@ async fn peer_repo_apply(
                 branch: None,
                 head_commit: None,
                 sync_commit: None,
+                working_tree_oid: None,
                 dirty_restored: false,
                 restored_files_count: 0,
+                skipped_no_op: false,
+                backup_ref: None,
+                conflict: None,
                 error: Some(err.to_string()),
             };
             return (
@@ -1497,7 +2028,23 @@ async fn peer_repo_apply(
         }
     };
 
-    match anvil_workers::apply_local_repo_bundle(
+    let apply_opts = anvil_workers::ApplyRepoBundleOptions {
+        project_id: Some(req.project_id.clone()),
+        source_worker: Some(req.source_node_id.clone()),
+        source_label: None,
+        source_path: None,
+        target_worker: Some(state.mesh.runtime().identity().node_id.to_string()),
+        target_label: Some(state.mesh.runtime().identity().label.clone()),
+        source_tree_oid: req.source_tree_oid.clone().or(req.working_tree_oid.clone()),
+        source_changed_files: Vec::new(),
+        baseline_head: req.baseline_head.clone(),
+        baseline_tree_oid: req.baseline_tree_oid.clone(),
+        force_overwrite: req.force_overwrite,
+        create_backup_ref: req.create_backup_ref,
+        skipped_up_to_date: req.skipped_up_to_date,
+    };
+
+    match anvil_workers::apply_local_repo_bundle_with_options(
         &resolved,
         req.branch.as_deref(),
         req.head_commit.as_deref(),
@@ -1506,6 +2053,7 @@ async fn peer_repo_apply(
         req.has_dirty_snapshot,
         req.empty_repo,
         &bundle_bytes,
+        apply_opts,
     )
     .await
     {
@@ -1516,8 +2064,12 @@ async fn peer_repo_apply(
                 branch: applied.branch,
                 head_commit: applied.head_commit,
                 sync_commit: applied.sync_commit,
+                working_tree_oid: applied.working_tree_oid,
                 dirty_restored: applied.dirty_restored,
                 restored_files_count: applied.restored_files_count,
+                skipped_no_op: applied.skipped_no_op,
+                backup_ref: applied.backup_ref,
+                conflict: applied.conflict,
                 error: None,
             };
             (
@@ -1532,8 +2084,12 @@ async fn peer_repo_apply(
                 branch: None,
                 head_commit: None,
                 sync_commit: None,
+                working_tree_oid: None,
                 dirty_restored: false,
                 restored_files_count: 0,
+                skipped_no_op: false,
+                backup_ref: None,
+                conflict: None,
                 error: Some(err.to_string()),
             };
             (
@@ -1718,7 +2274,7 @@ async fn get_cluster_doctor(
     };
     match state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await
     {
         DaemonWireFrame::Response {
@@ -1839,7 +2395,7 @@ async fn get_goals_overview(
     };
     match state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await
     {
         DaemonWireFrame::Response {
@@ -1881,7 +2437,7 @@ async fn upsert_goal_http(
     };
     match state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await
     {
         DaemonWireFrame::Response {
@@ -1920,7 +2476,7 @@ async fn update_goal_config_http(
     };
     match state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await
     {
         DaemonWireFrame::Response {
@@ -1970,7 +2526,7 @@ async fn trigger_goal_sweep_http(
     };
     match state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await
     {
         DaemonWireFrame::Response {
@@ -2019,7 +2575,7 @@ async fn veto_goal_dispatch_http(
     };
     match state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await
     {
         DaemonWireFrame::Response {
@@ -2058,7 +2614,7 @@ async fn execute_goal_dispatch_http(
     };
     match state
         .mesh
-        .execute_or_forward(frame, auth == ClientAuthLevel::Admin)
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await
     {
         DaemonWireFrame::Response {

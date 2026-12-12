@@ -9,19 +9,55 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anvil_protocol::{
-    ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClaimedDeviceTokenDto, ClientSurface,
-    DaemonEvent, DaemonEventEnvelope, DaemonWireFrame, DailyModelUsageDto, DailyProviderUsageDto,
-    DailyUsageAnalyticsDto, EventCursor, GlobalGoalDto, GoalDispatchDto, GoalDispatchStatus,
-    NodeId, NotificationHookDto, NotificationHookTarget, PairedDeviceDto, PairingCodeDto,
-    PendingReplyItem, ProviderPaceInsightDto, QuestionPromptDto, SubscriptionQuotasSnapshot,
-    SubscriptionTopic,
+    AuthScope, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClaimedDeviceTokenDto,
+    ClientSurface, DaemonEvent, DaemonEventEnvelope, DaemonWireFrame, DailyModelUsageDto,
+    DailyProviderUsageDto, DailyUsageAnalyticsDto, EventCursor, GlobalGoalDto, GlobalGoalStatus,
+    GoalDispatchDto, GoalDispatchStatus, NodeId, NotificationHookDto, NotificationHookTarget,
+    PairedDeviceDto, PairingCodeDto, PendingReplyItem, ProviderPaceInsightDto, QuestionPromptDto,
+    SubscriptionQuotasSnapshot, SubscriptionTopic,
 };
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{Result, RuntimeError};
+
+/// Result of a paginated durable event query (`ANV-08`).
+#[derive(Debug, Clone)]
+pub struct EventsPageResult {
+    pub events: Vec<DaemonEventEnvelope>,
+    pub next_after_seq: u64,
+    pub has_more: bool,
+    pub total_matching: u64,
+    pub head_cursor: EventCursor,
+}
+
+/// Outcome of an atomic SQLite compare-and-swap claim on a staged Goal Director dispatch (`ANV-06`).
+#[derive(Debug, Clone)]
+pub enum GoalDispatchClaimOutcome {
+    Claimed(GoalDispatchDto),
+    NotFound,
+    AlreadyResolved(GoalDispatchDto),
+    ParentGoalInactive(GoalDispatchDto),
+    DuplicateInFlight(GoalDispatchDto),
+}
+
+/// Persisted idempotency cache row exported inside complete runtime snapshots (`ANV-03`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredIdempotencyRow {
+    pub key: String,
+    pub response_json: String,
+    pub created_at: String,
+}
+
+/// Persisted question prompt row (including optional `message_id` link) for complete snapshots (`ANV-03`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredQuestionPromptRow {
+    pub prompt: QuestionPromptDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+}
 
 fn sqlite_err(err: rusqlite::Error) -> RuntimeError {
     RuntimeError::Storage(err.to_string())
@@ -140,8 +176,10 @@ impl DaemonStore {
                 label TEXT NOT NULL,
                 surface_json TEXT NOT NULL,
                 token_hash TEXT NOT NULL UNIQUE,
+                scopes_json TEXT NOT NULL DEFAULT '[\"view\",\"execute\"]',
                 created_at TEXT NOT NULL,
                 last_used_at TEXT,
+                expires_at TEXT,
                 revoked_at TEXT
             );
 
@@ -149,6 +187,7 @@ impl DaemonStore {
                 code TEXT PRIMARY KEY,
                 label TEXT NOT NULL,
                 surface_json TEXT NOT NULL,
+                scopes_json TEXT NOT NULL DEFAULT '[\"view\",\"execute\"]',
                 expires_at TEXT NOT NULL,
                 claimed_at TEXT
             );
@@ -230,6 +269,17 @@ impl DaemonStore {
         )
         .map_err(sqlite_err)?;
 
+        // Non-destructive column backfills for existing `daemon.db` files.
+        let _ = conn.execute(
+            "ALTER TABLE paired_devices ADD COLUMN scopes_json TEXT NOT NULL DEFAULT '[\"view\",\"execute\"]'",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE paired_devices ADD COLUMN expires_at TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE pairing_codes ADD COLUMN scopes_json TEXT NOT NULL DEFAULT '[\"view\",\"execute\"]'",
+            [],
+        );
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -271,6 +321,24 @@ impl DaemonStore {
                 .query_row("SELECT COUNT(*) FROM daemon_events", [], |r| r.get(0))
                 .map_err(sqlite_err)?;
             Ok(count.max(0) as usize)
+        })
+    }
+
+    /// Return the persisted election term of the event at exact `seq` (used for split-brain divergence detection).
+    pub fn event_term_at_seq(&self, seq: u64) -> Result<Option<u64>> {
+        if seq == 0 {
+            return Ok(Some(0));
+        }
+        self.with_conn(|conn| {
+            let term: Option<i64> = conn
+                .query_row(
+                    "SELECT term FROM daemon_events WHERE seq = ?1",
+                    params![seq as i64],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Ok(term.map(|t| t.max(0) as u64))
         })
     }
 
@@ -470,6 +538,92 @@ impl DaemonStore {
         })
     }
 
+    /// Query durable events strictly after `after_seq`, filtered in SQL by `topics` and optional
+    /// `destination`, returning exact pagination metadata (`has_more`, `total_matching`, `next_after_seq`).
+    pub fn events_after_paginated(
+        &self,
+        after_seq: u64,
+        topics: &[SubscriptionTopic],
+        destination: Option<&str>,
+        limit: usize,
+    ) -> Result<EventsPageResult> {
+        let cap = limit.clamp(1, 5000);
+        let head_cursor = self.head_cursor()?;
+        self.with_conn(|conn| {
+            let mut where_clauses = vec!["seq > ?1".to_string()];
+            let mut sql_params: Vec<rusqlite::types::Value> =
+                vec![rusqlite::types::Value::Integer(after_seq as i64)];
+
+            if !topics.is_empty() {
+                let mut placeholders = Vec::with_capacity(topics.len());
+                for t in topics {
+                    sql_params.push(rusqlite::types::Value::Text(t.as_str().to_string()));
+                    placeholders.push(format!("?{}", sql_params.len()));
+                }
+                where_clauses.push(format!("topic IN ({})", placeholders.join(", ")));
+            }
+            if let Some(dest) = destination {
+                sql_params.push(rusqlite::types::Value::Text(dest.to_string()));
+                let idx = sql_params.len();
+                where_clauses.push(format!("(destination IS NULL OR destination = ?{idx})"));
+            }
+
+            let where_sql = where_clauses.join(" AND ");
+            let count_sql = format!("SELECT COUNT(*) FROM daemon_events WHERE {where_sql}");
+            let total_matching: i64 = conn
+                .query_row(
+                    &count_sql,
+                    rusqlite::params_from_iter(sql_params.iter()),
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_err)?;
+
+            let mut page_params = sql_params;
+            page_params.push(rusqlite::types::Value::Integer((cap + 1) as i64));
+            let limit_idx = page_params.len();
+            let page_sql = format!(
+                "SELECT seq, envelope_json FROM daemon_events
+                 WHERE {where_sql}
+                 ORDER BY seq ASC
+                 LIMIT ?{limit_idx}"
+            );
+            let mut stmt = conn.prepare(&page_sql).map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(page_params.iter()), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(sqlite_err)?;
+
+            let mut events = Vec::with_capacity(cap);
+            let mut has_more = false;
+            let mut last_seq = after_seq;
+            for row in rows {
+                let (seq_i, raw) = row.map_err(sqlite_err)?;
+                if events.len() >= cap {
+                    has_more = true;
+                    break;
+                }
+                let seq = seq_i.max(0) as u64;
+                last_seq = seq;
+                if let Ok(env) = serde_json::from_str::<DaemonEventEnvelope>(&raw) {
+                    events.push(env);
+                }
+            }
+            let next_after_seq = if has_more {
+                last_seq
+            } else {
+                last_seq.max(head_cursor.seq)
+            };
+            Ok(EventsPageResult {
+                events,
+                next_after_seq,
+                has_more,
+                total_matching: total_matching.max(0) as u64,
+                head_cursor,
+            })
+        })
+    }
+
     /// Query durable events strictly after `after_seq`, filtered by `topics` and optional `destination`.
     pub fn events_after(
         &self,
@@ -478,44 +632,18 @@ impl DaemonStore {
         destination: Option<&str>,
         limit: usize,
     ) -> Result<Vec<DaemonEventEnvelope>> {
-        let cap = limit.clamp(1, 2000);
-        self.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT envelope_json FROM daemon_events
-                     WHERE seq > ?1
-                     ORDER BY seq ASC
-                     LIMIT ?2",
-                )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(params![after_seq as i64, (cap * 4) as i64], |r| {
-                    r.get::<_, String>(0)
-                })
-                .map_err(sqlite_err)?;
-            let mut out = Vec::new();
-            for row in rows {
-                let raw = row.map_err(sqlite_err)?;
-                if let Ok(env) = serde_json::from_str::<DaemonEventEnvelope>(&raw)
-                    && env.matches_filter(topics, destination)
-                {
-                    out.push(env);
-                    if out.len() >= cap {
-                        break;
-                    }
-                }
-            }
-            Ok(out)
-        })
+        Ok(self
+            .events_after_paginated(after_seq, topics, destination, limit)?
+            .events)
     }
 
-    /// Query all durable events strictly after `after_seq` (used for follower peer replication).
+    /// Query all durable events strictly after `after_seq` (used for follower replication & complete snapshot export).
     pub fn all_events_after(
         &self,
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<DaemonEventEnvelope>> {
-        let cap = limit.clamp(1, 2000);
+        let cap = limit.clamp(1, 50_000);
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -533,9 +661,8 @@ impl DaemonStore {
             let mut out = Vec::new();
             for row in rows {
                 let raw = row.map_err(sqlite_err)?;
-                if let Ok(env) = serde_json::from_str::<DaemonEventEnvelope>(&raw) {
-                    out.push(env);
-                }
+                let env = serde_json::from_str::<DaemonEventEnvelope>(&raw)?;
+                out.push(env);
             }
             Ok(out)
         })
@@ -899,6 +1026,118 @@ impl DaemonStore {
         })
     }
 
+    /// Export ALL pending_replies rows (both unresolved and resolved) for lossless snapshots.
+    pub fn list_all_pending_replies(&self) -> Result<Vec<PendingReplyItem>> {
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT message_id, seq, destination, project_id, kind, title, content,
+                            question, choices_json, created_at, resolved
+                     FROM pending_replies
+                     ORDER BY seq ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let choices_json: String = r.get(8)?;
+                    let choices: Vec<String> =
+                        serde_json::from_str(&choices_json).unwrap_or_default();
+                    let created_raw: String = r.get(9)?;
+                    let resolved_int: i64 = r.get(10)?;
+                    Ok(PendingReplyItem {
+                        message_id: r.get(0)?,
+                        seq: r.get::<_, i64>(1)?.max(0) as u64,
+                        destination: r.get(2)?,
+                        project_id: r.get(3)?,
+                        kind: r.get(4)?,
+                        title: r.get(5)?,
+                        content: r.get(6)?,
+                        question: r.get(7)?,
+                        choices,
+                        question_prompt: None,
+                        created_at: parse_ts(&created_raw),
+                        resolved: resolved_int != 0,
+                    })
+                })
+                .map_err(sqlite_err)?;
+            for r in rows {
+                out.push(r.map_err(sqlite_err)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Export ALL question_prompts rows (unbounded) for lossless snapshots.
+    pub fn list_all_question_prompts(&self) -> Result<Vec<StoredQuestionPromptRow>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT prompt_json, message_id FROM question_prompts ORDER BY created_at ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (raw, message_id) = row.map_err(sqlite_err)?;
+                let prompt: QuestionPromptDto = serde_json::from_str(&raw)?;
+                out.push(StoredQuestionPromptRow { prompt, message_id });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Export ALL idempotency_keys rows (unbounded) for lossless snapshots.
+    pub fn list_all_idempotency_keys(&self) -> Result<Vec<StoredIdempotencyRow>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT key, response_json, created_at FROM idempotency_keys ORDER BY created_at ASC")
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(StoredIdempotencyRow {
+                        key: r.get(0)?,
+                        response_json: r.get(1)?,
+                        created_at: r.get(2)?,
+                    })
+                })
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(sqlite_err)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Batch-restore idempotency_keys rows inside a single SQLite transaction.
+    pub fn restore_idempotency_keys(&self, rows: &[StoredIdempotencyRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT OR REPLACE INTO idempotency_keys (key, response_json, created_at)
+                         VALUES (?1, ?2, ?3)",
+                    )
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    stmt.execute(params![&row.key, &row.response_json, &row.created_at])
+                        .map_err(sqlite_err)?;
+                }
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
     /// Look up a cached idempotent wire response by `idempotency_key`.
     pub fn get_idempotency(&self, key: &str) -> Result<Option<DaemonWireFrame>> {
         self.with_conn(|conn| {
@@ -942,21 +1181,45 @@ impl DaemonStore {
         ttl_secs: u64,
         endpoint_hint: Option<String>,
     ) -> Result<PairingCodeDto> {
+        self.create_pairing_code_with_scopes(
+            label,
+            surface,
+            ttl_secs,
+            AuthScope::default_paired(),
+            endpoint_hint,
+        )
+    }
+
+    pub fn create_pairing_code_with_scopes(
+        &self,
+        label: String,
+        surface: ClientSurface,
+        ttl_secs: u64,
+        scopes: Vec<AuthScope>,
+        endpoint_hint: Option<String>,
+    ) -> Result<PairingCodeDto> {
+        let normalized_scopes = if scopes.is_empty() {
+            AuthScope::default_paired()
+        } else {
+            AuthScope::normalize_list(scopes)
+        };
         let raw_uuid = Uuid::new_v4().simple().to_string().to_ascii_uppercase();
         let code = format!("{}-{}", &raw_uuid[..4], &raw_uuid[4..8]);
         let expires_at = Utc::now() + Duration::seconds(ttl_secs.clamp(30, 86_400) as i64);
         let surface_json = serde_json::to_string(&surface)?;
+        let scopes_json = serde_json::to_string(&normalized_scopes)?;
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO pairing_codes (code, label, surface_json, expires_at, claimed_at)
-                 VALUES (?1, ?2, ?3, ?4, NULL)",
-                params![&code, &label, surface_json, format_ts(&expires_at)],
+                "INSERT INTO pairing_codes (code, label, surface_json, scopes_json, expires_at, claimed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                params![&code, &label, surface_json, scopes_json, format_ts(&expires_at)],
             )
             .map_err(sqlite_err)?;
             Ok(PairingCodeDto {
                 code,
                 label,
                 surface,
+                scopes: normalized_scopes,
                 expires_at,
                 endpoint_hint,
             })
@@ -972,17 +1235,18 @@ impl DaemonStore {
         let normalized = code.trim().to_ascii_uppercase();
         self.with_conn(|conn| {
             let tx = conn.transaction().map_err(sqlite_err)?;
-            let row: Option<(String, String, String, Option<String>)> = tx
+            let row: Option<(String, String, String, String, Option<String>)> = tx
                 .query_row(
-                    "SELECT label, surface_json, expires_at, claimed_at
+                    "SELECT label, surface_json, scopes_json, expires_at, claimed_at
                      FROM pairing_codes WHERE code = ?1",
                     params![&normalized],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()
                 .map_err(sqlite_err)?;
 
-            let Some((stored_label, surface_json, expires_raw, claimed_at)) = row else {
+            let Some((stored_label, surface_json, scopes_json, expires_raw, claimed_at)) = row
+            else {
                 return Err(RuntimeError::Unauthorized(
                     "invalid pairing code".to_string(),
                 ));
@@ -1008,6 +1272,10 @@ impl DaemonStore {
             let surface = surface_override.unwrap_or_else(|| {
                 serde_json::from_str(&surface_json).unwrap_or(ClientSurface::Mobile)
             });
+            let scopes = serde_json::from_str::<Vec<AuthScope>>(&scopes_json)
+                .map(AuthScope::normalize_list)
+                .unwrap_or_else(|_| AuthScope::default_paired());
+            let final_scopes_json = serde_json::to_string(&scopes)?;
             let label = label_override
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -1023,13 +1291,14 @@ impl DaemonStore {
 
             tx.execute(
                 "INSERT INTO paired_devices (
-                    device_id, label, surface_json, token_hash, created_at, last_used_at, revoked_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)",
+                    device_id, label, surface_json, token_hash, scopes_json, created_at, last_used_at, expires_at, revoked_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL)",
                 params![
                     &device_id,
                     &label,
                     final_surface_json,
                     token_hash,
+                    final_scopes_json,
                     format_ts(&now),
                 ],
             )
@@ -1041,8 +1310,10 @@ impl DaemonStore {
                     device_id,
                     label,
                     surface,
+                    scopes,
                     created_at: now,
                     last_used_at: None,
+                    expires_at: None,
                     revoked_at: None,
                 },
                 token: raw_token,
@@ -1051,12 +1322,21 @@ impl DaemonStore {
     }
 
     pub fn verify_device_token(&self, raw_token: &str) -> Result<Option<PairedDeviceDto>> {
-        type DeviceRow = (String, String, String, String, Option<String>, Option<String>);
+        type DeviceRow = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let token_hash = hash_token(raw_token.trim());
         self.with_conn(|conn| {
-            let row: Option<DeviceRow> =
-                conn.query_row(
-                    "SELECT device_id, label, surface_json, created_at, last_used_at, revoked_at
+            let row: Option<DeviceRow> = conn
+                .query_row(
+                    "SELECT device_id, label, surface_json, scopes_json, created_at, last_used_at, expires_at, revoked_at
                      FROM paired_devices WHERE token_hash = ?1",
                     params![token_hash],
                     |r| {
@@ -1067,19 +1347,37 @@ impl DaemonStore {
                             r.get(3)?,
                             r.get(4)?,
                             r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
                         ))
                     },
                 )
                 .optional()
                 .map_err(sqlite_err)?;
 
-            let Some((device_id, label, surface_json, created_raw, _last_used, revoked_raw)) = row
+            let Some((
+                device_id,
+                label,
+                surface_json,
+                scopes_json,
+                created_raw,
+                _last_used,
+                expires_raw,
+                revoked_raw,
+            )) = row
             else {
                 return Ok(None);
             };
             if revoked_raw.is_some() {
                 return Ok(None);
             }
+            let expires_at = expires_raw.as_deref().map(parse_ts);
+            if expires_at.is_some_and(|exp| Utc::now() > exp) {
+                return Ok(None);
+            }
+            let scopes = serde_json::from_str::<Vec<AuthScope>>(&scopes_json)
+                .map(AuthScope::normalize_list)
+                .unwrap_or_else(|_| AuthScope::default_paired());
             let now = Utc::now();
             let _ = conn.execute(
                 "UPDATE paired_devices SET last_used_at = ?2 WHERE device_id = ?1",
@@ -1089,8 +1387,10 @@ impl DaemonStore {
                 device_id,
                 label,
                 surface: serde_json::from_str(&surface_json).unwrap_or(ClientSurface::Mobile),
+                scopes,
                 created_at: parse_ts(&created_raw),
                 last_used_at: Some(now),
+                expires_at,
                 revoked_at: None,
             }))
         })
@@ -1100,22 +1400,28 @@ impl DaemonStore {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT device_id, label, surface_json, created_at, last_used_at, revoked_at
+                    "SELECT device_id, label, surface_json, scopes_json, created_at, last_used_at, expires_at, revoked_at
                      FROM paired_devices ORDER BY created_at DESC",
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
                 .query_map([], |r| {
                     let surface_json: String = r.get(2)?;
-                    let created_raw: String = r.get(3)?;
-                    let last_raw: Option<String> = r.get(4)?;
-                    let revoked_raw: Option<String> = r.get(5)?;
+                    let scopes_json: String = r.get(3)?;
+                    let created_raw: String = r.get(4)?;
+                    let last_raw: Option<String> = r.get(5)?;
+                    let expires_raw: Option<String> = r.get(6)?;
+                    let revoked_raw: Option<String> = r.get(7)?;
                     Ok(PairedDeviceDto {
                         device_id: r.get(0)?,
                         label: r.get(1)?,
                         surface: serde_json::from_str(&surface_json).unwrap_or(ClientSurface::Mobile),
+                        scopes: serde_json::from_str::<Vec<AuthScope>>(&scopes_json)
+                            .map(AuthScope::normalize_list)
+                            .unwrap_or_else(|_| AuthScope::default_paired()),
                         created_at: parse_ts(&created_raw),
                         last_used_at: last_raw.as_deref().map(parse_ts),
+                        expires_at: expires_raw.as_deref().map(parse_ts),
                         revoked_at: revoked_raw.as_deref().map(parse_ts),
                     })
                 })
@@ -1125,6 +1431,56 @@ impl DaemonStore {
                 out.push(r.map_err(sqlite_err)?);
             }
             Ok(out)
+        })
+    }
+
+    pub fn update_device_scopes(
+        &self,
+        device_id: &str,
+        scopes: Vec<AuthScope>,
+    ) -> Result<Option<PairedDeviceDto>> {
+        let normalized = AuthScope::normalize_list(scopes);
+        let scopes_json = serde_json::to_string(&normalized)?;
+        self.with_conn(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE paired_devices SET scopes_json = ?2 WHERE device_id = ?1 AND revoked_at IS NULL",
+                    params![device_id, &scopes_json],
+                )
+                .map_err(sqlite_err)?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let row = conn
+                .query_row(
+                    "SELECT device_id, label, surface_json, scopes_json, created_at, last_used_at, expires_at, revoked_at
+                     FROM paired_devices WHERE device_id = ?1",
+                    params![device_id],
+                    |r| {
+                        let surface_json: String = r.get(2)?;
+                        let scopes_json: String = r.get(3)?;
+                        let created_raw: String = r.get(4)?;
+                        let last_raw: Option<String> = r.get(5)?;
+                        let expires_raw: Option<String> = r.get(6)?;
+                        let revoked_raw: Option<String> = r.get(7)?;
+                        Ok(PairedDeviceDto {
+                            device_id: r.get(0)?,
+                            label: r.get(1)?,
+                            surface: serde_json::from_str(&surface_json)
+                                .unwrap_or(ClientSurface::Mobile),
+                            scopes: serde_json::from_str::<Vec<AuthScope>>(&scopes_json)
+                                .map(AuthScope::normalize_list)
+                                .unwrap_or_else(|_| AuthScope::default_paired()),
+                            created_at: parse_ts(&created_raw),
+                            last_used_at: last_raw.as_deref().map(parse_ts),
+                            expires_at: expires_raw.as_deref().map(parse_ts),
+                            revoked_at: revoked_raw.as_deref().map(parse_ts),
+                        })
+                    },
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Ok(row)
         })
     }
 
@@ -1269,11 +1625,241 @@ impl DaemonStore {
     }
 
     pub fn delete_global_goal(&self, goal_id: &str) -> Result<bool> {
+        let (removed, _) = self.delete_global_goal_and_cancel_dispatches(
+            goal_id,
+            "Parent Global Goal was deleted",
+            Utc::now(),
+        )?;
+        Ok(removed)
+    }
+
+    /// Atomically delete a Global Goal and veto/cancel all pending dispatches belonging to it
+    /// inside a single `BEGIN IMMEDIATE` transaction (`ANV-06`).
+    pub fn delete_global_goal_and_cancel_dispatches(
+        &self,
+        goal_id: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(bool, Vec<GoalDispatchDto>)> {
         self.with_conn(|conn| {
-            let changed = conn
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let changed = tx
                 .execute("DELETE FROM global_goals WHERE id = ?1", params![goal_id])
                 .map_err(sqlite_err)?;
-            Ok(changed > 0)
+            let cancelled = cancel_pending_dispatches_tx(&tx, goal_id, reason, now)?;
+            tx.commit().map_err(sqlite_err)?;
+            Ok((changed > 0, cancelled))
+        })
+    }
+
+    /// Atomically cancel all pending (`pending_veto` / `awaiting_approval`) dispatches for `goal_id`.
+    pub fn cancel_pending_dispatches_for_goal(
+        &self,
+        goal_id: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<GoalDispatchDto>> {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let cancelled = cancel_pending_dispatches_tx(&tx, goal_id, reason, now)?;
+            tx.commit().map_err(sqlite_err)?;
+            Ok(cancelled)
+        })
+    }
+
+    /// Atomically veto a pending dispatch inside a `BEGIN IMMEDIATE` transaction so concurrent
+    /// dispatchers cannot overwrite the veto (`ANV-06`).
+    pub fn atomic_veto_goal_dispatch(
+        &self,
+        dispatch_id: &str,
+        note: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<GoalDispatchDto>> {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT dispatch_json FROM goal_dispatches WHERE id = ?1",
+                    params![dispatch_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            let mut dispatch: GoalDispatchDto = serde_json::from_str(&raw)?;
+            if !dispatch.status.is_pending() {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "Goal dispatch `{dispatch_id}` is already `{}` and cannot be vetoed",
+                    dispatch.status.as_str()
+                )));
+            }
+            dispatch.status = GoalDispatchStatus::Vetoed;
+            dispatch.execute_at = None;
+            dispatch.resolved_at = Some(now);
+            dispatch.resolution_note = Some(note.to_string());
+            let json = serde_json::to_string(&dispatch)?;
+            let changed = tx
+                .execute(
+                    "UPDATE goal_dispatches
+                     SET status = 'vetoed', execute_at = NULL, dispatch_json = ?2, updated_at = ?3
+                     WHERE id = ?1 AND status IN ('pending_veto', 'awaiting_approval')",
+                    params![dispatch_id, json, format_ts(&now)],
+                )
+                .map_err(sqlite_err)?;
+            if changed == 0 {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "Goal dispatch `{dispatch_id}` changed state concurrently and cannot be vetoed"
+                )));
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(Some(dispatch))
+        })
+    }
+
+    /// Atomically claim a pending dispatch for execution immediately prior to firing (`ANV-06`):
+    /// - Refuses if already vetoed/dispatched/resolved
+    /// - Revalidates parent goal still exists AND is `Active` (cancelling the dispatch if not)
+    /// - Refuses duplicate concurrent in-flight dispatches for the same `(goal_id, project_id)`
+    pub fn claim_goal_dispatch_for_execution(
+        &self,
+        dispatch_id: &str,
+        now: DateTime<Utc>,
+        signal_id: &str,
+    ) -> Result<GoalDispatchClaimOutcome> {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT dispatch_json FROM goal_dispatches WHERE id = ?1",
+                    params![dispatch_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let Some(raw) = raw else {
+                return Ok(GoalDispatchClaimOutcome::NotFound);
+            };
+            let mut dispatch: GoalDispatchDto = serde_json::from_str(&raw)?;
+            if !dispatch.status.is_pending() {
+                return Ok(GoalDispatchClaimOutcome::AlreadyResolved(dispatch));
+            }
+
+            // Revalidate parent Global Goal exists and is still Active.
+            let parent_raw: Option<String> = tx
+                .query_row(
+                    "SELECT goal_json FROM global_goals WHERE id = ?1",
+                    params![&dispatch.goal_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let parent_active = parent_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<GlobalGoalDto>(s).ok())
+                .is_some_and(|g| g.status == GlobalGoalStatus::Active);
+            if !parent_active {
+                dispatch.status = GoalDispatchStatus::Vetoed;
+                dispatch.execute_at = None;
+                dispatch.resolved_at = Some(now);
+                dispatch.resolution_note =
+                    Some("Parent Global Goal was deleted or is no longer active".to_string());
+                let json = serde_json::to_string(&dispatch)?;
+                tx.execute(
+                    "UPDATE goal_dispatches
+                     SET status = 'vetoed', execute_at = NULL, dispatch_json = ?2, updated_at = ?3
+                     WHERE id = ?1",
+                    params![dispatch_id, json, format_ts(&now)],
+                )
+                .map_err(sqlite_err)?;
+                tx.commit().map_err(sqlite_err)?;
+                return Ok(GoalDispatchClaimOutcome::ParentGoalInactive(dispatch));
+            }
+
+            // Prevent duplicate concurrent in-flight dispatches for the same (goal_id, project_id).
+            let mut dup_stmt = tx
+                .prepare(
+                    "SELECT dispatch_json FROM goal_dispatches
+                     WHERE goal_id = ?1 AND id != ?2 AND status IN ('dispatched', 'running')",
+                )
+                .map_err(sqlite_err)?;
+            let existing_in_flight: Vec<GoalDispatchDto> = dup_stmt
+                .query_map(params![&dispatch.goal_id, dispatch_id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(sqlite_err)?
+                .filter_map(|r| r.ok())
+                .filter_map(|s| serde_json::from_str::<GoalDispatchDto>(&s).ok())
+                .filter(|d| d.project_id == dispatch.project_id)
+                .collect();
+            drop(dup_stmt);
+            if let Some(existing) = existing_in_flight.into_iter().next() {
+                dispatch.status = GoalDispatchStatus::Skipped;
+                dispatch.execute_at = None;
+                dispatch.resolved_at = Some(now);
+                dispatch.resolution_note = Some(format!(
+                    "Skipped duplicate dispatch; '{}' is already in flight for this goal/project",
+                    existing.id
+                ));
+                let json = serde_json::to_string(&dispatch)?;
+                tx.execute(
+                    "UPDATE goal_dispatches
+                     SET status = 'skipped', execute_at = NULL, dispatch_json = ?2, updated_at = ?3
+                     WHERE id = ?1",
+                    params![dispatch_id, json, format_ts(&now)],
+                )
+                .map_err(sqlite_err)?;
+                tx.commit().map_err(sqlite_err)?;
+                return Ok(GoalDispatchClaimOutcome::DuplicateInFlight(dispatch));
+            }
+
+            // Atomic CAS into Dispatched state.
+            dispatch.status = GoalDispatchStatus::Dispatched;
+            dispatch.dispatched_at = Some(now);
+            dispatch.execute_at = None;
+            dispatch.signal_id = Some(signal_id.to_string());
+            let json = serde_json::to_string(&dispatch)?;
+            let changed = tx
+                .execute(
+                    "UPDATE goal_dispatches
+                     SET status = 'dispatched', execute_at = NULL, dispatch_json = ?2, updated_at = ?3
+                     WHERE id = ?1 AND status IN ('pending_veto', 'awaiting_approval')",
+                    params![dispatch_id, json, format_ts(&now)],
+                )
+                .map_err(sqlite_err)?;
+            if changed == 0 {
+                return Ok(GoalDispatchClaimOutcome::AlreadyResolved(dispatch));
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(GoalDispatchClaimOutcome::Claimed(dispatch))
+        })
+    }
+
+    /// Export ALL goal dispatches without any arbitrary row cap (`ANV-03`).
+    pub fn list_all_goal_dispatches(&self) -> Result<Vec<GoalDispatchDto>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT dispatch_json FROM goal_dispatches ORDER BY created_at DESC")
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                let d: GoalDispatchDto = serde_json::from_str(&raw)?;
+                out.push(d);
+            }
+            Ok(out)
         })
     }
 
@@ -1395,22 +1981,55 @@ impl DaemonStore {
     }
 
     pub fn due_pending_veto_dispatches(&self, now: DateTime<Utc>) -> Result<Vec<GoalDispatchDto>> {
-        let all = self.list_goal_dispatches(200)?;
-        Ok(all
-            .into_iter()
-            .filter(|d| {
-                d.status == GoalDispatchStatus::PendingVeto
+        let now_s = format_ts(&now);
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT dispatch_json FROM goal_dispatches
+                     WHERE status = 'pending_veto' AND execute_at IS NOT NULL AND execute_at <= ?1
+                     ORDER BY execute_at ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![now_s], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                if let Ok(d) = serde_json::from_str::<GoalDispatchDto>(&raw)
+                    && d.status == GoalDispatchStatus::PendingVeto
                     && d.execute_at.is_some_and(|t| t <= now)
-            })
-            .collect())
+                {
+                    out.push(d);
+                }
+            }
+            Ok(out)
+        })
     }
 
     pub fn active_or_pending_goal_dispatches(&self) -> Result<Vec<GoalDispatchDto>> {
-        let all = self.list_goal_dispatches(200)?;
-        Ok(all
-            .into_iter()
-            .filter(|d| d.status.is_active_or_pending())
-            .collect())
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT dispatch_json FROM goal_dispatches
+                     WHERE status IN ('pending_veto', 'awaiting_approval', 'dispatched', 'running')
+                     ORDER BY created_at DESC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                if let Ok(d) = serde_json::from_str::<GoalDispatchDto>(&raw)
+                    && d.status.is_active_or_pending()
+                {
+                    out.push(d);
+                }
+            }
+            Ok(out)
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -1787,6 +2406,8 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::ReadOnlyPmConsultUpdated { .. } => "read_only_pm_consult_updated",
         DaemonEvent::WorkspaceHostStatusChanged { .. } => "workspace_host_status_changed",
         DaemonEvent::WorkspaceReplicated { .. } => "workspace_replicated",
+        DaemonEvent::WorkspaceSyncConflictDetected { .. } => "workspace_sync_conflict_detected",
+        DaemonEvent::WorkspaceSyncConflictResolved { .. } => "workspace_sync_conflict_resolved",
         DaemonEvent::KbDocWritten { .. } => "kb_doc_written",
         DaemonEvent::BuilderThreadChanged { .. } => "builder_thread_changed",
         DaemonEvent::BuilderToolActivity { .. } => "builder_tool_activity",
@@ -1795,6 +2416,9 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::LlmUsageRecorded { .. } => "llm_usage_recorded",
         DaemonEvent::LeadershipChanged { .. } => "leadership_changed",
         DaemonEvent::PeerStatusChanged { .. } => "peer_status_changed",
+        DaemonEvent::ClusterQuorumChanged { .. } => "cluster_quorum_changed",
+        DaemonEvent::MessageProcessingFailed { .. } => "message_processing_failed",
+        DaemonEvent::MessageProcessingRetrying { .. } => "message_processing_retrying",
         DaemonEvent::OpsCodeStarted { .. } => "ops_code_started",
         DaemonEvent::OpsCodeChunk { .. } => "ops_code_chunk",
         DaemonEvent::OpsCodeFinished { .. } => "ops_code_finished",
@@ -1811,6 +2435,51 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::GoalDispatchUpdated { .. } => "goal_dispatch_updated",
         DaemonEvent::GoalDirectorRunStatus { .. } => "goal_director_run_status",
     }
+}
+
+fn cancel_pending_dispatches_tx(
+    tx: &rusqlite::Transaction<'_>,
+    goal_id: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<GoalDispatchDto>> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT dispatch_json FROM goal_dispatches
+             WHERE goal_id = ?1 AND status IN ('pending_veto', 'awaiting_approval')",
+        )
+        .map_err(sqlite_err)?;
+    let raws: Vec<String> = stmt
+        .query_map(params![goal_id], |r| r.get::<_, String>(0))
+        .map_err(sqlite_err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(sqlite_err)?;
+    drop(stmt);
+
+    let mut cancelled = Vec::with_capacity(raws.len());
+    let now_s = format_ts(&now);
+    for raw in raws {
+        let Ok(mut dispatch) = serde_json::from_str::<GoalDispatchDto>(&raw) else {
+            continue;
+        };
+        if !dispatch.status.is_pending() {
+            continue;
+        }
+        dispatch.status = GoalDispatchStatus::Vetoed;
+        dispatch.execute_at = None;
+        dispatch.resolved_at = Some(now);
+        dispatch.resolution_note = Some(reason.to_string());
+        let json = serde_json::to_string(&dispatch)?;
+        tx.execute(
+            "UPDATE goal_dispatches
+             SET status = 'vetoed', execute_at = NULL, dispatch_json = ?2, updated_at = ?3
+             WHERE id = ?1",
+            params![&dispatch.id, json, &now_s],
+        )
+        .map_err(sqlite_err)?;
+        cancelled.push(dispatch);
+    }
+    Ok(cancelled)
 }
 
 fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnvelope) -> Result<()> {

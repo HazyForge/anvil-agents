@@ -633,6 +633,9 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             worker_id,
             harness,
             model,
+            requested_model,
+            effective_access,
+            effective_sandbox,
             status,
             active_tool,
             rolling_summary,
@@ -642,6 +645,9 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             worker_id: resolve_wid(worker_id),
             harness: harness.clone(),
             model: model.clone(),
+            requested_model: requested_model.clone(),
+            effective_access: effective_access.clone(),
+            effective_sandbox: effective_sandbox.clone(),
             ownership: "managed".to_string(),
             status: status.clone(),
             active_tool: active_tool.clone(),
@@ -914,6 +920,19 @@ pub enum DaemonPumpUpdate {
     ClusterChanged,
     ContextsChanged,
     GoalsChanged,
+    WorkspaceSyncConflictsChanged,
+    MessageProcessingFailed {
+        message_ids: Vec<String>,
+        destination: String,
+        stage: String,
+        error: String,
+        actionable_hint: Option<String>,
+        retryable: bool,
+    },
+    MessageProcessingRetrying {
+        message_ids: Vec<String>,
+        destination: String,
+    },
     BuildingModelsChanged {
         models: std::collections::BTreeMap<String, String>,
     },
@@ -954,7 +973,62 @@ where
                 let mut replay_complete = false;
                 while let Some(frame) = stream.recv().await {
                     match frame {
-                        DaemonWireFrame::ReplayComplete { .. } => {
+                        DaemonWireFrame::ReplayProgress { .. } => {}
+                        DaemonWireFrame::ReplayComplete {
+                            last_replayed_seq,
+                            complete,
+                            ..
+                        } => {
+                            // ANV-08: If replay reported incomplete or left a sequence gap,
+                            // recover all remaining pages via FetchEventsPage before marking complete.
+                            if !complete || last_replayed_seq > cursor.seq {
+                                let mut page_after = cursor.seq;
+                                loop {
+                                    match client
+                                        .fetch_events_page(
+                                            page_after,
+                                            500,
+                                            SubscriptionTopic::all(),
+                                            None,
+                                        )
+                                        .await
+                                    {
+                                        Ok(val) => {
+                                            let envelopes: Vec<DaemonEventEnvelope> =
+                                                serde_json::from_value(val["events"].clone())
+                                                    .unwrap_or_default();
+                                            let has_more =
+                                                val["has_more"].as_bool().unwrap_or(false);
+                                            let next_after = val["next_after_seq"]
+                                                .as_u64()
+                                                .unwrap_or(page_after);
+                                            if envelopes.is_empty() {
+                                                break;
+                                            }
+                                            for env in envelopes {
+                                                if env.event.is_durable()
+                                                    && env.cursor.seq > cursor.seq
+                                                {
+                                                    cursor = env.cursor;
+                                                }
+                                                if state_reload_pending {
+                                                    reload_events
+                                                        .extend(map_daemon_event_to_viz(&env));
+                                                } else {
+                                                    for viz in map_daemon_event_to_viz(&env) {
+                                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                                    }
+                                                }
+                                            }
+                                            if next_after <= page_after || !has_more {
+                                                break;
+                                            }
+                                            page_after = next_after;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
                             replay_complete = true;
                             if state_reload_pending {
                                 state_reload_pending = false;
@@ -1059,8 +1133,59 @@ where
                                     .await;
                                 }
                                 DaemonEvent::PeerStatusChanged { .. }
-                                | DaemonEvent::LeadershipChanged { .. } => {
+                                | DaemonEvent::LeadershipChanged { .. }
+                                | DaemonEvent::ClusterQuorumChanged { .. } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
                                     on_update(DaemonPumpUpdate::ClusterChanged).await;
+                                }
+                                DaemonEvent::WorkspaceSyncConflictDetected { .. }
+                                | DaemonEvent::WorkspaceSyncConflictResolved { .. } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
+                                    on_update(DaemonPumpUpdate::WorkspaceSyncConflictsChanged).await;
+                                }
+                                DaemonEvent::MessageProcessingFailed {
+                                    message_ids,
+                                    destination,
+                                    stage,
+                                    error,
+                                    actionable_hint,
+                                    retryable,
+                                    ..
+                                } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
+                                    on_update(DaemonPumpUpdate::MessageProcessingFailed {
+                                        message_ids: message_ids.clone(),
+                                        destination: destination.clone(),
+                                        stage: stage.as_str().to_string(),
+                                        error: error.clone(),
+                                        actionable_hint: if actionable_hint.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(actionable_hint.clone())
+                                        },
+                                        retryable: *retryable,
+                                    })
+                                    .await;
+                                }
+                                DaemonEvent::MessageProcessingRetrying {
+                                    message_id,
+                                    destination,
+                                    ..
+                                } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
+                                    on_update(DaemonPumpUpdate::MessageProcessingRetrying {
+                                        message_ids: vec![message_id.clone()],
+                                        destination: destination.clone(),
+                                    })
+                                    .await;
                                 }
                                 DaemonEvent::ComposableContextChanged { .. } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {

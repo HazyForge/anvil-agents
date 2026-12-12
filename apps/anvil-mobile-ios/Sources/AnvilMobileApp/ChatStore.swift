@@ -15,6 +15,9 @@ final class ChatStore {
 
     var serverURL: String = ""
     var deviceLabel: String = "iPhone"
+    var activeProfileId: String = "main"
+    var activeProfileName: String = "Main"
+    var draftText: String = ""
     var connectionPhase: MobileConnectionPhase = .disconnected
     var cluster: MobileClusterSummary? = nil
     var availableWorkers: [MobileWorkerHost] = []
@@ -125,6 +128,11 @@ final class ChatStore {
         core.setTargetWorker(workerLabel: label)
     }
 
+    func setDraft(_ text: String) {
+        draftText = text
+        core.setDraft(text: text)
+    }
+
     func sendMessage(_ content: String) {
         core.sendMessage(content: content)
     }
@@ -171,6 +179,9 @@ final class ChatStore {
 
     private func apply(_ snapshot: MobileChatSnapshot) {
         connectionPhase = snapshot.connectionPhase
+        activeProfileId = snapshot.activeProfileId
+        activeProfileName = snapshot.activeProfileName
+        draftText = snapshot.draftText
         if !snapshot.serverUrl.isEmpty {
             serverURL = snapshot.serverUrl
         }

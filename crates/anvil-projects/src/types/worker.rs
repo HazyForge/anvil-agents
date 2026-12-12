@@ -208,6 +208,9 @@ pub struct WorkspaceReplica {
     /// Monotonic replication generation on this project (higher = fresher).
     #[serde(default)]
     pub sync_generation: u64,
+    /// Git tree OID of the working tree when last synced (used for exact divergence detection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_tree_oid: Option<String>,
     pub last_synced_at: DateTime<Utc>,
 }
 
@@ -226,6 +229,7 @@ impl WorkspaceReplica {
             sync_commit: None,
             has_dirty_snapshot: false,
             sync_generation,
+            working_tree_oid: None,
             last_synced_at: Utc::now(),
         }
     }
@@ -464,6 +468,75 @@ impl ThreadStatus {
     }
 }
 
+/// Explicit permission & restriction acknowledgment returned by a local or remote worker
+/// when launching or reusing a builder thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveLaunchPermissions {
+    pub requested_access: LeaseAccess,
+    pub effective_access: LeaseAccess,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sandbox_mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub permission_mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforced_allowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforced_disallowed_tools: Vec<String>,
+    #[serde(default)]
+    pub enforced_context_policy: ContextPolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforced_owned_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub enforced_by_worker_id: String,
+    pub acknowledged_at: DateTime<Utc>,
+}
+
+impl EffectiveLaunchPermissions {
+    /// Verify that the worker's acknowledged effective permissions satisfy the requested restrictions.
+    pub fn verify_matches(
+        &self,
+        requested_access: LeaseAccess,
+        requested_context_policy: ContextPolicy,
+        requested_allowed_tools: &[String],
+        requested_disallowed_tools: &[String],
+    ) -> std::result::Result<(), String> {
+        if requested_access.is_read_only() && !self.effective_access.is_read_only() {
+            return Err(format!(
+                "worker '{}' acknowledged access '{}' instead of requested 'read_only'",
+                self.enforced_by_worker_id,
+                self.effective_access.as_str()
+            ));
+        }
+        if requested_context_policy != self.enforced_context_policy {
+            return Err(format!(
+                "worker '{}' acknowledged context_policy '{}' instead of requested '{}'",
+                self.enforced_by_worker_id,
+                self.enforced_context_policy.as_str(),
+                requested_context_policy.as_str()
+            ));
+        }
+        if !requested_allowed_tools.is_empty() && self.enforced_allowed_tools.is_empty() {
+            return Err(format!(
+                "worker '{}' did not acknowledge requested allowed_tools {:?}",
+                self.enforced_by_worker_id, requested_allowed_tools
+            ));
+        }
+        for tool in requested_disallowed_tools {
+            if !self
+                .enforced_disallowed_tools
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(tool))
+            {
+                return Err(format!(
+                    "worker '{}' did not acknowledge disallowed tool '{}'",
+                    self.enforced_by_worker_id, tool
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Persistent summary & location record for a builder thread (Anvil-managed or external read-only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedThread {
@@ -475,7 +548,14 @@ pub struct TrackedThread {
     pub harness_kind: HarnessKind,
     /// Harness-native session path or identifier on `worker_id`.
     pub session_ref: String,
+    /// Actual effective model reported by the builder harness.
     pub model: String,
+    /// Explicitly requested model at thread launch / dispatch time (for requested vs actual tracking).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    /// Effective permissions acknowledged by the local or remote worker running this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_permissions: Option<EffectiveLaunchPermissions>,
     pub ownership: ThreadOwnership,
     #[serde(default)]
     pub status: ThreadStatus,
@@ -502,13 +582,16 @@ impl TrackedThread {
         session_ref: impl Into<String>,
         model: impl Into<String>,
     ) -> Self {
+        let model_str = model.into();
         Self {
             thread_id: thread_id.into(),
             project_id: project_id.into(),
             worker_id: worker_id.into(),
             harness_kind,
             session_ref: session_ref.into(),
-            model: model.into(),
+            requested_model: Some(model_str.clone()),
+            model: model_str,
+            effective_permissions: None,
             ownership: ThreadOwnership::Managed,
             status: ThreadStatus::Idle,
             active_tool: None,
@@ -534,6 +617,8 @@ impl TrackedThread {
             harness_kind,
             session_ref: session_ref.into(),
             model: model.into(),
+            requested_model: None,
+            effective_permissions: None,
             ownership: ThreadOwnership::External,
             status: ThreadStatus::External,
             active_tool: None,
@@ -1002,6 +1087,7 @@ mod tests {
             branch: Some("main".to_string()),
             head_commit: None,
             sync_commit: None,
+            working_tree_oid: None,
             has_dirty_snapshot: false,
             sync_generation,
             last_synced_at: Utc::now(),

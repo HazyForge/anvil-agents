@@ -525,3 +525,193 @@ async fn dynamic_archlinux_join_target_worker_picker_and_remote_scratch_path() {
     let _ = std::fs::remove_dir_all(&dir_wsl);
     let _ = std::fs::remove_dir_all(&dir_arch);
 }
+
+
+#[tokio::test]
+async fn anv09_mobile_profile_switch_isolates_messages_rehydrates_and_preserves_drafts() {
+    use anvil_protocol::ProfileSeedMode;
+
+    let dir = temp_dir("anv09-mobile-profiles");
+    let port = free_local_port();
+    let addr = format!("http://127.0.0.1:{port}");
+    let cfg = node_config(
+        dir.clone(),
+        "node-anv09",
+        "ubuntu-wsl",
+        port,
+        vec![],
+        "anv09-secret".into(),
+        true,
+    );
+    let daemon = DaemonServer::start(cfg).await.expect("start daemon");
+    let uds = DaemonClient::unix(daemon.socket_path.as_ref().unwrap());
+
+    // 1. Populate `main` profile with 4 messages (exact ANV-09 repro!).
+    for i in 1..=4 {
+        uds.send_message(
+            &format!("Main message {i}"),
+            Some("local_chat".into()),
+            ClientSurface::Cli,
+            Some(format!("main-k-{i}")),
+        )
+        .await
+        .expect("send main msg");
+    }
+
+    // 2. Pair and connect AnvilMobileClient -> verify it sees all 4 Main messages.
+    let pairing = uds
+        .create_pairing_code("MobileSim", ClientSurface::Mobile, 300)
+        .await
+        .expect("mint pairing");
+    let client = AnvilMobileClient::new(None);
+    let c_pair = Arc::clone(&client);
+    let url = addr.clone();
+    let code = pairing.code.clone();
+    let creds = tokio::task::spawn_blocking(move || {
+        c_pair.pair_with_code(url, code, "MobileSim".into())
+    })
+    .await
+    .unwrap()
+    .expect("pair mobile");
+
+    client
+        .connect(
+            creds.base_url.clone(),
+            creds.bearer_token.clone(),
+            Some(creds.device_label.clone()),
+        )
+        .expect("connect mobile");
+
+    let mut saw_main = false;
+    for _ in 0..80 {
+        let snap = client.current_snapshot();
+        if snap.connection_phase == MobileConnectionPhase::Connected
+            && snap.messages.len() == 4
+            && snap
+                .messages
+                .iter()
+                .all(|m| m.content.starts_with("Main message"))
+        {
+            saw_main = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_main,
+        "ANV-09: mobile client must hydrate all 4 Main messages: {:?}",
+        client.current_snapshot().messages
+    );
+
+    // Save an unsent draft under Main profile!
+    client.set_draft("unsent draft on main".into());
+    assert_eq!(client.current_snapshot().draft_text, "unsent draft on main");
+
+    // 3. Create & switch daemon to blank `Profile B`, then send 6 messages in Profile B!
+    let cat_b = daemon
+        .runtime
+        .create_profile(
+            "Profile B".into(),
+            None,
+            vec![],
+            ProfileSeedMode::Blank,
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("switch to profile B");
+    let profile_b_id = cat_b.1.active_profile_id.clone();
+
+    for i in 1..=6 {
+        uds.send_message(
+            &format!("Profile B message {i}"),
+            Some("local_chat".into()),
+            ClientSurface::Cli,
+            Some(format!("prof-b-k-{i}")),
+        )
+        .await
+        .expect("send profile B msg");
+    }
+
+    // 4. Verify mobile client automatically rehydrated Profile B with ZERO Main leakage & ZERO skipped messages!
+    let mut saw_profile_b_clean = false;
+    for _ in 0..100 {
+        let snap = client.current_snapshot();
+        let contents: Vec<&str> = snap.messages.iter().map(|m| m.content.as_str()).collect();
+        if snap.active_profile_id == profile_b_id
+            && contents
+                == vec![
+                    "Profile B message 1",
+                    "Profile B message 2",
+                    "Profile B message 3",
+                    "Profile B message 4",
+                    "Profile B message 5",
+                    "Profile B message 6",
+                ]
+        {
+            saw_profile_b_clean = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let snap_b = client.current_snapshot();
+    assert!(
+        saw_profile_b_clean,
+        "ANV-09: mobile must discard all 4 Main messages and show ALL 6 Profile B messages in order (got profile={}, msgs={:?})",
+        snap_b.active_profile_id,
+        snap_b.messages.iter().map(|m| &m.content).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        snap_b.draft_text, "",
+        "ANV-09: Profile B must NOT inherit Main's unsent draft"
+    );
+
+    // Save a draft under Profile B, then switch back to Main -> Main's draft & 4 Main messages MUST return!
+    client.set_draft("unsent draft on profile B".into());
+    daemon
+        .runtime
+        .switch_profile(anvil_protocol::DEFAULT_PROFILE_ID)
+        .await
+        .expect("switch back to main");
+
+    let mut back_to_main = false;
+    for _ in 0..100 {
+        let snap = client.current_snapshot();
+        let contents: Vec<&str> = snap.messages.iter().map(|m| m.content.as_str()).collect();
+        if snap.active_profile_id == anvil_protocol::DEFAULT_PROFILE_ID
+            && contents
+                == vec![
+                    "Main message 1",
+                    "Main message 2",
+                    "Main message 3",
+                    "Main message 4",
+                ]
+        {
+            back_to_main = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let snap_main_again = client.current_snapshot();
+    assert!(
+        back_to_main,
+        "ANV-09: switching back to Main must restore only the 4 Main messages: {:?}",
+        snap_main_again
+            .messages
+            .iter()
+            .map(|m| &m.content)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        snap_main_again.draft_text, "unsent draft on main",
+        "ANV-09: switching back to Main must restore Main's preserved unsent draft"
+    );
+
+    client.disconnect();
+    tokio::task::spawn_blocking(move || drop(client))
+        .await
+        .unwrap();
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

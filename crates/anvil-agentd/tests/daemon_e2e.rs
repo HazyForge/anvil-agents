@@ -2751,3 +2751,543 @@ async fn leader_inspects_remote_follower_fs_tree_and_file_diff_over_peer_rpc() {
     let _ = std::fs::remove_dir_all(&dir_wsl);
     let _ = std::fs::remove_dir_all(&dir_arch);
 }
+
+
+#[tokio::test]
+async fn anv04_scoped_remote_auth_active_sessions_and_disconnect() {
+    use anvil_agentd::DaemonAuthMode;
+    use anvil_protocol::{AuthScope, ClientResponsePayload};
+
+    let dir = temp_dir("anv04-scopes");
+    let port = free_local_port();
+    let mut cfg = fast_node_config(dir.clone(), "node-anv04", port, vec![], None);
+    cfg.auth_mode = DaemonAuthMode::Strict;
+    let sock = cfg.socket_path.clone().unwrap();
+    let daemon = DaemonServer::start(cfg).await.expect("start strict daemon");
+    let base_url = format!("http://127.0.0.1:{port}");
+    let uds = DaemonClient::unix(&sock);
+
+    // 1. Unauthenticated remote HTTP RPC is rejected in Strict mode.
+    let unauth = DaemonClient::remote(&base_url, None);
+    assert!(
+        unauth.list_projects().await.is_err(),
+        "ANV-04: unauthenticated remote request must be rejected"
+    );
+
+    // 2. Mint View-only, Execute, and Admin paired devices via trusted local UDS.
+    let pair_view = uds
+        .create_pairing_code_with_scopes(
+            "Viewer Tablet",
+            ClientSurface::Mobile,
+            300,
+            vec![AuthScope::View],
+        )
+        .await
+        .expect("mint view pairing code");
+    let view_claim = match uds
+        .call(
+            ClientRequest::ClaimPairingCode {
+                code: pair_view.code,
+                label: Some("Viewer Tablet".into()),
+                surface: Some(ClientSurface::Mobile),
+            },
+            None,
+        )
+        .await
+        .expect("claim view device")
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ClaimedDevice(tok)),
+            ..
+        } => tok,
+        other => panic!("expected DeviceToken, got {other:?}"),
+    };
+    assert_eq!(view_claim.device.scopes, vec![AuthScope::View]);
+
+    let pair_exec = uds
+        .create_pairing_code_with_scopes(
+            "Operator Phone",
+            ClientSurface::Mobile,
+            300,
+            vec![AuthScope::View, AuthScope::Execute],
+        )
+        .await
+        .expect("mint execute pairing code");
+    let exec_claim = match uds
+        .call(
+            ClientRequest::ClaimPairingCode {
+                code: pair_exec.code,
+                label: Some("Operator Phone".into()),
+                surface: Some(ClientSurface::Mobile),
+            },
+            None,
+        )
+        .await
+        .expect("claim exec device")
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ClaimedDevice(tok)),
+            ..
+        } => tok,
+        other => panic!("expected DeviceToken, got {other:?}"),
+    };
+
+    let pair_admin = uds
+        .create_pairing_code_with_scopes(
+            "Admin Workstation",
+            ClientSurface::Studio,
+            300,
+            vec![AuthScope::View, AuthScope::Execute, AuthScope::Admin],
+        )
+        .await
+        .expect("mint admin pairing code");
+    let admin_claim = match uds
+        .call(
+            ClientRequest::ClaimPairingCode {
+                code: pair_admin.code,
+                label: Some("Admin Workstation".into()),
+                surface: Some(ClientSurface::Studio),
+            },
+            None,
+        )
+        .await
+        .expect("claim admin device")
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ClaimedDevice(tok)),
+            ..
+        } => tok,
+        other => panic!("expected DeviceToken, got {other:?}"),
+    };
+
+    let view_client = DaemonClient::remote(&base_url, Some(view_claim.token.clone()));
+    let exec_client = DaemonClient::remote(&base_url, Some(exec_claim.token.clone()));
+    let admin_client = DaemonClient::remote(&base_url, Some(admin_claim.token.clone()));
+
+    // 3. Enforce View vs Execute vs Admin scope separation!
+    assert!(
+        view_client.list_projects().await.is_ok(),
+        "ANV-04: View device must be allowed read-only ListProjects"
+    );
+    assert!(
+        view_client
+            .send_message("should be denied", None, ClientSurface::Mobile, None)
+            .await
+            .is_err(),
+        "ANV-04: View-only device MUST be denied Execute action SendMessage"
+    );
+    assert!(
+        view_client.list_devices().await.is_err(),
+        "ANV-04: View-only device MUST be denied Admin action ListDevices"
+    );
+
+    assert!(
+        exec_client
+            .send_message("allowed for execute scope", None, ClientSurface::Mobile, None)
+            .await
+            .is_ok(),
+        "ANV-04: Execute device must be allowed SendMessage"
+    );
+    assert!(
+        exec_client.list_devices().await.is_err(),
+        "ANV-04: Execute device without Admin scope MUST be denied ListDevices"
+    );
+    assert!(
+        matches!(
+            exec_client
+                .call(ClientRequest::ResetRuntime, None)
+                .await
+                .unwrap(),
+            DaemonWireFrame::Response { ok: false, .. }
+        ),
+        "ANV-04: Execute device without Admin scope MUST be denied ResetRuntime"
+    );
+
+    assert!(
+        admin_client.list_devices().await.is_ok(),
+        "ANV-04: Admin device must be allowed ListDevices"
+    );
+
+    // 4. Active remote WS session shows up in ListActiveSessions and terminates on DisconnectSession!
+    let mut view_stream = view_client
+        .subscribe(
+            SubscriptionTopic::chat_only(),
+            None,
+            None,
+            ClientSurface::Mobile,
+        )
+        .await
+        .expect("subscribe over remote WS with view token");
+
+    let mut found_session = None;
+    for _ in 0..40 {
+        let sessions = admin_client
+            .list_active_sessions()
+            .await
+            .expect("list active sessions");
+        if let Some(s) = sessions
+            .into_iter()
+            .find(|s| s.device_id.as_deref() == Some(view_claim.device.device_id.as_str()))
+        {
+            found_session = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let active_sess =
+        found_session.expect("ANV-04: active remote WS session must appear in ListActiveSessions");
+    assert_eq!(active_sess.scopes, vec![AuthScope::View]);
+
+    admin_client
+        .disconnect_session(&active_sess.session_id)
+        .await
+        .expect("disconnect active remote session");
+
+    let mut closed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), view_stream.recv()).await {
+            Ok(None) => {
+                closed = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Err(_) => continue,
+        }
+    }
+    assert!(
+        closed,
+        "ANV-04: DisconnectSession must actively terminate the remote WebSocket stream"
+    );
+
+    // Updating scopes from Admin persists cleanly.
+    let updated_dev = admin_client
+        .update_device_scopes(
+            &view_claim.device.device_id,
+            vec![AuthScope::View, AuthScope::Execute],
+        )
+        .await
+        .expect("update device scopes");
+    assert_eq!(
+        updated_dev.scopes,
+        vec![AuthScope::View, AuthScope::Execute]
+    );
+    assert!(
+        view_client
+            .send_message(
+                "now permitted after scope upgrade",
+                None,
+                ClientSurface::Mobile,
+                None
+            )
+            .await
+            .is_ok(),
+        "ANV-04: upgraded Execute scope must take effect immediately"
+    );
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn anv08_complete_paginated_event_delivery_exceeds_2000_events_and_gap_recovery() {
+    use anvil_protocol::{DaemonEventEnvelope, NodeId};
+
+    let dir = temp_dir("anv08-2507-events");
+    let port = free_local_port();
+    let cfg = fast_node_config(dir.clone(), "node-anv08", port, vec![], None);
+    let sock = cfg.socket_path.clone().unwrap();
+    let daemon = DaemonServer::start(cfg).await.expect("start daemon");
+
+    // Seed 2,507 durable events in one atomic batch (exact ANV-08 reproduction count!).
+    let total_events: u64 = 2_507;
+    let now = chrono::Utc::now();
+    let mut batch = Vec::with_capacity(total_events as usize);
+    for seq in 1..=total_events {
+        batch.push(DaemonEventEnvelope {
+            cursor: EventCursor::new(1, seq),
+            timestamp: now,
+            origin_node: NodeId::new("node-anv08"),
+            topic: SubscriptionTopic::Chat,
+            destination: Some("local_chat".into()),
+            event: DaemonEvent::UserMessageAccepted {
+                message_id: format!("anv08-msg-{seq:05}"),
+                history_seq: seq,
+                sender: "user".into(),
+                destination: "local_chat".into(),
+                content: format!("event #{seq}"),
+                source_surface: Some(ClientSurface::Cli),
+                idempotency_key: None,
+            },
+        });
+    }
+    daemon
+        .runtime
+        .store()
+        .insert_replicated_events_batch(&batch)
+        .expect("insert 2,507 durable events");
+
+    // 1. Subscribe over UDS from seq 0 -> MUST deliver ALL 2,507 events with ReplayProgress + complete=true!
+    let uds = DaemonClient::unix(&sock);
+    let mut uds_stream = uds
+        .subscribe(SubscriptionTopic::chat_only(), None, None, ClientSurface::Cli)
+        .await
+        .expect("subscribe over UDS");
+
+    let mut received_seqs = Vec::with_capacity(total_events as usize);
+    let mut progress_frames = 0usize;
+    let mut replay_complete_info = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(2), uds_stream.recv()).await {
+            Ok(Some(DaemonWireFrame::Event { envelope })) => {
+                received_seqs.push(envelope.cursor.seq);
+            }
+            Ok(Some(DaemonWireFrame::ReplayProgress {
+                replayed_count,
+                total_to_replay,
+                ..
+            })) => {
+                assert!(replayed_count <= total_to_replay);
+                progress_frames += 1;
+            }
+            Ok(Some(DaemonWireFrame::ReplayComplete {
+                replayed_count,
+                last_replayed_seq,
+                complete,
+                ..
+            })) => {
+                replay_complete_info = Some((replayed_count, last_replayed_seq, complete));
+                break;
+            }
+            Ok(Some(_)) => continue,
+            other => panic!("unexpected UDS frame during 2,507 replay: {other:?}"),
+        }
+    }
+    assert_eq!(
+        received_seqs.len() as u64,
+        total_events,
+        "ANV-08: UDS replay MUST deliver all 2,507 events (never stop at 2,000)"
+    );
+    assert!(
+        received_seqs.windows(2).all(|w| w[1] == w[0] + 1),
+        "ANV-08: delivered sequence numbers must be gapless and strictly contiguous"
+    );
+    assert!(
+        progress_frames >= 1,
+        "ANV-08: multi-page replay must expose ReplayProgress to clients"
+    );
+    let (replayed_count, last_replayed_seq, complete) =
+        replay_complete_info.expect("expected ReplayComplete");
+    assert_eq!(replayed_count, total_events);
+    assert_eq!(last_replayed_seq, total_events);
+    assert!(complete);
+
+    // 2. Subscribe over HTTP/WS from seq 0 -> MUST ALSO deliver all 2,507 events!
+    let ws_client = DaemonClient::remote(format!("http://127.0.0.1:{port}"), None);
+    let mut ws_stream = ws_client
+        .subscribe(
+            SubscriptionTopic::chat_only(),
+            None,
+            None,
+            ClientSurface::Mobile,
+        )
+        .await
+        .expect("subscribe over WS");
+    let mut ws_count = 0u64;
+    let mut ws_complete = false;
+    let ws_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < ws_deadline {
+        match tokio::time::timeout(Duration::from_secs(2), ws_stream.recv()).await {
+            Ok(Some(DaemonWireFrame::Event { .. })) => ws_count += 1,
+            Ok(Some(DaemonWireFrame::ReplayProgress { .. })) => {}
+            Ok(Some(DaemonWireFrame::ReplayComplete {
+                replayed_count,
+                complete,
+                ..
+            })) => {
+                assert_eq!(replayed_count, total_events);
+                assert!(complete);
+                ws_complete = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            other => panic!("unexpected WS frame during 2,507 replay: {other:?}"),
+        }
+    }
+    assert!(ws_complete);
+    assert_eq!(
+        ws_count, total_events,
+        "ANV-08: WS replay MUST deliver all 2,507 events without 2,000 truncation"
+    );
+
+    // 3. Explicit FetchEventsPage gap recovery paginates cleanly across arbitrary cursors.
+    let page1 = uds
+        .fetch_events_page(2_000, 300, SubscriptionTopic::chat_only(), None)
+        .await
+        .expect("fetch page after 2,000");
+    assert_eq!(page1["events"].as_array().unwrap().len(), 300);
+    assert_eq!(page1["has_more"].as_bool(), Some(true));
+    assert_eq!(page1["next_after_seq"].as_u64(), Some(2_300));
+    let page2 = uds
+        .fetch_events_page(2_300, 300, SubscriptionTopic::chat_only(), None)
+        .await
+        .expect("fetch final tail page");
+    assert_eq!(page2["events"].as_array().unwrap().len(), 207);
+    assert_eq!(page2["has_more"].as_bool(), Some(false));
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn anv10_remote_worker_carries_and_enforces_readonly_permissions_and_refuses_unenforceable() {
+    use anvil_projects::{HarnessKind, LeaseAccess, ProjectId, WorkerId, WorkspaceBinding};
+    use anvil_workers::{BuilderLaunchScope, CodexLocalAdapter};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir_leader = temp_dir("anv10-leader");
+    let dir_worker = temp_dir("anv10-worker");
+    let remote_repo = dir_worker.join("readonly-repo");
+    std::fs::create_dir_all(&remote_repo).unwrap();
+
+    // Install a mock codex binary on the follower worker so ensure_managed_thread
+    // runs deterministically without calling external APIs and logs its launch flags.
+    let sandbox_log = dir_worker.join("codex_sandbox.log");
+    let mock_bin = dir_worker.join("mock-codex-anv10");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+sandbox_log = {sandbox_log:?}
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"serverInfo":{{"name":"mock-codex","version":"1.0"}}}}}}), flush=True)
+    elif method == "thread/start":
+        with open(sandbox_log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({{"sandbox": params.get("sandbox"), "model": params.get("model")}}) + "\n")
+        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"thread":{{"id":"thr-ro-1","model":params.get("model") or "gpt-5.4-codex"}}}}}}), flush=True)
+"#,
+        sandbox_log = sandbox_log.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let port_a = free_local_port();
+    let port_b = free_local_port();
+    let addr_a = format!("http://127.0.0.1:{port_a}");
+    let token = Some("anv10-cluster-secret".to_string());
+
+    let mut cfg_a = fast_node_config(dir_leader.clone(), "node-a-anv10", port_a, vec![], token.clone());
+    cfg_a.failover_policy = FailoverPolicy::Availability;
+    let mut cfg_b = fast_node_config(dir_worker.clone(), "node-b-anv10", port_b, vec![addr_a.clone()], token);
+    cfg_b.failover_policy = FailoverPolicy::Availability;
+
+    let daemon_a = DaemonServer::start(cfg_a).await.expect("start leader");
+    let daemon_b = DaemonServer::start(cfg_b).await.expect("start follower");
+
+    // Replace follower's local Codex adapter with our deterministic mock Codex adapter.
+    let mock_codex = std::sync::Arc::new(
+        CodexLocalAdapter::new(dir_worker.join("contracts")).with_codex_binary(&mock_bin),
+    );
+    daemon_b.runtime.workers().register(mock_codex).await;
+
+    // Wait for follower to register remote Codex adapter on leader.
+    let wid_b = WorkerId::new("node-b-anv10");
+    let mut ready = false;
+    for _ in 0..80 {
+        if daemon_a.runtime.leadership().is_leader()
+            && matches!(
+                daemon_b.runtime.leadership().role(),
+                anvil_protocol::NodeRole::Follower { .. }
+            )
+            && daemon_a
+                .runtime
+                .workers()
+                .has_adapter(&wid_b, HarnessKind::Codex)
+                .await
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+    assert!(
+        ready,
+        "leader must register remote worker adapter for node-b-anv10"
+    );
+
+    let pid = ProjectId::new("anv10-proj");
+    let binding =
+        WorkspaceBinding::on_worker(wid_b.clone(), remote_repo.to_string_lossy().to_string());
+
+    // 1. Configure ReadOnly launch scope on remote worker and start thread -> MUST propagate
+    //    `sandbox: "read-only"` across peer RPC AND return acknowledged EffectiveLaunchPermissions!
+    let ro_scope = BuilderLaunchScope {
+        access: LeaseAccess::ReadOnly,
+        ..BuilderLaunchScope::default()
+    };
+    daemon_a
+        .runtime
+        .workers()
+        .configure_launch_scope(&pid, &wid_b, HarnessKind::Codex, ro_scope)
+        .await
+        .expect("ANV-10: remote ReadOnly launch scope must be accepted");
+
+    let thread = daemon_a
+        .runtime
+        .workers()
+        .ensure_managed_thread(&pid, &binding, HarnessKind::Codex, "gpt-5.4-codex")
+        .await
+        .expect("ANV-10: start remote ReadOnly thread");
+    let eff = thread
+        .effective_permissions
+        .as_ref()
+        .expect("ANV-10: remote worker MUST acknowledge EffectiveLaunchPermissions");
+    assert_eq!(eff.effective_access, LeaseAccess::ReadOnly);
+    assert_eq!(eff.sandbox_mode, "read-only");
+
+    let logged: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&sandbox_log).unwrap().trim()).unwrap();
+    assert_eq!(
+        logged["sandbox"],
+        serde_json::json!("read-only"),
+        "ANV-10: remote Codex process must actually receive read-only sandbox across machines"
+    );
+
+    // 2. Requesting unenforceable restriction (`allowed_tools` on Codex) MUST be refused across RPC!
+    let bad_scope = BuilderLaunchScope {
+        access: LeaseAccess::ReadOnly,
+        allowed_tools: vec!["Read".into()],
+        ..BuilderLaunchScope::default()
+    };
+    let refused = daemon_a
+        .runtime
+        .workers()
+        .configure_launch_scope(&pid, &wid_b, HarnessKind::Codex, bad_scope)
+        .await;
+    assert!(
+        refused.is_err(),
+        "ANV-10: remote worker MUST refuse unenforceable tool restrictions instead of silently ignoring them"
+    );
+
+    daemon_a
+        .runtime
+        .workers()
+        .shutdown_all_for_project(&pid)
+        .await;
+    daemon_b.shutdown().await;
+    daemon_a.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_leader);
+    let _ = std::fs::remove_dir_all(&dir_worker);
+}

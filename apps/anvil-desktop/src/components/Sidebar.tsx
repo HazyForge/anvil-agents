@@ -102,8 +102,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const runtimeProfiles = snapshot.profile_catalog?.profiles ?? [];
   const activeRuntimeProfileName =
     snapshot.health?.active_profile_name ||
-    runtimeProfiles.find((p) => p.profile_id === snapshot.profile_catalog?.active_profile_id)
-      ?.name ||
+    runtimeProfiles.find(
+      (p) => (p.id ?? p.profile_id) === snapshot.profile_catalog?.active_profile_id
+    )?.name ||
     "Main";
 
   return (
@@ -306,11 +307,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 }}
                 aria-label="Switch runtime profile"
               >
-                {runtimeProfiles.map((rp) => (
-                  <option key={rp.profile_id} value={rp.profile_id}>
-                    Profile: {rp.name}
-                  </option>
-                ))}
+                {runtimeProfiles.map((rp) => {
+                  const rid = rp.id ?? rp.profile_id ?? "";
+                  return (
+                    <option key={rid} value={rid}>
+                      Profile: {rp.name}
+                    </option>
+                  );
+                })}
               </select>
             ) : (
               <span className="footer-profile-name">{activeRuntimeProfileName}</span>

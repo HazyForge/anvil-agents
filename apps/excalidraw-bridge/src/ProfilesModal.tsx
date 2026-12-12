@@ -11,6 +11,7 @@ import type {
 interface ProfilesModalProps {
   connected: boolean;
   daemonAttached: boolean;
+  readOnly?: boolean;
   catalog: ProfileCatalogDto | null;
   onCatalogUpdated: (catalog: ProfileCatalogDto) => void;
   onNotify: (msg: string) => void;
@@ -75,6 +76,7 @@ function SummaryChips({ summary }: { summary: ProfileStateSummary }) {
 export const ProfilesModal: React.FC<ProfilesModalProps> = ({
   connected,
   daemonAttached,
+  readOnly = false,
   catalog,
   onCatalogUpdated,
   onNotify,
@@ -94,6 +96,7 @@ export const ProfilesModal: React.FC<ProfilesModalProps> = ({
   const [snapName, setSnapName] = useState("");
   const [snapDesc, setSnapDesc] = useState("");
   const [snapTags, setSnapTags] = useState("");
+  const [snapIncremental, setSnapIncremental] = useState(false);
 
   // Snapshot filters & safety toggle
   const [snapFilterScope, setSnapFilterScope] = useState<"all" | "active">("all");
@@ -264,13 +267,16 @@ export const ProfilesModal: React.FC<ProfilesModalProps> = ({
         name: snapName.trim() || undefined,
         description: snapDesc.trim() || undefined,
         tags: parseTagInput(snapTags),
+        incremental: snapIncremental,
       });
       const latest = await bridgeApi.listProfiles();
       onCatalogUpdated(latest.catalog);
       setSnapName("");
       setSnapDesc("");
       setSnapTags("");
-      onNotify(`Captured snapshot "${res.snapshot.name}"`);
+      onNotify(
+        `Captured ${snapIncremental ? "incremental " : ""}snapshot "${res.snapshot.name}"`
+      );
     });
   };
 
@@ -326,7 +332,7 @@ export const ProfilesModal: React.FC<ProfilesModalProps> = ({
     });
   };
 
-  const disabled = !connected || !daemonAttached || busyKey !== null;
+  const disabled = !connected || !daemonAttached || readOnly || busyKey !== null;
 
   return (
     <div
@@ -662,6 +668,15 @@ export const ProfilesModal: React.FC<ProfilesModalProps> = ({
                   disabled={disabled}
                 />
               </div>
+              <label className="profile-checkbox-row" style={{ marginTop: 4 }}>
+                <input
+                  type="checkbox"
+                  checked={snapIncremental}
+                  onChange={(e) => setSnapIncremental(e.target.checked)}
+                  disabled={disabled}
+                />
+                <span>Incremental snapshot (store delta from latest parent snapshot when available)</span>
+              </label>
             </form>
 
             <div className="snapshots-toolbar">

@@ -293,6 +293,42 @@ fn apply_ops_code_event(
     }
 }
 
+/// Authoritative runtime mode of Studio (`LIVE` vs isolated `SIMULATION`).
+/// Replay mode is tracked client-side (read-only over a loaded recording snapshot).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StudioRuntimeModeDto {
+    Live,
+    Simulation {
+        simulation_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolated_profile_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_profile_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_profile_name: Option<String>,
+    },
+}
+
+impl Default for StudioRuntimeModeDto {
+    fn default() -> Self {
+        Self::Live
+    }
+}
+
+/// Actionable chat processing failure surfaced in Studio so failed messages never buffer forever (ANV-13).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatProcessingFailureDto {
+    pub message_id: String,
+    pub destination: String,
+    pub stage: String,
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actionable_hint: Option<String>,
+    pub retryable: bool,
+    pub retrying: bool,
+}
+
 /// Wire protocol streamed over `/ws` to Anvil Iso Studio.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -303,6 +339,8 @@ pub enum ServerWireMsg {
         global_context_prompt: String,
         global_context: GlobalProjectContext,
         llm_status: LlmProviderStatus,
+        #[serde(default)]
+        runtime_mode: StudioRuntimeModeDto,
         #[serde(default)]
         ops_runs: Vec<OpsCodeRunDto>,
         #[serde(default)]
@@ -315,6 +353,10 @@ pub enum ServerWireMsg {
         building_models: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profiles_catalog: Option<anvil_protocol::ProfileCatalogDto>,
+        #[serde(default)]
+        workspace_sync_conflicts: Vec<anvil_protocol::WorkspaceSyncConflictDto>,
+        #[serde(default)]
+        chat_processing_failures: Vec<ChatProcessingFailureDto>,
     },
     Event {
         event: VizEvent,
@@ -332,6 +374,15 @@ pub enum ServerWireMsg {
     },
     ConfigUpdated {
         burst_config: BurstConfigDto,
+    },
+    RuntimeModeUpdated {
+        runtime_mode: StudioRuntimeModeDto,
+    },
+    WorkspaceSyncConflictsUpdated {
+        conflicts: Vec<anvil_protocol::WorkspaceSyncConflictDto>,
+    },
+    ChatProcessingUpdated {
+        failures: Vec<ChatProcessingFailureDto>,
     },
     ClusterUpdated {
         cluster: Option<serde_json::Value>,
@@ -437,10 +488,20 @@ pub struct RecordedSimulationDto {
     pub event_offsets_ms: Vec<u64>,
 }
 
+/// Explicit post-run expectation verification result for simulations (ANV-12).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SimulationExpectationDto {
+    pub id: String,
+    pub label: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
 /// Live status of the zero-skip full-lifecycle simulation runner (`GET /api/simulations/status`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimulationStatusDto {
     pub running: bool,
+    /// `"idle"`, `"running"`, `"completed"`, `"partial"`, `"failed"`, `"timed_out"`, or `"stopped"`
     pub state: String,
     pub act: u8,
     pub total_acts: u8,
@@ -449,6 +510,12 @@ pub struct SimulationStatusDto {
     pub finished_at_unix_ms: Option<u64>,
     pub event_count: usize,
     pub error: Option<String>,
+    #[serde(default)]
+    pub expectations: Vec<SimulationExpectationDto>,
+    #[serde(default)]
+    pub failed_expectations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_id: Option<String>,
 }
 
 impl Default for SimulationStatusDto {
@@ -463,7 +530,136 @@ impl Default for SimulationStatusDto {
             finished_at_unix_ms: None,
             event_count: 0,
             error: None,
+            expectations: Vec::new(),
+            failed_expectations: Vec::new(),
+            recording_id: None,
         }
+    }
+}
+
+/// Structured, evidence-backed terminal outcome returned by every simulation runner (ANV-12).
+#[derive(Debug, Clone)]
+pub struct SimulationRunOutcome {
+    pub state: String,
+    pub act: u8,
+    pub summary: String,
+    pub error: Option<String>,
+    pub expectations: Vec<SimulationExpectationDto>,
+}
+
+impl SimulationRunOutcome {
+    pub fn failed_expectations(&self) -> Vec<String> {
+        self.expectations
+            .iter()
+            .filter(|e| !e.passed)
+            .map(|e| format!("{}: {}", e.label, e.detail))
+            .collect()
+    }
+}
+
+/// Evaluate structured completion evidence into an exact terminal state (`completed`, `partial`,
+/// `timed_out`, or `failed`) — never falsely reporting `completed` when expectations failed or
+/// deadlines expired without evidence (ANV-12).
+pub fn evaluate_simulation_outcome(
+    act: u8,
+    timed_out: bool,
+    fatal_error: Option<String>,
+    expectations: Vec<SimulationExpectationDto>,
+    success_summary: String,
+) -> SimulationRunOutcome {
+    let total = expectations.len();
+    let passed = expectations.iter().filter(|e| e.passed).count();
+    let failed_list: Vec<String> = expectations
+        .iter()
+        .filter(|e| !e.passed)
+        .map(|e| format!("{}: {}", e.label, e.detail))
+        .collect();
+
+    if failed_list.is_empty() && fatal_error.is_none() && !timed_out && total > 0 {
+        return SimulationRunOutcome {
+            state: "completed".to_string(),
+            act,
+            summary: success_summary,
+            error: None,
+            expectations,
+        };
+    }
+
+    let state = if let Some(ref _err) = fatal_error {
+        if passed > 0 && !timed_out {
+            "partial"
+        } else if timed_out {
+            "timed_out"
+        } else {
+            "failed"
+        }
+    } else if timed_out {
+        "timed_out"
+    } else if passed > 0 && !failed_list.is_empty() {
+        "partial"
+    } else {
+        "failed"
+    }
+    .to_string();
+
+    let reason = if let Some(err) = fatal_error.clone() {
+        err
+    } else if !failed_list.is_empty() {
+        failed_list.join("; ")
+    } else if timed_out {
+        "Simulation timed out before completion evidence was verified".to_string()
+    } else {
+        "No completion expectations were recorded".to_string()
+    };
+
+    let summary = match state.as_str() {
+        "timed_out" => format!(
+            "Timed out ({passed}/{total} expectations met) — failed: {reason}"
+        ),
+        "partial" => format!(
+            "Partially completed ({passed}/{total} expectations met) — failed: {reason}"
+        ),
+        _ => format!("Failed ({passed}/{total} expectations met): {reason}"),
+    };
+
+    SimulationRunOutcome {
+        state,
+        act,
+        summary,
+        error: Some(reason),
+        expectations,
+    }
+}
+
+fn parse_daemon_response_json(
+    resp: anvil_protocol::DaemonWireFrame,
+    op: &str,
+) -> Result<serde_json::Value, String> {
+    match resp {
+        anvil_protocol::DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+            ..
+        } => Ok(val),
+        anvil_protocol::DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(anvil_protocol::ClientResponsePayload::Ack { message }),
+            ..
+        } => Ok(serde_json::json!({ "ok": true, "message": message })),
+        anvil_protocol::DaemonWireFrame::Response { ok: true, .. } => {
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        anvil_protocol::DaemonWireFrame::Response {
+            ok: false,
+            error: Some(err),
+            ..
+        } => Err(err.message),
+        anvil_protocol::DaemonWireFrame::Response {
+            ok: false,
+            error: None,
+            ..
+        } => Err(format!("daemon rejected {op}")),
+        other => Err(format!("unexpected daemon response for {op}: {other:?}")),
     }
 }
 
@@ -545,6 +741,7 @@ pub struct LiveBridge {
     building_models: Option<BuildingModelRegistry>,
     building_models_cache: Arc<RwLock<BTreeMap<String, String>>>,
     llm_status: LlmProviderStatus,
+    runtime_mode: Arc<RwLock<StudioRuntimeModeDto>>,
     sim_status: Arc<RwLock<SimulationStatusDto>>,
     sim_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     fs_fingerprints: Arc<Mutex<std::collections::HashMap<String, crate::fs_tree::WorkspaceFingerprint>>>,
@@ -555,6 +752,8 @@ pub struct LiveBridge {
     daemon_state_loaded_notify: Arc<tokio::sync::Notify>,
     ops_runs: Arc<RwLock<Vec<OpsCodeRunDto>>>,
     browser_handoffs: Arc<RwLock<Vec<anvil_protocol::BrowserHandoffSessionDto>>>,
+    workspace_sync_conflicts: Arc<RwLock<Vec<anvil_protocol::WorkspaceSyncConflictDto>>>,
+    chat_processing_failures: Arc<RwLock<Vec<ChatProcessingFailureDto>>>,
     _daemon_pump: Arc<Mutex<Option<JoinHandle<()>>>>,
     recordings: crate::recordings::RecordingStore,
 }
@@ -682,6 +881,7 @@ impl LiveBridge {
             building_models,
             building_models_cache: Arc::new(RwLock::new(BTreeMap::new())),
             llm_status,
+            runtime_mode: Arc::new(RwLock::new(StudioRuntimeModeDto::Live)),
             sim_status: Arc::new(RwLock::new(SimulationStatusDto::default())),
             sim_task: Arc::new(Mutex::new(None)),
             fs_fingerprints,
@@ -692,6 +892,8 @@ impl LiveBridge {
             daemon_state_loaded_notify: Arc::new(tokio::sync::Notify::new()),
             ops_runs: Arc::new(RwLock::new(Vec::new())),
             browser_handoffs: Arc::new(RwLock::new(Vec::new())),
+            workspace_sync_conflicts: Arc::new(RwLock::new(Vec::new())),
+            chat_processing_failures: Arc::new(RwLock::new(Vec::new())),
             _daemon_pump: Arc::new(Mutex::new(None)),
             recordings: crate::recordings::RecordingStore::new(recordings_dir),
         })
@@ -743,6 +945,13 @@ impl LiveBridge {
         let ops_runs = Arc::new(RwLock::new(Vec::<OpsCodeRunDto>::new()));
         let initial_handoffs = client.list_browser_handoffs().await.unwrap_or_default();
         let browser_handoffs = Arc::new(RwLock::new(initial_handoffs));
+        let initial_conflicts = client
+            .list_workspace_sync_conflicts(None)
+            .await
+            .unwrap_or_default();
+        let workspace_sync_conflicts = Arc::new(RwLock::new(initial_conflicts));
+        let chat_processing_failures = Arc::new(RwLock::new(Vec::<ChatProcessingFailureDto>::new()));
+        let runtime_mode = Arc::new(RwLock::new(StudioRuntimeModeDto::Live));
 
         let self_node_id = health.node.node_id.to_string();
         let daemon_workspaces: Arc<Mutex<std::collections::HashMap<(String, String), String>>> =
@@ -767,6 +976,9 @@ impl LiveBridge {
         let state_loaded_notify_bg = Arc::clone(&daemon_state_loaded_notify);
         let ops_runs_bg = Arc::clone(&ops_runs);
         let browser_handoffs_bg = Arc::clone(&browser_handoffs);
+        let sync_conflicts_bg = Arc::clone(&workspace_sync_conflicts);
+        let chat_failures_bg = Arc::clone(&chat_processing_failures);
+        let runtime_mode_bg = Arc::clone(&runtime_mode);
         let building_models_cache = Arc::new(RwLock::new(BTreeMap::new()));
         let building_models_bg = Arc::clone(&building_models_cache);
         let tx_bg = wire_tx.clone();
@@ -787,6 +999,9 @@ impl LiveBridge {
             let state_loaded_notify = Arc::clone(&state_loaded_notify_bg);
             let ops_runs_live = Arc::clone(&ops_runs_bg);
             let browser_handoffs_live = Arc::clone(&browser_handoffs_bg);
+            let sync_conflicts_live = Arc::clone(&sync_conflicts_bg);
+            let chat_failures_live = Arc::clone(&chat_failures_bg);
+            let runtime_mode_live = Arc::clone(&runtime_mode_bg);
             let building_models_live = Arc::clone(&building_models_bg);
             let tx = tx_bg.clone();
             let cli = client_bg.clone();
@@ -985,6 +1200,24 @@ impl LiveBridge {
                             _ => None,
                         };
 
+                        if let VizEvent::OutboundDelivered {
+                            destination: Some(dest),
+                            ..
+                        } = &viz
+                        {
+                            let changed = {
+                                let mut list = chat_failures_live.write().await;
+                                let before = list.len();
+                                list.retain(|f| f.destination != *dest);
+                                list.len() != before
+                            };
+                            if changed {
+                                let snapshot = chat_failures_live.read().await.clone();
+                                let _ = tx.send(ServerWireMsg::ChatProcessingUpdated {
+                                    failures: snapshot,
+                                });
+                            }
+                        }
                         log.write().await.push(viz.clone());
                         let (global_context, global_context_prompt) =
                             crate::daemon_attach::fetch_daemon_global_context(&cli).await;
@@ -1061,6 +1294,7 @@ impl LiveBridge {
                         log.write().await.clear();
                         ops_runs_live.write().await.clear();
                         browser_handoffs_live.write().await.clear();
+                        chat_failures_live.write().await.clear();
                         fs_fp.lock().await.clear();
                         ws_map.lock().await.clear();
                         primary_wid_map.lock().await.clear();
@@ -1231,6 +1465,13 @@ impl LiveBridge {
                             _ => building_models_live.read().await.clone(),
                         };
                         let profiles_catalog = cli.list_profiles().await.ok();
+                        let fresh_conflicts = cli
+                            .list_workspace_sync_conflicts(None)
+                            .await
+                            .unwrap_or_default();
+                        *sync_conflicts_live.write().await = fresh_conflicts.clone();
+                        chat_failures_live.write().await.clear();
+                        let current_mode = runtime_mode_live.read().await.clone();
                         let cfg = inner.read().await.burst_config;
                         let _ = tx.send(ServerWireMsg::Snapshot {
                             events,
@@ -1238,12 +1479,15 @@ impl LiveBridge {
                             global_context_prompt: global_context_prompt.clone(),
                             global_context: global_context.clone(),
                             llm_status: llm_st,
+                            runtime_mode: current_mode,
                             ops_runs: restored_ops_runs,
                             browser_handoffs: fresh_handoffs,
                             composable_contexts,
                             scheduled_tasks,
                             building_models,
                             profiles_catalog,
+                            workspace_sync_conflicts: fresh_conflicts,
+                            chat_processing_failures: Vec::new(),
                         });
                         state_loaded_notify.notify_waiters();
 
@@ -1338,6 +1582,75 @@ impl LiveBridge {
                     crate::daemon_attach::DaemonPumpUpdate::GoalsChanged => {
                         let _ = tx.send(ServerWireMsg::GoalsUpdated);
                     }
+                    crate::daemon_attach::DaemonPumpUpdate::WorkspaceSyncConflictsChanged => {
+                        let conflicts = cli
+                            .list_workspace_sync_conflicts(None)
+                            .await
+                            .unwrap_or_default();
+                        *sync_conflicts_live.write().await = conflicts.clone();
+                        let _ = tx.send(ServerWireMsg::WorkspaceSyncConflictsUpdated { conflicts });
+                    }
+                    crate::daemon_attach::DaemonPumpUpdate::MessageProcessingFailed {
+                        message_ids,
+                        destination,
+                        stage,
+                        error,
+                        actionable_hint,
+                        retryable,
+                    } => {
+                        let snapshot = {
+                            let mut list = chat_failures_live.write().await;
+                            let target_ids: Vec<String> = if message_ids.is_empty() {
+                                vec![format!("err-{}", unix_now_ms())]
+                            } else {
+                                message_ids
+                            };
+                            for mid in target_ids {
+                                if let Some(existing) = list.iter_mut().find(|f| f.message_id == mid)
+                                {
+                                    existing.destination = destination.clone();
+                                    existing.stage = stage.clone();
+                                    existing.error = error.clone();
+                                    existing.actionable_hint = actionable_hint.clone();
+                                    existing.retryable = retryable;
+                                    existing.retrying = false;
+                                } else {
+                                    list.push(ChatProcessingFailureDto {
+                                        message_id: mid,
+                                        destination: destination.clone(),
+                                        stage: stage.clone(),
+                                        error: error.clone(),
+                                        actionable_hint: actionable_hint.clone(),
+                                        retryable,
+                                        retrying: false,
+                                    });
+                                }
+                            }
+                            if list.len() > 64 {
+                                let excess = list.len() - 64;
+                                list.drain(0..excess);
+                            }
+                            list.clone()
+                        };
+                        let _ = tx.send(ServerWireMsg::ChatProcessingUpdated { failures: snapshot });
+                    }
+                    crate::daemon_attach::DaemonPumpUpdate::MessageProcessingRetrying {
+                        message_ids,
+                        destination,
+                    } => {
+                        let snapshot = {
+                            let mut list = chat_failures_live.write().await;
+                            for f in list.iter_mut() {
+                                if message_ids.contains(&f.message_id)
+                                    || (message_ids.is_empty() && f.destination == destination)
+                                {
+                                    f.retrying = true;
+                                }
+                            }
+                            list.clone()
+                        };
+                        let _ = tx.send(ServerWireMsg::ChatProcessingUpdated { failures: snapshot });
+                    }
                     crate::daemon_attach::DaemonPumpUpdate::BuildingModelsChanged { models } => {
                         *building_models_live.write().await = models.clone();
                         let _ = tx.send(ServerWireMsg::BuildingModelsUpdated {
@@ -1365,6 +1678,7 @@ impl LiveBridge {
             building_models: None,
             building_models_cache,
             llm_status,
+            runtime_mode,
             sim_status: Arc::new(RwLock::new(SimulationStatusDto::default())),
             sim_task: Arc::new(Mutex::new(None)),
             fs_fingerprints,
@@ -1375,6 +1689,8 @@ impl LiveBridge {
             daemon_state_loaded_notify,
             ops_runs,
             browser_handoffs,
+            workspace_sync_conflicts,
+            chat_processing_failures,
             _daemon_pump: Arc::new(Mutex::new(Some(pump))),
             recordings: crate::recordings::RecordingStore::new(recordings_dir),
         })
@@ -1581,18 +1897,33 @@ impl LiveBridge {
             .map(|(m, _)| m)
             .unwrap_or_default();
         let profiles_catalog = self.list_profiles().await.ok();
+        let runtime_mode = self.runtime_mode.read().await.clone();
+        let workspace_sync_conflicts = if let Some(ref cli) = self.daemon_client {
+            let fresh = cli
+                .list_workspace_sync_conflicts(None)
+                .await
+                .unwrap_or_else(|_| Vec::new());
+            *self.workspace_sync_conflicts.write().await = fresh.clone();
+            fresh
+        } else {
+            self.workspace_sync_conflicts.read().await.clone()
+        };
+        let chat_processing_failures = self.chat_processing_failures.read().await.clone();
         ServerWireMsg::Snapshot {
             events,
             burst_config,
             global_context_prompt,
             global_context,
             llm_status: self.llm_status.clone(),
+            runtime_mode,
             ops_runs,
             browser_handoffs,
             composable_contexts,
             scheduled_tasks,
             building_models,
             profiles_catalog,
+            workspace_sync_conflicts,
+            chat_processing_failures,
         }
     }
 
@@ -1884,6 +2215,20 @@ impl LiveBridge {
         if prev_active.as_deref() != Some(catalog.active_profile_id.as_str()) {
             let _ = tokio::time::timeout(Duration::from_millis(1500), notified).await;
         }
+        let switched_to_sim = catalog
+            .profiles
+            .iter()
+            .find(|p| p.id == catalog.active_profile_id)
+            .is_some_and(|p| p.tags.iter().any(|t| t == "simulation"));
+        if !switched_to_sim {
+            let mut mode = self.runtime_mode.write().await;
+            if !matches!(*mode, StudioRuntimeModeDto::Live) {
+                *mode = StudioRuntimeModeDto::Live;
+                let _ = self.wire_tx.send(ServerWireMsg::RuntimeModeUpdated {
+                    runtime_mode: StudioRuntimeModeDto::Live,
+                });
+            }
+        }
         Ok(catalog)
     }
 
@@ -1930,16 +2275,161 @@ impl LiveBridge {
         description: Option<String>,
         tags: Vec<String>,
     ) -> Result<anvil_protocol::RuntimeSnapshotDto, String> {
+        self.capture_snapshot_with_options(name, description, tags, false, None)
+            .await
+    }
+
+    pub async fn capture_snapshot_with_options(
+        &self,
+        name: Option<String>,
+        description: Option<String>,
+        tags: Vec<String>,
+        incremental: bool,
+        base_snapshot_id: Option<String>,
+    ) -> Result<anvil_protocol::RuntimeSnapshotDto, String> {
         let Some(ref cli) = self.daemon_client else {
             return Err(
                 "Profiles & Snapshots require Studio to be attached to anvil-agentd".to_string(),
             );
         };
-        let snap = cli.capture_snapshot(name, description, tags).await?;
+        let snap = cli
+            .capture_snapshot_with_options(name, description, tags, incremental, base_snapshot_id)
+            .await?;
         if let Ok(catalog) = cli.list_profiles().await {
             let _ = self.wire_tx.send(ServerWireMsg::ProfilesUpdated { catalog });
         }
         Ok(snap)
+    }
+
+    /// ANV-04: List paired devices & their permissions on the attached daemon.
+    pub async fn list_devices(&self) -> Result<Vec<anvil_protocol::PairedDeviceDto>, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Device management requires an attached anvil-agentd daemon".to_string());
+        };
+        cli.list_devices().await
+    }
+
+    /// ANV-04: Create a scoped pairing code on the attached daemon.
+    pub async fn create_pairing_code(
+        &self,
+        label: String,
+        surface: anvil_protocol::ClientSurface,
+        ttl_secs: u64,
+        scopes: Vec<anvil_protocol::AuthScope>,
+    ) -> Result<anvil_protocol::PairingCodeDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Device pairing requires an attached anvil-agentd daemon".to_string());
+        };
+        cli.create_pairing_code_with_scopes(label, surface, ttl_secs, scopes)
+            .await
+    }
+
+    /// ANV-04: Update the granted permission scopes for an existing paired device.
+    pub async fn update_device_scopes(
+        &self,
+        device_id: &str,
+        scopes: Vec<anvil_protocol::AuthScope>,
+    ) -> Result<anvil_protocol::PairedDeviceDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Device management requires an attached anvil-agentd daemon".to_string());
+        };
+        cli.update_device_scopes(device_id, scopes).await
+    }
+
+    /// ANV-04: Revoke a paired device and disconnect its active remote sessions.
+    pub async fn revoke_device(&self, device_id: &str) -> Result<String, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Device management requires an attached anvil-agentd daemon".to_string());
+        };
+        cli.revoke_device(device_id).await
+    }
+
+    /// ANV-04: List active authenticated remote sessions and their permissions.
+    pub async fn list_active_sessions(
+        &self,
+    ) -> Result<Vec<anvil_protocol::ActiveSessionDto>, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Ok(Vec::new());
+        };
+        cli.list_active_sessions().await
+    }
+
+    /// ANV-04: Force-disconnect one active remote session by session_id.
+    pub async fn disconnect_session(&self, session_id: &str) -> Result<String, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Session management requires an attached anvil-agentd daemon".to_string());
+        };
+        cli.disconnect_session(session_id).await
+    }
+
+    /// ANV-02: List pending workspace replication conflicts for inspection & resolution in Studio.
+    pub async fn list_workspace_sync_conflicts(
+        &self,
+        project_id: Option<String>,
+    ) -> Result<Vec<anvil_protocol::WorkspaceSyncConflictDto>, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Ok(Vec::new());
+        };
+        let list = cli.list_workspace_sync_conflicts(project_id.clone()).await?;
+        if project_id.is_none() {
+            *self.workspace_sync_conflicts.write().await = list.clone();
+        }
+        Ok(list)
+    }
+
+    /// ANV-02: Resolve a workspace replication conflict explicitly from Studio.
+    pub async fn resolve_workspace_sync_conflict(
+        &self,
+        conflict_id: &str,
+        resolution: anvil_protocol::WorkspaceSyncResolution,
+    ) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err(
+                "Workspace sync conflict resolution requires an attached anvil-agentd daemon"
+                    .to_string(),
+            );
+        };
+        let val = cli
+            .resolve_workspace_sync_conflict(conflict_id, resolution)
+            .await?;
+        if let Ok(fresh) = cli.list_workspace_sync_conflicts(None).await {
+            *self.workspace_sync_conflicts.write().await = fresh.clone();
+            let _ = self
+                .wire_tx
+                .send(ServerWireMsg::WorkspaceSyncConflictsUpdated { conflicts: fresh });
+        }
+        Ok(val)
+    }
+
+    /// ANV-07: Explicitly reconcile cluster state after a network partition heals.
+    pub async fn reconcile_cluster(
+        &self,
+        strategy: anvil_protocol::ReconciliationStrategy,
+    ) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Cluster reconciliation requires an attached anvil-agentd daemon".to_string());
+        };
+        let summary = cli.reconcile_cluster(strategy).await?;
+        if let Ok(cluster) = cli.cluster_status().await {
+            let _ = self.wire_tx.send(ServerWireMsg::ClusterUpdated {
+                cluster: serde_json::to_value(cluster).ok(),
+            });
+        }
+        Ok(summary)
+    }
+
+    /// ANV-13: Retry processing a failed chat message without duplicating it in history.
+    pub async fn retry_message_processing(
+        &self,
+        message_id: &str,
+        destination: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err(
+                "Retrying message processing requires an attached anvil-agentd daemon".to_string(),
+            );
+        };
+        cli.retry_message_processing(message_id, destination).await
     }
 
     pub async fn restore_snapshot(
@@ -2246,6 +2736,265 @@ impl LiveBridge {
             .map_err(|e| format!("delete recording join error: {e}"))?
     }
 
+    pub async fn runtime_mode(&self) -> StudioRuntimeModeDto {
+        self.runtime_mode.read().await.clone()
+    }
+
+    /// ANV-01: Automatically isolate any simulation run from production by creating & switching to
+    /// a dedicated blank simulation profile on the daemon instead of wiping `main`.
+    async fn isolate_simulation_profile(
+        &self,
+        slug: &str,
+        display_name: &str,
+    ) -> Result<StudioRuntimeModeDto, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let existing_prev = match self.runtime_mode.read().await.clone() {
+                StudioRuntimeModeDto::Simulation {
+                    previous_profile_id,
+                    previous_profile_name,
+                    ..
+                } => (previous_profile_id, previous_profile_name),
+                StudioRuntimeModeDto::Live => {
+                    let cat = cli.list_profiles().await?;
+                    (Some(cat.active_profile_id), Some(cat.active_profile_name))
+                }
+            };
+            let ts = unix_now_ms() % 1_000_000;
+            let profile_name = format!("Sim: {display_name} ({ts})");
+            let notified = self.daemon_state_loaded_notify.notified();
+            let catalog = cli
+                .create_profile(
+                    profile_name,
+                    Some(format!(
+                        "Auto-isolated simulation profile for '{display_name}' (preserves production profile untouched)."
+                    )),
+                    vec![
+                        "simulation".to_string(),
+                        "isolated".to_string(),
+                        slug.to_string(),
+                    ],
+                    anvil_protocol::ProfileSeedMode::Blank,
+                    None,
+                    None,
+                    true,
+                )
+                .await?;
+            let _ = tokio::time::timeout(Duration::from_millis(2000), notified).await;
+            let mode = StudioRuntimeModeDto::Simulation {
+                simulation_name: display_name.to_string(),
+                isolated_profile_id: Some(catalog.active_profile_id.clone()),
+                previous_profile_id: existing_prev.0,
+                previous_profile_name: existing_prev.1,
+            };
+            *self.runtime_mode.write().await = mode.clone();
+            let _ = self.wire_tx.send(ServerWireMsg::RuntimeModeUpdated {
+                runtime_mode: mode.clone(),
+            });
+            return Ok(mode);
+        }
+
+        // Standalone in-memory Studio: reset standalone shell and mark simulation mode.
+        let _ = self.reset().await?;
+        let mode = StudioRuntimeModeDto::Simulation {
+            simulation_name: display_name.to_string(),
+            isolated_profile_id: None,
+            previous_profile_id: None,
+            previous_profile_name: None,
+        };
+        *self.runtime_mode.write().await = mode.clone();
+        let _ = self.wire_tx.send(ServerWireMsg::RuntimeModeUpdated {
+            runtime_mode: mode.clone(),
+        });
+        Ok(mode)
+    }
+
+    /// Exit isolated simulation mode and switch back to the operator's prior production profile.
+    pub async fn exit_simulation_isolation(
+        &self,
+        delete_sim_profile: bool,
+    ) -> Result<StudioRuntimeModeDto, String> {
+        if let Some(handle) = self.sim_task.lock().await.take() {
+            handle.abort();
+        }
+        {
+            let mut st = self.sim_status.write().await;
+            if st.running {
+                st.running = false;
+                st.state = "stopped".to_string();
+                st.phase = "Stopped and exited simulation isolation".to_string();
+                st.finished_at_unix_ms = Some(unix_now_ms());
+            }
+        }
+        let current = self.runtime_mode.read().await.clone();
+        if let StudioRuntimeModeDto::Simulation {
+            isolated_profile_id,
+            previous_profile_id,
+            ..
+        } = current
+            && let Some(ref cli) = self.daemon_client
+        {
+            let target_profile = previous_profile_id
+                .unwrap_or_else(|| anvil_protocol::DEFAULT_PROFILE_ID.to_string());
+            let notified = self.daemon_state_loaded_notify.notified();
+            let _ = cli.switch_profile(&target_profile).await?;
+            let _ = tokio::time::timeout(Duration::from_millis(2000), notified).await;
+            if delete_sim_profile
+                && let Some(sim_pid) = isolated_profile_id
+                && sim_pid != target_profile
+                && sim_pid != anvil_protocol::DEFAULT_PROFILE_ID
+            {
+                let _ = cli.delete_profile(&sim_pid).await;
+            }
+            if let Ok(catalog) = cli.list_profiles().await {
+                let _ = self.wire_tx.send(ServerWireMsg::ProfilesUpdated { catalog });
+            }
+        }
+        *self.runtime_mode.write().await = StudioRuntimeModeDto::Live;
+        let _ = self.wire_tx.send(ServerWireMsg::RuntimeModeUpdated {
+            runtime_mode: StudioRuntimeModeDto::Live,
+        });
+        Ok(StudioRuntimeModeDto::Live)
+    }
+
+    /// Verify completion evidence on one project's authoritative stack (ANV-12).
+    async fn verify_project_completion_expectations(
+        &self,
+        project_id: &str,
+        min_completed: usize,
+        dispatched: bool,
+    ) -> Vec<SimulationExpectationDto> {
+        let mut out = Vec::new();
+        out.push(SimulationExpectationDto {
+            id: format!("{project_id}:dispatched"),
+            label: format!("{project_id} builder dispatched"),
+            passed: dispatched,
+            detail: if dispatched {
+                "Observed FeederDispatched / WorkCompleted".to_string()
+            } else {
+                "Builder was never dispatched before deadline".to_string()
+            },
+        });
+        match self.project_stack_live(&ProjectId::new(project_id)).await {
+            Some(stack) => {
+                let completed = stack
+                    .recent_terminal
+                    .iter()
+                    .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
+                    .count();
+                let failed = stack
+                    .recent_terminal
+                    .iter()
+                    .filter(|w| w.status == anvil_projects::WorkItemStatus::Failed)
+                    .count();
+                let cancelled = stack
+                    .recent_terminal
+                    .iter()
+                    .filter(|w| w.status == anvil_projects::WorkItemStatus::Cancelled)
+                    .count();
+                let drained = stack.active.is_none() && stack.queued.is_empty();
+                out.push(SimulationExpectationDto {
+                    id: format!("{project_id}:completed"),
+                    label: format!("{project_id} completed >= {min_completed} task(s)"),
+                    passed: completed >= min_completed && failed == 0,
+                    detail: format!(
+                        "completed={completed}, failed={failed}, cancelled={cancelled}"
+                    ),
+                });
+                out.push(SimulationExpectationDto {
+                    id: format!("{project_id}:drained"),
+                    label: format!("{project_id} stack drained"),
+                    passed: drained && completed >= min_completed,
+                    detail: if drained {
+                        format!("active=none, queued=0, completed={completed}")
+                    } else {
+                        format!(
+                            "active={}, queued={} remaining",
+                            stack
+                                .active
+                                .as_ref()
+                                .map(|w| w.id.as_str())
+                                .unwrap_or("none"),
+                            stack.queued.len()
+                        )
+                    },
+                });
+            }
+            None => {
+                out.push(SimulationExpectationDto {
+                    id: format!("{project_id}:exists"),
+                    label: format!("{project_id} registered on daemon"),
+                    passed: false,
+                    detail: format!("Project `{project_id}` was not found in authoritative state"),
+                });
+            }
+        }
+        out
+    }
+
+    async fn finish_simulation_task(
+        &self,
+        title: &str,
+        slug: &str,
+        extra_tags: Vec<String>,
+        outcome: SimulationRunOutcome,
+    ) {
+        let event_count = self.event_log.read().await.events.len();
+        let failed_expectations = outcome.failed_expectations();
+        let saved_recording_id = if event_count > 0 {
+            let rec_name = match outcome.state.as_str() {
+                "completed" => title.to_string(),
+                "timed_out" => format!("[TIMED OUT] {title}"),
+                "partial" => format!("[PARTIAL] {title}"),
+                _ => format!("[FAILED] {title}"),
+            };
+            let mut tags = vec![
+                "simulation".to_string(),
+                slug.to_string(),
+                outcome.state.clone(),
+            ];
+            if outcome.state != "completed" {
+                tags.push("diagnostic".to_string());
+            }
+            for t in extra_tags {
+                if !tags.contains(&t) {
+                    tags.push(t);
+                }
+            }
+            let desc = if failed_expectations.is_empty() {
+                outcome.summary.clone()
+            } else {
+                format!(
+                    "{}\nFailed expectations:\n- {}",
+                    outcome.summary,
+                    failed_expectations.join("\n- ")
+                )
+            };
+            self.save_current_recording(
+                Some(rec_name),
+                Some(desc),
+                Some("simulation".to_string()),
+                tags,
+            )
+            .await
+            .ok()
+            .map(|meta| meta.id)
+        } else {
+            None
+        };
+
+        let mut st = self.sim_status.write().await;
+        st.running = false;
+        st.state = outcome.state;
+        st.act = outcome.act;
+        st.phase = outcome.summary;
+        st.finished_at_unix_ms = Some(unix_now_ms());
+        st.event_count = event_count;
+        st.error = outcome.error;
+        st.expectations = outcome.expectations;
+        st.failed_expectations = failed_expectations;
+        st.recording_id = saved_recording_id;
+    }
+
     pub async fn simulation_status(&self) -> SimulationStatusDto {
         let mut status = self.sim_status.read().await.clone();
         status.event_count = self.event_log.read().await.events.len();
@@ -2267,21 +3016,21 @@ impl LiveBridge {
         st.clone()
     }
 
-    /// Start a 100% real, zero-skip 4-act full-lifecycle simulation from a clean slate (`reset`)
-    /// driving the live LLM Categorizer, `? Lookback AI`, `Q AI`, `Project Manager`, `Codex` builder,
-    /// `Outbound Chat Bus` Composer, and real `agent_settled` checkpoints.
+    /// Start a 100% real, zero-skip 4-act full-lifecycle simulation inside an auto-isolated
+    /// simulation profile (ANV-01) driving the live LLM Categorizer, `? Lookback AI`, `Q AI`,
+    /// `Project Manager`, `Codex` builder, `Outbound Chat Bus` Composer, and `agent_settled` checkpoints.
     pub async fn start_full_lifecycle_simulation(&self) -> Result<SimulationStatusDto, String> {
         if !self.llm_status.configured {
             return Err("Cannot run live simulation: no real LLM provider is configured.".to_string());
         }
 
-        // Cancel any previously running simulation before resetting.
         if let Some(prev) = self.sim_task.lock().await.take() {
             prev.abort();
         }
 
-        // Clean slate reset + wipe scratch workspaces for `pulsecheck` & `notes-cli` so git init is 100% fresh.
-        self.reset().await?;
+        // ANV-01: Auto-isolate in a fresh simulation profile instead of wiping production.
+        self.isolate_simulation_profile("full-lifecycle", "Full Lifecycle")
+            .await?;
         {
             let workers = self.inner.read().await.workers.clone();
             for slug in ["pulsecheck", "notes-cli"] {
@@ -2305,44 +3054,23 @@ impl LiveBridge {
                 finished_at_unix_ms: None,
                 event_count: 0,
                 error: None,
+                expectations: Vec::new(),
+                failed_expectations: Vec::new(),
+                recording_id: None,
             };
         }
 
         let bridge = self.clone();
         let handle = tokio::spawn(async move {
             let outcome = bridge.run_full_lifecycle_acts().await;
-            let event_count = bridge.event_log.read().await.events.len();
-            let completed_summary = {
-                let mut st = bridge.sim_status.write().await;
-                st.running = false;
-                st.finished_at_unix_ms = Some(unix_now_ms());
-                st.event_count = event_count;
-                match outcome {
-                    Ok(summary) => {
-                        st.state = "completed".to_string();
-                        st.act = 4;
-                        st.phase = summary.clone();
-                        st.error = None;
-                        Some(summary)
-                    }
-                    Err(err) => {
-                        st.state = "failed".to_string();
-                        st.phase = format!("Stopped with error: {err}");
-                        st.error = Some(err);
-                        None
-                    }
-                }
-            };
-            if let Some(summary) = completed_summary {
-                let _ = bridge
-                    .save_current_recording(
-                        Some("Full Lifecycle Simulation".into()),
-                        Some(summary),
-                        Some("simulation".into()),
-                        vec!["full-lifecycle".into()],
-                    )
-                    .await;
-            }
+            bridge
+                .finish_simulation_task(
+                    "Full Lifecycle Simulation",
+                    "full-lifecycle",
+                    vec![],
+                    outcome,
+                )
+                .await;
         });
 
         *self.sim_task.lock().await = Some(handle);
@@ -2355,9 +3083,10 @@ impl LiveBridge {
         st.phase = phase.into();
     }
 
-    async fn run_full_lifecycle_acts(&self) -> Result<String, String> {
+    async fn run_full_lifecycle_acts(&self) -> SimulationRunOutcome {
         // Subscribe BEFORE Act 1 so we never miss an event.
         let mut rx = self.subscribe();
+        let mut expectations: Vec<SimulationExpectationDto> = Vec::new();
 
         // ── ACT 1: Clean Slate (0 projects, 0 history) → Unnamed Idea → ? Clarify ──
         self.set_sim_phase(
@@ -2365,18 +3094,40 @@ impl LiveBridge {
             "Act 1/4 · Unnamed idea from zero → waiting for ? Clarify reply",
         )
         .await;
-        self.ingest_message(
-            "I want to build a tiny zero-dependency Rust CLI that parses simple `service=ok|down` lines and prints an aligned health table, with unit tests."
-                .to_string(),
-            None,
-        )
-        .await?;
-        // Let the REAL quiet_window timer flush Burst 1 naturally (zero skipped timer cutoffs!).
-        wait_for_wire_event(&mut rx, Duration::from_secs(90), |ev| {
+        if let Err(err) = self
+            .ingest_message(
+                "I want to build a tiny zero-dependency Rust CLI that parses simple `service=ok|down` lines and prints an aligned health table, with unit tests."
+                    .to_string(),
+                None,
+            )
+            .await
+        {
+            expectations.push(SimulationExpectationDto {
+                id: "act1:ingest".into(),
+                label: "Act 1 message accepted".into(),
+                passed: false,
+                detail: err.clone(),
+            });
+            return evaluate_simulation_outcome(1, false, Some(err), expectations, String::new());
+        }
+        let act1_ok = wait_for_wire_event(&mut rx, Duration::from_secs(90), |ev| {
             matches!(ev, VizEvent::OutboundDelivered { .. })
         })
         .await
-        .ok_or_else(|| "Timed out waiting for Act 1 (? Clarify) reply".to_string())?;
+        .is_some();
+        expectations.push(SimulationExpectationDto {
+            id: "act1:clarify_reply".into(),
+            label: "Act 1 (? Clarify) outbound reply delivered".into(),
+            passed: act1_ok,
+            detail: if act1_ok {
+                "Delivered clarification reply".into()
+            } else {
+                "Timed out after 90s waiting for ? Clarify reply".into()
+            },
+        });
+        if !act1_ok {
+            return evaluate_simulation_outcome(1, true, None, expectations, String::new());
+        }
 
         tokio::time::sleep(Duration::from_millis(900)).await;
 
@@ -2386,19 +3137,27 @@ impl LiveBridge {
             "Act 2/4 · Rapid self-correction burst → creating pulsecheck, git init, KB & live Codex builder",
         )
         .await;
-        self.ingest_message(
-            "Call it pulsecheck — actually let's write it as a quick Python script first with two small tasks: scaffold the parser and table printer, then add a --json flag."
-                .to_string(),
-            None,
-        )
-        .await?;
+        if let Err(err) = self
+            .ingest_message(
+                "Call it pulsecheck — actually let's write it as a quick Python script first with two small tasks: scaffold the parser and table printer, then add a --json flag."
+                    .to_string(),
+                None,
+            )
+            .await
+        {
+            return evaluate_simulation_outcome(2, false, Some(err), expectations, String::new());
+        }
         tokio::time::sleep(Duration::from_millis(450)).await;
-        self.ingest_message(
-            "Wait scratch Python, definitely stick to zero-dependency Rust 2024 with cargo test. Put the `name=ok|down` parser + aligned table CLI with unit tests as task 1, and the `--json` output flag with unit tests as task 2 — keep both small and focused. Record the Rust-only decision in the KB, initialize a scratch git repo, switch the builder harness to codex, and start building task 1 now."
-                .to_string(),
-            None,
-        )
-        .await?;
+        if let Err(err) = self
+            .ingest_message(
+                "Wait scratch Python, definitely stick to zero-dependency Rust 2024 with cargo test. Put the `name=ok|down` parser + aligned table CLI with unit tests as task 1, and the `--json` output flag with unit tests as task 2 — keep both small and focused. Record the Rust-only decision in the KB, initialize a scratch git repo, switch the builder harness to codex, and start building task 1 now."
+                    .to_string(),
+                None,
+            )
+            .await
+        {
+            return evaluate_simulation_outcome(2, false, Some(err), expectations, String::new());
+        }
 
         // Wait until pulsecheck actually dispatches the builder AND we observe real builder activity (mid-run!).
         let act2_deadline = Instant::now() + Duration::from_secs(180);
@@ -2440,7 +3199,13 @@ impl LiveBridge {
                 },
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    return Err("Event stream closed during Act 2".to_string());
+                    return evaluate_simulation_outcome(
+                        2,
+                        false,
+                        Some("Event stream closed during Act 2".to_string()),
+                        expectations,
+                        String::new(),
+                    );
                 }
                 _ => {}
             }
@@ -2449,7 +3214,6 @@ impl LiveBridge {
                 break;
             }
 
-            // If the manager replied without starting the builder after 12s, send a real natural follow-up turn.
             if !dispatched
                 && !nudged_start
                 && saw_act2_reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(12))
@@ -2460,17 +3224,22 @@ impl LiveBridge {
                     "Act 2/4 · Follow-up turn to initialize scratch git and start Codex builder",
                 )
                 .await;
-                self.ingest_message(
-                    "Go ahead and initialize the scratch git repo for pulsecheck, set the builder harness to codex, and start building wi-1 right now."
-                        .to_string(),
-                    None,
-                )
-                .await?;
+                let _ = self
+                    .ingest_message(
+                        "Go ahead and initialize the scratch git repo for pulsecheck, set the builder harness to codex, and start building wi-1 right now."
+                            .to_string(),
+                        None,
+                    )
+                    .await;
             }
         }
 
         if !dispatched && completed_count == 0 {
-            return Err("Timed out waiting for pulsecheck builder dispatch in Act 2".to_string());
+            expectations.extend(
+                self.verify_project_completion_expectations("pulsecheck", 1, false)
+                    .await,
+            );
+            return evaluate_simulation_outcome(2, true, None, expectations, String::new());
         }
 
         // ── ACT 3: Mid-Build Multi-Intent (General Q + 2nd Project `notes-cli` + Non-Interrupting Queue → Composer) ──
@@ -2479,14 +3248,17 @@ impl LiveBridge {
             "Act 3/4 · Mid-build multi-intent (General Q + notes-cli + queued pulsecheck item → Outbound Composer)",
         )
         .await;
-        self.ingest_message(
-            "Quick question: what projects and tasks are on our stacks right now? Also create a second project called notes-cli for local markdown notes with one queued task to design its CLI flags — don't initialize git or start building notes-cli yet. And on pulsecheck, queue one low-priority follow-up task after the current stack to return exit code 2 on malformed input lines with a unit test."
-                .to_string(),
-            None,
-        )
-        .await?;
+        if let Err(err) = self
+            .ingest_message(
+                "Quick question: what projects and tasks are on our stacks right now? Also create a second project called notes-cli for local markdown notes with one queued task to design its CLI flags — don't initialize git or start building notes-cli yet. And on pulsecheck, queue one low-priority follow-up task after the current stack to return exit code 2 on malformed input lines with a unit test."
+                    .to_string(),
+                None,
+            )
+            .await
+        {
+            return evaluate_simulation_outcome(3, false, Some(err), expectations, String::new());
+        }
 
-        // Wait for BurstFlushed for our Act 3 message, then wait for the composed OutboundDelivered reply.
         let saw_act3_burst = wait_for_wire_event(&mut rx, Duration::from_secs(30), |ev| {
             matches!(
                 ev,
@@ -2496,43 +3268,72 @@ impl LiveBridge {
         })
         .await
         .is_some();
-        if !saw_act3_burst {
-            return Err("Timed out waiting for Act 3 burst flush".to_string());
-        }
-
-        // Wait for the composed multi-component reply (ignore any unrelated single-item progress ping if possible).
-        let act3_deadline = Instant::now() + Duration::from_secs(120);
         let mut saw_act3_reply = false;
-        while Instant::now() < act3_deadline {
-            let remaining = act3_deadline.saturating_duration_since(Instant::now());
-            match tokio::time::timeout(remaining, rx.recv()).await {
-                Ok(Ok(ServerWireMsg::Event { event, .. })) => match &event {
-                    VizEvent::WorkCompleted { project_id, .. }
-                        if project_id == "pulsecheck" =>
-                    {
-                        completed_count += 1;
-                    }
-                    VizEvent::OutboundDelivered {
-                        composed, items, ..
-                    } => {
-                        let mentions_act3 = *composed
-                            || items.iter().any(|it| {
-                                it.project_id.as_deref() == Some("notes-cli")
-                                    || it.source_component.contains("general")
-                            });
-                        if mentions_act3 {
-                            saw_act3_reply = true;
-                            break;
+        if saw_act3_burst {
+            let act3_deadline = Instant::now() + Duration::from_secs(120);
+            while Instant::now() < act3_deadline {
+                let remaining = act3_deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(remaining, rx.recv()).await {
+                    Ok(Ok(ServerWireMsg::Event { event, .. })) => match &event {
+                        VizEvent::WorkCompleted { project_id, .. }
+                            if project_id == "pulsecheck" =>
+                        {
+                            completed_count += 1;
                         }
-                    }
-                    _ => {}
-                },
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                _ => break,
+                        VizEvent::OutboundDelivered {
+                            composed, items, ..
+                        } => {
+                            let mentions_act3 = *composed
+                                || items.iter().any(|it| {
+                                    it.project_id.as_deref() == Some("notes-cli")
+                                        || it.source_component.contains("general")
+                                });
+                            if mentions_act3 {
+                                saw_act3_reply = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    },
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    _ => break,
+                }
             }
         }
-        if !saw_act3_reply {
-            return Err("Timed out waiting for Act 3 composed reply".to_string());
+        expectations.push(SimulationExpectationDto {
+            id: "act3:multi_intent_reply".into(),
+            label: "Act 3 multi-intent composed reply delivered".into(),
+            passed: saw_act3_burst && saw_act3_reply,
+            detail: if saw_act3_burst && saw_act3_reply {
+                "Burst flushed and composed reply delivered".into()
+            } else if !saw_act3_burst {
+                "Timed out waiting for Act 3 burst flush".into()
+            } else {
+                "Timed out waiting for Act 3 composed reply".into()
+            },
+        });
+        let notes_created = self
+            .get_project_live(&ProjectId::new("notes-cli"))
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        expectations.push(SimulationExpectationDto {
+            id: "act3:notes_cli_created".into(),
+            label: "Act 3 registered notes-cli project".into(),
+            passed: notes_created,
+            detail: if notes_created {
+                "notes-cli present on authoritative daemon".into()
+            } else {
+                "notes-cli project was not registered".into()
+            },
+        });
+        if !saw_act3_burst || !saw_act3_reply {
+            expectations.extend(
+                self.verify_project_completion_expectations("pulsecheck", 1, dispatched)
+                    .await,
+            );
+            return evaluate_simulation_outcome(3, true, None, expectations, String::new());
         }
 
         // ── ACT 4: Real Builder Completion → Real `agent_settled` Checkpoints → Stack Drain ──
@@ -2543,6 +3344,7 @@ impl LiveBridge {
         .await;
         let act4_deadline = Instant::now() + Duration::from_secs(420);
         let mut drained_at: Option<Instant> = None;
+        let mut timed_out = true;
 
         while Instant::now() < act4_deadline {
             if let Some(stack) = self.project_stack_live(&ProjectId::new("pulsecheck")).await {
@@ -2551,7 +3353,16 @@ impl LiveBridge {
                     .iter()
                     .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
                     .count();
+                let failed_on_stack = stack
+                    .recent_terminal
+                    .iter()
+                    .filter(|w| w.status == anvil_projects::WorkItemStatus::Failed)
+                    .count();
                 completed_count = done_on_stack;
+                if failed_on_stack > 0 && stack.active.is_none() && stack.queued.is_empty() {
+                    timed_out = false;
+                    break;
+                }
                 if completed_count >= 1 && stack.active.is_none() && stack.queued.is_empty() {
                     if drained_at.is_none() {
                         drained_at = Some(Instant::now());
@@ -2569,6 +3380,7 @@ impl LiveBridge {
             }
 
             if drained_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                timed_out = false;
                 break;
             }
 
@@ -2600,6 +3412,7 @@ impl LiveBridge {
                     }
                     VizEvent::OutboundDelivered { .. } if drained_at.is_some() => {
                         tokio::time::sleep(Duration::from_millis(600)).await;
+                        timed_out = false;
                         break;
                     }
                     _ => {}
@@ -2609,14 +3422,24 @@ impl LiveBridge {
             }
         }
 
+        expectations.extend(
+            self.verify_project_completion_expectations("pulsecheck", 1, dispatched)
+                .await,
+        );
         let total_events = self.event_log.read().await.events.len();
-        Ok(format!(
-            "Completed real 4-act simulation ({completed_count} pulsecheck tasks built & tested, {total_events} real events recorded)"
-        ))
+        evaluate_simulation_outcome(
+            4,
+            timed_out,
+            None,
+            expectations,
+            format!(
+                "Completed real 4-act simulation ({completed_count} pulsecheck tasks built & tested, {total_events} real events recorded)"
+            ),
+        )
     }
 
     /// Start a compact, 100% real 2-project parallel simulation (`slugify-cli` ∥ `wordcount-cli`)
-    /// from a clean slate so both builders run, edit files, and test concurrently on parallel tracks!
+    /// inside an auto-isolated simulation profile (ANV-01) with strict evidence checks (ANV-12).
     pub async fn start_parallel_two_simulation(&self) -> Result<SimulationStatusDto, String> {
         if !self.llm_status.configured {
             return Err("Cannot run live simulation: no real LLM provider is configured.".to_string());
@@ -2625,7 +3448,8 @@ impl LiveBridge {
             prev.abort();
         }
 
-        self.reset().await?;
+        self.isolate_simulation_profile("parallel-two", "Parallel Two-Project")
+            .await?;
         {
             let workers = self.inner.read().await.workers.clone();
             for slug in ["slugify-cli", "wordcount-cli"] {
@@ -2649,51 +3473,30 @@ impl LiveBridge {
                 finished_at_unix_ms: None,
                 event_count: 0,
                 error: None,
+                expectations: Vec::new(),
+                failed_expectations: Vec::new(),
+                recording_id: None,
             };
         }
 
         let bridge = self.clone();
         let handle = tokio::spawn(async move {
             let outcome = bridge.run_parallel_two_acts().await;
-            let event_count = bridge.event_log.read().await.events.len();
-            let completed_summary = {
-                let mut st = bridge.sim_status.write().await;
-                st.running = false;
-                st.finished_at_unix_ms = Some(unix_now_ms());
-                st.event_count = event_count;
-                match outcome {
-                    Ok(summary) => {
-                        st.state = "completed".to_string();
-                        st.act = 2;
-                        st.phase = summary.clone();
-                        st.error = None;
-                        Some(summary)
-                    }
-                    Err(err) => {
-                        st.state = "failed".to_string();
-                        st.phase = format!("Stopped with error: {err}");
-                        st.error = Some(err);
-                        None
-                    }
-                }
-            };
-            if let Some(summary) = completed_summary {
-                let _ = bridge
-                    .save_current_recording(
-                        Some("Parallel Two-Project Simulation".into()),
-                        Some(summary),
-                        Some("simulation".into()),
-                        vec!["parallel-two".into()],
-                    )
-                    .await;
-            }
+            bridge
+                .finish_simulation_task(
+                    "Parallel Two-Project Simulation",
+                    "parallel-two",
+                    vec![],
+                    outcome,
+                )
+                .await;
         });
 
         *self.sim_task.lock().await = Some(handle);
         Ok(self.simulation_status().await)
     }
 
-    async fn run_parallel_two_acts(&self) -> Result<String, String> {
+    async fn run_parallel_two_acts(&self) -> SimulationRunOutcome {
         let mut rx = self.subscribe();
 
         // Act 1: Launch TWO independent Rust CLI projects simultaneously in one multi-project burst!
@@ -2702,12 +3505,16 @@ impl LiveBridge {
             "Act 1/2 · Creating slugify-cli & wordcount-cli and dispatching both builders in parallel",
         )
         .await;
-        self.ingest_message(
-            "Create two tiny zero-dependency Rust 2024 CLI projects and start building both in parallel right now: 1) `slugify-cli` — reads text from stdin and prints a lowercase hyphenated URL slug, with 2 unit tests; 2) `wordcount-cli` — reads text from stdin and prints `lines=N words=M bytes=K`, with 2 unit tests. For BOTH projects: initialize a scratch git repo, switch the builder harness to codex, keep each implementation under 60 lines of Rust with `cargo test` passing, and dispatch `wi-1` immediately."
-                .to_string(),
-            None,
-        )
-        .await?;
+        if let Err(err) = self
+            .ingest_message(
+                "Create two tiny zero-dependency Rust 2024 CLI projects and start building both in parallel right now: 1) `slugify-cli` — reads text from stdin and prints a lowercase hyphenated URL slug, with 2 unit tests; 2) `wordcount-cli` — reads text from stdin and prints `lines=N words=M bytes=K`, with 2 unit tests. For BOTH projects: initialize a scratch git repo, switch the builder harness to codex, keep each implementation under 60 lines of Rust with `cargo test` passing, and dispatch `wi-1` immediately."
+                    .to_string(),
+                None,
+            )
+            .await
+        {
+            return evaluate_simulation_outcome(1, false, Some(err), Vec::new(), String::new());
+        }
 
         let launch_deadline = Instant::now() + Duration::from_secs(150);
         let mut slugify_dispatched = false;
@@ -2736,7 +3543,13 @@ impl LiveBridge {
                 },
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    return Err("Event stream closed during parallel launch".to_string());
+                    return evaluate_simulation_outcome(
+                        1,
+                        false,
+                        Some("Event stream closed during parallel launch".to_string()),
+                        Vec::new(),
+                        String::new(),
+                    );
                 }
                 _ => {}
             }
@@ -2762,56 +3575,80 @@ impl LiveBridge {
                         ),
                     )
                     .await;
-                    self.ingest_message(
-                        format!(
-                            "Go ahead and initialize the scratch git repo and start building wi-1 with codex right now for {}.",
-                            missing.join(" and ")
-                        ),
-                        None,
-                    )
-                    .await?;
+                    let _ = self
+                        .ingest_message(
+                            format!(
+                                "Go ahead and initialize the scratch git repo and start building wi-1 with codex right now for {}.",
+                                missing.join(" and ")
+                            ),
+                            None,
+                        )
+                        .await;
                 }
             }
         }
 
-        // Act 2: Both builders are executing concurrently! Send a non-blocking General Q while both run, then wait for both to complete.
+        let launch_timed_out = !(slugify_dispatched && wordcount_dispatched);
+
+        // Act 2: Ask non-blocking Q while waiting for both to complete.
         self.set_sim_phase(
             2,
             "Act 2/2 · slugify-cli ∥ wordcount-cli building concurrently — asking live Q status & waiting for both checkpoints",
         )
         .await;
         tokio::time::sleep(Duration::from_secs(3)).await;
-        self.ingest_message(
-            "Quick non-blocking status check: which projects are actively building right now?"
-                .to_string(),
-            None,
-        )
-        .await?;
+        let _ = self
+            .ingest_message(
+                "Quick non-blocking status check: which projects are actively building right now?"
+                    .to_string(),
+                None,
+            )
+            .await;
 
         let done_deadline = Instant::now() + Duration::from_secs(300);
         let mut both_drained_at: Option<Instant> = None;
+        let mut done_timed_out = true;
 
         while Instant::now() < done_deadline {
-            let s_done = self
-                .project_stack_live(&ProjectId::new("slugify-cli"))
-                .await
-                .is_some_and(|s| {
-                    s.active.is_none()
-                        && s.queued.is_empty()
-                        && s.recent_terminal
-                            .iter()
-                            .any(|w| w.status == anvil_projects::WorkItemStatus::Completed)
-                });
-            let w_done = self
+            let s_stack = self.project_stack_live(&ProjectId::new("slugify-cli")).await;
+            let w_stack = self
                 .project_stack_live(&ProjectId::new("wordcount-cli"))
-                .await
-                .is_some_and(|s| {
+                .await;
+            let s_done = s_stack.as_ref().is_some_and(|s| {
+                s.active.is_none()
+                    && s.queued.is_empty()
+                    && s.recent_terminal
+                        .iter()
+                        .any(|w| w.status == anvil_projects::WorkItemStatus::Completed)
+                    && !s
+                        .recent_terminal
+                        .iter()
+                        .any(|w| w.status == anvil_projects::WorkItemStatus::Failed)
+            });
+            let w_done = w_stack.as_ref().is_some_and(|s| {
+                s.active.is_none()
+                    && s.queued.is_empty()
+                    && s.recent_terminal
+                        .iter()
+                        .any(|w| w.status == anvil_projects::WorkItemStatus::Completed)
+                    && !s
+                        .recent_terminal
+                        .iter()
+                        .any(|w| w.status == anvil_projects::WorkItemStatus::Failed)
+            });
+            let any_terminal_failed = [&s_stack, &w_stack].iter().any(|st| {
+                st.as_ref().is_some_and(|s| {
                     s.active.is_none()
                         && s.queued.is_empty()
                         && s.recent_terminal
                             .iter()
-                            .any(|w| w.status == anvil_projects::WorkItemStatus::Completed)
-                });
+                            .any(|w| w.status == anvil_projects::WorkItemStatus::Failed)
+                })
+            });
+            if any_terminal_failed {
+                done_timed_out = false;
+                break;
+            }
 
             if s_done && w_done {
                 if both_drained_at.is_none() {
@@ -2827,6 +3664,7 @@ impl LiveBridge {
             }
 
             if both_drained_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                done_timed_out = false;
                 break;
             }
 
@@ -2836,6 +3674,7 @@ impl LiveBridge {
                     ..
                 })) if both_drained_at.is_some() => {
                     tokio::time::sleep(Duration::from_millis(600)).await;
+                    done_timed_out = false;
                     break;
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
@@ -2843,15 +3682,27 @@ impl LiveBridge {
             }
         }
 
+        let mut expectations = self
+            .verify_project_completion_expectations("slugify-cli", 1, slugify_dispatched)
+            .await;
+        expectations.extend(
+            self.verify_project_completion_expectations("wordcount-cli", 1, wordcount_dispatched)
+                .await,
+        );
         let total_events = self.event_log.read().await.events.len();
-        Ok(format!(
-            "Completed parallel 2-project simulation (slugify-cli ∥ wordcount-cli built & tested concurrently, {total_events} real events recorded)"
-        ))
+        evaluate_simulation_outcome(
+            2,
+            launch_timed_out || done_timed_out,
+            None,
+            expectations,
+            format!(
+                "Completed parallel 2-project simulation (slugify-cli ∥ wordcount-cli built & tested concurrently, {total_events} real events recorded)"
+            ),
+        )
     }
 
     /// Start a 100% real, multi-turn 5-act live chat simulation juggling TWO projects in parallel
-    /// (`cronparse` ∥ `csvpeek`) from a clean slate: mimics organic operator chats across bursts
-    /// while both Codex builders edit files, queue follow-up tasks, answer Q checks, and drain concurrently.
+    /// (`cronparse` ∥ `csvpeek`) inside an auto-isolated simulation profile (ANV-01, ANV-12).
     pub async fn start_parallel_chats_simulation(&self) -> Result<SimulationStatusDto, String> {
         if !self.llm_status.configured {
             return Err("Cannot run live simulation: no real LLM provider is configured.".to_string());
@@ -2860,7 +3711,8 @@ impl LiveBridge {
             prev.abort();
         }
 
-        self.reset().await?;
+        self.isolate_simulation_profile("parallel-chats", "Parallel Chats")
+            .await?;
         {
             let workers = self.inner.read().await.workers.clone();
             for slug in ["cronparse", "csvpeek"] {
@@ -2884,37 +3736,30 @@ impl LiveBridge {
                 finished_at_unix_ms: None,
                 event_count: 0,
                 error: None,
+                expectations: Vec::new(),
+                failed_expectations: Vec::new(),
+                recording_id: None,
             };
         }
 
         let bridge = self.clone();
         let handle = tokio::spawn(async move {
             let outcome = bridge.run_parallel_chats_acts().await;
-            let event_count = bridge.event_log.read().await.events.len();
-            let mut st = bridge.sim_status.write().await;
-            st.running = false;
-            st.finished_at_unix_ms = Some(unix_now_ms());
-            st.event_count = event_count;
-            match outcome {
-                Ok(summary) => {
-                    st.state = "completed".to_string();
-                    st.act = 5;
-                    st.phase = summary;
-                    st.error = None;
-                }
-                Err(err) => {
-                    st.state = "failed".to_string();
-                    st.phase = format!("Stopped with error: {err}");
-                    st.error = Some(err);
-                }
-            }
+            bridge
+                .finish_simulation_task(
+                    "Parallel Chats Simulation",
+                    "parallel-chats",
+                    vec![],
+                    outcome,
+                )
+                .await;
         });
 
         *self.sim_task.lock().await = Some(handle);
         Ok(self.simulation_status().await)
     }
 
-    async fn run_parallel_chats_acts(&self) -> Result<String, String> {
+    async fn run_parallel_chats_acts(&self) -> SimulationRunOutcome {
         let mut rx = self.subscribe();
 
         // ── ACT 1: Rapid 2-message human chat burst launching Project A (`cronparse`) ──
@@ -2923,19 +3768,27 @@ impl LiveBridge {
             "Act 1/5 · Chat 1–2: rapid burst creating cronparse & starting Codex",
         )
         .await;
-        self.ingest_message(
-            "Hey let's start a tiny zero-dependency Rust 2024 CLI called `cronparse` that parses a 5-field cron expression like `*/15 9-17 * * 1-5` from stdin or args and prints a crisp human-readable schedule summary."
-                .to_string(),
-            None,
-        )
-        .await?;
+        if let Err(err) = self
+            .ingest_message(
+                "Hey let's start a tiny zero-dependency Rust 2024 CLI called `cronparse` that parses a 5-field cron expression like `*/15 9-17 * * 1-5` from stdin or args and prints a crisp human-readable schedule summary."
+                    .to_string(),
+                None,
+            )
+            .await
+        {
+            return evaluate_simulation_outcome(1, false, Some(err), Vec::new(), String::new());
+        }
         tokio::time::sleep(Duration::from_millis(550)).await;
-        self.ingest_message(
-            "Init a scratch git repo for `cronparse`, switch its builder harness to codex, keep the implementation compact (under 80 lines of Rust) with 2 passing `cargo test` unit tests, and start building wi-1 right now."
-                .to_string(),
-            None,
-        )
-        .await?;
+        if let Err(err) = self
+            .ingest_message(
+                "Init a scratch git repo for `cronparse`, switch its builder harness to codex, keep the implementation compact (under 80 lines of Rust) with 2 passing `cargo test` unit tests, and start building wi-1 right now."
+                    .to_string(),
+                None,
+            )
+            .await
+        {
+            return evaluate_simulation_outcome(1, false, Some(err), Vec::new(), String::new());
+        }
 
         let act1_deadline = Instant::now() + Duration::from_secs(150);
         let mut cron_dispatched = false;
@@ -2969,7 +3822,13 @@ impl LiveBridge {
                 },
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    return Err("Event stream closed during Act 1".to_string());
+                    return evaluate_simulation_outcome(
+                        1,
+                        false,
+                        Some("Event stream closed during Act 1".to_string()),
+                        Vec::new(),
+                        String::new(),
+                    );
                 }
                 _ => {}
             }
@@ -2981,12 +3840,13 @@ impl LiveBridge {
                 && cron_reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(14))
             {
                 nudged_cron = true;
-                self.ingest_message(
-                    "Go ahead and initialize the scratch git repo for cronparse, set harness to codex, and dispatch wi-1 now."
-                        .to_string(),
-                    None,
-                )
-                .await?;
+                let _ = self
+                    .ingest_message(
+                        "Go ahead and initialize the scratch git repo for cronparse, set harness to codex, and dispatch wi-1 now."
+                            .to_string(),
+                        None,
+                    )
+                    .await;
             }
         }
 
@@ -2996,12 +3856,16 @@ impl LiveBridge {
             "Act 2/5 · Chat 3: while cronparse runs, launching csvpeek in parallel",
         )
         .await;
-        self.ingest_message(
-            "While cronparse is cooking, let's also spin up a second tiny zero-dependency Rust 2024 CLI called `csvpeek` that reads CSV from stdin and prints the header columns plus row count, with 2 passing `cargo test` unit tests (keep it under 70 lines of Rust). Initialize a scratch git repo for `csvpeek`, switch its builder harness to codex, and start building wi-1 in parallel right now."
-                .to_string(),
-            None,
-        )
-        .await?;
+        if let Err(err) = self
+            .ingest_message(
+                "While cronparse is cooking, let's also spin up a second tiny zero-dependency Rust 2024 CLI called `csvpeek` that reads CSV from stdin and prints the header columns plus row count, with 2 passing `cargo test` unit tests (keep it under 70 lines of Rust). Initialize a scratch git repo for `csvpeek`, switch its builder harness to codex, and start building wi-1 in parallel right now."
+                    .to_string(),
+                None,
+            )
+            .await
+        {
+            return evaluate_simulation_outcome(2, false, Some(err), Vec::new(), String::new());
+        }
 
         let act2_deadline = Instant::now() + Duration::from_secs(150);
         let mut csv_dispatched = false;
@@ -3035,7 +3899,13 @@ impl LiveBridge {
                 },
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    return Err("Event stream closed during Act 2".to_string());
+                    return evaluate_simulation_outcome(
+                        2,
+                        false,
+                        Some("Event stream closed during Act 2".to_string()),
+                        Vec::new(),
+                        String::new(),
+                    );
                 }
                 _ => {}
             }
@@ -3047,30 +3917,33 @@ impl LiveBridge {
                 && csv_reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(14))
             {
                 nudged_csv = true;
-                self.ingest_message(
-                    "Go ahead and initialize the scratch git repo for csvpeek, set harness to codex, and dispatch wi-1 in parallel right now."
-                        .to_string(),
-                    None,
-                )
-                .await?;
+                let _ = self
+                    .ingest_message(
+                        "Go ahead and initialize the scratch git repo for csvpeek, set harness to codex, and dispatch wi-1 in parallel right now."
+                            .to_string(),
+                        None,
+                    )
+                    .await;
             }
         }
 
-        // ── ACT 3: Mid-flight cross-project chat turn (General Q + follow-up tasks queued on BOTH projects!) ──
+        // ── ACT 3: Mid-flight cross-project chat turn ──
         self.set_sim_phase(
             3,
             "Act 3/5 · Chat 4: mid-flight Q check + queueing follow-up tasks on cronparse & csvpeek",
         )
         .await;
         tokio::time::sleep(Duration::from_secs(3)).await;
-        self.ingest_message(
-            "Quick status check while both run — what's active and queued across my projects right now? Also on `cronparse`, queue a small follow-up task after wi-1 to add a `--json` flag with 1 unit test. And on `csvpeek`, queue a small follow-up task after wi-1 to add a `--delimiter` flag for TSV input with 1 unit test — don't interrupt either running builder."
-                .to_string(),
-            None,
-        )
-        .await?;
+        let _ = self
+            .ingest_message(
+                "Quick status check while both run — what's active and queued across my projects right now? Also on `cronparse`, queue a small follow-up task after wi-1 to add a `--json` flag with 1 unit test. And on `csvpeek`, queue a small follow-up task after wi-1 to add a `--delimiter` flag for TSV input with 1 unit test — don't interrupt either running builder."
+                    .to_string(),
+                None,
+            )
+            .await;
 
         let act3_deadline = Instant::now() + Duration::from_secs(120);
+        let mut saw_act3_reply = false;
         while Instant::now() < act3_deadline {
             match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
                 Ok(Ok(ServerWireMsg::Event {
@@ -3086,6 +3959,7 @@ impl LiveBridge {
                                 )
                         });
                     if relevant {
+                        saw_act3_reply = true;
                         break;
                     }
                 }
@@ -3102,12 +3976,13 @@ impl LiveBridge {
         )
         .await;
         tokio::time::sleep(Duration::from_secs(4)).await;
-        self.ingest_message(
-            "Awesome, looks great so far! Which project looks closer to finishing its first task right now?"
-                .to_string(),
-            None,
-        )
-        .await?;
+        let _ = self
+            .ingest_message(
+                "Awesome, looks great so far! Which project looks closer to finishing its first task right now?"
+                    .to_string(),
+                None,
+            )
+            .await;
 
         // ── ACT 5: Wait for BOTH `cronparse` and `csvpeek` stacks to drain cleanly via real checkpoints ──
         self.set_sim_phase(
@@ -3117,9 +3992,10 @@ impl LiveBridge {
         .await;
         let done_deadline = Instant::now() + Duration::from_secs(420);
         let mut both_drained_at: Option<Instant> = None;
+        let mut done_timed_out = true;
 
         while Instant::now() < done_deadline {
-            let (cron_done, cron_completed) = self
+            let (cron_done, cron_completed, cron_failed) = self
                 .project_stack_live(&ProjectId::new("cronparse"))
                 .await
                 .map(|s| {
@@ -3128,10 +4004,15 @@ impl LiveBridge {
                         .iter()
                         .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
                         .count();
-                    (s.active.is_none() && s.queued.is_empty() && c >= 1, c)
+                    let f = s
+                        .recent_terminal
+                        .iter()
+                        .filter(|w| w.status == anvil_projects::WorkItemStatus::Failed)
+                        .count();
+                    (s.active.is_none() && s.queued.is_empty() && c >= 1 && f == 0, c, f)
                 })
-                .unwrap_or((false, 0));
-            let (csv_done, csv_completed) = self
+                .unwrap_or((false, 0, 0));
+            let (csv_done, csv_completed, csv_failed) = self
                 .project_stack_live(&ProjectId::new("csvpeek"))
                 .await
                 .map(|s| {
@@ -3140,9 +4021,19 @@ impl LiveBridge {
                         .iter()
                         .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
                         .count();
-                    (s.active.is_none() && s.queued.is_empty() && c >= 1, c)
+                    let f = s
+                        .recent_terminal
+                        .iter()
+                        .filter(|w| w.status == anvil_projects::WorkItemStatus::Failed)
+                        .count();
+                    (s.active.is_none() && s.queued.is_empty() && c >= 1 && f == 0, c, f)
                 })
-                .unwrap_or((false, 0));
+                .unwrap_or((false, 0, 0));
+
+            if cron_failed > 0 || csv_failed > 0 {
+                done_timed_out = false;
+                break;
+            }
 
             if cron_done && csv_done {
                 if both_drained_at.is_none() {
@@ -3167,6 +4058,7 @@ impl LiveBridge {
             }
 
             if both_drained_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                done_timed_out = false;
                 break;
             }
 
@@ -3176,6 +4068,7 @@ impl LiveBridge {
                     ..
                 })) if both_drained_at.is_some() => {
                     tokio::time::sleep(Duration::from_millis(600)).await;
+                    done_timed_out = false;
                     break;
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
@@ -3183,15 +4076,38 @@ impl LiveBridge {
             }
         }
 
+        let mut expectations = vec![SimulationExpectationDto {
+            id: "act3:multi_project_reply".into(),
+            label: "Act 3 cross-project reply delivered".into(),
+            passed: saw_act3_reply,
+            detail: if saw_act3_reply {
+                "Delivered mid-flight composed reply".into()
+            } else {
+                "Timed out waiting for Act 3 reply".into()
+            },
+        }];
+        expectations.extend(
+            self.verify_project_completion_expectations("cronparse", 1, cron_dispatched)
+                .await,
+        );
+        expectations.extend(
+            self.verify_project_completion_expectations("csvpeek", 1, csv_dispatched)
+                .await,
+        );
         let total_events = self.event_log.read().await.events.len();
-        Ok(format!(
-            "Completed 5-act live parallel chat simulation (cronparse ∥ csvpeek built & tested across multi-turn chats, {total_events} real events)"
-        ))
+        evaluate_simulation_outcome(
+            5,
+            !cron_dispatched || !csv_dispatched || !saw_act3_reply || done_timed_out,
+            None,
+            expectations,
+            format!(
+                "Completed 5-act live parallel chat simulation (cronparse ∥ csvpeek built & tested across multi-turn chats, {total_events} real events)"
+            ),
+        )
     }
 
     /// Start a 100% real 5-act live parallel chat simulation using terse, vague, typo-ish "caveman"
-    /// voice/chat bursts (`countr` ∥ `logz`): unnamed idea -> ? Clarify -> terse naming & launch ->
-    /// 3-msg parallel burst -> messy multi-intent + pure fluff drop + casual follow-up -> parallel drain.
+    /// voice/chat bursts (`countr` ∥ `logz`) inside an auto-isolated simulation profile (ANV-01, ANV-12).
     pub async fn start_caveman_parallel_simulation(&self) -> Result<SimulationStatusDto, String> {
         if !self.llm_status.configured {
             return Err("Cannot run live simulation: no real LLM provider is configured.".to_string());
@@ -3200,7 +4116,8 @@ impl LiveBridge {
             prev.abort();
         }
 
-        self.reset().await?;
+        self.isolate_simulation_profile("caveman-parallel", "Caveman Parallel")
+            .await?;
         {
             let workers = self.inner.read().await.workers.clone();
             for slug in ["countr", "logz"] {
@@ -3224,38 +4141,32 @@ impl LiveBridge {
                 finished_at_unix_ms: None,
                 event_count: 0,
                 error: None,
+                expectations: Vec::new(),
+                failed_expectations: Vec::new(),
+                recording_id: None,
             };
         }
 
         let bridge = self.clone();
         let handle = tokio::spawn(async move {
             let outcome = bridge.run_caveman_parallel_acts().await;
-            let event_count = bridge.event_log.read().await.events.len();
-            let mut st = bridge.sim_status.write().await;
-            st.running = false;
-            st.finished_at_unix_ms = Some(unix_now_ms());
-            st.event_count = event_count;
-            match outcome {
-                Ok(summary) => {
-                    st.state = "completed".to_string();
-                    st.act = 5;
-                    st.phase = summary;
-                    st.error = None;
-                }
-                Err(err) => {
-                    st.state = "failed".to_string();
-                    st.phase = format!("Stopped with error: {err}");
-                    st.error = Some(err);
-                }
-            }
+            bridge
+                .finish_simulation_task(
+                    "Caveman Parallel Simulation",
+                    "caveman-parallel",
+                    vec![],
+                    outcome,
+                )
+                .await;
         });
 
         *self.sim_task.lock().await = Some(handle);
         Ok(self.simulation_status().await)
     }
 
-    async fn run_caveman_parallel_acts(&self) -> Result<String, String> {
+    async fn run_caveman_parallel_acts(&self) -> SimulationRunOutcome {
         let mut rx = self.subscribe();
+        let mut expectations: Vec<SimulationExpectationDto> = Vec::new();
 
         // ── ACT 1: Vague unnamed caveman burst → ? Lookback Clarify ──
         self.set_sim_phase(
@@ -3263,17 +4174,38 @@ impl LiveBridge {
             "Act 1/5 · Vague unnamed caveman burst → waiting for ? Clarify",
         )
         .await;
-        self.ingest_message("yo need tiny rust thing".to_string(), None)
-            .await?;
+        if let Err(err) = self
+            .ingest_message("yo need tiny rust thing".to_string(), None)
+            .await
+        {
+            return evaluate_simulation_outcome(1, false, Some(err), expectations, String::new());
+        }
         tokio::time::sleep(Duration::from_millis(450)).await;
-        self.ingest_message("counts words n lines from stdin idk".to_string(), None)
-            .await?;
+        if let Err(err) = self
+            .ingest_message("counts words n lines from stdin idk".to_string(), None)
+            .await
+        {
+            return evaluate_simulation_outcome(1, false, Some(err), expectations, String::new());
+        }
 
-        wait_for_wire_event(&mut rx, Duration::from_secs(90), |ev| {
+        let act1_ok = wait_for_wire_event(&mut rx, Duration::from_secs(90), |ev| {
             matches!(ev, VizEvent::OutboundDelivered { .. })
         })
         .await
-        .ok_or_else(|| "Timed out waiting for Act 1 (? Clarify) reply".to_string())?;
+        .is_some();
+        expectations.push(SimulationExpectationDto {
+            id: "act1:clarify_reply".into(),
+            label: "Act 1 (? Clarify) reply delivered".into(),
+            passed: act1_ok,
+            detail: if act1_ok {
+                "Delivered ? Clarify reply".into()
+            } else {
+                "Timed out waiting for Act 1 (? Clarify) reply".into()
+            },
+        });
+        if !act1_ok {
+            return evaluate_simulation_outcome(1, true, None, expectations, String::new());
+        }
 
         tokio::time::sleep(Duration::from_millis(800)).await;
 
@@ -3283,14 +4215,16 @@ impl LiveBridge {
             "Act 2/5 · Terse caveman reply naming countr & starting Codex",
         )
         .await;
-        self.ingest_message("oh call it countr".to_string(), None)
-            .await?;
+        let _ = self
+            .ingest_message("oh call it countr".to_string(), None)
+            .await;
         tokio::time::sleep(Duration::from_millis(500)).await;
-        self.ingest_message(
-            "rust only no deps, scratch git, codex, couple tests, go".to_string(),
-            None,
-        )
-        .await?;
+        let _ = self
+            .ingest_message(
+                "rust only no deps, scratch git, codex, couple tests, go".to_string(),
+                None,
+            )
+            .await;
 
         let act2_deadline = Instant::now() + Duration::from_secs(150);
         let mut countr_dispatched = false;
@@ -3324,7 +4258,13 @@ impl LiveBridge {
                 },
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    return Err("Event stream closed during Act 2".to_string());
+                    return evaluate_simulation_outcome(
+                        2,
+                        false,
+                        Some("Event stream closed during Act 2".to_string()),
+                        expectations,
+                        String::new(),
+                    );
                 }
                 _ => {}
             }
@@ -3336,12 +4276,13 @@ impl LiveBridge {
                 && countr_reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(14))
             {
                 nudged_countr = true;
-                self.ingest_message(
-                    "just pick simple defaults, init scratch git + codex, start countr now"
-                        .to_string(),
-                    None,
-                )
-                .await?;
+                let _ = self
+                    .ingest_message(
+                        "just pick simple defaults, init scratch git + codex, start countr now"
+                            .to_string(),
+                        None,
+                    )
+                    .await;
             }
         }
 
@@ -3351,14 +4292,15 @@ impl LiveBridge {
             "Act 3/5 · 3-fragment caveman burst spinning up logz in parallel",
         )
         .await;
-        self.ingest_message("also start logz".to_string(), None)
-            .await?;
+        let _ = self.ingest_message("also start logz".to_string(), None).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
-        self.ingest_message("tiny rust cli filters error lines from stdin".to_string(), None)
-            .await?;
+        let _ = self
+            .ingest_message("tiny rust cli filters error lines from stdin".to_string(), None)
+            .await;
         tokio::time::sleep(Duration::from_millis(380)).await;
-        self.ingest_message("same deal scratch git codex couple tests go".to_string(), None)
-            .await?;
+        let _ = self
+            .ingest_message("same deal scratch git codex couple tests go".to_string(), None)
+            .await;
 
         let act3_deadline = Instant::now() + Duration::from_secs(150);
         let mut logz_dispatched = false;
@@ -3392,7 +4334,13 @@ impl LiveBridge {
                 },
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    return Err("Event stream closed during Act 3".to_string());
+                    return evaluate_simulation_outcome(
+                        3,
+                        false,
+                        Some("Event stream closed during Act 3".to_string()),
+                        expectations,
+                        String::new(),
+                    );
                 }
                 _ => {}
             }
@@ -3404,11 +4352,12 @@ impl LiveBridge {
                 && logz_reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(14))
             {
                 nudged_logz = true;
-                self.ingest_message(
-                    "yeah keep it super simple, scratch git + codex, start logz now".to_string(),
-                    None,
-                )
-                .await?;
+                let _ = self
+                    .ingest_message(
+                        "yeah keep it super simple, scratch git + codex, start logz now".to_string(),
+                        None,
+                    )
+                    .await;
             }
         }
 
@@ -3419,19 +4368,23 @@ impl LiveBridge {
         )
         .await;
         tokio::time::sleep(Duration::from_secs(3)).await;
-        self.ingest_message("wait how both doin?".to_string(), None)
-            .await?;
+        let _ = self
+            .ingest_message("wait how both doin?".to_string(), None)
+            .await;
         tokio::time::sleep(Duration::from_millis(450)).await;
-        self.ingest_message("add json flag to countr after".to_string(), None)
-            .await?;
+        let _ = self
+            .ingest_message("add json flag to countr after".to_string(), None)
+            .await;
         tokio::time::sleep(Duration::from_millis(420)).await;
-        self.ingest_message(
-            "and ignore case flag on logz after dont stop em".to_string(),
-            None,
-        )
-        .await?;
+        let _ = self
+            .ingest_message(
+                "and ignore case flag on logz after dont stop em".to_string(),
+                None,
+            )
+            .await;
 
         let act4_deadline = Instant::now() + Duration::from_secs(120);
+        let mut saw_act4_reply = false;
         while Instant::now() < act4_deadline {
             match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
                 Ok(Ok(ServerWireMsg::Event {
@@ -3447,6 +4400,7 @@ impl LiveBridge {
                                 )
                         });
                     if relevant {
+                        saw_act4_reply = true;
                         break;
                     }
                 }
@@ -3456,18 +4410,20 @@ impl LiveBridge {
             }
         }
 
-        // Pure caveman fluff burst -> should drop straight into the Fluff bin cleanly!
         tokio::time::sleep(Duration::from_secs(2)).await;
-        self.ingest_message("nice thx".to_string(), None).await?;
-        wait_for_wire_event(&mut rx, Duration::from_secs(45), |ev| {
+        let _ = self.ingest_message("nice thx".to_string(), None).await;
+        let _ = wait_for_wire_event(&mut rx, Duration::from_secs(45), |ev| {
             matches!(ev, VizEvent::ClauseRouted { .. })
         })
         .await;
 
-        // Terse casual follow-up adding a small tweak to `logz`
         tokio::time::sleep(Duration::from_secs(2)).await;
-        self.ingest_message("oh make logz show line nums too when u get to it".to_string(), None)
-            .await?;
+        let _ = self
+            .ingest_message(
+                "oh make logz show line nums too when u get to it".to_string(),
+                None,
+            )
+            .await;
 
         // ── ACT 5: Drain BOTH `countr` ∥ `logz` stacks cleanly via real checkpoints ──
         self.set_sim_phase(
@@ -3477,9 +4433,10 @@ impl LiveBridge {
         .await;
         let done_deadline = Instant::now() + Duration::from_secs(420);
         let mut both_drained_at: Option<Instant> = None;
+        let mut done_timed_out = true;
 
         while Instant::now() < done_deadline {
-            let (countr_done, countr_completed) = self
+            let (countr_done, countr_completed, countr_failed) = self
                 .project_stack_live(&ProjectId::new("countr"))
                 .await
                 .map(|s| {
@@ -3488,10 +4445,15 @@ impl LiveBridge {
                         .iter()
                         .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
                         .count();
-                    (s.active.is_none() && s.queued.is_empty() && c >= 1, c)
+                    let f = s
+                        .recent_terminal
+                        .iter()
+                        .filter(|w| w.status == anvil_projects::WorkItemStatus::Failed)
+                        .count();
+                    (s.active.is_none() && s.queued.is_empty() && c >= 1 && f == 0, c, f)
                 })
-                .unwrap_or((false, 0));
-            let (logz_done, logz_completed) = self
+                .unwrap_or((false, 0, 0));
+            let (logz_done, logz_completed, logz_failed) = self
                 .project_stack_live(&ProjectId::new("logz"))
                 .await
                 .map(|s| {
@@ -3500,9 +4462,19 @@ impl LiveBridge {
                         .iter()
                         .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
                         .count();
-                    (s.active.is_none() && s.queued.is_empty() && c >= 1, c)
+                    let f = s
+                        .recent_terminal
+                        .iter()
+                        .filter(|w| w.status == anvil_projects::WorkItemStatus::Failed)
+                        .count();
+                    (s.active.is_none() && s.queued.is_empty() && c >= 1 && f == 0, c, f)
                 })
-                .unwrap_or((false, 0));
+                .unwrap_or((false, 0, 0));
+
+            if countr_failed > 0 || logz_failed > 0 {
+                done_timed_out = false;
+                break;
+            }
 
             if countr_done && logz_done {
                 if both_drained_at.is_none() {
@@ -3527,6 +4499,7 @@ impl LiveBridge {
             }
 
             if both_drained_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                done_timed_out = false;
                 break;
             }
 
@@ -3536,6 +4509,7 @@ impl LiveBridge {
                     ..
                 })) if both_drained_at.is_some() => {
                     tokio::time::sleep(Duration::from_millis(600)).await;
+                    done_timed_out = false;
                     break;
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
@@ -3543,10 +4517,34 @@ impl LiveBridge {
             }
         }
 
+        expectations.push(SimulationExpectationDto {
+            id: "act4:multi_intent_reply".into(),
+            label: "Act 4 messy multi-intent reply delivered".into(),
+            passed: saw_act4_reply,
+            detail: if saw_act4_reply {
+                "Delivered multi-intent reply".into()
+            } else {
+                "Timed out waiting for Act 4 reply".into()
+            },
+        });
+        expectations.extend(
+            self.verify_project_completion_expectations("countr", 1, countr_dispatched)
+                .await,
+        );
+        expectations.extend(
+            self.verify_project_completion_expectations("logz", 1, logz_dispatched)
+                .await,
+        );
         let total_events = self.event_log.read().await.events.len();
-        Ok(format!(
-            "Completed 5-act caveman parallel chat simulation (countr ∥ logz built & tested from vague bursts, {total_events} real events)"
-        ))
+        evaluate_simulation_outcome(
+            5,
+            !countr_dispatched || !logz_dispatched || !saw_act4_reply || done_timed_out,
+            None,
+            expectations,
+            format!(
+                "Completed 5-act caveman parallel chat simulation (countr ∥ logz built & tested from vague bursts, {total_events} real events)"
+            ),
+        )
     }
 
     /// Resolve and verify the real local WSL Ubuntu `hazy-sites` repository path without mutating it.
@@ -3577,12 +4575,7 @@ impl LiveBridge {
         Ok(report.canonical_path)
     }
 
-    /// Live 4-act REAL REPO scenario: adopts the user's real WSL Ubuntu `hazy-sites` monorepo
-    /// through the Burst Belt and starts a new `apps/anvil-agents` site design using Claude Opus 5.5
-    /// (`claude`), creating/editing directly inside the real repository on a dedicated feature branch
-    /// (`feat/anvil-agents-rust-redesign`) with live 3D FS Tree visual diffs and real `pnpm` verification.
-    ///
-    /// NEVER deletes, wipes, or resets files in `hazy-sites`.
+    /// Live 4-act REAL REPO scenario inside an auto-isolated simulation profile (ANV-01, ANV-12).
     pub async fn start_hazy_sites_redesign_simulation(&self) -> Result<SimulationStatusDto, String> {
         if !self.llm_status.configured {
             return Err("Cannot run live simulation: no real LLM provider is configured.".to_string());
@@ -3593,8 +4586,9 @@ impl LiveBridge {
             prev.abort();
         }
 
-        // Reset Anvil Studio's in-memory state ONLY (never touches the real `hazy-sites` repo!).
-        self.reset().await?;
+        // ANV-01: Auto-isolate in a fresh simulation profile instead of wiping production.
+        self.isolate_simulation_profile("hazy-sites-redesign", "Hazy Sites Redesign")
+            .await?;
 
         let started_ms = unix_now_ms();
         {
@@ -3609,52 +4603,32 @@ impl LiveBridge {
                 finished_at_unix_ms: None,
                 event_count: 0,
                 error: None,
+                expectations: Vec::new(),
+                failed_expectations: Vec::new(),
+                recording_id: None,
             };
         }
 
         let bridge = self.clone();
         let handle = tokio::spawn(async move {
             let outcome = bridge.run_hazy_sites_redesign_acts(repo_path).await;
-            let event_count = bridge.event_log.read().await.events.len();
-            let completed_summary = {
-                let mut st = bridge.sim_status.write().await;
-                st.running = false;
-                st.finished_at_unix_ms = Some(unix_now_ms());
-                st.event_count = event_count;
-                match outcome {
-                    Ok(summary) => {
-                        st.state = "completed".to_string();
-                        st.act = 4;
-                        st.phase = summary.clone();
-                        st.error = None;
-                        Some(summary)
-                    }
-                    Err(err) => {
-                        st.state = "failed".to_string();
-                        st.phase = format!("Stopped with error: {err}");
-                        st.error = Some(err);
-                        None
-                    }
-                }
-            };
-            if let Some(summary) = completed_summary {
-                let _ = bridge
-                    .save_current_recording(
-                        Some("Hazy Sites Redesign Simulation".into()),
-                        Some(summary),
-                        Some("simulation".into()),
-                        vec!["hazy-sites".into(), "claude".into()],
-                    )
-                    .await;
-            }
+            bridge
+                .finish_simulation_task(
+                    "Hazy Sites Redesign Simulation",
+                    "hazy-sites-redesign",
+                    vec!["hazy-sites".into(), "claude".into()],
+                    outcome,
+                )
+                .await;
         });
 
         *self.sim_task.lock().await = Some(handle);
         Ok(self.simulation_status().await)
     }
 
-    async fn run_hazy_sites_redesign_acts(&self, repo_path: String) -> Result<String, String> {
+    async fn run_hazy_sites_redesign_acts(&self, repo_path: String) -> SimulationRunOutcome {
         let mut rx = self.subscribe();
+        let mut expectations: Vec<SimulationExpectationDto> = Vec::new();
 
         // ── ACT 1: Adopt real local `hazy-sites` git repo from the Burst Belt (read-only first) ──
         self.set_sim_phase(
@@ -3662,21 +4636,33 @@ impl LiveBridge {
             format!("Act 1/4 · Burst Belt adopting real local repo {repo_path}"),
         )
         .await;
-        self.ingest_message(
-            format!(
-                "Adopt my existing local git repo at {repo_path} as project hazy-sites (read-only adoption first, no tasks yet)."
-            ),
-            None,
-        )
-        .await?;
+        if let Err(err) = self
+            .ingest_message(
+                format!(
+                    "Adopt my existing local git repo at {repo_path} as project hazy-sites (read-only adoption first, no tasks yet)."
+                ),
+                None,
+            )
+            .await
+        {
+            return evaluate_simulation_outcome(1, false, Some(err), expectations, String::new());
+        }
 
-        wait_for_wire_event(&mut rx, Duration::from_secs(90), |ev| {
+        let act1_reply = wait_for_wire_event(&mut rx, Duration::from_secs(90), |ev| {
             matches!(ev, VizEvent::OutboundDelivered { .. })
         })
         .await
-        .ok_or_else(|| "Timed out waiting for Act 1 (hazy-sites adoption) reply".to_string())?;
+        .is_some();
+        if !act1_reply {
+            expectations.push(SimulationExpectationDto {
+                id: "act1:adopt_reply".into(),
+                label: "Act 1 hazy-sites adoption reply".into(),
+                passed: false,
+                detail: "Timed out waiting for Act 1 (hazy-sites adoption) reply".into(),
+            });
+            return evaluate_simulation_outcome(1, true, None, expectations, String::new());
+        }
 
-        // Resolve the actual registered project id bound to `repo_path` (expected: `hazy-sites`).
         let target_pid = {
             let (ctx, _) = self.current_global_context().await;
             ctx.projects
@@ -3690,12 +4676,22 @@ impl LiveBridge {
                             .is_some_and(|b| b.path == repo_path)
                 })
                 .map(|p| p.project.id.as_str().to_string())
-                .ok_or_else(|| {
-                    format!(
-                        "Act 1 completed but no project bound to `{repo_path}` was registered."
-                    )
-                })?
         };
+        let Some(target_pid) = target_pid else {
+            expectations.push(SimulationExpectationDto {
+                id: "act1:project_adopted".into(),
+                label: "Act 1 registered hazy-sites project".into(),
+                passed: false,
+                detail: format!("No project bound to `{repo_path}` was registered"),
+            });
+            return evaluate_simulation_outcome(1, false, None, expectations, String::new());
+        };
+        expectations.push(SimulationExpectationDto {
+            id: "act1:project_adopted".into(),
+            label: format!("Act 1 adopted `{target_pid}`"),
+            passed: true,
+            detail: format!("Bound to `{repo_path}`"),
+        });
 
         self.set_sim_phase(
             1,
@@ -3712,21 +4708,23 @@ impl LiveBridge {
             ),
         )
         .await;
-        self.ingest_message(
-            format!(
-                "Inside {target_pid}, let's start a fresh site design for apps/anvil-agents — it still pitches the legacy Kubernetes operator, whereas Anvil Agents is now a local-first Rust agent harness with a Burst Belt Cutter/Categorizer, Outside Project Stack + single-lease StackLease control, multi-harness local builders (Pi, Codex, Claude Opus 5.5), and a 3D isometric control room."
-            ),
-            None,
-        )
-        .await?;
+        let _ = self
+            .ingest_message(
+                format!(
+                    "Inside {target_pid}, let's start a fresh site design for apps/anvil-agents — it still pitches the legacy Kubernetes operator, whereas Anvil Agents is now a local-first Rust agent harness with a Burst Belt Cutter/Categorizer, Outside Project Stack + single-lease StackLease control, multi-harness local builders (Pi, Codex, Claude Opus 5.5), and a 3D isometric control room."
+                ),
+                None,
+            )
+            .await;
         tokio::time::sleep(Duration::from_millis(450)).await;
-        self.ingest_message(
-            format!(
-                "Switch {target_pid} to claude (claude-opus-5-5) since this is UI/visual design! Work directly in the real repo on branch feat/anvil-agents-rust-redesign (create or switch to it first so main stays clean, do NOT push or deploy). Read AGENTS.md and apps/anvil-agents first, then redesign apps/anvil-agents/src/site.ts, apps/anvil-agents/src/components/HomePage.tsx, and apps/anvil-agents/src/styles/globals.css for the new local-first Rust Anvil Agents visual identity (keep TanStack Start SSR, self-hosted fonts, strict CSP nonce, /healthz, /readyz, and /docs working) and verify with `pnpm --filter @hazyforge/site-anvil-agents lint && pnpm --filter @hazyforge/site-anvil-agents build`."
-            ),
-            None,
-        )
-        .await?;
+        let _ = self
+            .ingest_message(
+                format!(
+                    "Switch {target_pid} to claude (claude-opus-5-5) since this is UI/visual design! Work directly in the real repo on branch feat/anvil-agents-rust-redesign (create or switch to it first so main stays clean, do NOT push or deploy). Read AGENTS.md and apps/anvil-agents first, then redesign apps/anvil-agents/src/site.ts, apps/anvil-agents/src/components/HomePage.tsx, and apps/anvil-agents/src/styles/globals.css for the new local-first Rust Anvil Agents visual identity (keep TanStack Start SSR, self-hosted fonts, strict CSP nonce, /healthz, /readyz, and /docs working) and verify with `pnpm --filter @hazyforge/site-anvil-agents lint && pnpm --filter @hazyforge/site-anvil-agents build`."
+                ),
+                None,
+            )
+            .await;
 
         let act2_deadline = Instant::now() + Duration::from_secs(180);
         let mut dispatched = false;
@@ -3780,7 +4778,13 @@ impl LiveBridge {
                 },
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    return Err("Event stream closed during Act 2".to_string());
+                    return evaluate_simulation_outcome(
+                        2,
+                        false,
+                        Some("Event stream closed during Act 2".to_string()),
+                        expectations,
+                        String::new(),
+                    );
                 }
                 _ => {}
             }
@@ -3792,13 +4796,14 @@ impl LiveBridge {
                 && reply_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(16))
             {
                 nudged = true;
-                self.ingest_message(
-                    format!(
-                        "Go ahead now — switch {target_pid} to claude (claude-opus-5-5), create/checkout branch feat/anvil-agents-rust-redesign in the real repo, and begin redesigning apps/anvil-agents."
-                    ),
-                    None,
-                )
-                .await?;
+                let _ = self
+                    .ingest_message(
+                        format!(
+                            "Go ahead now — switch {target_pid} to claude (claude-opus-5-5), create/checkout branch feat/anvil-agents-rust-redesign in the real repo, and begin redesigning apps/anvil-agents."
+                        ),
+                        None,
+                    )
+                    .await;
             }
         }
 
@@ -3811,15 +4816,17 @@ impl LiveBridge {
         )
         .await;
         tokio::time::sleep(Duration::from_secs(4)).await;
-        self.ingest_message(
-            format!(
-                "Quick check: what's the current status and harness on {target_pid}? Also once Claude finishes the homepage redesign (don't interrupt mid-turn), queue a quick polish pass on apps/anvil-agents/src/components/SiteHeader.tsx and apps/anvil-agents/src/components/SiteFooter.tsx so nav labels, badges, and footer metadata match the new local-first Rust harness cleanly and re-run `pnpm --filter @hazyforge/site-anvil-agents lint && pnpm --filter @hazyforge/site-anvil-agents build`."
-            ),
-            None,
-        )
-        .await?;
+        let _ = self
+            .ingest_message(
+                format!(
+                    "Quick check: what's the current status and harness on {target_pid}? Also once Claude finishes the homepage redesign (don't interrupt mid-turn), queue a quick polish pass on apps/anvil-agents/src/components/SiteHeader.tsx and apps/anvil-agents/src/components/SiteFooter.tsx so nav labels, badges, and footer metadata match the new local-first Rust harness cleanly and re-run `pnpm --filter @hazyforge/site-anvil-agents lint && pnpm --filter @hazyforge/site-anvil-agents build`."
+                ),
+                None,
+            )
+            .await;
 
         let act3_deadline = Instant::now() + Duration::from_secs(120);
+        let mut saw_act3_reply = false;
         while Instant::now() < act3_deadline {
             match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
                 Ok(Ok(ServerWireMsg::Event {
@@ -3832,6 +4839,7 @@ impl LiveBridge {
                                 || it.project_id.as_deref() == Some(target_pid.as_str())
                         });
                     if relevant {
+                        saw_act3_reply = true;
                         break;
                     }
                 }
@@ -3852,10 +4860,11 @@ impl LiveBridge {
         let done_deadline = Instant::now() + Duration::from_secs(720);
         let mut drained_at: Option<Instant> = None;
         let mut fs_edits_seen = 0usize;
+        let mut done_timed_out = true;
         let target_id = ProjectId::new(target_pid.clone());
 
         while Instant::now() < done_deadline {
-            let (stack_done, completed_count, queued_count, has_active) = self
+            let (stack_done, completed_count, failed_count, queued_count, has_active) = self
                 .project_stack_live(&target_id)
                 .await
                 .map(|s| {
@@ -3864,14 +4873,25 @@ impl LiveBridge {
                         .iter()
                         .filter(|w| w.status == anvil_projects::WorkItemStatus::Completed)
                         .count();
+                    let f = s
+                        .recent_terminal
+                        .iter()
+                        .filter(|w| w.status == anvil_projects::WorkItemStatus::Failed)
+                        .count();
                     (
-                        s.active.is_none() && s.queued.is_empty() && c >= 1,
+                        s.active.is_none() && s.queued.is_empty() && c >= 1 && f == 0,
                         c,
+                        f,
                         s.queued.len(),
                         s.active.is_some(),
                     )
                 })
-                .unwrap_or((false, 0, 0, false));
+                .unwrap_or((false, 0, 0, 0, false));
+
+            if failed_count > 0 && !has_active && queued_count == 0 {
+                done_timed_out = false;
+                break;
+            }
 
             if stack_done {
                 if drained_at.is_none() {
@@ -3897,6 +4917,7 @@ impl LiveBridge {
             }
 
             if drained_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                done_timed_out = false;
                 break;
             }
 
@@ -3909,6 +4930,7 @@ impl LiveBridge {
                     }
                     VizEvent::OutboundDelivered { .. } if drained_at.is_some() => {
                         tokio::time::sleep(Duration::from_millis(600)).await;
+                        done_timed_out = false;
                         break;
                     }
                     _ => {}
@@ -3918,10 +4940,30 @@ impl LiveBridge {
             }
         }
 
+        expectations.push(SimulationExpectationDto {
+            id: "act3:polish_reply".into(),
+            label: "Act 3 mid-build status & polish reply delivered".into(),
+            passed: saw_act3_reply,
+            detail: if saw_act3_reply {
+                "Delivered mid-build reply".into()
+            } else {
+                "Timed out waiting for Act 3 reply".into()
+            },
+        });
+        expectations.extend(
+            self.verify_project_completion_expectations(&target_pid, 1, dispatched)
+                .await,
+        );
         let total_events = self.event_log.read().await.events.len();
-        Ok(format!(
-            "Completed 4-act real-repo hazy-sites redesign ({active_harness} edited apps/anvil-agents in {repo_path}, {fs_edits_seen} FS edit waves, {total_events} real events — preview with `pnpm dev:anvil-agents`)"
-        ))
+        evaluate_simulation_outcome(
+            4,
+            !dispatched || !saw_act3_reply || done_timed_out,
+            None,
+            expectations,
+            format!(
+                "Completed 4-act real-repo hazy-sites redesign ({active_harness} edited apps/anvil-agents in {repo_path}, {fs_edits_seen} FS edit waves, {total_events} real events — preview with `pnpm dev:anvil-agents`)"
+            ),
+        )
     }
 
     pub async fn ingress(&self) -> MessageIngress {
@@ -3942,37 +4984,40 @@ impl LiveBridge {
         if let Some(ref cli) = self.daemon_client {
             let id_copy = item.id.clone();
             let dest = item.destination.key();
-            cli.call(
-                anvil_protocol::ClientRequest::PublishOutbound {
-                    source: item.source_component,
-                    kind: item.kind.as_str().to_string(),
-                    content: item.content,
-                    title: item.title,
-                    project_id: item.project_id,
-                    lane: Some(item.lane),
-                    destination: Some(dest),
-                    requires_reply: item.requires_reply,
-                    question: item.facts.question,
-                    choices: item.facts.choices,
-                },
-                None,
-            )
-            .await?;
+            let resp = cli
+                .call(
+                    anvil_protocol::ClientRequest::PublishOutbound {
+                        source: item.source_component,
+                        kind: item.kind.as_str().to_string(),
+                        content: item.content,
+                        title: item.title,
+                        project_id: item.project_id,
+                        lane: Some(item.lane),
+                        destination: Some(dest),
+                        requires_reply: item.requires_reply,
+                        question: item.facts.question,
+                        choices: item.facts.choices,
+                    },
+                    None,
+                )
+                .await?;
+            parse_daemon_response_json(resp, "PublishOutbound")?;
             return Ok(id_copy);
         }
         let bus = self.outbound_bus().await;
         bus.publish(item).await.map_err(|e| e.to_string())
     }
 
-    pub async fn flush_outbound(&self) -> Vec<OutboundDelivery> {
+    pub async fn flush_outbound(&self) -> Result<Vec<OutboundDelivery>, String> {
         if let Some(ref cli) = self.daemon_client {
-            let _ = cli
+            let resp = cli
                 .call(anvil_protocol::ClientRequest::FlushOutbound, None)
-                .await;
-            return Vec::new();
+                .await?;
+            parse_daemon_response_json(resp, "FlushOutbound")?;
+            return Ok(Vec::new());
         }
         let bus = self.outbound_bus().await;
-        bus.flush_now().await
+        Ok(bus.flush_now().await)
     }
 
     async fn emit_demo_user_turn(
@@ -4012,7 +5057,14 @@ impl LiveBridge {
     /// 4. Independent worker blocker with structured facts (`Composed`, preserves blocker & choices, 0 widgets)
     /// 5. Two related updates + multi-project grouped turn (`Composed` 3→1, strict source attribution, never implies other work is done, 2 selective verified cards)
     pub async fn run_queue_receipts_demo(&self) -> Result<Vec<OutboundDelivery>, String> {
-        self.reset().await?;
+        // ANV-01: Never call `ResetRuntime` against the production daemon for a local demo;
+        // isolate into a dedicated simulation profile first when attached.
+        if self.daemon_client.is_some() {
+            self.isolate_simulation_profile("queue-receipts-demo", "Queue Receipts Demo")
+                .await?;
+        } else {
+            let _ = self.reset().await?;
+        }
         let reg = self.registry().await;
         let bus = self.outbound_bus().await;
 
@@ -4300,10 +5352,11 @@ impl LiveBridge {
     }
 
     pub async fn ingest_message(&self, content: String, sender: Option<String>) -> Result<(), String> {
-        self.ingest_message_with_origin(content, sender, None, None, None, None)
+        self.ingest_message_with_origin(content, sender, None, None, None, None, None)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn ingest_message_with_origin(
         &self,
         content: String,
@@ -4312,6 +5365,7 @@ impl LiveBridge {
         origin_node: Option<String>,
         target_worker: Option<String>,
         destination: Option<String>,
+        idempotency_key: Option<String>,
     ) -> Result<(), String> {
         let surface = match source_surface.as_deref().map(str::trim) {
             None | Some("") => anvil_protocol::ClientSurface::Studio,
@@ -4332,8 +5386,14 @@ impl LiveBridge {
                         .to_string(),
                 );
             }
-            cli.send_message_targeted(content, clean_destination, surface, None, clean_target)
-                .await?;
+            cli.send_message_targeted(
+                content,
+                clean_destination,
+                surface,
+                idempotency_key,
+                clean_target,
+            )
+            .await?;
             return Ok(());
         }
         let ingress = self.ingress().await;
@@ -4491,13 +5551,17 @@ impl LiveBridge {
         }
     }
 
-    pub async fn flush_burst(&self) {
+    pub async fn flush_burst(&self) -> Result<(), String> {
         if let Some(ref cli) = self.daemon_client {
-            let _ = cli.call(anvil_protocol::ClientRequest::FlushBurst, None).await;
-            return;
+            let resp = cli
+                .call(anvil_protocol::ClientRequest::FlushBurst, None)
+                .await?;
+            parse_daemon_response_json(resp, "FlushBurst")?;
+            return Ok(());
         }
         let ingress = self.ingress().await;
         let _ = ingress.flush_now().await;
+        Ok(())
     }
 
     /// Register realistic baseline workspace projects (empty stacks — zero fake tasks!)
@@ -4525,17 +5589,19 @@ impl LiveBridge {
                 ),
             ];
             for (id, name, aliases, summary) in seeds {
-                cli.call(
-                    anvil_protocol::ClientRequest::RegisterProject {
-                        id: id.to_string(),
-                        name: Some(name.to_string()),
-                        summary: Some(summary.to_string()),
-                        aliases,
-                    },
-                    None,
-                )
-                .await?;
-                let _ = cli
+                let resp = cli
+                    .call(
+                        anvil_protocol::ClientRequest::RegisterProject {
+                            id: id.to_string(),
+                            name: Some(name.to_string()),
+                            summary: Some(summary.to_string()),
+                            aliases,
+                        },
+                        None,
+                    )
+                    .await?;
+                parse_daemon_response_json(resp, "RegisterProject")?;
+                let h_resp = cli
                     .call(
                         anvil_protocol::ClientRequest::SetBuilderHarness {
                             project_id: id.to_string(),
@@ -4544,7 +5610,8 @@ impl LiveBridge {
                         },
                         None,
                     )
-                    .await;
+                    .await?;
+                parse_daemon_response_json(h_resp, "SetBuilderHarness")?;
             }
             return Ok(());
         }
@@ -4575,16 +5642,18 @@ impl LiveBridge {
             .map_err(|e| e.to_string())?;
 
         if let Some(ref cli) = self.daemon_client {
-            cli.call(
-                anvil_protocol::ClientRequest::UpdateBurstConfig {
-                    quiet_window_ms: cfg.quiet_window_ms,
-                    max_window_ms: cfg.max_window_ms,
-                    max_messages: cfg.max_messages,
-                    checkpoint_interval_secs: Some(cfg.checkpoint_interval_secs),
-                },
-                None,
-            )
-            .await?;
+            let resp = cli
+                .call(
+                    anvil_protocol::ClientRequest::UpdateBurstConfig {
+                        quiet_window_ms: cfg.quiet_window_ms,
+                        max_window_ms: cfg.max_window_ms,
+                        max_messages: cfg.max_messages,
+                        checkpoint_interval_secs: Some(cfg.checkpoint_interval_secs),
+                    },
+                    None,
+                )
+                .await?;
+            parse_daemon_response_json(resp, "UpdateBurstConfig")?;
             self.inner.write().await.burst_config = cfg;
             let _ = self
                 .wire_tx
@@ -4637,8 +5706,8 @@ impl LiveBridge {
 
     /// Reset all runtime state to a fresh empty slate and notify connected browsers.
     /// When attached to `anvil-agentd`, executes a native `ResetRuntime` RPC on the Leader
-    /// (wiping conversational/project/KB state while preserving `NodeId`, paired devices, hooks, and peers).
-    pub async fn reset(&self) -> Result<(), String> {
+    /// (which automatically creates a pre-reset recovery snapshot and returns its ID — ANV-01).
+    pub async fn reset(&self) -> Result<Option<String>, String> {
         if let Some(sim_handle) = self.sim_task.lock().await.take() {
             sim_handle.abort();
         }
@@ -4647,8 +5716,23 @@ impl LiveBridge {
 
         if let Some(ref cli) = self.daemon_client {
             let notified = self.daemon_reset_notify.notified();
-            cli.call(anvil_protocol::ClientRequest::ResetRuntime, None)
+            let resp = cli
+                .call(anvil_protocol::ClientRequest::ResetRuntime, None)
                 .await?;
+            let val = parse_daemon_response_json(resp, "ResetRuntime")?;
+            let recovery_snapshot_id = val
+                .get("recovery_snapshot_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    val.get("message")
+                        .and_then(|v| v.as_str())
+                        .and_then(|msg| msg.split("(recovery snapshot saved: ").nth(1))
+                        .and_then(|rest| rest.split(')').next())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
             // Wait briefly for the ordered subscription pump to process `DaemonEvent::RuntimeReset`
             // so `event_log` and all connected Studio tabs reset cleanly before subsequent actions.
             if tokio::time::timeout(Duration::from_millis(750), notified)
@@ -4657,6 +5741,7 @@ impl LiveBridge {
             {
                 self.event_log.write().await.clear();
                 self.fs_fingerprints.lock().await.clear();
+                self.chat_processing_failures.write().await.clear();
                 *self.tracker.lock().await = OpenBurstTracker::default();
                 self.burst_seq.store(0, Ordering::SeqCst);
                 let _ = self.wire_tx.send(ServerWireMsg::Reset {
@@ -4664,7 +5749,10 @@ impl LiveBridge {
                     llm_status: self.llm_status.clone(),
                 });
             }
-            return Ok(());
+            if let Ok(catalog) = cli.list_profiles().await {
+                let _ = self.wire_tx.send(ServerWireMsg::ProfilesUpdated { catalog });
+            }
+            return Ok(recovery_snapshot_id);
         }
         {
             let mut guard = self.inner.write().await;
@@ -4681,6 +5769,7 @@ impl LiveBridge {
         }
         self.event_log.write().await.clear();
         self.fs_fingerprints.lock().await.clear();
+        self.chat_processing_failures.write().await.clear();
         *self.tracker.lock().await = OpenBurstTracker::default();
         self.burst_seq.store(0, Ordering::SeqCst);
 
@@ -4704,7 +5793,7 @@ impl LiveBridge {
             burst_config,
             llm_status: self.llm_status.clone(),
         });
-        Ok(())
+        Ok(None)
     }
 
     pub async fn register_project(
@@ -4718,7 +5807,7 @@ impl LiveBridge {
             let resp = cli
                 .call(
                     anvil_protocol::ClientRequest::RegisterProject {
-                        id,
+                        id: id.clone(),
                         name: Some(name),
                         summary: if summary.is_empty() { None } else { Some(summary) },
                         aliases: Vec::new(),
@@ -4726,13 +5815,16 @@ impl LiveBridge {
                     None,
                 )
                 .await?;
-            if let anvil_protocol::DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } = resp
-            {
-                return Err(err.message);
+            parse_daemon_response_json(resp, "RegisterProject")?;
+            // ANV-05: Verify the project is present in authoritative daemon state before reporting success.
+            let verified = self
+                .get_project_live(&ProjectId::new(&id))
+                .await?
+                .is_some();
+            if !verified {
+                return Err(format!(
+                    "daemon accepted RegisterProject for `{id}`, but verification did not find it in authoritative state"
+                ));
             }
             return Ok(());
         }
@@ -4760,7 +5852,7 @@ impl LiveBridge {
             let resp = cli
                 .call(
                     anvil_protocol::ClientRequest::EnqueueWork {
-                        project_id,
+                        project_id: project_id.clone(),
                         title,
                         prompt,
                         priority,
@@ -4768,23 +5860,27 @@ impl LiveBridge {
                     None,
                 )
                 .await?;
-            return match resp {
-                anvil_protocol::DaemonWireFrame::Response {
-                    ok: true,
-                    payload: Some(anvil_protocol::ClientResponsePayload::Json(v)),
-                    ..
-                } => Ok(v
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("wi-1")
-                    .to_string()),
-                anvil_protocol::DaemonWireFrame::Response {
-                    ok: false,
-                    error: Some(err),
-                    ..
-                } => Err(err.message),
-                _ => Ok("wi-1".to_string()),
-            };
+            let val = parse_daemon_response_json(resp, "EnqueueWork")?;
+            let work_id = val
+                .get("id")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| "daemon EnqueueWork response missing work item `id`".to_string())?;
+            // ANV-05: Verify the newly queued item exists on the authoritative daemon stack.
+            let present = self
+                .project_stack_live(&ProjectId::new(&project_id))
+                .await
+                .is_some_and(|s| {
+                    s.queued.iter().any(|w| w.id.as_str() == work_id)
+                        || s.active.as_ref().is_some_and(|w| w.id.as_str() == work_id)
+                        || s.recent_terminal.iter().any(|w| w.id.as_str() == work_id)
+                });
+            if !present {
+                return Err(format!(
+                    "daemon accepted EnqueueWork `{work_id}` on `{project_id}`, but post-action verification did not find it"
+                ));
+            }
+            return Ok(work_id);
         }
         let reg = self.registry().await;
         let item = reg
@@ -4798,6 +5894,15 @@ impl LiveBridge {
     }
 
     pub async fn claim_next(&self, project_id: String) -> Result<Option<String>, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let val = cli.claim_next_work(&project_id).await?;
+            let claimed = val
+                .get("work_id")
+                .or_else(|| val.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            return Ok(claimed);
+        }
         let reg = self.registry().await;
         let claimed = reg
             .agent_handle(project_id)
@@ -4813,6 +5918,11 @@ impl LiveBridge {
         work_id: String,
         progress: String,
     ) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            cli.update_work_progress(&project_id, Some(work_id), progress)
+                .await?;
+            return Ok(());
+        }
         let reg = self.registry().await;
         reg.agent_handle(project_id.clone())
             .update_progress(&WorkItemId::new(work_id.clone()), progress.clone())
@@ -4839,6 +5949,10 @@ impl LiveBridge {
         work_id: Option<String>,
         directive: String,
     ) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            cli.steer_work(&project_id, work_id, directive).await?;
+            return Ok(());
+        }
         let reg = self.registry().await;
         let wid = work_id.map(WorkItemId::new);
         reg.steer(&ProjectId::new(project_id), wid.as_ref(), directive, vec![])
@@ -4854,6 +5968,11 @@ impl LiveBridge {
         result_summary: String,
         updated_project_summary: Option<String>,
     ) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            cli.complete_work(&project_id, Some(work_id), result_summary)
+                .await?;
+            return Ok(());
+        }
         let reg = self.registry().await;
         reg.agent_handle(project_id.clone())
             .complete(
@@ -4884,6 +6003,10 @@ impl LiveBridge {
         work_id: String,
         error: String,
     ) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            cli.fail_work(&project_id, Some(work_id), error).await?;
+            return Ok(());
+        }
         let reg = self.registry().await;
         reg.agent_handle(project_id.clone())
             .fail(&WorkItemId::new(work_id.clone()), error.clone())
@@ -4910,6 +6033,10 @@ impl LiveBridge {
         work_id: Option<String>,
         reason: String,
     ) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            cli.cancel_work(&project_id, work_id, reason).await?;
+            return Ok(());
+        }
         let reg = self.registry().await;
         let wid = work_id.map(WorkItemId::new);
         reg.cancel(&ProjectId::new(project_id), wid.as_ref(), reason)
@@ -4928,6 +6055,22 @@ impl LiveBridge {
     ) -> Result<String, String> {
         if from_project_id == to_project_id {
             return Err("source and destination project are identical".to_string());
+        }
+        if let Some(ref cli) = self.daemon_client {
+            let val = cli
+                .reroute_work(
+                    &from_project_id,
+                    Some(work_id),
+                    &to_project_id,
+                    Some(format!("Rerouted interactively to {to_project_id}")),
+                )
+                .await?;
+            let new_id = val
+                .get("work_id")
+                .or_else(|| val.get("id"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "daemon RerouteWork response missing new work_id".to_string())?;
+            return Ok(new_id.to_string());
         }
         let reg = self.registry().await;
         let from_pid = ProjectId::new(from_project_id.clone());
@@ -5209,23 +6352,58 @@ impl LiveBridge {
         target_path: Option<String>,
         promote_primary: bool,
     ) -> Result<serde_json::Value, String> {
+        self.sync_workspace_with_options(
+            project_id,
+            target_worker,
+            source_worker,
+            target_path,
+            promote_primary,
+            false,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sync_workspace_with_options(
+        &self,
+        project_id: String,
+        target_worker: String,
+        source_worker: Option<String>,
+        target_path: Option<String>,
+        promote_primary: bool,
+        force_overwrite: bool,
+        create_backup_ref: bool,
+    ) -> Result<serde_json::Value, String> {
         let Some(ref cli) = self.daemon_client else {
             return Err("cross-node workspace sync requires Studio attached to anvil-agentd".into());
         };
         let report = cli
-            .sync_project_workspace(
+            .sync_project_workspace_with_options(
                 &project_id,
                 &target_worker,
                 source_worker,
                 target_path,
                 promote_primary,
+                force_overwrite,
+                create_backup_ref,
             )
             .await?;
+        if let Ok(fresh) = cli.list_workspace_sync_conflicts(None).await {
+            *self.workspace_sync_conflicts.write().await = fresh.clone();
+            let _ = self
+                .wire_tx
+                .send(ServerWireMsg::WorkspaceSyncConflictsUpdated { conflicts: fresh });
+        }
         Ok(report)
     }
 
     /// Permanently dismiss the `git_repo` Property Steward check ("shut up permanently").
     pub async fn dismiss_git_repo(&self, project_id: String) -> Result<(), String> {
+        if let Some(ref cli) = self.daemon_client {
+            cli.dismiss_git_repo(&project_id).await?;
+            return Ok(());
+        }
         let reg = self.registry().await;
         reg.dismiss_git_repo_property(&ProjectId::new(project_id))
             .await
@@ -5240,12 +6418,13 @@ impl LiveBridge {
         paused: bool,
     ) -> Result<(), String> {
         if let Some(ref cli) = self.daemon_client {
-            let _ = cli
+            let resp = cli
                 .call(
                     anvil_protocol::ClientRequest::SetBuilderPaused { project_id, paused },
                     None,
                 )
                 .await?;
+            parse_daemon_response_json(resp, "SetBuilderPaused")?;
             return Ok(());
         }
         let (reg, floor_tx) = {
@@ -5433,15 +6612,17 @@ impl LiveBridge {
             format!("unsupported harness '{harness}' (supported: pi, codex, claude, agy)")
         })?;
         if let Some(ref cli) = self.daemon_client {
-            cli.call(
-                anvil_protocol::ClientRequest::SetBuilderHarness {
-                    project_id: project_id.clone(),
-                    harness,
-                    model: model.clone(),
-                },
-                None,
-            )
-            .await?;
+            let resp = cli
+                .call(
+                    anvil_protocol::ClientRequest::SetBuilderHarness {
+                        project_id: project_id.clone(),
+                        harness,
+                        model: model.clone(),
+                    },
+                    None,
+                )
+                .await?;
+            parse_daemon_response_json(resp, "SetBuilderHarness")?;
             if let Ok(Some(proj)) = self.get_project_live(&ProjectId::new(&project_id)).await {
                 return Ok(proj.properties);
             }
@@ -5517,6 +6698,14 @@ impl LiveBridge {
         &self,
         project_id: String,
     ) -> Result<(Vec<TrackedThread>, Option<ThreadSnapshot>), String> {
+        if let Some(ref cli) = self.daemon_client {
+            let val = cli.get_project_threads(&project_id).await?;
+            let threads: Vec<TrackedThread> =
+                serde_json::from_value(val["threads"].clone()).unwrap_or_default();
+            let snap: Option<ThreadSnapshot> =
+                serde_json::from_value(val["live_snapshot"].clone()).ok();
+            return Ok((threads, snap));
+        }
         let (reg, workers) = {
             let g = self.inner.read().await;
             (g.registry.clone(), g.workers.clone())
@@ -5544,8 +6733,19 @@ impl LiveBridge {
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<HarnessEventRecord>, String> {
-        let reg = self.registry().await;
         let clamped = limit.clamp(1, 500);
+        if let Some(ref cli) = self.daemon_client {
+            let val = cli
+                .get_project_harness_events(&project_id, clamped)
+                .await?;
+            let mut events: Vec<HarnessEventRecord> =
+                serde_json::from_value(val["events"].clone()).unwrap_or_default();
+            if after_seq > 0 {
+                events.retain(|ev| ev.seq > after_seq);
+            }
+            return Ok(events);
+        }
+        let reg = self.registry().await;
         reg.list_harness_events(&ProjectId::new(project_id), after_seq, clamped)
             .await
             .map_err(|e| e.to_string())
@@ -5556,6 +6756,12 @@ impl LiveBridge {
         &self,
         project_id: String,
     ) -> Result<Option<WorkspaceEvidence>, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let val = cli.get_project_evidence(&project_id).await?;
+            let ev: Option<WorkspaceEvidence> =
+                serde_json::from_value(val["evidence"].clone()).unwrap_or(None);
+            return Ok(ev);
+        }
         let (reg, workers) = {
             let g = self.inner.read().await;
             (g.registry.clone(), g.workers.clone())
@@ -5584,6 +6790,17 @@ impl LiveBridge {
         project_id: String,
         limit: usize,
     ) -> Result<(Option<StackLease>, Vec<StackLease>, u64), String> {
+        if let Some(ref cli) = self.daemon_client {
+            let val = cli
+                .get_project_leases(&project_id, limit.clamp(1, 50))
+                .await?;
+            let active: Option<StackLease> =
+                serde_json::from_value(val["active_lease"].clone()).unwrap_or(None);
+            let history: Vec<StackLease> =
+                serde_json::from_value(val["leases"].clone()).unwrap_or_default();
+            let rev = val["stack_revision"].as_u64().unwrap_or(0);
+            return Ok((active, history, rev));
+        }
         let reg = self.registry().await;
         let pid = ProjectId::new(project_id);
         let stack_revision = reg
@@ -5612,16 +6829,10 @@ impl LiveBridge {
                     None,
                 )
                 .await?;
-            if let anvil_protocol::DaemonWireFrame::Response {
-                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
-                ..
-            } = frame
-            {
-                let profiles = serde_json::from_value(val["profiles"].clone())
-                    .map_err(|e| format!("failed to parse agent profiles: {e}"))?;
-                return Ok(profiles);
-            }
-            return Ok(Vec::new());
+            let val = parse_daemon_response_json(frame, "ListAgentProfiles")?;
+            let profiles = serde_json::from_value(val["profiles"].clone())
+                .map_err(|e| format!("failed to parse agent profiles: {e}"))?;
+            return Ok(profiles);
         }
         let reg = self.registry().await;
         reg.list_agent_profiles(&ProjectId::new(project_id))
@@ -5693,14 +6904,8 @@ impl LiveBridge {
                     None,
                 )
                 .await?;
-            if let anvil_protocol::DaemonWireFrame::Response {
-                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
-                ..
-            } = frame
-            {
-                return Ok(val["deleted"].as_bool().unwrap_or(false));
-            }
-            return Ok(false);
+            let val = parse_daemon_response_json(frame, "DeleteAgentProfile")?;
+            return Ok(val["deleted"].as_bool().unwrap_or(false));
         }
         let reg = self.registry().await;
         reg.delete_agent_profile(&ProjectId::new(project_id), &profile_id)
@@ -5888,18 +7093,12 @@ impl LiveBridge {
                     None,
                 )
                 .await?;
-            if let anvil_protocol::DaemonWireFrame::Response {
-                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
-                ..
-            } = frame
-            {
-                let deleted = val["deleted"].as_bool().unwrap_or(false);
-                if deleted {
-                    let _ = self.wire_tx.send(ServerWireMsg::ContextsUpdated);
-                }
-                return Ok(deleted);
+            let val = parse_daemon_response_json(frame, "DeleteComposableContext")?;
+            let deleted = val["deleted"].as_bool().unwrap_or(false);
+            if deleted {
+                let _ = self.wire_tx.send(ServerWireMsg::ContextsUpdated);
             }
-            return Ok(false);
+            return Ok(deleted);
         }
         let reg = self.registry().await;
         let deleted = reg
@@ -6127,14 +7326,7 @@ impl LiveBridge {
                     None,
                 )
                 .await?;
-            if let anvil_protocol::DaemonWireFrame::Response {
-                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
-                ..
-            } = frame
-            {
-                return Ok(val);
-            }
-            return Ok(serde_json::json!({ "ok": true }));
+            return parse_daemon_response_json(frame, "FireProjectSignal");
         }
         let pid = ProjectId::new(&project_id);
         let reg = self.registry().await;
@@ -6229,17 +7421,11 @@ impl LiveBridge {
                     None,
                 )
                 .await?;
-            if let anvil_protocol::DaemonWireFrame::Response {
-                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
-                ..
-            } = frame
-            {
-                let saved: anvil_projects::ScheduledTask =
-                    serde_json::from_value(val["task"].clone())
-                        .map_err(|e| format!("failed to parse scheduled task: {e}"))?;
-                return Ok(saved);
-            }
-            return Err("unexpected response from UpsertScheduledTask".into());
+            let val = parse_daemon_response_json(frame, "UpsertScheduledTask")?;
+            let saved: anvil_projects::ScheduledTask =
+                serde_json::from_value(val["task"].clone())
+                    .map_err(|e| format!("failed to parse scheduled task: {e}"))?;
+            return Ok(saved);
         }
         let parsed: anvil_projects::ScheduledTask = serde_json::from_value(task_json)
             .map_err(|e| format!("invalid scheduled task JSON: {e}"))?;
@@ -6259,14 +7445,8 @@ impl LiveBridge {
                     None,
                 )
                 .await?;
-            if let anvil_protocol::DaemonWireFrame::Response {
-                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
-                ..
-            } = frame
-            {
-                return Ok(val["deleted"].as_bool().unwrap_or(false));
-            }
-            return Ok(false);
+            let val = parse_daemon_response_json(frame, "DeleteScheduledTask")?;
+            return Ok(val["deleted"].as_bool().unwrap_or(false));
         }
         self.registry()
             .await
@@ -6284,14 +7464,7 @@ impl LiveBridge {
                     None,
                 )
                 .await?;
-            if let anvil_protocol::DaemonWireFrame::Response {
-                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
-                ..
-            } = frame
-            {
-                return Ok(val);
-            }
-            return Ok(serde_json::json!({ "ok": true }));
+            return parse_daemon_response_json(frame, "FireScheduledTask");
         }
         let reg = self.registry().await;
         let Some(mut task) = reg
@@ -7222,10 +8395,11 @@ fn spawn_wiring_tasks(
                         worker_id,
                         harness_kind,
                         model,
+                        requested_model,
                         session_ref,
                     } => {
                         debounce.lock().await.touch(&project_id, Instant::now());
-                        let t = TrackedThread::new_managed(
+                        let mut t = TrackedThread::new_managed(
                             thread_id.clone(),
                             project_id.clone(),
                             worker_id.clone(),
@@ -7233,6 +8407,7 @@ fn spawn_wiring_tasks(
                             session_ref,
                             model.clone(),
                         );
+                        t.requested_model = requested_model.clone();
                         let _ = reg.upsert_thread(t).await;
                         Some(VizEvent::BuilderThreadUpdated {
                             project_id: project_id.to_string(),
@@ -7240,6 +8415,9 @@ fn spawn_wiring_tasks(
                             worker_id: worker_id.to_string(),
                             harness: harness_kind.to_string(),
                             model,
+                            requested_model,
+                            effective_access: None,
+                            effective_sandbox: None,
                             ownership: "managed".to_string(),
                             status: "idle".to_string(),
                             active_tool: None,
@@ -7258,6 +8436,9 @@ fn spawn_wiring_tasks(
                             worker_id: wid.to_string(),
                             harness: harness.to_string(),
                             model: String::new(),
+                            requested_model: None,
+                            effective_access: None,
+                            effective_sandbox: None,
                             ownership: "managed".to_string(),
                             status: "busy".to_string(),
                             active_tool: None,
@@ -7390,6 +8571,9 @@ fn spawn_wiring_tasks(
                             worker_id: wid.to_string(),
                             harness: harness.to_string(),
                             model: String::new(),
+                            requested_model: None,
+                            effective_access: None,
+                            effective_sandbox: None,
                             ownership: "managed".to_string(),
                             status: "idle".to_string(),
                             active_tool: None,
@@ -7427,6 +8611,9 @@ fn spawn_wiring_tasks(
                             worker_id: wid.to_string(),
                             harness: harness.to_string(),
                             model: String::new(),
+                            requested_model: None,
+                            effective_access: None,
+                            effective_sandbox: None,
                             ownership: "managed".to_string(),
                             status: "error".to_string(),
                             active_tool: None,
@@ -8537,6 +9724,7 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
             model,
             message_count,
             preview,
+            ..
         } => VizEvent::CategorizationStarted {
             burst_id: burst_id.to_string(),
             model,
@@ -8786,6 +9974,7 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
             project_id,
             model,
             error,
+            ..
         } => VizEvent::ResponderFailed {
             call_id,
             burst_id: burst_id.to_string(),
@@ -8863,6 +10052,7 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
             worker_id,
             harness,
             model,
+            requested_model,
             mode,
             work_ids,
             prompt_preview,
@@ -8872,6 +10062,7 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
             worker_id,
             harness,
             model,
+            requested_model,
             mode,
             work_ids,
             prompt_preview,
@@ -8900,6 +10091,7 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
             worker_id: "local".to_string(),
             harness: "builder".to_string(),
             model: String::new(),
+            requested_model: None,
             mode: format!("negotiate #{round}"),
             work_ids: Vec::new(),
             prompt_preview: message_preview,
@@ -8924,6 +10116,7 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
             burst_id,
             model,
             error,
+            ..
         } => VizEvent::CategorizationFailed {
             burst_id: burst_id.to_string(),
             model,
@@ -9094,6 +10287,16 @@ fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
             worker_id: thread.worker_id.to_string(),
             harness: thread.harness_kind.to_string(),
             model: thread.model,
+            requested_model: thread.requested_model,
+            effective_access: thread
+                .effective_permissions
+                .as_ref()
+                .map(|p| p.effective_access.as_str().to_string()),
+            effective_sandbox: thread
+                .effective_permissions
+                .as_ref()
+                .map(|p| p.sandbox_mode.clone())
+                .filter(|s| !s.is_empty()),
             ownership: thread.ownership.as_str().to_string(),
             status: thread.status.as_str().to_string(),
             active_tool: thread.active_tool,
@@ -9910,5 +11113,136 @@ mod tests {
             is_settled_checkpoint_already_reconciled(&registry, &workers, &pid).await,
             "fully reconciled project must skip redundant agent_settled checkpoint"
         );
+    }
+
+    #[tokio::test]
+    async fn anv12_simulation_outcome_requires_evidence_distinguishes_states_and_preserves_recordings() {
+        // 1. Timed out with unmet expectations MUST classify as `timed_out` (NEVER `completed`!).
+        let timed_out = evaluate_simulation_outcome(
+            3,
+            true,
+            None,
+            vec![
+                SimulationExpectationDto {
+                    id: "proj-a:completed".into(),
+                    label: "proj-a built & tested".into(),
+                    passed: true,
+                    detail: "completed=1, failed=0".into(),
+                },
+                SimulationExpectationDto {
+                    id: "proj-b:completed".into(),
+                    label: "proj-b built & tested".into(),
+                    passed: false,
+                    detail: "completed=0, failed=0, active=wi-2".into(),
+                },
+            ],
+            "Both projects built and tested!".into(),
+        );
+        assert_eq!(timed_out.state, "timed_out");
+        assert!(timed_out.error.is_some());
+        assert_eq!(timed_out.failed_expectations().len(), 1);
+        assert!(timed_out.failed_expectations()[0].contains("proj-b built & tested"));
+        assert!(!timed_out.summary.contains("Both projects built"));
+
+        // 2. Partial completion without timeout classifies as `partial`.
+        let partial = evaluate_simulation_outcome(
+            3,
+            false,
+            None,
+            vec![
+                SimulationExpectationDto {
+                    id: "p1".into(),
+                    label: "p1 ok".into(),
+                    passed: true,
+                    detail: "ok".into(),
+                },
+                SimulationExpectationDto {
+                    id: "p2".into(),
+                    label: "p2 tests".into(),
+                    passed: false,
+                    detail: "failed=1".into(),
+                },
+            ],
+            "All ok".into(),
+        );
+        assert_eq!(partial.state, "partial");
+        assert_eq!(partial.failed_expectations().len(), 1);
+
+        // 3. Fatal error with zero passing expectations classifies as `failed`.
+        let failed = evaluate_simulation_outcome(
+            1,
+            false,
+            Some("LLM provider unavailable".into()),
+            vec![SimulationExpectationDto {
+                id: "p1".into(),
+                label: "p1 dispatched".into(),
+                passed: false,
+                detail: "never dispatched".into(),
+            }],
+            "All ok".into(),
+        );
+        assert_eq!(failed.state, "failed");
+
+        // 4. Only when ALL expectations have passing evidence (and !timed_out, no fatal error) is it `completed`.
+        let completed = evaluate_simulation_outcome(
+            4,
+            false,
+            None,
+            vec![SimulationExpectationDto {
+                id: "p1".into(),
+                label: "p1 verified".into(),
+                passed: true,
+                detail: "completed=1".into(),
+            }],
+            "Verified success".into(),
+        );
+        assert_eq!(completed.state, "completed");
+        assert!(completed.error.is_none());
+        assert!(completed.failed_expectations().is_empty());
+
+        // 5. `finish_simulation_task` preserves diagnostic recording on timed_out runs!
+        let rec_dir = std::env::temp_dir().join(format!(
+            "anvil-viz-anv12-rec-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bridge = LiveBridge::start(Some(rec_dir.clone()), BurstConfigDto::default())
+            .await
+            .expect("start standalone bridge");
+        bridge
+            .ingest_message("diagnostic event before timeout".into(), None)
+            .await
+            .expect("record an event");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        bridge
+            .finish_simulation_task(
+                "Parallel Two Test",
+                "parallel-two",
+                vec!["test".into()],
+                timed_out,
+            )
+            .await;
+
+        let st = bridge.simulation_status().await;
+        assert_eq!(st.state, "timed_out");
+        assert!(!st.running);
+        assert_eq!(st.failed_expectations.len(), 1);
+        let rec_id = st
+            .recording_id
+            .expect("ANV-12: unsuccessful/timed-out simulation MUST save a diagnostic recording");
+        let listed = bridge.list_saved_recordings().await.expect("list recordings");
+        let meta = listed
+            .iter()
+            .find(|m| m.id == rec_id)
+            .expect("saved diagnostic recording metadata present");
+        assert!(meta.name.contains("[TIMED OUT]"));
+        assert!(meta.tags.contains(&"diagnostic".to_string()));
+        let loaded = bridge
+            .get_saved_recording(rec_id)
+            .await
+            .expect("load preserved diagnostic recording");
+        assert!(!loaded.events.is_empty());
+
+        let _ = std::fs::remove_dir_all(&rec_dir);
     }
 }

@@ -48,26 +48,27 @@ use anvil_projects::{
     WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica, sanitize_profile_id,
 };
 use anvil_protocol::{
-    BrowserBackendKind, BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
-    BrowserHandoffStatus, BrowserStackInstallBatchResult, BrowserStackInstallRequest,
-    BrowserStackNodeResult, BurstConfigSnapshot, ChatActivityState, ChatArchiveSearchHitDto,
-    ChatDeliveryItemDto, ChatReceiptDto, ChatReceiptItemDto, ChatStackSummaryDto, ChatWidgetDto,
-    ClientRequest, ClientRequestFrame, ClientResponsePayload, ClusterResourcesSnapshot,
-    ClusterStatus, DEFAULT_PROFILE_ID, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto,
-    DaemonWireFrame, DailyUsageAnalyticsDto, DiscoveredMeshPeer, EventCursor, FailoverPolicy,
-    GlobalGoalDto, GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto,
-    GoalDirectorOverviewDto, GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchStatus,
-    GoalProgressNoteDto, MeshProviderKind, NodeId, NodeIdentity, NodePlatform,
-    NodeResourceSnapshot, OpsCallerPrincipal, OpsCodeBatchResult, OpsCodeExecRequest,
-    OpsCodeLanguage, OpsCodeNodeResult, OpsPolicySummary, PROTOCOL_VERSION,
-    PeerBrowserRpcRequest, PeerBrowserRpcResponse, PeerChatActivity, PeerFsDiffRequest,
-    PeerFsDiffResponse, PeerFsTreeRequest, PeerFsTreeResponse, PeerOpsWsServerFrame,
-    PeerRuntimeSnapshot, PeerTelemetryRequest, PeerTelemetryResponse, PmInboxItemDto,
-    ProfileCatalogDto, ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto,
+    ActiveSessionDto, AuthScope, BrowserBackendKind, BrowserHandoffFrameDto, BrowserHandoffInput,
+    BrowserHandoffSessionDto, BrowserHandoffStatus, BrowserStackInstallBatchResult,
+    BrowserStackInstallRequest, BrowserStackNodeResult, BurstConfigSnapshot, ChatActivityState,
+    ChatArchiveSearchHitDto, ChatDeliveryItemDto, ChatReceiptDto,
+    ChatReceiptItemDto, ChatStackSummaryDto, ChatWidgetDto, ClientRequest, ClientRequestFrame,
+    ClientResponsePayload, ClusterResourcesSnapshot, ClusterStatus,
+    DEFAULT_PROFILE_ID, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame,
+    DailyUsageAnalyticsDto, DiscoveredMeshPeer, EventCursor, FailoverPolicy, GlobalGoalDto,
+    GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto, GoalDirectorOverviewDto,
+    GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchStatus, GoalProgressNoteDto,
+    MeshProviderKind, NodeId, NodeIdentity, NodePlatform, NodeResourceSnapshot, OpsCallerPrincipal,
+    OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeLanguage, OpsCodeNodeResult, OpsPolicySummary,
+    PROTOCOL_VERSION, PeerBrowserRpcRequest, PeerBrowserRpcResponse, PeerChatActivity,
+    PeerFsDiffRequest, PeerFsDiffResponse, PeerFsTreeRequest, PeerFsTreeResponse,
+    PeerOpsWsServerFrame, PeerRuntimeSnapshot, PeerTelemetryRequest, PeerTelemetryResponse,
+    PmInboxItemDto, ProfileCatalogDto, ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto,
     QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto, QuestionPromptSource,
-    QuestionPromptStatus, ReplicatedKbDoc, RuntimeProfileDto, RuntimeSnapshotDto,
-    StructuredQuestionDto, SubscriptionQuotasSnapshot, TelemetryThresholdBreach,
-    TelemetryWatchConfig, WireError, WireErrorCode, WorkspaceHostStatus, WorkspaceReplicaDto,
+    QuestionPromptStatus, ReconciliationStrategy, ReconciliationSummaryDto, ReplicatedKbDoc,
+    RuntimeProfileDto, RuntimeSnapshotDto, StructuredQuestionDto, SubscriptionQuotasSnapshot,
+    TelemetryThresholdBreach, TelemetryWatchConfig, WireError, WireErrorCode, WorkspaceHostStatus,
+    WorkspaceReplicaDto, WorkspaceSyncConflictDto, WorkspaceSyncResolution,
 };
 use anvil_workers::{
     BuilderQuestionAnswer, BuilderQuestionItem, BuilderUserInputResolution, CanonicalThreadEvent,
@@ -87,7 +88,9 @@ use crate::browser::{
 };
 use crate::capabilities::{apply_capability_updates, normalize_capability_tag, probe_local_platform};
 use crate::error::{Result, RuntimeError};
-use crate::event_log::DaemonStore;
+use crate::event_log::{
+    DaemonStore, GoalDispatchClaimOutcome, StoredIdempotencyRow, StoredQuestionPromptRow,
+};
 use crate::goal_director::HarnessGoalDirectorAgent;
 use crate::human_trier::{HarnessHumanTrierAgent, RuntimeProjectHumanTrierBridge};
 use crate::identity::load_or_create_node_identity;
@@ -97,6 +100,7 @@ use crate::notifications::dispatch_notification_hooks;
 use crate::ops_code::{OpsCodeAuthorizer, OpsCodePolicy, OpsCodeRunner, preview_code_snippet};
 use crate::profiles::{
     ProfileCatalogStore, build_empty_snapshot, build_seeded_fixtures_snapshot,
+    verify_snapshot_completeness,
 };
 use crate::system_ops::{
     HarnessSystemOpsAgent, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
@@ -205,6 +209,11 @@ struct PendingBuilderQuestion {
     created_at: chrono::DateTime<Utc>,
 }
 
+struct TrackedActiveSession {
+    dto: ActiveSessionDto,
+    disconnect_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
 /// Canonical headless Anvil Agents runtime engine.
 #[derive(Clone)]
 pub struct AnvilRuntime {
@@ -239,6 +248,9 @@ pub struct AnvilRuntime {
     last_user_activity_at: Arc<std::sync::RwLock<chrono::DateTime<Utc>>>,
     goal_sweep_lock: Arc<Mutex<()>>,
     pending_builder_questions: Arc<Mutex<HashMap<String, PendingBuilderQuestion>>>,
+    active_sessions: Arc<std::sync::RwLock<HashMap<String, TrackedActiveSession>>>,
+    workspace_sync_conflicts: Arc<std::sync::RwLock<HashMap<String, WorkspaceSyncConflictDto>>>,
+    burst_destinations: Arc<std::sync::RwLock<HashMap<String, (String, Vec<String>)>>>,
 }
 
 impl AnvilRuntime {
@@ -417,7 +429,7 @@ impl AnvilRuntime {
         )
         .map_err(|e| RuntimeError::Internal(format!("spawn outbound bus: {e}")))?;
 
-        let (events_tx, _) = broadcast::channel(1024);
+        let (events_tx, _) = broadcast::channel(4096);
         let (floor_tx, floor_rx) = mpsc::unbounded_channel();
         let (agent_wake_tx, agent_wake_rx) = mpsc::unbounded_channel();
 
@@ -483,6 +495,9 @@ impl AnvilRuntime {
             last_user_activity_at: Arc::new(std::sync::RwLock::new(Utc::now())),
             goal_sweep_lock: Arc::new(Mutex::new(())),
             pending_builder_questions: Arc::new(Mutex::new(HashMap::new())),
+            active_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            workspace_sync_conflicts: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            burst_destinations: Arc::new(std::sync::RwLock::new(HashMap::new())),
         };
 
         let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
@@ -705,7 +720,7 @@ impl AnvilRuntime {
         let message_count = self.history().count().await.unwrap_or(0) as usize;
         let chat_stack_count = self
             .history()
-            .list_chat_stacks(500)
+            .list_chat_stacks(0)
             .await
             .map(|v| v.len())
             .unwrap_or(0);
@@ -740,12 +755,53 @@ impl AnvilRuntime {
     /// Cleanly reset all conversational/project runtime state (messages, projects, work items,
     /// Markdown KB, active builders, burst crate, outbound bus, and event log) while preserving
     /// this daemon's `NodeId`, paired devices, notification hooks, and cluster topology.
+    ///
+    /// Automatically captures a verified recovery snapshot before wiping non-empty state (`ANV-01`).
     pub async fn reset_runtime(&self) -> Result<()> {
+        let _ = self.reset_runtime_with_recovery().await?;
+        Ok(())
+    }
+
+    /// Cleanly reset runtime state, returning the ID of the automatically captured pre-reset
+    /// recovery snapshot (when live state was non-empty).
+    pub async fn reset_runtime_with_recovery(&self) -> Result<Option<String>> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         self.reset_runtime_locked(true).await
     }
 
-    async fn reset_runtime_locked(&self, emit_reset_event: bool) -> Result<()> {
+    async fn reset_runtime_locked(&self, emit_reset_event: bool) -> Result<Option<String>> {
+        // ANV-01: Capture an automatic verified recovery snapshot before destroying non-empty live state.
+        let mut recovery_snapshot_id: Option<String> = None;
+        if emit_reset_event {
+            let live = self.live_profile_summary().await;
+            let has_state = live.message_count > 0
+                || live.event_count > 0
+                || live.project_count > 0
+                || live.work_item_count > 0
+                || live.kb_doc_count > 0
+                || live.context_count > 0
+                || live.schedule_count > 0;
+            if has_state {
+                let (active_id, active_name) = self.profiles.active_profile_info();
+                let pre_reset_state = self.export_snapshot_inner().await?;
+                let saved = self.profiles.save_snapshot(
+                    Some(format!(
+                        "Pre-Reset Recovery ({active_name}) · {}",
+                        Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+                    )),
+                    Some(format!(
+                        "Automatic recovery snapshot captured before resetting profile '{active_name}' ({} msgs, {} events, {} projects)",
+                        live.message_count, live.event_count, live.project_count
+                    )),
+                    vec!["auto-backup".to_string(), "pre-reset".to_string(), "recovery".to_string()],
+                    active_id,
+                    active_name,
+                    pre_reset_state,
+                )?;
+                recovery_snapshot_id = Some(saved.id);
+            }
+        }
+
         let (old_ingress, old_outbound, old_registry, old_workers, burst_cfg, checkpoint_secs) = {
             let g = self.core.read().expect("runtime core lock");
             (
@@ -893,17 +949,295 @@ impl AnvilRuntime {
             let _ = self.emit_event(DaemonEvent::RuntimeReset);
             let _ = self.emit_event(DaemonEvent::ProfilesCatalogChanged);
         }
-        Ok(())
+        Ok(recovery_snapshot_id)
     }
 
     /// Atomically replace 100% of live Anvil runtime state with `snapshot` while holding
-    /// `self.lifecycle_lock`. Never modifies any external or scratch git repo files on disk.
+    /// `self.lifecycle_lock`. Pre-validates all records, stages disk hydration, and automatically
+    /// rolls back to previous live state if restoration fails (`ANV-03`).
     async fn replace_runtime_state_locked(
         &self,
         snapshot: PeerRuntimeSnapshot,
         target_epoch: u64,
         loaded_notice: Option<(String, String, Option<String>, String)>,
     ) -> Result<()> {
+        // 0. Verify completeness and pre-parse EVERY record strictly BEFORE mutating live state.
+        verify_snapshot_completeness(&snapshot)?;
+        let expected_msgs = snapshot.messages_json.len();
+        let expected_events = snapshot.events.len();
+
+        let mut parsed_msgs = Vec::with_capacity(expected_msgs);
+        for (idx, v) in snapshot.messages_json.into_iter().enumerate() {
+            let msg = serde_json::from_value::<StoredMessage>(v).map_err(|e| {
+                RuntimeError::Storage(format!(
+                    "snapshot message #{idx} failed validation (restoration aborted before mutation): {e}"
+                ))
+            })?;
+            parsed_msgs.push(msg);
+        }
+        parsed_msgs.sort_by_key(|m| m.seq);
+
+        let mut parsed_chats = Vec::with_capacity(snapshot.chat_stacks_json.len());
+        for (idx, v) in snapshot.chat_stacks_json.into_iter().enumerate() {
+            let cs = serde_json::from_value::<ChatStackSummary>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot chat_stack #{idx} invalid: {e}"))
+            })?;
+            parsed_chats.push(cs);
+        }
+        let mut parsed_projects = Vec::with_capacity(snapshot.projects_json.len());
+        for (idx, v) in snapshot.projects_json.into_iter().enumerate() {
+            let proj = serde_json::from_value::<Project>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot project #{idx} invalid: {e}"))
+            })?;
+            parsed_projects.push(proj);
+        }
+        let mut parsed_work_items = Vec::with_capacity(snapshot.work_items_json.len());
+        for (idx, v) in snapshot.work_items_json.into_iter().enumerate() {
+            let wi = serde_json::from_value::<WorkItem>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot work_item #{idx} invalid: {e}"))
+            })?;
+            parsed_work_items.push(wi);
+        }
+        let mut parsed_leases = Vec::with_capacity(snapshot.leases_json.len());
+        for (idx, v) in snapshot.leases_json.into_iter().enumerate() {
+            let lease = serde_json::from_value::<StackLease>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot lease #{idx} invalid: {e}"))
+            })?;
+            parsed_leases.push(lease);
+        }
+        let mut parsed_threads = Vec::with_capacity(snapshot.threads_json.len());
+        for (idx, v) in snapshot.threads_json.into_iter().enumerate() {
+            let thread = serde_json::from_value::<TrackedThread>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot thread #{idx} invalid: {e}"))
+            })?;
+            parsed_threads.push(thread);
+        }
+        let mut parsed_harness_events = Vec::with_capacity(snapshot.harness_events_json.len());
+        for (idx, v) in snapshot.harness_events_json.into_iter().enumerate() {
+            let he = serde_json::from_value::<HarnessEventRecord>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot harness_event #{idx} invalid: {e}"))
+            })?;
+            parsed_harness_events.push(he);
+        }
+        let mut parsed_agent_profiles = Vec::with_capacity(snapshot.agent_profiles_json.len());
+        for (idx, v) in snapshot.agent_profiles_json.into_iter().enumerate() {
+            let ap = serde_json::from_value::<AgentProfile>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot agent_profile #{idx} invalid: {e}"))
+            })?;
+            parsed_agent_profiles.push(ap);
+        }
+        let mut parsed_schedules = Vec::with_capacity(snapshot.schedules_json.len());
+        for (idx, v) in snapshot.schedules_json.into_iter().enumerate() {
+            let st = serde_json::from_value::<ScheduledTask>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot schedule #{idx} invalid: {e}"))
+            })?;
+            parsed_schedules.push(st);
+        }
+        let mut parsed_contexts = Vec::with_capacity(snapshot.composable_contexts_json.len());
+        for (idx, v) in snapshot.composable_contexts_json.into_iter().enumerate() {
+            let ctx = serde_json::from_value::<ComposableContext>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot composable_context #{idx} invalid: {e}"))
+            })?;
+            parsed_contexts.push(ctx);
+        }
+        let mut parsed_goals = Vec::with_capacity(snapshot.global_goals_json.len());
+        for (idx, v) in snapshot.global_goals_json.into_iter().enumerate() {
+            let goal = serde_json::from_value::<GlobalGoalDto>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot global_goal #{idx} invalid: {e}"))
+            })?;
+            parsed_goals.push(goal);
+        }
+        let mut parsed_dispatches = Vec::with_capacity(snapshot.goal_dispatches_json.len());
+        for (idx, v) in snapshot.goal_dispatches_json.into_iter().enumerate() {
+            let d = serde_json::from_value::<GoalDispatchDto>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot goal_dispatch #{idx} invalid: {e}"))
+            })?;
+            parsed_dispatches.push(d);
+        }
+        let mut parsed_qprompts = Vec::with_capacity(snapshot.question_prompts_json.len());
+        for (idx, v) in snapshot.question_prompts_json.into_iter().enumerate() {
+            let qp = serde_json::from_value::<StoredQuestionPromptRow>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot question_prompt #{idx} invalid: {e}"))
+            })?;
+            parsed_qprompts.push(qp);
+        }
+        let mut parsed_idem_keys = Vec::with_capacity(snapshot.idempotency_keys_json.len());
+        for (idx, v) in snapshot.idempotency_keys_json.into_iter().enumerate() {
+            let row = serde_json::from_value::<StoredIdempotencyRow>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot idempotency_key #{idx} invalid: {e}"))
+            })?;
+            parsed_idem_keys.push(row);
+        }
+
+        // 1. Stage new SQLite/KB stores BEFORE stopping/deleting live stores so any hydration failure
+        //    leaves the currently active runtime 100% untouched.
+        let staging_dir = if let Some(ref dir) = self.data_dir {
+            let sdir = dir.join(format!(".restore-staging-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&sdir)?;
+            Some(sdir)
+        } else {
+            None
+        };
+
+        let staged_hydration: Result<(Arc<dyn HistoryStore>, ProjectRegistry)> = async {
+            let history: Arc<dyn HistoryStore> = match &staging_dir {
+                Some(sdir) => Arc::new(
+                    SqliteHistoryStore::open(sdir.join("messages.db"))
+                        .map_err(|e| RuntimeError::Storage(format!("stage messages.db: {e}")))?,
+                ),
+                None => Arc::new(InMemoryHistoryStore::new()),
+            };
+            let project_store: Arc<dyn ProjectStore> = match &staging_dir {
+                Some(sdir) => Arc::new(
+                    SqliteProjectStore::open(sdir.join("projects.db"))
+                        .map_err(|e| RuntimeError::Storage(format!("stage projects.db: {e}")))?,
+                ),
+                None => Arc::new(InMemoryProjectStore::new()),
+            };
+            let kb: Arc<dyn KnowledgeBase> = match &staging_dir {
+                Some(sdir) => Arc::new(MarkdownKb::new(sdir)),
+                None => Arc::new(InMemoryKnowledgeBase::new()),
+            };
+            let git = Arc::new(LocalGitLogReader::new());
+            let registry = ProjectRegistry::new(project_store, kb, git);
+
+            // Bulk-restore messages in one atomic transaction preserving exact `seq`.
+            history
+                .bulk_restore(parsed_msgs)
+                .await
+                .map_err(|e| RuntimeError::Storage(format!("restore messages: {e}")))?;
+            let restored_msg_count = history
+                .count()
+                .await
+                .map_err(|e| RuntimeError::Storage(format!("verify restored messages: {e}")))?;
+            if restored_msg_count as usize != expected_msgs {
+                return Err(RuntimeError::Storage(format!(
+                    "restored message count mismatch: expected {expected_msgs}, got {restored_msg_count}"
+                )));
+            }
+            for chat in parsed_chats {
+                let title = if chat.title.trim().is_empty() {
+                    None
+                } else {
+                    Some(chat.title.as_str())
+                };
+                history
+                    .register_chat_stack(&chat.destination, title)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore chat_stack: {e}")))?;
+            }
+            for proj in parsed_projects {
+                registry
+                    .store()
+                    .upsert_project(&proj)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore project: {e}")))?;
+                registry
+                    .kb()
+                    .ensure_project_kb(&proj)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore project kb: {e}")))?;
+            }
+            for wi in parsed_work_items {
+                registry
+                    .store()
+                    .upsert_work_item(&wi)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore work_item: {e}")))?;
+            }
+            for lease in parsed_leases {
+                registry
+                    .store()
+                    .upsert_lease(&lease)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore lease: {e}")))?;
+            }
+            for thread in parsed_threads {
+                registry
+                    .store()
+                    .upsert_thread(&thread)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore thread: {e}")))?;
+            }
+            registry
+                .store()
+                .upsert_harness_events_batch(&parsed_harness_events)
+                .await
+                .map_err(|e| RuntimeError::Storage(format!("restore harness_events: {e}")))?;
+            for profile in parsed_agent_profiles {
+                registry
+                    .store()
+                    .upsert_agent_profile(&profile)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore agent_profile: {e}")))?;
+            }
+            for task in parsed_schedules {
+                registry
+                    .store()
+                    .upsert_scheduled_task(&task)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore schedule: {e}")))?;
+            }
+            for ctx in parsed_contexts {
+                registry
+                    .store()
+                    .upsert_composable_context(&ctx)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore context: {e}")))?;
+            }
+            for (pid, wid) in snapshot.watermarks {
+                registry
+                    .store()
+                    .set_stack_drain_watermark(&ProjectId::new(pid), &wid)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore watermark: {e}")))?;
+            }
+            for doc in snapshot.kb_docs {
+                let pid = ProjectId::new(doc.project_id);
+                registry
+                    .kb()
+                    .write_doc(&pid, &doc.slug, &doc.title, &doc.content)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore kb doc: {e}")))?;
+            }
+            Ok((history, registry))
+        }
+        .await;
+
+        let (staged_history, staged_registry) = match staged_hydration {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(ref sdir) = staging_dir {
+                    let _ = std::fs::remove_dir_all(sdir);
+                }
+                return Err(err);
+            }
+        };
+
+        // 2. Capture rollback state for daemon.db tables before stopping live tasks & swapping files.
+        let prev_events = {
+            let mut evs = Vec::new();
+            let mut after = 0u64;
+            loop {
+                let batch = self.daemon_store.all_events_after(after, 10_000)?;
+                if batch.is_empty() {
+                    break;
+                }
+                after = batch.last().map(|e| e.cursor.seq).unwrap_or(after);
+                let done = batch.len() < 10_000;
+                evs.extend(batch);
+                if done {
+                    break;
+                }
+            }
+            evs
+        };
+        let prev_pending_replies = self.daemon_store.list_all_pending_replies()?;
+        let prev_qprompts = self.daemon_store.list_all_question_prompts()?;
+        let prev_idem_keys = self.daemon_store.list_all_idempotency_keys()?;
+        let prev_goals = self.daemon_store.list_global_goals()?;
+        let prev_dispatches = self.daemon_store.list_all_goal_dispatches()?;
+
         let (old_ingress, old_outbound, old_registry, old_workers, default_burst, default_chk) = {
             let g = self.core.read().expect("runtime core lock");
             (
@@ -916,7 +1250,7 @@ impl AnvilRuntime {
             )
         };
 
-        // 1. Stop running builders, ingress/outbound buses, and background loops.
+        // 3. Stop running builders, ingress/outbound buses, and background loops.
         if let Ok(projects) = old_registry.list_projects().await {
             for p in projects {
                 let wid = p
@@ -944,157 +1278,212 @@ impl AnvilRuntime {
             cache.clear();
         }
 
-        // 2. Wipe runtime tables & SQLite/KB files (preserving node identity, devices, hooks, peers).
-        self.daemon_store.clear_runtime_tables()?;
-        if let Some(ref dir) = self.data_dir {
-            for rel in [
-                "messages.db",
-                "messages.db-wal",
-                "messages.db-shm",
-                "projects.db",
-                "projects.db-wal",
-                "projects.db-shm",
-            ] {
-                let p = dir.join(rel);
-                if p.exists() {
-                    let _ = std::fs::remove_file(&p);
+        // Drop staged handles before moving staged SQLite files on disk.
+        let (history, registry, rollback_dir) = if let (Some(dir), Some(sdir)) =
+            (&self.data_dir, &staging_dir)
+        {
+            drop(staged_history);
+            drop(staged_registry);
+            let rdir = dir.join(format!(".restore-rollback-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&rdir)?;
+            let move_files = |src_root: &std::path::Path, dst_root: &std::path::Path| -> std::io::Result<()> {
+                for rel in [
+                    "messages.db",
+                    "messages.db-wal",
+                    "messages.db-shm",
+                    "projects.db",
+                    "projects.db-wal",
+                    "projects.db-shm",
+                    "projects",
+                ] {
+                    let src = src_root.join(rel);
+                    let dst = dst_root.join(rel);
+                    if src.exists() {
+                        if dst.exists() {
+                            if dst.is_dir() {
+                                let _ = std::fs::remove_dir_all(&dst);
+                            } else {
+                                let _ = std::fs::remove_file(&dst);
+                            }
+                        }
+                        std::fs::rename(&src, &dst)?;
+                    }
+                }
+                Ok(())
+            };
+            move_files(dir, &rdir)?;
+            if let Err(swap_err) = move_files(sdir, dir) {
+                let _ = move_files(&rdir, dir);
+                let _ = std::fs::remove_dir_all(&rdir);
+                let _ = std::fs::remove_dir_all(sdir);
+                return Err(RuntimeError::Storage(format!(
+                    "atomic snapshot swap failed (previous state restored): {swap_err}"
+                )));
+            }
+            let _ = std::fs::remove_dir_all(sdir);
+
+            let open_res: Result<(Arc<dyn HistoryStore>, ProjectRegistry)> = (|| {
+                let h: Arc<dyn HistoryStore> = Arc::new(
+                    SqliteHistoryStore::open(dir.join("messages.db"))
+                        .map_err(|e| RuntimeError::Storage(format!("reopen messages.db: {e}")))?,
+                );
+                let ps: Arc<dyn ProjectStore> = Arc::new(
+                    SqliteProjectStore::open(dir.join("projects.db"))
+                        .map_err(|e| RuntimeError::Storage(format!("reopen projects.db: {e}")))?,
+                );
+                let kb: Arc<dyn KnowledgeBase> = Arc::new(MarkdownKb::new(dir));
+                let git = Arc::new(LocalGitLogReader::new());
+                Ok((h, ProjectRegistry::new(ps, kb, git)))
+            })();
+            match open_res {
+                Ok((h, reg)) => (h, reg, Some(rdir)),
+                Err(open_err) => {
+                    let _ = move_files(&rdir, dir);
+                    let _ = std::fs::remove_dir_all(&rdir);
+                    return Err(open_err);
                 }
             }
-            let kb_projects = dir.join("projects");
-            if kb_projects.exists() {
-                let _ = std::fs::remove_dir_all(&kb_projects);
-            }
-        }
-
-        let history: Arc<dyn HistoryStore> = match &self.data_dir {
-            Some(dir) => Arc::new(
-                SqliteHistoryStore::open(dir.join("messages.db"))
-                    .map_err(|e| RuntimeError::Storage(format!("reopen messages.db: {e}")))?,
-            ),
-            None => Arc::new(InMemoryHistoryStore::new()),
+        } else {
+            (staged_history, staged_registry, None)
         };
-        let project_store: Arc<dyn ProjectStore> = match &self.data_dir {
-            Some(dir) => Arc::new(
-                SqliteProjectStore::open(dir.join("projects.db"))
-                    .map_err(|e| RuntimeError::Storage(format!("reopen projects.db: {e}")))?,
-            ),
-            None => Arc::new(InMemoryProjectStore::new()),
-        };
-        let kb: Arc<dyn KnowledgeBase> = match &self.data_dir {
-            Some(dir) => Arc::new(MarkdownKb::new(dir)),
-            None => Arc::new(InMemoryKnowledgeBase::new()),
-        };
-        let git = Arc::new(LocalGitLogReader::new());
-        let registry = ProjectRegistry::new(project_store, kb, git);
 
-        // 3. Hydrate messages + chat stacks in exact seq order.
-        let mut parsed_msgs: Vec<StoredMessage> = snapshot
-            .messages_json
-            .into_iter()
-            .filter_map(|v| serde_json::from_value::<StoredMessage>(v).ok())
-            .collect();
-        parsed_msgs.sort_by_key(|m| m.seq);
-        for stored in parsed_msgs {
-            if history.get(&stored.id).await.ok().flatten().is_none() {
-                let mut inbound = InboundMessage::new(stored.sender, stored.content)
-                    .with_id(stored.id)
-                    .with_timestamp(stored.created_at);
-                inbound.metadata = stored.metadata;
-                let _ = history.append(inbound).await;
+        // 4. Hydrate daemon_store tables (rolling back everything cleanly if any error occurs).
+        let daemon_restore_res: Result<()> = (|| {
+            self.daemon_store.clear_runtime_tables()?;
+            let _ = self.daemon_store.insert_replicated_events_batch(&snapshot.events)?;
+            let restored_ev_count = self.daemon_store.count_events()?;
+            if restored_ev_count != expected_events {
+                return Err(RuntimeError::Storage(format!(
+                    "restored event count mismatch: expected {expected_events}, got {restored_ev_count}"
+                )));
             }
-        }
-        for raw_chat in snapshot.chat_stacks_json {
-            if let Ok(chat) = serde_json::from_value::<ChatStackSummary>(raw_chat) {
-                let title = if chat.title.trim().is_empty() {
-                    None
-                } else {
-                    Some(chat.title.as_str())
-                };
-                let _ = history.register_chat_stack(&chat.destination, title).await;
+            for pending in snapshot.pending_replies {
+                self.daemon_store.upsert_pending_reply(&pending)?;
             }
-        }
+            for qp_row in parsed_qprompts {
+                self.daemon_store
+                    .upsert_question_prompt(&qp_row.prompt, qp_row.message_id.as_deref())?;
+            }
+            self.daemon_store.restore_idempotency_keys(&parsed_idem_keys)?;
+            self.daemon_store.replace_global_goals(&parsed_goals)?;
+            self.daemon_store.replace_goal_dispatches(&parsed_dispatches)?;
+            Ok(())
+        })();
 
-        // 4. Hydrate projects, stacks, leases, threads, harness events, specialists, schedules, contexts, watermarks, KB.
-        for raw_proj in snapshot.projects_json {
-            if let Ok(proj) = serde_json::from_value::<Project>(raw_proj) {
-                let _ = registry.store().upsert_project(&proj).await;
-                let _ = registry.kb().ensure_project_kb(&proj).await;
+        if let Err(daemon_err) = daemon_restore_res {
+            let _ = self.daemon_store.clear_runtime_tables();
+            let _ = self.daemon_store.insert_replicated_events_batch(&prev_events);
+            for p in prev_pending_replies {
+                let _ = self.daemon_store.upsert_pending_reply(&p);
             }
-        }
-        for raw_wi in snapshot.work_items_json {
-            if let Ok(wi) = serde_json::from_value::<WorkItem>(raw_wi) {
-                let _ = registry.store().upsert_work_item(&wi).await;
+            for qp in prev_qprompts {
+                let _ = self
+                    .daemon_store
+                    .upsert_question_prompt(&qp.prompt, qp.message_id.as_deref());
             }
-        }
-        for raw_lease in snapshot.leases_json {
-            if let Ok(lease) = serde_json::from_value::<StackLease>(raw_lease) {
-                let _ = registry.store().upsert_lease(&lease).await;
+            let _ = self.daemon_store.restore_idempotency_keys(&prev_idem_keys);
+            let _ = self.daemon_store.replace_global_goals(&prev_goals);
+            let _ = self.daemon_store.replace_goal_dispatches(&prev_dispatches);
+            drop(history);
+            drop(registry);
+            if let (Some(dir), Some(rdir)) = (&self.data_dir, &rollback_dir) {
+                for rel in [
+                    "messages.db",
+                    "messages.db-wal",
+                    "messages.db-shm",
+                    "projects.db",
+                    "projects.db-wal",
+                    "projects.db-shm",
+                    "projects",
+                ] {
+                    let cur = dir.join(rel);
+                    if cur.exists() {
+                        if cur.is_dir() {
+                            let _ = std::fs::remove_dir_all(&cur);
+                        } else {
+                            let _ = std::fs::remove_file(&cur);
+                        }
+                    }
+                    let bak = rdir.join(rel);
+                    if bak.exists() {
+                        let _ = std::fs::rename(&bak, &cur);
+                    }
+                }
+                let _ = std::fs::remove_dir_all(rdir);
             }
-        }
-        for raw_thread in snapshot.threads_json {
-            if let Ok(thread) = serde_json::from_value::<TrackedThread>(raw_thread) {
-                let _ = registry.store().upsert_thread(&thread).await;
-            }
-        }
-        let harness_events: Vec<HarnessEventRecord> = snapshot
-            .harness_events_json
-            .into_iter()
-            .filter_map(|v| serde_json::from_value::<HarnessEventRecord>(v).ok())
-            .collect();
-        let _ = registry.store().upsert_harness_events_batch(&harness_events).await;
-        for raw_profile in snapshot.agent_profiles_json {
-            if let Ok(profile) = serde_json::from_value::<AgentProfile>(raw_profile) {
-                let _ = registry.store().upsert_agent_profile(&profile).await;
-            }
-        }
-        for raw_task in snapshot.schedules_json {
-            if let Ok(task) = serde_json::from_value::<ScheduledTask>(raw_task) {
-                let _ = registry.store().upsert_scheduled_task(&task).await;
-            }
-        }
-        for raw_ctx in snapshot.composable_contexts_json {
-            if let Ok(ctx) = serde_json::from_value::<ComposableContext>(raw_ctx) {
-                let _ = registry.store().upsert_composable_context(&ctx).await;
-            }
-        }
-        for (pid, wid) in snapshot.watermarks {
-            let _ = registry
-                .store()
-                .set_stack_drain_watermark(&ProjectId::new(pid), &wid)
+            let prev_history: Arc<dyn HistoryStore> = match &self.data_dir {
+                Some(dir) => Arc::new(
+                    SqliteHistoryStore::open(dir.join("messages.db")).unwrap_or_else(|_| {
+                        SqliteHistoryStore::in_memory().expect("fallback history")
+                    }),
+                ),
+                None => self.history(),
+            };
+            let prev_reg = match &self.data_dir {
+                Some(dir) => {
+                    let ps: Arc<dyn ProjectStore> = Arc::new(
+                        SqliteProjectStore::open(dir.join("projects.db")).unwrap_or_else(|_| {
+                            SqliteProjectStore::in_memory().expect("fallback projects")
+                        }),
+                    );
+                    ProjectRegistry::new(
+                        ps,
+                        Arc::new(MarkdownKb::new(dir)),
+                        Arc::new(LocalGitLogReader::new()),
+                    )
+                }
+                None => old_registry.clone(),
+            };
+            if let Ok((rb_ingress, rb_burst_rx)) =
+                MessageIngress::spawn(Arc::clone(&prev_history), default_burst.clone())
+                && let Ok(rb_stack) = build_pipeline_stack(
+                    self,
+                    &self.identity.node_id,
+                    self.enable_live_llm,
+                    self.outbound_batch_config,
+                    &self.ai_components,
+                    Arc::clone(&prev_history),
+                    prev_reg.clone(),
+                    old_workers.clone(),
+                )
+            {
+                let (ftx, frx) = mpsc::unbounded_channel();
+                let (atx, arx) = mpsc::unbounded_channel();
+                {
+                    let mut g = self.core.write().expect("runtime core lock");
+                    g.history = prev_history;
+                    g.registry = prev_reg;
+                    g.ingress = rb_ingress;
+                    g.outbound_bus = rb_stack.outbound_bus;
+                    g.floor_tx = ftx;
+                    g.agent_wake_tx = atx;
+                }
+                self.spawn_background_loops(
+                    rb_burst_rx,
+                    frx,
+                    arx,
+                    rb_stack.pipeline,
+                    rb_stack.final_organizer,
+                    default_chk,
+                )
                 .await;
-        }
-        for doc in snapshot.kb_docs {
-            let pid = ProjectId::new(doc.project_id);
-            let _ = registry
-                .kb()
-                .write_doc(&pid, &doc.slug, &doc.title, &doc.content)
-                .await;
+            }
+            return Err(RuntimeError::Storage(format!(
+                "snapshot restoration failed and rolled back cleanly to previous state: {daemon_err}"
+            )));
         }
 
-        // 5. Hydrate daemon event log (in one atomic SQLite transaction) & pending replies.
-        let _ = self.daemon_store.insert_replicated_events_batch(&snapshot.events)?;
-        for pending in snapshot.pending_replies {
-            let _ = self.daemon_store.upsert_pending_reply(&pending);
+        if let Some(ref rdir) = rollback_dir {
+            let _ = std::fs::remove_dir_all(rdir);
         }
-        let restored_goals: Vec<GlobalGoalDto> = snapshot
-            .global_goals_json
-            .into_iter()
-            .filter_map(|v| serde_json::from_value::<GlobalGoalDto>(v).ok())
-            .collect();
-        let _ = self.daemon_store.replace_global_goals(&restored_goals);
-        let restored_dispatches: Vec<GoalDispatchDto> = snapshot
-            .goal_dispatches_json
-            .into_iter()
-            .filter_map(|v| serde_json::from_value::<GoalDispatchDto>(v).ok())
-            .collect();
-        let _ = self.daemon_store.replace_goal_dispatches(&restored_dispatches);
+
         let next_gd_cfg = snapshot
             .goal_director_config
             .unwrap_or_default()
             .clamped();
         let _ = self.update_goal_director_config(next_gd_cfg);
 
-        // 6. Restore building models & burst config.
+        // 5. Restore building models & burst config.
         let restored_models = self.apply_building_models_state(snapshot.building_models);
         let (next_burst, next_chk) = match snapshot.burst_config {
             Some(bc) => {
@@ -1333,16 +1722,13 @@ impl AnvilRuntime {
             RuntimeError::NotFound(format!("profile '{target_profile_id}' not found"))
         })?;
 
-        // 1. Auto-checkpoint the outgoing active profile so zero work is ever lost.
+        // 1. Auto-checkpoint the outgoing active profile and verify completeness BEFORE switching (`ANV-03`).
         let outgoing_snapshot = self.export_snapshot_inner().await?;
+        verify_snapshot_completeness(&outgoing_snapshot)?;
         self.profiles
             .save_profile_state(&current_id, &outgoing_snapshot)?;
 
-        // 2. Load the target profile's saved runtime state (or clean empty snapshot if brand-new).
-        //    Compute `target_epoch` WITHOUT writing it early to `cluster_meta`: only
-        //    `replace_runtime_state_locked` publishes the new epoch AFTER the new DBs & core
-        //    are atomically swapped, preventing followers from pulling a pre-swap snapshot
-        //    tagged with the new epoch.
+        // 2. Load and verify the target profile's saved runtime state (or clean empty snapshot if brand-new).
         let target_epoch = self.state_epoch().saturating_add(1);
         let mut target_state = self
             .profiles
@@ -1357,12 +1743,13 @@ impl AnvilRuntime {
                     Some(self.current_burst_snapshot()),
                 )
             });
+        verify_snapshot_completeness(&target_state)?;
         target_state.state_epoch = target_epoch;
         target_state.active_profile_id = Some(target_meta.id.clone());
         target_state.active_profile_name = Some(target_meta.name.clone());
 
-        // 3. Mark target active and swap runtime state atomically.
-        self.profiles.set_active_profile(&target_meta.id)?;
+        // 3. Atomically swap runtime state FIRST, and only update `index.json` active profile AFTER
+        //    swap succeeds so failed switches never leave `index.json` pointing to a broken profile.
         self.replace_runtime_state_locked(
             target_state,
             target_epoch,
@@ -1374,6 +1761,7 @@ impl AnvilRuntime {
             )),
         )
         .await?;
+        self.profiles.set_active_profile(&target_meta.id)?;
         Ok(())
     }
 
@@ -1409,32 +1797,46 @@ impl AnvilRuntime {
             .list_catalog(self.state_epoch(), Some(live_summary)))
     }
 
-    /// Capture an immutable, reusable snapshot of the currently active profile's complete Anvil
-    /// runtime state without interrupting running state or modifying any git repositories on disk.
+    /// Capture an immutable, reusable snapshot (full or incremental delta) of the currently active
+    /// profile's complete Anvil runtime state without interrupting running state (`ANV-03`).
     pub async fn capture_snapshot(
         &self,
         name: Option<String>,
         description: Option<String>,
         tags: Vec<String>,
     ) -> Result<RuntimeSnapshotDto> {
+        self.capture_snapshot_with_options(name, description, tags, false, None)
+            .await
+    }
+
+    pub async fn capture_snapshot_with_options(
+        &self,
+        name: Option<String>,
+        description: Option<String>,
+        tags: Vec<String>,
+        incremental: bool,
+        base_snapshot_id: Option<String>,
+    ) -> Result<RuntimeSnapshotDto> {
         let (active_id, active_name) = self.profiles.active_profile_info();
         let state = self.export_snapshot().await?;
-        // Also refresh the active profile's durable checkpoint on disk opportunistically.
         let _ = self.profiles.save_profile_state(&active_id, &state);
-        let meta = self.profiles.save_snapshot(
+        let meta = self.profiles.save_snapshot_with_options(
             name,
             description,
             tags,
             active_id,
             active_name,
             state,
+            incremental,
+            base_snapshot_id,
         )?;
         let _ = self.emit_event(DaemonEvent::ProfilesCatalogChanged);
         Ok(meta)
     }
 
     /// Revisit (restore) an immutable saved snapshot into the currently active profile.
-    /// The snapshot itself remains immutable and reusable for unlimited future revisits.
+    /// Verifies integrity, captures mandatory recovery backup when requested, swaps atomically,
+    /// and updates the active profile checkpoint only AFTER restoration succeeds (`ANV-03`).
     pub async fn restore_snapshot(
         &self,
         snapshot_id: &str,
@@ -1442,21 +1844,22 @@ impl AnvilRuntime {
     ) -> Result<ProfileCatalogDto> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         let stored = self.profiles.load_snapshot(snapshot_id)?;
+        verify_snapshot_completeness(&stored.state)?;
         let (active_id, active_name) = self.profiles.active_profile_info();
 
         if backup_current {
             let current_state = self.export_snapshot_inner().await?;
-            let _ = self.profiles.save_snapshot(
+            self.profiles.save_snapshot(
                 Some(format!("Auto-backup ({active_name}) before {}", stored.meta.name)),
                 Some(format!(
                     "Automatic safety backup captured before revisiting snapshot '{}'",
                     stored.meta.id
                 )),
-                vec!["auto-backup".to_string()],
+                vec!["auto-backup".to_string(), "recovery".to_string()],
                 active_id.clone(),
                 active_name.clone(),
                 current_state,
-            );
+            )?;
         }
 
         let target_epoch = self.state_epoch().saturating_add(1);
@@ -1465,18 +1868,20 @@ impl AnvilRuntime {
         next_state.active_profile_id = Some(active_id.clone());
         next_state.active_profile_name = Some(active_name.clone());
 
-        self.profiles.save_profile_state(&active_id, &next_state)?;
+        let checkpoint_copy = next_state.clone();
         self.replace_runtime_state_locked(
             next_state,
             target_epoch,
             Some((
-                active_id,
+                active_id.clone(),
                 active_name,
                 Some(stored.meta.id.clone()),
                 "snapshot_restored".to_string(),
             )),
         )
         .await?;
+        self.profiles
+            .save_profile_state(&active_id, &checkpoint_copy)?;
 
         let live_summary = self.live_profile_summary().await;
         Ok(self
@@ -2200,6 +2605,22 @@ impl AnvilRuntime {
         goal.title = goal.title.trim().to_string();
         goal.description = goal.description.trim().to_string();
         let saved = self.daemon_store.upsert_global_goal(goal)?;
+        // ANV-06: If a Global Goal is paused, achieved, or archived, atomically cancel any pending dispatches.
+        if saved.status != GlobalGoalStatus::Active {
+            let reason = format!(
+                "Parent Global Goal `{}` transitioned to `{}`",
+                saved.title,
+                saved.status.as_str()
+            );
+            if let Ok(cancelled) =
+                self.daemon_store
+                    .cancel_pending_dispatches_for_goal(&saved.id, &reason, Utc::now())
+            {
+                for d in cancelled {
+                    let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated { dispatch: d });
+                }
+            }
+        }
         let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated {
             goal: saved.clone(),
         });
@@ -2207,7 +2628,17 @@ impl AnvilRuntime {
     }
 
     pub fn delete_global_goal(&self, goal_id: &str) -> Result<bool> {
-        let removed = self.daemon_store.delete_global_goal(goal_id)?;
+        // ANV-06: Atomically delete the goal AND cancel all pending dispatches in one transaction.
+        let (removed, cancelled) = self
+            .daemon_store
+            .delete_global_goal_and_cancel_dispatches(
+                goal_id,
+                "Parent Global Goal was deleted",
+                Utc::now(),
+            )?;
+        for d in cancelled {
+            let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated { dispatch: d });
+        }
         if removed {
             let _ = self.emit_event(DaemonEvent::GlobalGoalDeleted {
                 goal_id: goal_id.to_string(),
@@ -2361,6 +2792,12 @@ impl AnvilRuntime {
             )));
         }
         let pid = ProjectId::new(project_id.trim());
+        if !goal.applies_to_project(pid.as_str()) {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "Global Goal `{}` does not apply to project `{pid}`",
+                goal.title
+            )));
+        }
         let proj = self
             .registry()
             .store()
@@ -2370,6 +2807,30 @@ impl AnvilRuntime {
             .ok_or_else(|| RuntimeError::NotFound(format!("project `{pid}` not found")))?;
 
         let cfg = self.goal_director_config();
+        // ANV-06: Deduplicate pending/active dispatches for the same (goal, project) and honor concurrency cap.
+        let active_or_pending = self.daemon_store.active_or_pending_goal_dispatches()?;
+        if let Some(existing) = active_or_pending
+            .iter()
+            .find(|d| d.goal_id == goal.id && d.project_id == proj.id.as_str())
+        {
+            return Err(RuntimeError::Conflict(format!(
+                "Goal `{}` already has a `{}` dispatch (`{}`) for project `{}`",
+                goal.title,
+                existing.status.as_str(),
+                existing.id,
+                proj.id
+            )));
+        }
+        let in_flight_count = active_or_pending
+            .iter()
+            .filter(|d| matches!(d.status, GoalDispatchStatus::Dispatched))
+            .count();
+        if in_flight_count >= cfg.max_concurrent_goal_runs.max(1) as usize {
+            return Err(RuntimeError::Conflict(format!(
+                "max concurrent goal runs ({}) already active",
+                cfg.max_concurrent_goal_runs.max(1)
+            )));
+        }
         let quotas = self.inspect_subscription_quotas(false).await;
         let matching_window = quotas
             .subscriptions
@@ -2399,13 +2860,16 @@ impl AnvilRuntime {
         let veto_secs = veto_window_secs_override
             .unwrap_or(cfg.veto_window_secs)
             .clamp(15, 3600);
-        let (status, execute_at) = match goal.autonomy {
+        let (status, execute_at, immediate_mode) = match goal.autonomy {
             GoalAutonomyMode::PreFlightVeto => (
                 GoalDispatchStatus::PendingVeto,
                 Some(now + chrono::Duration::seconds(veto_secs as i64)),
+                false,
             ),
-            GoalAutonomyMode::ProposeOnly => (GoalDispatchStatus::AwaitingApproval, None),
-            GoalAutonomyMode::Immediate => (GoalDispatchStatus::PendingVeto, Some(now)),
+            GoalAutonomyMode::ProposeOnly => (GoalDispatchStatus::AwaitingApproval, None, false),
+            // ANV-06: Leave `execute_at = None` for Immediate mode so the 5s countdown ticker can
+            // never race and double-dispatch it before `dispatch_goal_to_project` runs below.
+            GoalAutonomyMode::Immediate => (GoalDispatchStatus::PendingVeto, None, true),
         };
 
         let dispatch = GoalDispatchDto {
@@ -2451,16 +2915,12 @@ impl AnvilRuntime {
             dispatch: dispatch.clone(),
         });
 
-        if matches!(
-            status,
-            GoalDispatchStatus::PendingVeto | GoalDispatchStatus::AwaitingApproval
-        ) && dispatch.execute_at.is_none_or(|t| t > now)
-        {
+        if !immediate_mode {
             self.publish_goal_dispatch_notice(&dispatch, veto_secs).await;
             return Ok(dispatch);
         }
 
-        // Immediate autonomy mode: dispatch straight away.
+        // Immediate autonomy mode: dispatch straight away (atomically claimed inside `dispatch_goal_to_project`).
         self.dispatch_goal_to_project(dispatch, true).await
     }
 
@@ -2528,34 +2988,23 @@ impl AnvilRuntime {
         let _ = self.outbound_bus().publish(item).await;
     }
 
-    /// Veto / cancel a staged pre-flight or awaiting-approval Goal Director dispatch.
+    /// Atomically veto / cancel a staged pre-flight or awaiting-approval Goal Director dispatch (`ANV-06`).
     pub async fn veto_goal_dispatch(
         &self,
         dispatch_id: &str,
         reason: Option<String>,
     ) -> Result<GoalDispatchDto> {
-        let mut dispatch = self
-            .daemon_store
-            .get_goal_dispatch(dispatch_id)?
-            .ok_or_else(|| {
-                RuntimeError::NotFound(format!("Goal dispatch `{dispatch_id}` not found"))
-            })?;
-        if !dispatch.status.is_pending() {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "Goal dispatch `{dispatch_id}` is already `{}` and cannot be vetoed",
-                dispatch.status.as_str()
-            )));
-        }
         let now = Utc::now();
         let note = reason
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Stopped by user before dispatch".to_string());
-        dispatch.status = GoalDispatchStatus::Vetoed;
-        dispatch.execute_at = None;
-        dispatch.resolved_at = Some(now);
-        dispatch.resolution_note = Some(note.clone());
-        self.daemon_store.upsert_goal_dispatch(&dispatch)?;
+        let dispatch = self
+            .daemon_store
+            .atomic_veto_goal_dispatch(dispatch_id, &note, now)?
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("Goal dispatch `{dispatch_id}` not found"))
+            })?;
         let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
             dispatch: dispatch.clone(),
         });
@@ -2593,17 +3042,58 @@ impl AnvilRuntime {
                 dispatch.status.as_str()
             )));
         }
+        let parent_goal = self.daemon_store.get_global_goal(&dispatch.goal_id)?;
+        if !parent_goal.is_some_and(|g| g.status == GlobalGoalStatus::Active) {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "Parent Global Goal `{}` was deleted or is no longer active",
+                dispatch.goal_id
+            )));
+        }
         self.dispatch_goal_to_project(dispatch, true).await
     }
 
-    /// Final pre-execution safety check + delivery of a Goal Director packet to the project's Docking Pad.
+    /// Final pre-execution safety check + atomic authorization CAS + delivery of a Goal Director
+    /// packet to the project's Docking Pad (`ANV-06`).
     pub async fn dispatch_goal_to_project(
         &self,
-        mut dispatch: GoalDispatchDto,
+        dispatch: GoalDispatchDto,
         manual_override: bool,
     ) -> Result<GoalDispatchDto> {
+        // 1. Pre-flight check against authoritative SQLite state BEFORE any async I/O.
+        let latest = self
+            .daemon_store
+            .get_goal_dispatch(&dispatch.id)?
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("Goal dispatch `{}` not found", dispatch.id))
+            })?;
+        if !latest.status.is_pending() {
+            return Err(RuntimeError::Conflict(format!(
+                "Goal dispatch `{}` cannot execute: current status is `{}`",
+                latest.id,
+                latest.status.as_str()
+            )));
+        }
+        let parent_active = self
+            .daemon_store
+            .get_global_goal(&latest.goal_id)?
+            .is_some_and(|g| g.status == GlobalGoalStatus::Active);
+        if !parent_active {
+            let cancelled = self.daemon_store.cancel_pending_dispatches_for_goal(
+                &latest.goal_id,
+                "Parent Global Goal was deleted or is no longer active",
+                Utc::now(),
+            )?;
+            for d in &cancelled {
+                let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated { dispatch: d.clone() });
+            }
+            return Err(RuntimeError::Conflict(format!(
+                "Goal dispatch `{}` cancelled: parent Global Goal `{}` was deleted or deactivated",
+                latest.id, latest.goal_id
+            )));
+        }
+
         let cfg = self.goal_director_config();
-        let pid = ProjectId::new(dispatch.project_id.clone());
+        let pid = ProjectId::new(latest.project_id.clone());
 
         if !manual_override {
             // Re-verify project is still idle unless allow_busy_projects is enabled.
@@ -2611,7 +3101,7 @@ impl AnvilRuntime {
                 if snap.project.properties.builder_paused {
                     return self
                         .mark_goal_dispatch_skipped(
-                            dispatch,
+                            latest,
                             "Target project builder is paused".to_string(),
                         )
                         .await;
@@ -2619,7 +3109,7 @@ impl AnvilRuntime {
                 if !cfg.allow_busy_projects && snap.stack.active.is_some() {
                     return self
                         .mark_goal_dispatch_skipped(
-                            dispatch,
+                            latest,
                             "Target project became busy with active work before dispatch"
                                 .to_string(),
                         )
@@ -2631,8 +3121,8 @@ impl AnvilRuntime {
             if let Some(sub) = quotas
                 .subscriptions
                 .iter()
-                .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&dispatch.provider))
-                && let Some(w) = dispatch
+                .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&latest.provider))
+                && let Some(w) = latest
                     .window_id
                     .as_deref()
                     .and_then(|wid| sub.windows.iter().find(|w| w.id == wid))
@@ -2641,14 +3131,57 @@ impl AnvilRuntime {
             {
                 let skip_msg = format!(
                     "Provider `{}` dropped to {:.1}% remaining (below {:.1}% reserve floor)",
-                    dispatch.provider, w.remaining_percent, cfg.reserve_floor_percent
+                    latest.provider, w.remaining_percent, cfg.reserve_floor_percent
                 );
-                return self.mark_goal_dispatch_skipped(dispatch, skip_msg).await;
+                return self.mark_goal_dispatch_skipped(latest, skip_msg).await;
             }
         }
 
+        // 2. IMMEDIATELY BEFORE execution, perform an atomic SQLite CAS that:
+        //    - verifies the dispatch is still pending (not vetoed or already dispatched during awaits),
+        //    - revalidates parent Global Goal still exists & is Active,
+        //    - prevents duplicate concurrent dispatches for the same (goal_id, project_id),
+        //    - atomically transitions status -> Dispatched.
         let now = Utc::now();
         let signal_id = format!("sig-gd-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let dispatch = match self
+            .daemon_store
+            .claim_goal_dispatch_for_execution(&latest.id, now, &signal_id)?
+        {
+            GoalDispatchClaimOutcome::Claimed(claimed) => claimed,
+            GoalDispatchClaimOutcome::NotFound => {
+                return Err(RuntimeError::NotFound(format!(
+                    "Goal dispatch `{}` no longer exists",
+                    latest.id
+                )));
+            }
+            GoalDispatchClaimOutcome::AlreadyResolved(existing) => {
+                return Err(RuntimeError::Conflict(format!(
+                    "Goal dispatch `{}` was already `{}` before execution",
+                    existing.id,
+                    existing.status.as_str()
+                )));
+            }
+            GoalDispatchClaimOutcome::ParentGoalInactive(vetoed) => {
+                let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+                    dispatch: vetoed.clone(),
+                });
+                return Err(RuntimeError::Conflict(format!(
+                    "Goal dispatch `{}` aborted: parent Global Goal `{}` was deleted or deactivated",
+                    vetoed.id, vetoed.goal_id
+                )));
+            }
+            GoalDispatchClaimOutcome::DuplicateInFlight(skipped) => {
+                let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+                    dispatch: skipped.clone(),
+                });
+                return Err(RuntimeError::Conflict(format!(
+                    "Goal dispatch `{}` skipped: duplicate dispatch already in flight",
+                    skipped.id
+                )));
+            }
+        };
+
         let packet_summary = format!(
             "[Global Goal: {} ({}) | Dispatch: {}]\n\
              Task: {}\n\
@@ -2698,12 +3231,6 @@ impl AnvilRuntime {
             project_id: pid,
             signal: Box::new(packet),
         });
-
-        dispatch.status = GoalDispatchStatus::Dispatched;
-        dispatch.dispatched_at = Some(now);
-        dispatch.execute_at = None;
-        dispatch.signal_id = Some(signal_id);
-        self.daemon_store.upsert_goal_dispatch(&dispatch)?;
         let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
             dispatch: dispatch.clone(),
         });
@@ -3406,6 +3933,8 @@ impl AnvilRuntime {
                             project_id: None,
                             model: configured_model,
                             error: err.to_string(),
+                            destination: None,
+                            message_ids: Vec::new(),
                         });
                     }
                     fallback_advisory
@@ -4485,6 +5014,30 @@ impl AnvilRuntime {
         target_path: Option<&str>,
         promote_primary: bool,
     ) -> Result<WorkspaceReplicationReport> {
+        self.sync_project_workspace_with_options(
+            project_id,
+            target_worker,
+            source_worker,
+            target_path,
+            promote_primary,
+            false,
+            false,
+        )
+        .await
+    }
+
+    /// Replicate a project's git repository with explicit divergence/conflict handling options.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sync_project_workspace_with_options(
+        &self,
+        project_id: &ProjectId,
+        target_worker: &str,
+        source_worker: Option<&str>,
+        target_path: Option<&str>,
+        promote_primary: bool,
+        force_overwrite: bool,
+        create_backup_ref: bool,
+    ) -> Result<WorkspaceReplicationReport> {
         let reg = self.registry();
         let workers = self.workers();
         let proj = reg
@@ -4534,28 +5087,54 @@ impl AnvilRuntime {
             )));
         };
 
-        // Reuse existing replica path on target_worker when present so incremental builds stay warm!
+        // Reuse existing replica path & recorded sync baseline on target_worker so incremental
+        // builds stay warm and destination-only changes are accurately distinguished from fast-forwards.
+        let existing_target_replica = proj
+            .properties
+            .replica_for_worker(target_wid.as_str())
+            .or_else(|| proj.properties.replica_for_worker(target_worker))
+            .cloned();
         let existing_target_path = target_path
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .or_else(|| {
-                proj.properties
-                    .replica_for_worker(target_wid.as_str())
-                    .or_else(|| proj.properties.replica_for_worker(target_worker))
-                    .map(|r| r.path.clone())
-            });
+            .or_else(|| existing_target_replica.as_ref().map(|r| r.path.clone()));
+
+        let repl_options = anvil_workers::WorkspaceReplicationOptions {
+            baseline_head: existing_target_replica
+                .as_ref()
+                .and_then(|r| r.head_commit.clone()),
+            baseline_tree_oid: existing_target_replica
+                .as_ref()
+                .and_then(|r| r.working_tree_oid.clone()),
+            force_overwrite,
+            create_backup_ref,
+        };
 
         let report = workers
-            .replicate_workspace(
+            .replicate_workspace_with_options(
                 project_id,
                 &source_wid,
                 &source_path,
                 &target_wid,
                 existing_target_path.as_deref(),
+                repl_options,
             )
             .await
             .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+
+        if let Some(conflict) = report.conflict.clone() {
+            self.record_workspace_sync_conflict(conflict.clone());
+            return Err(RuntimeError::Conflict(format!(
+                "workspace sync conflict '{}' detected on `{}:{}`: {} ({} file(s), {} destination commit(s) ahead). Destination files were preserved; inspect and resolve the conflict before synchronizing.",
+                conflict.conflict_id,
+                conflict.target_label,
+                conflict.target_path,
+                conflict.reason,
+                conflict.files.len(),
+                conflict.destination_commits_ahead
+            )));
+        }
 
         let sync_gen = proj.properties.next_sync_generation();
         let src_label = workers.worker_label_for(&report.source_worker).await;
@@ -4568,6 +5147,7 @@ impl AnvilRuntime {
             sync_commit: report.sync_commit.clone(),
             has_dirty_snapshot: report.has_dirty_snapshot,
             sync_generation: sync_gen,
+            working_tree_oid: report.working_tree_oid.clone(),
             last_synced_at: Utc::now(),
         };
         let target_replica = WorkspaceReplica {
@@ -4579,6 +5159,7 @@ impl AnvilRuntime {
             sync_commit: report.sync_commit.clone(),
             has_dirty_snapshot: report.has_dirty_snapshot,
             sync_generation: sync_gen,
+            working_tree_oid: report.working_tree_oid.clone(),
             last_synced_at: Utc::now(),
         };
 
@@ -4661,6 +5242,7 @@ impl AnvilRuntime {
     pub async fn health(&self) -> DaemonHealthDto {
         let mesh = self.mesh.inspect_self().await;
         let (active_profile_id, active_profile_name) = self.profiles.active_profile_info();
+        let cluster_st = self.leadership.cluster_status(self.head_cursor(), mesh.clone());
         DaemonHealthDto {
             ok: true,
             service: "anvil-agentd".to_string(),
@@ -4680,6 +5262,260 @@ impl AnvilRuntime {
             active_profile_id: Some(active_profile_id),
             active_profile_name: Some(active_profile_name),
             state_epoch: self.state_epoch(),
+            writable: cluster_st.writable,
+            cluster_health: cluster_st.cluster_health,
+            auth_scopes: Vec::new(),
+        }
+    }
+
+    // --- Active Remote Session Registry (ANV-04) ---
+
+    pub fn register_active_session(
+        &self,
+        dto: ActiveSessionDto,
+        disconnect_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    ) {
+        if let Ok(mut map) = self.active_sessions.write() {
+            map.insert(dto.session_id.clone(), TrackedActiveSession { dto, disconnect_tx });
+        }
+    }
+
+    pub fn touch_active_session(&self, session_id: &str) {
+        if let Ok(mut map) = self.active_sessions.write()
+            && let Some(entry) = map.get_mut(session_id)
+        {
+            entry.dto.last_seen_at = Utc::now();
+        }
+    }
+
+    pub fn update_active_session_scopes(&self, device_id: &str, scopes: &[AuthScope]) {
+        if let Ok(mut map) = self.active_sessions.write() {
+            for entry in map.values_mut() {
+                if entry.dto.device_id.as_deref() == Some(device_id) {
+                    entry.dto.scopes = scopes.to_vec();
+                }
+            }
+        }
+    }
+
+    pub fn unregister_active_session(&self, session_id: &str) {
+        if let Ok(mut map) = self.active_sessions.write() {
+            map.remove(session_id);
+        }
+    }
+
+    pub fn list_active_sessions(&self) -> Vec<ActiveSessionDto> {
+        let mut sessions: Vec<ActiveSessionDto> = self
+            .active_sessions
+            .read()
+            .map(|m| m.values().map(|s| s.dto.clone()).collect())
+            .unwrap_or_default();
+        sessions.sort_by(|a, b| b.last_seen_at.cmp(&a.last_seen_at));
+        sessions
+    }
+
+    pub fn disconnect_active_session(&self, session_id: &str) -> bool {
+        if let Ok(mut map) = self.active_sessions.write()
+            && let Some(mut entry) = map.remove(session_id)
+        {
+            if let Some(tx) = entry.disconnect_tx.take() {
+                let _ = tx.send(());
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn disconnect_device_sessions(&self, device_id: &str) -> usize {
+        let mut count = 0usize;
+        if let Ok(mut map) = self.active_sessions.write() {
+            let ids: Vec<String> = map
+                .iter()
+                .filter(|(_, s)| s.dto.device_id.as_deref() == Some(device_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for id in ids {
+                if let Some(mut entry) = map.remove(&id) {
+                    if let Some(tx) = entry.disconnect_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    // --- Workspace Sync Conflict Registry (ANV-02) ---
+
+    pub fn record_workspace_sync_conflict(&self, conflict: WorkspaceSyncConflictDto) {
+        if let Ok(mut map) = self.workspace_sync_conflicts.write() {
+            map.insert(conflict.conflict_id.clone(), conflict.clone());
+        }
+        let _ = self.emit_event(DaemonEvent::WorkspaceSyncConflictDetected { conflict });
+    }
+
+    pub fn list_workspace_sync_conflicts(
+        &self,
+        project_id: Option<&str>,
+    ) -> Vec<WorkspaceSyncConflictDto> {
+        let mut list: Vec<WorkspaceSyncConflictDto> = self
+            .workspace_sync_conflicts
+            .read()
+            .map(|m| {
+                m.values()
+                    .filter(|c| project_id.is_none_or(|pid| c.project_id == pid))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        list.sort_by(|a, b| b.detected_at.cmp(&a.detected_at));
+        list
+    }
+
+    pub fn take_workspace_sync_conflict(&self, conflict_id: &str) -> Option<WorkspaceSyncConflictDto> {
+        self.workspace_sync_conflicts
+            .write()
+            .ok()
+            .and_then(|mut m| m.remove(conflict_id))
+    }
+
+    // --- Quorum Suspension & Reconciliation (ANV-07) ---
+
+    /// Emit `ClusterQuorumChanged` whenever quorum health, writability, or reconciliation state updates.
+    pub fn emit_cluster_quorum_changed(&self) {
+        let st = self.leadership.cluster_status(
+            self.head_cursor(),
+            anvil_protocol::MeshLocalEndpoint::default(),
+        );
+        let _ = self.emit_event(DaemonEvent::ClusterQuorumChanged {
+            cluster_health: st.cluster_health,
+            has_quorum: st.has_quorum,
+            writable: st.writable,
+            reachable_voting_nodes: st.reachable_voting_nodes,
+            total_voting_nodes: st.total_voting_nodes,
+            reason: st.degraded_reason,
+            pending_reconciliation: st.pending_reconciliation,
+        });
+    }
+
+    /// Suspend conflicting local builder execution when leadership loses quorum during a partition (`ANV-07`).
+    pub async fn suspend_conflicting_execution(&self) {
+        if let Ok(projects) = self.registry().list_projects().await {
+            for p in projects {
+                let wid = p
+                    .properties
+                    .git_repo
+                    .as_acquired()
+                    .map(|b| b.worker_id.clone())
+                    .unwrap_or_else(WorkerId::local);
+                let _ = self
+                    .workers()
+                    .abort(&p.id, &wid, p.properties.preferred_harness)
+                    .await;
+            }
+        }
+        self.emit_cluster_quorum_changed();
+    }
+
+    /// Capture a recovery snapshot of diverged local state and flag explicit reconciliation (`ANV-07`).
+    pub async fn flag_partition_divergence(
+        &self,
+        local_term: u64,
+        local_seq: u64,
+        leader_id: NodeId,
+        leader_term: u64,
+        leader_seq: u64,
+        reason: String,
+    ) -> ReconciliationSummaryDto {
+        let (active_id, active_name) = self.profiles.active_profile_info();
+        let recovery_snapshot_id = match self.export_snapshot().await {
+            Ok(snap) => self
+                .profiles
+                .save_snapshot(
+                    Some(format!(
+                        "Partition Diverged Backup ({}) · term {local_term} seq {local_seq}",
+                        self.identity.label
+                    )),
+                    Some(reason.clone()),
+                    vec![
+                        "auto-backup".to_string(),
+                        "partition-diverged".to_string(),
+                        "recovery".to_string(),
+                    ],
+                    active_id,
+                    active_name,
+                    snap,
+                )
+                .ok()
+                .map(|m| m.id),
+            Err(_) => None,
+        };
+        let summary = ReconciliationSummaryDto {
+            detected_at: Utc::now(),
+            local_term,
+            local_seq,
+            leader_id,
+            leader_term,
+            leader_seq,
+            reason,
+            recovery_snapshot_id,
+        };
+        self.leadership.set_pending_reconciliation(summary.clone());
+        self.emit_cluster_quorum_changed();
+        summary
+    }
+
+    /// Explicitly reconcile diverged state after connectivity returns (`ANV-07`).
+    pub async fn reconcile_cluster(
+        &self,
+        strategy: ReconciliationStrategy,
+    ) -> Result<String> {
+        let pending = self.leadership.pending_reconciliation();
+        match strategy {
+            ReconciliationStrategy::BackupAndAdoptLeader => {
+                let (active_id, active_name) = self.profiles.active_profile_info();
+                let backup_id = if pending
+                    .as_ref()
+                    .and_then(|p| p.recovery_snapshot_id.as_ref())
+                    .is_some()
+                {
+                    pending.as_ref().and_then(|p| p.recovery_snapshot_id.clone())
+                } else {
+                    let snap = self.export_snapshot().await?;
+                    let saved = self.profiles.save_snapshot(
+                        Some(format!(
+                            "Pre-Reconcile Backup ({}) · {}",
+                            self.identity.label,
+                            Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+                        )),
+                        Some("Manual backup captured before adopting leader state".to_string()),
+                        vec!["auto-backup".to_string(), "reconciliation".to_string()],
+                        active_id,
+                        active_name,
+                        snap,
+                    )?;
+                    Some(saved.id)
+                };
+                self.leadership.clear_pending_reconciliation();
+                self.emit_cluster_quorum_changed();
+                Ok(match backup_id {
+                    Some(id) => format!(
+                        "Reconciliation approved (backup snapshot '{id}' preserved); adopting authoritative leader state"
+                    ),
+                    None => "Reconciliation approved; adopting authoritative leader state".to_string(),
+                })
+            }
+            ReconciliationStrategy::AdoptLeader => {
+                self.leadership.clear_pending_reconciliation();
+                self.emit_cluster_quorum_changed();
+                Ok("Reconciliation approved; adopting authoritative leader state".to_string())
+            }
+            ReconciliationStrategy::Acknowledge => {
+                self.leadership.clear_pending_reconciliation();
+                self.emit_cluster_quorum_changed();
+                Ok("Cluster reconciliation state cleared".to_string())
+            }
         }
     }
 
@@ -4745,7 +5581,7 @@ impl AnvilRuntime {
             }
         }
         let term = self.leadership.current_term().max(1);
-        let env = if event.is_durable() && self.leadership.is_leader() {
+        let env = if event.is_durable() && self.leadership.is_writable_leader() {
             self.daemon_store
                 .append_event(term, &self.identity.node_id, event)?
         } else {
@@ -4948,16 +5784,55 @@ impl AnvilRuntime {
     /// Execute one canonical [`ClientRequestFrame`].
     ///
     /// - Read operations run directly against local (or replicated) state on any peer.
-    /// - Mutating operations require `Leader` role; when called on a Follower, returns
-    ///   `WireErrorCode::NotLeader { leader_addr }` so `anvil-agentd` can transparently forward
-    ///   the request to the current Leader!
-    /// - `trusted_local`: true on local Unix Domain Socket connections (allows pairing/device admin).
+    /// - Mutating operations require continuing writable `Leader` authority (`ANV-07`).
+    /// - `trusted_local`: true on local UDS / Admin connections (`[View, Execute, Admin]`),
+    ///   false for standard paired devices (`[View, Execute]`).
     pub async fn execute_request(
         &self,
         frame: ClientRequestFrame,
         trusted_local: bool,
     ) -> DaemonWireFrame {
+        let scopes = if trusted_local {
+            AuthScope::full_admin()
+        } else {
+            AuthScope::default_paired()
+        };
+        self.execute_request_with_scopes(frame, &scopes, None).await
+    }
+
+    /// Execute a client RPC enforcing explicit [`AuthScope`] permissions (`ANV-04`) and
+    /// continuing quorum write authority (`ANV-07`).
+    pub async fn execute_request_with_scopes(
+        &self,
+        frame: ClientRequestFrame,
+        caller_scopes: &[AuthScope],
+        caller_device_id: Option<&str>,
+    ) -> DaemonWireFrame {
         let req_id = frame.request_id.clone();
+
+        // ANV-04: Enforce fine-grained View / Execute / Admin permission separation.
+        if !matches!(
+            frame.request,
+            ClientRequest::Hello { .. }
+                | ClientRequest::Ping
+                | ClientRequest::GetHealth
+                | ClientRequest::ClaimPairingCode { .. }
+        ) {
+            let needed = required_scope_for_request(&frame.request);
+            if !AuthScope::set_allows(caller_scopes, needed) {
+                return DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(
+                        WireErrorCode::Unauthorized,
+                        format!(
+                            "insufficient permissions: operation requires '{}' scope (caller has {:?})",
+                            needed.as_str(),
+                            caller_scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>()
+                        ),
+                    ),
+                );
+            }
+        }
 
         // Check idempotency cache before performing any mutating work.
         if let Some(idem) = frame
@@ -4970,22 +5845,41 @@ impl AnvilRuntime {
             return retag_cached_response(cached, req_id);
         }
 
-        if request_requires_leader(&frame.request) && !self.leadership.is_leader() {
+        // ANV-07: Enforce continuing quorum lease authority before executing any leader-routed write.
+        if self.leadership.enforce_leader_lease() {
+            self.suspend_conflicting_execution().await;
+            self.notify_leadership_changed().await;
+        }
+        if request_requires_leader(&frame.request) && !self.leadership.is_writable_leader() {
+            let health = self.leadership.cluster_health();
+            let detail = if health.is_degraded() {
+                format!(
+                    "node '{}' is in degraded '{}' state (no continuing quorum); writes are suspended",
+                    self.identity.node_id,
+                    health.as_str()
+                )
+            } else {
+                format!(
+                    "node '{}' is currently {} (not writable leader)",
+                    self.identity.node_id,
+                    self.leadership.role().as_str()
+                )
+            };
             return DaemonWireFrame::err(
                 req_id,
-                WireError::not_leader(
-                    self.leadership.leader_addr(),
-                    format!(
-                        "node '{}' is currently {} (not leader)",
-                        self.identity.node_id,
-                        self.leadership.role().as_str()
-                    ),
-                ),
+                WireError::not_leader(self.leadership.leader_addr(), detail),
             );
         }
 
+        let is_admin = AuthScope::set_allows(caller_scopes, AuthScope::Admin);
         let response = self
-            .dispatch_request_inner(&req_id, frame.idempotency_key.clone(), frame.request, trusted_local)
+            .dispatch_request_inner(
+                &req_id,
+                frame.idempotency_key.clone(),
+                frame.request,
+                is_admin,
+                caller_device_id,
+            )
             .await;
 
         if let Some(idem) = frame
@@ -5007,6 +5901,7 @@ impl AnvilRuntime {
         idempotency_key: Option<String>,
         request: ClientRequest,
         trusted_local: bool,
+        caller_device_id: Option<&str>,
     ) -> DaemonWireFrame {
         match request {
             ClientRequest::Hello { .. } => DaemonWireFrame::HelloAck {
@@ -5032,6 +5927,21 @@ impl AnvilRuntime {
                 req_id,
                 ClientResponsePayload::ClusterStatus(self.cluster_status().await),
             ),
+            ClientRequest::GetReconciliationStatus => DaemonWireFrame::ok(
+                req_id,
+                ClientResponsePayload::ReconciliationStatus {
+                    pending: self.leadership.pending_reconciliation(),
+                },
+            ),
+            ClientRequest::ReconcileCluster { strategy } => {
+                match self.reconcile_cluster(strategy).await {
+                    Ok(message) => DaemonWireFrame::ok(req_id, ClientResponsePayload::Ack { message }),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::DiscoverMeshPeers => DaemonWireFrame::ok(
                 req_id,
                 ClientResponsePayload::MeshPeers {
@@ -5085,21 +5995,24 @@ impl AnvilRuntime {
                 }
             }
             ClientRequest::RunOpsCode { mut request } => {
-                if request.principal.subject.trim().is_empty()
-                    || request.principal.subject == "system_ops_agent"
-                {
-                    request.principal = if trusted_local {
-                        OpsCallerPrincipal::local_admin(
+                // ANV-04: Never let remote callers spoof principal identity; always derive from
+                // authenticated caller when remote, while allowing trusted local callers (e.g.,
+                // UDS / ZITADEL-authenticated gateways) to supply an explicit principal.
+                if trusted_local && caller_device_id.is_none() {
+                    if request.principal.subject.trim().is_empty() {
+                        request.principal = OpsCallerPrincipal::local_admin(
                             request.principal.surface.clone(),
                             Some(self.identity.node_id.clone()),
-                        )
-                    } else {
-                        OpsCallerPrincipal::paired_device(
-                            "remote",
-                            request.principal.surface.clone(),
-                            Some(self.identity.node_id.clone()),
-                        )
-                    };
+                        );
+                    } else if request.principal.origin_node.is_none() {
+                        request.principal.origin_node = Some(self.identity.node_id.clone());
+                    }
+                } else {
+                    request.principal = OpsCallerPrincipal::paired_device(
+                        caller_device_id.unwrap_or("remote-admin"),
+                        request.principal.surface.clone(),
+                        Some(self.identity.node_id.clone()),
+                    );
                 }
                 let batch = self.execute_ops_code(request).await;
                 DaemonWireFrame::ok(req_id, ClientResponsePayload::OpsCodeResult(batch))
@@ -5269,6 +6182,60 @@ impl AnvilRuntime {
                     ),
                 }
             }
+            ClientRequest::RetryMessageProcessing {
+                message_id,
+                destination,
+            } => {
+                let mid = anvil_messages::MessageId::new(message_id.trim());
+                match self.history().get(&mid).await {
+                    Ok(Some(stored)) => {
+                        let dest = destination
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| stored.destination())
+                            .to_string();
+                        let _ = self.emit_event(DaemonEvent::MessageProcessingRetrying {
+                            message_id: stored.id.to_string(),
+                            destination: dest.clone(),
+                        });
+                        let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+                            destination: dest.clone(),
+                            project_id: None,
+                            activity: ChatActivityState::Buffering { count: 1 },
+                        });
+                        // Re-enqueue existing StoredMessage into the burst queue WITHOUT duplicating it in HistoryStore!
+                        if let Err(err) = self.ingress().requeue_stored(stored).await {
+                            let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+                                destination: dest.clone(),
+                                project_id: None,
+                                activity: ChatActivityState::Idle,
+                            });
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(WireErrorCode::Internal, err.to_string()),
+                            );
+                        }
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Ack {
+                                message: format!("re-queued message '{mid}' without duplication"),
+                            },
+                        )
+                    }
+                    Ok(None) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("message '{mid}' not found in history"),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::FlushBurst => {
                 let flushed = self.ingress().flush_now().await.is_some();
                 DaemonWireFrame::ok(
@@ -5308,13 +6275,16 @@ impl AnvilRuntime {
                     ),
                 }
             }
-            ClientRequest::ResetRuntime => match self.reset_runtime().await {
-                Ok(()) => DaemonWireFrame::ok(
-                    req_id,
-                    ClientResponsePayload::Ack {
-                        message: "runtime reset to clean slate".to_string(),
-                    },
-                ),
+            ClientRequest::ResetRuntime => match self.reset_runtime_with_recovery().await {
+                Ok(recovery_id) => {
+                    let message = match recovery_id {
+                        Some(id) => format!(
+                            "runtime reset to clean slate (recovery snapshot saved: {id})"
+                        ),
+                        None => "runtime reset to clean slate".to_string(),
+                    };
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::Ack { message })
+                }
                 Err(err) => DaemonWireFrame::err(
                     req_id,
                     WireError::new(WireErrorCode::Internal, err.to_string()),
@@ -5385,7 +6355,18 @@ impl AnvilRuntime {
                 name,
                 description,
                 tags,
-            } => match self.capture_snapshot(name, description, tags).await {
+                incremental,
+                base_snapshot_id,
+            } => match self
+                .capture_snapshot_with_options(
+                    name,
+                    description,
+                    tags,
+                    incremental,
+                    base_snapshot_id,
+                )
+                .await
+            {
                 Ok(snap) => {
                     DaemonWireFrame::ok(req_id, ClientResponsePayload::RuntimeSnapshot(snap))
                 }
@@ -5701,6 +6682,39 @@ impl AnvilRuntime {
                     message: "subscription control is handled by streaming transport".to_string(),
                 },
             ),
+            ClientRequest::FetchEventsPage {
+                topics,
+                after_seq,
+                destination,
+                limit,
+            } => {
+                let resolved_topics = if topics.is_empty() {
+                    anvil_protocol::SubscriptionTopic::all()
+                } else {
+                    topics
+                };
+                match self.daemon_store.events_after_paginated(
+                    after_seq,
+                    &resolved_topics,
+                    destination.as_deref(),
+                    limit,
+                ) {
+                    Ok(page) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::EventsPage {
+                            events: page.events,
+                            next_after_seq: page.next_after_seq,
+                            has_more: page.has_more,
+                            head_cursor: page.head_cursor,
+                            state_epoch: self.state_epoch(),
+                        },
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::ListProjects => match self.list_project_overviews().await {
                 Ok(projects) => {
                     DaemonWireFrame::ok(req_id, ClientResponsePayload::Projects { projects })
@@ -5819,15 +6833,19 @@ impl AnvilRuntime {
                 source_worker,
                 target_path,
                 promote_primary,
+                force_overwrite,
+                create_backup_ref,
             } => {
                 let pid = ProjectId::new(project_id);
                 match self
-                    .sync_project_workspace(
+                    .sync_project_workspace_with_options(
                         &pid,
                         &target_worker,
                         source_worker.as_deref(),
                         target_path.as_deref(),
                         promote_primary,
+                        force_overwrite,
+                        create_backup_ref,
                     )
                     .await
                 {
@@ -5837,10 +6855,104 @@ impl AnvilRuntime {
                             serde_json::to_value(report).unwrap_or_else(|_| json!({})),
                         ),
                     ),
-                    Err(err) => DaemonWireFrame::err(
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+                }
+            }
+            ClientRequest::ListWorkspaceSyncConflicts { project_id } => DaemonWireFrame::ok(
+                req_id,
+                ClientResponsePayload::WorkspaceSyncConflicts {
+                    conflicts: self.list_workspace_sync_conflicts(project_id.as_deref()),
+                },
+            ),
+            ClientRequest::ResolveWorkspaceSyncConflict {
+                conflict_id,
+                resolution,
+            } => {
+                let Some(conflict) = self.take_workspace_sync_conflict(&conflict_id) else {
+                    return DaemonWireFrame::err(
                         req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("workspace sync conflict '{conflict_id}' not found"),
+                        ),
+                    );
+                };
+                let pid = ProjectId::new(conflict.project_id.clone());
+                let outcome: Result<String> = match resolution {
+                    WorkspaceSyncResolution::KeepDestination => {
+                        Ok(format!(
+                            "Kept destination workspace on '{}' untouched",
+                            conflict.target_label
+                        ))
+                    }
+                    WorkspaceSyncResolution::BackupTargetAndApplySource => self
+                        .sync_project_workspace_with_options(
+                            &pid,
+                            &conflict.target_worker,
+                            Some(&conflict.source_worker),
+                            Some(&conflict.target_path),
+                            false,
+                            true,
+                            true,
+                        )
+                        .await
+                        .map(|r| {
+                            format!(
+                                "Backed up destination and synced '{}' -> '{}' ({} bytes)",
+                                r.source_worker, r.target_worker, r.bytes_transferred
+                            )
+                        }),
+                    WorkspaceSyncResolution::OverwriteTargetWithSource => self
+                        .sync_project_workspace_with_options(
+                            &pid,
+                            &conflict.target_worker,
+                            Some(&conflict.source_worker),
+                            Some(&conflict.target_path),
+                            false,
+                            true,
+                            false,
+                        )
+                        .await
+                        .map(|r| {
+                            format!(
+                                "Overwrote target '{}' from '{}' ({} bytes)",
+                                r.target_worker, r.source_worker, r.bytes_transferred
+                            )
+                        }),
+                    WorkspaceSyncResolution::SyncDestinationToSource => self
+                        .sync_project_workspace_with_options(
+                            &pid,
+                            &conflict.source_worker,
+                            Some(&conflict.target_worker),
+                            Some(&conflict.source_path),
+                            false,
+                            true,
+                            true,
+                        )
+                        .await
+                        .map(|r| {
+                            format!(
+                                "Synced destination changes '{}' -> '{}' ({} bytes)",
+                                r.source_worker, r.target_worker, r.bytes_transferred
+                            )
+                        }),
+                };
+                match outcome {
+                    Ok(message) => {
+                        let _ = self.emit_event(DaemonEvent::WorkspaceSyncConflictResolved {
+                            conflict_id,
+                            project_id: conflict.project_id,
+                            resolution,
+                        });
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::Ack { message })
+                    }
+                    Err(err) => {
+                        // Put conflict back if resolution failed so user can retry.
+                        if let Ok(mut map) = self.workspace_sync_conflicts.write() {
+                            map.insert(conflict.conflict_id.clone(), conflict);
+                        }
+                        DaemonWireFrame::err(req_id, runtime_err_to_wire(err))
+                    }
                 }
             }
             ClientRequest::InspectWorkspaceFsTree {
@@ -5995,14 +7107,152 @@ impl AnvilRuntime {
                     ),
                 }
             }
+            ClientRequest::ClaimNextWork { project_id } => {
+                let pid = ProjectId::new(project_id);
+                match self.registry().agent_handle(pid.clone()).claim_next().await {
+                    Ok(claimed) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "claimed_work_id": claimed.as_ref().map(|w| w.id.to_string()),
+                            "work_item": claimed,
+                        })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::UpdateWorkProgress {
+                project_id,
+                work_item_id,
+                summary,
+            } => {
+                let pid = ProjectId::new(project_id);
+                let wid = work_item_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(WorkItemId::new);
+                let handle = self.registry().agent_handle(pid.clone());
+                let res = match wid {
+                    Some(w) => handle.update_progress(&w, summary).await,
+                    None => match self.registry().project_stack(&pid).await {
+                        Ok(st) => match st.active {
+                            Some(active) => handle.update_progress(&active.id, summary).await,
+                            None => Err(anvil_projects::ProjectError::WorkItemNotFound {
+                                project_id: pid.to_string(),
+                                work_item_id: "<active>".to_string(),
+                            }),
+                        },
+                        Err(e) => Err(e),
+                    },
+                };
+                match res {
+                    Ok(wi) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(
+                            serde_json::to_value(wi).unwrap_or_else(|_| json!({})),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::SteerWork {
                 project_id,
                 work_item_id,
                 note,
             } => {
                 let pid = ProjectId::new(project_id);
-                let wid = WorkItemId::new(work_item_id);
-                match self.registry().steer(&pid, Some(&wid), note, Vec::new()).await {
+                let wid = work_item_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(WorkItemId::new);
+                match self
+                    .registry()
+                    .steer(&pid, wid.as_ref(), note, Vec::new())
+                    .await
+                {
+                    Ok(wi) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(
+                            serde_json::to_value(wi).unwrap_or_else(|_| json!({})),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::CompleteWork {
+                project_id,
+                work_item_id,
+                summary,
+            } => {
+                let pid = ProjectId::new(project_id);
+                let wid = work_item_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(WorkItemId::new);
+                let handle = self.registry().agent_handle(pid.clone());
+                let res = match wid {
+                    Some(w) => handle.complete(&w, summary, None).await,
+                    None => match self.registry().project_stack(&pid).await {
+                        Ok(st) => match st.active {
+                            Some(active) => handle.complete(&active.id, summary, None).await,
+                            None => Err(anvil_projects::ProjectError::WorkItemNotFound {
+                                project_id: pid.to_string(),
+                                work_item_id: "<active>".to_string(),
+                            }),
+                        },
+                        Err(e) => Err(e),
+                    },
+                };
+                match res {
+                    Ok(wi) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(
+                            serde_json::to_value(wi).unwrap_or_else(|_| json!({})),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::FailWork {
+                project_id,
+                work_item_id,
+                reason,
+            } => {
+                let pid = ProjectId::new(project_id);
+                let wid = work_item_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(WorkItemId::new);
+                let handle = self.registry().agent_handle(pid.clone());
+                let res = match wid {
+                    Some(w) => handle.fail(&w, reason).await,
+                    None => match self.registry().project_stack(&pid).await {
+                        Ok(st) => match st.active {
+                            Some(active) => handle.fail(&active.id, reason).await,
+                            None => Err(anvil_projects::ProjectError::WorkItemNotFound {
+                                project_id: pid.to_string(),
+                                work_item_id: "<active>".to_string(),
+                            }),
+                        },
+                        Err(e) => Err(e),
+                    },
+                };
+                match res {
                     Ok(wi) => DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::Json(
@@ -6021,13 +7271,215 @@ impl AnvilRuntime {
                 reason,
             } => {
                 let pid = ProjectId::new(project_id);
-                let wid = WorkItemId::new(work_item_id);
-                match self.registry().cancel(&pid, Some(&wid), reason).await {
-                    Ok(wi) => DaemonWireFrame::ok(
+                let wid = work_item_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(WorkItemId::new);
+                let was_active = self
+                    .registry()
+                    .project_stack(&pid)
+                    .await
+                    .ok()
+                    .and_then(|st| st.active)
+                    .is_some_and(|a| wid.as_ref().is_none_or(|w| w == &a.id));
+                match self.registry().cancel(&pid, wid.as_ref(), reason).await {
+                    Ok(wi) => {
+                        // ANV-06: If an active work item was cancelled, stop any active builder running it.
+                        if was_active
+                            && let Ok(Some(proj)) = self.registry().get_project(&pid).await
+                        {
+                            let worker_id = proj
+                                .properties
+                                .git_repo
+                                .as_acquired()
+                                .map(|b| b.worker_id.clone())
+                                .unwrap_or_else(WorkerId::local);
+                            let _ = self
+                                .workers()
+                                .abort(&pid, &worker_id, proj.properties.preferred_harness)
+                                .await;
+                        }
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(
+                                serde_json::to_value(wi).unwrap_or_else(|_| json!({})),
+                            ),
+                        )
+                    }
+                    Err(err) => DaemonWireFrame::err(
                         req_id,
-                        ClientResponsePayload::Json(
-                            serde_json::to_value(wi).unwrap_or_else(|_| json!({})),
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::RerouteWork {
+                from_project_id,
+                to_project_id,
+                work_item_id,
+                reason,
+            } => {
+                let from_pid = ProjectId::new(from_project_id);
+                let to_pid = ProjectId::new(to_project_id);
+                let wid = work_item_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(WorkItemId::new);
+                let target_item = match wid {
+                    Some(ref id) => self
+                        .registry()
+                        .store()
+                        .get_work_item(&from_pid, id)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => self
+                        .registry()
+                        .project_stack(&from_pid)
+                        .await
+                        .ok()
+                        .and_then(|st| st.active.or_else(|| st.queued.into_iter().next())),
+                };
+                let Some(item) = target_item else {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("no open work item found on project '{from_pid}' to reroute"),
                         ),
+                    );
+                };
+                let cancel_reason = reason
+                    .unwrap_or_else(|| format!("Rerouted to project '{to_pid}'"));
+                match self
+                    .registry()
+                    .enqueue(
+                        &to_pid,
+                        NewWorkItem::new(item.title.clone(), item.prompt.clone())
+                            .with_priority(item.priority),
+                    )
+                    .await
+                {
+                    Ok(new_wi) => {
+                        let _ = self
+                            .registry()
+                            .cancel(&from_pid, Some(&item.id), cancel_reason)
+                            .await;
+                        let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
+                            project_id: to_pid,
+                            reason: format!("rerouted {}", new_wi.id),
+                        });
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(
+                                serde_json::to_value(new_wi).unwrap_or_else(|_| json!({})),
+                            ),
+                        )
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::DismissGitRepo { project_id } => {
+                let pid = ProjectId::new(project_id);
+                match self.registry().dismiss_git_repo_property(&pid).await {
+                    Ok(saved) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Project(self.project_overview(&saved).await),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::GetProjectThreads { project_id } => {
+                let pid = ProjectId::new(project_id);
+                match self.registry().store().list_threads(&pid).await {
+                    Ok(threads) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({ "threads": threads })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::GetProjectHarnessEvents { project_id, limit } => {
+                let pid = ProjectId::new(project_id);
+                match self
+                    .registry()
+                    .store()
+                    .list_recent_harness_events(&pid, limit.clamp(1, 2000))
+                    .await
+                {
+                    Ok((events, total)) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({ "events": events, "total": total })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::GetProjectEvidence { project_id } => {
+                let pid = ProjectId::new(project_id);
+                match self.registry().get_project(&pid).await {
+                    Ok(Some(proj)) => {
+                        let stack = self.registry().project_stack(&pid).await.ok();
+                        let threads = self
+                            .registry()
+                            .store()
+                            .list_threads(&pid)
+                            .await
+                            .unwrap_or_default();
+                        let leases = self
+                            .registry()
+                            .list_leases(&pid, 20)
+                            .await
+                            .unwrap_or_default();
+                        let (harness_events, total_harness_events) = self
+                            .registry()
+                            .store()
+                            .list_recent_harness_events(&pid, 50)
+                            .await
+                            .unwrap_or_default();
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({
+                                "project": proj,
+                                "stack": stack,
+                                "threads": threads,
+                                "leases": leases,
+                                "harness_events": harness_events,
+                                "total_harness_events": total_harness_events,
+                            })),
+                        )
+                    }
+                    Ok(None) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("project '{pid}' not found"),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::GetProjectLeases { project_id, limit } => {
+                let pid = ProjectId::new(project_id);
+                match self.registry().list_leases(&pid, limit).await {
+                    Ok(leases) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({ "leases": leases })),
                     ),
                     Err(err) => DaemonWireFrame::err(
                         req_id,
@@ -6106,10 +7558,15 @@ impl AnvilRuntime {
                     .set_preferred_builder(&pid, kind, Some(resolved_model))
                     .await
                 {
-                    Ok(saved) => DaemonWireFrame::ok(
-                        req_id,
-                        ClientResponsePayload::Project(self.project_overview(&saved).await),
-                    ),
+                    Ok(saved) => {
+                        // ANV-11: Shut down incompatible idle workers for this project so the next
+                        // dispatch launches cleanly with the newly selected harness & model.
+                        self.workers().shutdown_all_for_project(&pid).await;
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Project(self.project_overview(&saved).await),
+                        )
+                    }
                     Err(err) => DaemonWireFrame::err(
                         req_id,
                         WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
@@ -6742,20 +8199,21 @@ impl AnvilRuntime {
                 label,
                 surface,
                 ttl_secs,
+                scopes,
             } => {
                 if !trusted_local {
                     return DaemonWireFrame::err(
                         req_id,
                         WireError::new(
                             WireErrorCode::Unauthorized,
-                            "creating pairing codes requires a trusted local UDS or operator admin connection",
+                            "creating pairing codes requires admin scope",
                         ),
                     );
                 }
                 let hint = self.leadership.self_advertise_addr().map(ToString::to_string);
                 match self
                     .daemon_store
-                    .create_pairing_code(label, surface, ttl_secs, hint)
+                    .create_pairing_code_with_scopes(label, surface, ttl_secs, scopes, hint)
                 {
                     Ok(code) => {
                         DaemonWireFrame::ok(req_id, ClientResponsePayload::PairingCode(code))
@@ -6788,23 +8246,47 @@ impl AnvilRuntime {
                     WireError::new(WireErrorCode::Internal, err.to_string()),
                 ),
             },
+            ClientRequest::UpdateDeviceScopes { device_id, scopes } => {
+                match self.daemon_store.update_device_scopes(&device_id, scopes) {
+                    Ok(Some(updated)) => {
+                        self.update_active_session_scopes(&device_id, &updated.scopes);
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::Device(updated))
+                    }
+                    Ok(None) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("active device '{device_id}' not found"),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::RevokeDevice { device_id } => {
                 if !trusted_local {
                     return DaemonWireFrame::err(
                         req_id,
                         WireError::new(
                             WireErrorCode::Unauthorized,
-                            "revoking devices requires a trusted local or operator admin connection",
+                            "revoking devices requires admin scope",
                         ),
                     );
                 }
                 match self.daemon_store.revoke_device(&device_id) {
-                    Ok(true) => DaemonWireFrame::ok(
-                        req_id,
-                        ClientResponsePayload::Ack {
-                            message: format!("revoked device {device_id}"),
-                        },
-                    ),
+                    Ok(true) => {
+                        let dropped = self.disconnect_device_sessions(&device_id);
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Ack {
+                                message: format!(
+                                    "revoked device {device_id} (disconnected {dropped} active session(s))"
+                                ),
+                            },
+                        )
+                    }
                     Ok(false) => DaemonWireFrame::err(
                         req_id,
                         WireError::new(
@@ -6816,6 +8298,30 @@ impl AnvilRuntime {
                         req_id,
                         WireError::new(WireErrorCode::Internal, err.to_string()),
                     ),
+                }
+            }
+            ClientRequest::ListActiveSessions => DaemonWireFrame::ok(
+                req_id,
+                ClientResponsePayload::ActiveSessions {
+                    sessions: self.list_active_sessions(),
+                },
+            ),
+            ClientRequest::DisconnectSession { session_id } => {
+                if self.disconnect_active_session(&session_id) {
+                    DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Ack {
+                            message: format!("disconnected remote session {session_id}"),
+                        },
+                    )
+                } else {
+                    DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("active session '{session_id}' not found"),
+                        ),
+                    )
                 }
             }
             ClientRequest::RegisterNotificationHook {
@@ -6956,32 +8462,54 @@ impl AnvilRuntime {
 
     async fn export_snapshot_inner(&self) -> Result<PeerRuntimeSnapshot> {
         let head = self.head_cursor();
-        let mut messages = Vec::new();
+        let expected_msg_count = self
+            .history()
+            .count()
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+
+        // ANV-03: Unbounded paginated read of ALL messages (no arbitrary 50*2000 limit).
+        let mut messages = Vec::with_capacity(expected_msg_count as usize);
         let mut msg_after = 0u64;
-        for _ in 0..50 {
+        loop {
             let batch = self
                 .history()
-                .range_after(msg_after, 2000)
+                .range_after(msg_after, 5000)
                 .await
                 .map_err(|e| RuntimeError::Storage(e.to_string()))?;
             if batch.is_empty() {
                 break;
             }
-            msg_after = batch.last().map(|m| m.seq).unwrap_or(msg_after);
-            let done = batch.len() < 2000;
+            let next_after = batch.last().map(|m| m.seq).unwrap_or(msg_after);
+            if next_after <= msg_after {
+                break;
+            }
+            msg_after = next_after;
+            let done = batch.len() < 5000;
             messages.extend(batch);
             if done {
                 break;
             }
         }
-        let chat_stacks_json: Vec<serde_json::Value> = self
+        if messages.len() as u64 != expected_msg_count {
+            return Err(RuntimeError::Storage(format!(
+                "snapshot export verification failed: expected {expected_msg_count} messages, exported {}",
+                messages.len()
+            )));
+        }
+
+        let chat_stacks = self
             .history()
-            .list_chat_stacks(500)
+            .list_chat_stacks(0)
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|c| serde_json::to_value(c).ok())
-            .collect();
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        let mut chat_stacks_json = Vec::with_capacity(chat_stacks.len());
+        for c in chat_stacks {
+            chat_stacks_json.push(
+                serde_json::to_value(c)
+                    .map_err(|e| RuntimeError::Storage(format!("serialize chat_stack: {e}")))?,
+            );
+        }
 
         let projects = self
             .registry()
@@ -7000,25 +8528,22 @@ impl AnvilRuntime {
         let mut seen_profiles: HashSet<(String, String)> = HashSet::new();
 
         // Export reusable global specialist agent profiles (`*`).
-        if let Ok(global_profiles) = self
+        for prof in self
             .registry()
             .store()
             .list_agent_profiles(&ProjectId::new(GLOBAL_AGENT_SCOPE))
             .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?
         {
-            for prof in global_profiles {
-                let key = (prof.project_id.to_string(), prof.id.clone());
-                if seen_profiles.insert(key)
-                    && let Ok(v) = serde_json::to_value(prof)
-                {
-                    agent_profiles_json.push(v);
-                }
+            let key = (prof.project_id.to_string(), prof.id.clone());
+            if seen_profiles.insert(key) {
+                agent_profiles_json.push(serde_json::to_value(prof).map_err(|e| {
+                    RuntimeError::Storage(format!("serialize global agent_profile: {e}"))
+                })?);
             }
         }
 
         for p in &projects {
-            // Canonicalize `"local"` worker references to this node's persistent NodeId so followers
-            // never misinterpret Leader's local workspace path as existing on the follower disk!
             let mut portable = p.clone();
             if let anvil_projects::PropertyState::Acquired(ref mut b) = portable.properties.git_repo
                 && b.worker_id.is_local()
@@ -7035,96 +8560,201 @@ impl AnvilRuntime {
                     rep.worker_label = self.identity.label.clone();
                 }
             }
-            if let Ok(v) = serde_json::to_value(&portable) {
-                projects_json.push(v);
-            }
+            projects_json.push(serde_json::to_value(&portable).map_err(|e| {
+                RuntimeError::Storage(format!("serialize project '{}': {e}", p.id))
+            })?);
 
-            if let Ok(items) = self.registry().store().list_work_items(&p.id).await {
-                for wi in items {
-                    if let Ok(v) = serde_json::to_value(wi) {
-                        work_items_json.push(v);
-                    }
+            for wi in self
+                .registry()
+                .store()
+                .list_work_items(&p.id)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            {
+                work_items_json.push(
+                    serde_json::to_value(wi)
+                        .map_err(|e| RuntimeError::Storage(format!("serialize work_item: {e}")))?,
+                );
+            }
+            // ANV-03: Unbounded lease export (`limit = 0`).
+            for l in self
+                .registry()
+                .list_leases(&p.id, 0)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            {
+                leases_json.push(
+                    serde_json::to_value(l)
+                        .map_err(|e| RuntimeError::Storage(format!("serialize lease: {e}")))?,
+                );
+            }
+            for t in self
+                .registry()
+                .store()
+                .list_threads(&p.id)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            {
+                threads_json.push(
+                    serde_json::to_value(t)
+                        .map_err(|e| RuntimeError::Storage(format!("serialize thread: {e}")))?,
+                );
+            }
+            // ANV-03: Unbounded paginated harness event export (no 1,000 cap).
+            let mut he_after = 0u64;
+            loop {
+                let batch = self
+                    .registry()
+                    .store()
+                    .list_harness_events(&p.id, he_after, 5000)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                if batch.is_empty() {
+                    break;
+                }
+                let next_he = batch.last().map(|h| h.seq).unwrap_or(he_after);
+                if next_he <= he_after {
+                    break;
+                }
+                he_after = next_he;
+                let done = batch.len() < 5000;
+                for he in batch {
+                    harness_events_json.push(serde_json::to_value(he).map_err(|e| {
+                        RuntimeError::Storage(format!("serialize harness_event: {e}"))
+                    })?);
+                }
+                if done {
+                    break;
                 }
             }
-            if let Ok(leases) = self.registry().list_leases(&p.id, 500).await {
-                for l in leases {
-                    if let Ok(v) = serde_json::to_value(l) {
-                        leases_json.push(v);
-                    }
-                }
-            }
-            if let Ok(threads) = self.registry().store().list_threads(&p.id).await {
-                for t in threads {
-                    if let Ok(v) = serde_json::to_value(t) {
-                        threads_json.push(v);
-                    }
-                }
-            }
-            if let Ok((recent_he, _)) = self.registry().store().list_recent_harness_events(&p.id, 1000).await {
-                for he in recent_he {
-                    if let Ok(v) = serde_json::to_value(he) {
-                        harness_events_json.push(v);
-                    }
-                }
-            }
-            if let Ok(Some(wm)) = self.registry().store().get_stack_drain_watermark(&p.id).await {
+            if let Some(wm) = self
+                .registry()
+                .store()
+                .get_stack_drain_watermark(&p.id)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            {
                 watermarks.insert(p.id.to_string(), wm);
             }
-            if let Ok(docs) = self.registry().kb().list_docs(&p.id).await {
-                for doc in docs {
-                    kb_docs.push(ReplicatedKbDoc {
-                        project_id: p.id.to_string(),
-                        slug: doc.slug,
-                        title: doc.title,
-                        content: doc.content,
-                    });
-                }
+            for doc in self
+                .registry()
+                .kb()
+                .list_docs(&p.id)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            {
+                kb_docs.push(ReplicatedKbDoc {
+                    project_id: p.id.to_string(),
+                    slug: doc.slug,
+                    title: doc.title,
+                    content: doc.content,
+                });
             }
-            if let Ok(profiles) = self.registry().store().list_agent_profiles(&p.id).await {
-                for prof in profiles {
-                    let key = (prof.project_id.to_string(), prof.id.clone());
-                    if seen_profiles.insert(key)
-                        && let Ok(v) = serde_json::to_value(prof)
-                    {
-                        agent_profiles_json.push(v);
-                    }
+            for prof in self
+                .registry()
+                .store()
+                .list_agent_profiles(&p.id)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            {
+                let key = (prof.project_id.to_string(), prof.id.clone());
+                if seen_profiles.insert(key) {
+                    agent_profiles_json.push(serde_json::to_value(prof).map_err(|e| {
+                        RuntimeError::Storage(format!("serialize agent_profile: {e}"))
+                    })?);
                 }
             }
         }
 
-        let schedules_json = self
+        let mut schedules_json = Vec::new();
+        for t in self
             .registry()
             .list_scheduled_tasks(None)
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|t| serde_json::to_value(t).ok())
-            .collect();
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?
+        {
+            schedules_json.push(
+                serde_json::to_value(t)
+                    .map_err(|e| RuntimeError::Storage(format!("serialize schedule: {e}")))?,
+            );
+        }
 
-        let composable_contexts_json = self
+        let mut composable_contexts_json = Vec::new();
+        for c in self
             .registry()
             .list_composable_contexts()
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|c| serde_json::to_value(c).ok())
-            .collect();
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?
+        {
+            composable_contexts_json.push(
+                serde_json::to_value(c)
+                    .map_err(|e| RuntimeError::Storage(format!("serialize context: {e}")))?,
+            );
+        }
 
-        let mut events = Vec::new();
+        // ANV-03: Unbounded paginated export of ALL durable daemon events (no 50*2000 limit).
+        let expected_event_count = self.daemon_store.count_events()? as u64;
+        let mut events = Vec::with_capacity(expected_event_count as usize);
         let mut ev_after = 0u64;
-        for _ in 0..50 {
-            let batch = self.daemon_store.all_events_after(ev_after, 2000)?;
+        loop {
+            let batch = self.daemon_store.all_events_after(ev_after, 10_000)?;
             if batch.is_empty() {
                 break;
             }
-            ev_after = batch.last().map(|e| e.cursor.seq).unwrap_or(ev_after);
-            let done = batch.len() < 2000;
+            let next_ev = batch.last().map(|e| e.cursor.seq).unwrap_or(ev_after);
+            if next_ev <= ev_after {
+                break;
+            }
+            ev_after = next_ev;
+            let done = batch.len() < 10_000;
             events.extend(batch);
             if done {
                 break;
             }
         }
-        let pending_replies = self.daemon_store.list_pending_replies(None)?;
+        if events.len() as u64 != expected_event_count {
+            return Err(RuntimeError::Storage(format!(
+                "snapshot export verification failed: expected {expected_event_count} events, exported {}",
+                events.len()
+            )));
+        }
+
+        let pending_replies = self.daemon_store.list_all_pending_replies()?;
+        let mut question_prompts_json = Vec::new();
+        for qp in self.daemon_store.list_all_question_prompts()? {
+            question_prompts_json.push(
+                serde_json::to_value(qp)
+                    .map_err(|e| RuntimeError::Storage(format!("serialize question_prompt: {e}")))?,
+            );
+        }
+        let mut idempotency_keys_json = Vec::new();
+        for ik in self.daemon_store.list_all_idempotency_keys()? {
+            idempotency_keys_json.push(
+                serde_json::to_value(ik)
+                    .map_err(|e| RuntimeError::Storage(format!("serialize idempotency_key: {e}")))?,
+            );
+        }
+        let mut global_goals_json = Vec::new();
+        for g in self.daemon_store.list_global_goals()? {
+            global_goals_json.push(
+                serde_json::to_value(g)
+                    .map_err(|e| RuntimeError::Storage(format!("serialize global_goal: {e}")))?,
+            );
+        }
+        let mut goal_dispatches_json = Vec::new();
+        for d in self.daemon_store.list_all_goal_dispatches()? {
+            goal_dispatches_json.push(
+                serde_json::to_value(d)
+                    .map_err(|e| RuntimeError::Storage(format!("serialize goal_dispatch: {e}")))?,
+            );
+        }
+        let mut messages_json = Vec::with_capacity(messages.len());
+        for m in messages {
+            messages_json.push(
+                serde_json::to_value(m)
+                    .map_err(|e| RuntimeError::Storage(format!("serialize message: {e}")))?,
+            );
+        }
         let (active_profile_id, active_profile_name) = self.profiles.active_profile_info();
 
         Ok(PeerRuntimeSnapshot {
@@ -7135,10 +8765,7 @@ impl AnvilRuntime {
             active_profile_name: Some(active_profile_name),
             origin_node: self.identity.node_id.clone(),
             captured_at: Utc::now(),
-            messages_json: messages
-                .into_iter()
-                .filter_map(|m| serde_json::to_value(m).ok())
-                .collect(),
+            messages_json,
             chat_stacks_json,
             projects_json,
             work_items_json,
@@ -7154,21 +8781,13 @@ impl AnvilRuntime {
             composable_contexts_json,
             building_models: self.building_models_snapshot(),
             burst_config: Some(self.current_burst_snapshot()),
-            global_goals_json: self
-                .daemon_store
-                .list_global_goals()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|g| serde_json::to_value(g).ok())
-                .collect(),
-            goal_dispatches_json: self
-                .daemon_store
-                .list_goal_dispatches(100)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|d| serde_json::to_value(d).ok())
-                .collect(),
+            global_goals_json,
+            goal_dispatches_json,
             goal_director_config: Some(self.goal_director_config()),
+            question_prompts_json,
+            idempotency_keys_json,
+            expected_message_count: Some(expected_msg_count),
+            expected_event_count: Some(expected_event_count),
         })
     }
 
@@ -7214,15 +8833,7 @@ impl AnvilRuntime {
             .filter_map(|v| serde_json::from_value::<StoredMessage>(v).ok())
             .collect();
         parsed_msgs.sort_by_key(|m| m.seq);
-        for stored in parsed_msgs {
-            if self.history().get(&stored.id).await.ok().flatten().is_none() {
-                let mut inbound = InboundMessage::new(stored.sender, stored.content)
-                    .with_id(stored.id)
-                    .with_timestamp(stored.created_at);
-                inbound.metadata = stored.metadata;
-                let _ = self.history().append(inbound).await;
-            }
-        }
+        let _ = self.history().bulk_restore(parsed_msgs).await;
         for raw_chat in snapshot.chat_stacks_json {
             if let Ok(chat) = serde_json::from_value::<ChatStackSummary>(raw_chat) {
                 let title = if chat.title.trim().is_empty() {
@@ -7304,6 +8915,19 @@ impl AnvilRuntime {
         for pending in snapshot.pending_replies {
             let _ = self.daemon_store.upsert_pending_reply(&pending);
         }
+        for raw_qp in snapshot.question_prompts_json {
+            if let Ok(row) = serde_json::from_value::<StoredQuestionPromptRow>(raw_qp) {
+                let _ = self
+                    .daemon_store
+                    .upsert_question_prompt(&row.prompt, row.message_id.as_deref());
+            }
+        }
+        let idem_rows: Vec<StoredIdempotencyRow> = snapshot
+            .idempotency_keys_json
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<StoredIdempotencyRow>(v).ok())
+            .collect();
+        let _ = self.daemon_store.restore_idempotency_keys(&idem_rows);
         for raw_goal in snapshot.global_goals_json {
             if let Ok(goal) = serde_json::from_value::<GlobalGoalDto>(raw_goal) {
                 let _ = self.daemon_store.upsert_global_goal(goal);
@@ -7526,6 +9150,7 @@ impl AnvilRuntime {
                         sync_commit: sync_commit.clone(),
                         has_dirty_snapshot: *has_dirty_snapshot,
                         sync_generation: 0,
+                        working_tree_oid: None,
                         last_synced_at: envelope.timestamp,
                     };
                     let _ = self
@@ -7648,7 +9273,7 @@ impl AnvilRuntime {
             let ev_tx = floor_events_tx.clone();
             tasks.push(tokio::spawn(async move {
                 while let Some(wake_req) = agent_wake_rx.recv().await {
-                    if !rt.leadership.is_leader() {
+                    if !rt.leadership.is_writable_leader() {
                         continue;
                     }
                     let org = org.clone();
@@ -7686,7 +9311,7 @@ impl AnvilRuntime {
                 let mut checkpoint_streak: HashMap<ProjectId, u32> = HashMap::new();
                 let mut builder_error_streak: HashMap<ProjectId, u32> = HashMap::new();
                 while let Some(trigger) = floor_rx.recv().await {
-                    if !rt.leadership.is_leader() {
+                    if !rt.leadership.is_writable_leader() {
                         continue;
                     }
                     let pid = trigger.project_id().clone();
@@ -7851,15 +9476,18 @@ impl AnvilRuntime {
                             worker_id,
                             harness_kind,
                             model,
+                            requested_model,
                             session_ref,
                         } => {
-                            let is_live_busy = rt
+                            let live_snap = rt
                                 .workers()
                                 .thread_snapshot(&project_id, &worker_id, harness_kind)
                                 .await
                                 .ok()
-                                .flatten()
-                                .is_some_and(|s| s.is_busy);
+                                .flatten();
+                            let is_live_busy = live_snap.as_ref().is_some_and(|s| s.is_busy);
+                            let effective_perms =
+                                live_snap.and_then(|s| s.effective_permissions);
                             let mut t = TrackedThread::new_managed(
                                 thread_id.clone(),
                                 project_id.clone(),
@@ -7868,6 +9496,8 @@ impl AnvilRuntime {
                                 session_ref,
                                 model.clone(),
                             );
+                            t.requested_model = requested_model.clone().or(t.requested_model);
+                            t.effective_permissions = effective_perms.clone();
                             if is_live_busy {
                                 t.status = ThreadStatus::Busy;
                             }
@@ -7889,6 +9519,14 @@ impl AnvilRuntime {
                                 worker_id: worker_id.to_string(),
                                 harness: harness_kind.to_string(),
                                 model,
+                                requested_model,
+                                effective_access: effective_perms
+                                    .as_ref()
+                                    .map(|p| p.effective_access.as_str().to_string()),
+                                effective_sandbox: effective_perms
+                                    .as_ref()
+                                    .map(|p| p.sandbox_mode.clone())
+                                    .filter(|s| !s.is_empty()),
                                 status: if is_live_busy {
                                     "busy".to_string()
                                 } else {
@@ -7905,12 +9543,36 @@ impl AnvilRuntime {
                             let (wid, harness) = rt
                                 .resolve_thread_worker_and_harness(&project_id, &thread_id)
                                 .await;
+                            let live_snap = rt
+                                .workers()
+                                .thread_snapshot(&project_id, &wid, harness)
+                                .await
+                                .ok()
+                                .flatten();
+                            let (model, requested_model, effective_access, effective_sandbox) =
+                                match live_snap {
+                                    Some(s) => (
+                                        s.model,
+                                        s.requested_model,
+                                        s.effective_permissions
+                                            .as_ref()
+                                            .map(|p| p.effective_access.as_str().to_string()),
+                                        s.effective_permissions
+                                            .as_ref()
+                                            .map(|p| p.sandbox_mode.clone())
+                                            .filter(|m| !m.is_empty()),
+                                    ),
+                                    None => (String::new(), None, None, None),
+                                };
                             let _ = rt.emit_event(DaemonEvent::BuilderThreadChanged {
                                 project_id: project_id.to_string(),
                                 thread_id,
                                 worker_id: wid.to_string(),
                                 harness: harness.to_string(),
-                                model: String::new(),
+                                model,
+                                requested_model,
+                                effective_access,
+                                effective_sandbox,
                                 status: "busy".to_string(),
                                 active_tool: None,
                                 rolling_summary: String::new(),
@@ -7992,29 +9654,40 @@ impl AnvilRuntime {
                             let (wid, harness) = rt
                                 .resolve_thread_worker_and_harness(&project_id, &thread_id)
                                 .await;
-                            let delta_text = match rt
-                                .workers()
-                                .take_delta_since_last_check(&project_id, &wid, harness)
-                                .await
-                            {
-                                Ok(Some((delta, snap))) => {
-                                    let mut t = TrackedThread::new_managed(
-                                        snap.thread_id,
-                                        project_id.clone(),
-                                        snap.worker_id,
-                                        snap.harness_kind,
-                                        snap.session_ref,
-                                        snap.model,
-                                    );
-                                    t.status = ThreadStatus::Idle;
-                                    t.rolling_summary = snap.rolling_summary;
-                                    let _ = rt.registry().upsert_thread(t).await;
-                                    delta
-                                }
-                                _ => last_assistant_text.clone().unwrap_or_default(),
-                            };
+                            let (delta_text, settled_model, settled_req_model, settled_perms) =
+                                match rt
+                                    .workers()
+                                    .take_delta_since_last_check(&project_id, &wid, harness)
+                                    .await
+                                {
+                                    Ok(Some((delta, snap))) => {
+                                        let m = snap.model.clone();
+                                        let rm = snap.requested_model.clone();
+                                        let ep = snap.effective_permissions.clone();
+                                        let mut t = TrackedThread::new_managed(
+                                            snap.thread_id,
+                                            project_id.clone(),
+                                            snap.worker_id,
+                                            snap.harness_kind,
+                                            snap.session_ref,
+                                            snap.model,
+                                        );
+                                        t.requested_model = rm.clone();
+                                        t.effective_permissions = ep.clone();
+                                        t.status = ThreadStatus::Idle;
+                                        t.rolling_summary = snap.rolling_summary;
+                                        let _ = rt.registry().upsert_thread(t).await;
+                                        (delta, m, rm, ep)
+                                    }
+                                    _ => (
+                                        last_assistant_text.clone().unwrap_or_default(),
+                                        String::new(),
+                                        None,
+                                        None,
+                                    ),
+                                };
 
-                            if !aborted && rt.leadership.is_leader() {
+                            if !aborted && rt.leadership.is_writable_leader() {
                                 let is_paused = rt
                                     .registry()
                                     .get_project(&project_id)
@@ -8043,7 +9716,15 @@ impl AnvilRuntime {
                                 thread_id,
                                 worker_id: wid.to_string(),
                                 harness: harness.to_string(),
-                                model: String::new(),
+                                model: settled_model,
+                                requested_model: settled_req_model,
+                                effective_access: settled_perms
+                                    .as_ref()
+                                    .map(|p| p.effective_access.as_str().to_string()),
+                                effective_sandbox: settled_perms
+                                    .as_ref()
+                                    .map(|p| p.sandbox_mode.clone())
+                                    .filter(|s| !s.is_empty()),
                                 status: "idle".to_string(),
                                 active_tool: None,
                                 rolling_summary: last_assistant_text.unwrap_or_default(),
@@ -8058,7 +9739,7 @@ impl AnvilRuntime {
                             title,
                             questions,
                         } => {
-                            if rt.leadership.is_leader() {
+                            if rt.leadership.is_writable_leader() {
                                 rt.handle_builder_user_input_requested(
                                     project_id,
                                     thread_id,
@@ -8086,12 +9767,15 @@ impl AnvilRuntime {
                             let (wid, harness) = rt
                                 .resolve_thread_worker_and_harness(&project_id, &thread_id)
                                 .await;
-                            let drained_delta = match rt
+                            let (drained_delta, err_model, err_req_model, err_perms) = match rt
                                 .workers()
                                 .take_delta_since_last_check(&project_id, &wid, harness)
                                 .await
                             {
                                 Ok(Some((delta, snap))) => {
+                                    let m = snap.model.clone();
+                                    let rm = snap.requested_model.clone();
+                                    let ep = snap.effective_permissions.clone();
                                     let mut t = TrackedThread::new_managed(
                                         snap.thread_id,
                                         project_id.clone(),
@@ -8100,10 +9784,12 @@ impl AnvilRuntime {
                                         snap.session_ref,
                                         snap.model,
                                     );
+                                    t.requested_model = rm.clone();
+                                    t.effective_permissions = ep.clone();
                                     t.status = ThreadStatus::Error;
                                     t.rolling_summary = message.clone();
                                     let _ = rt.registry().upsert_thread(t).await;
-                                    delta
+                                    (delta, m, rm, ep)
                                 }
                                 _ => {
                                     let mut t = rt
@@ -8128,11 +9814,14 @@ impl AnvilRuntime {
                                                 String::new(),
                                             )
                                         });
+                                    let m = t.model.clone();
+                                    let rm = t.requested_model.clone();
+                                    let ep = t.effective_permissions.clone();
                                     t.status = ThreadStatus::Error;
                                     t.rolling_summary = message.clone();
                                     t.updated_at = Utc::now();
                                     let _ = rt.registry().upsert_thread(t).await;
-                                    String::new()
+                                    (String::new(), m, rm, ep)
                                 }
                             };
 
@@ -8141,13 +9830,21 @@ impl AnvilRuntime {
                                 thread_id: thread_id.clone(),
                                 worker_id: wid.to_string(),
                                 harness: harness.to_string(),
-                                model: String::new(),
+                                model: err_model,
+                                requested_model: err_req_model,
+                                effective_access: err_perms
+                                    .as_ref()
+                                    .map(|p| p.effective_access.as_str().to_string()),
+                                effective_sandbox: err_perms
+                                    .as_ref()
+                                    .map(|p| p.sandbox_mode.clone())
+                                    .filter(|s| !s.is_empty()),
                                 status: "error".to_string(),
                                 active_tool: None,
                                 rolling_summary: message.clone(),
                             });
 
-                            if rt.leadership.is_leader()
+                            if rt.leadership.is_writable_leader()
                                 && error_deduper.should_wake(&project_id, &thread_id, &message)
                             {
                                 let is_paused = rt
@@ -8198,7 +9895,7 @@ impl AnvilRuntime {
                 interval.tick().await;
                 loop {
                     interval.tick().await;
-                    if !rt.leadership.is_leader() {
+                    if !rt.leadership.is_writable_leader() {
                         continue;
                     }
                     let Ok(projects) = rt.registry().list_projects().await else {
@@ -8310,7 +10007,7 @@ impl AnvilRuntime {
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_leader() {
+                    if !rt.leadership.is_writable_leader() {
                         continue;
                     }
                     let now_utc = Utc::now();
@@ -8491,7 +10188,7 @@ impl AnvilRuntime {
 
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_leader() {
+                    if !rt.leadership.is_writable_leader() {
                         continue;
                     }
                     let cfg = rt.telemetry_watch_config();
@@ -8552,7 +10249,7 @@ impl AnvilRuntime {
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_leader() {
+                    if !rt.leadership.is_writable_leader() {
                         continue;
                     }
                     let due = rt
@@ -8579,7 +10276,7 @@ impl AnvilRuntime {
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_leader() {
+                    if !rt.leadership.is_writable_leader() {
                         continue;
                     }
                     let cfg = rt.goal_director_config();
@@ -8671,15 +10368,32 @@ impl AnvilRuntime {
                                 activity: ChatActivityState::Idle,
                             });
                         }
-                        OutboundBusEvent::ComposeStarted { .. } => {
+                        OutboundBusEvent::ComposeStarted { items, .. } => {
+                            let dest = items
+                                .first()
+                                .map(|i| i.destination.key())
+                                .unwrap_or_else(|| "local_chat".to_string());
                             let _ = rt.emit_event(DaemonEvent::ChatActivityChanged {
-                                destination: "local_chat".to_string(),
+                                destination: dest,
                                 project_id: None,
                                 activity: ChatActivityState::Composing,
                             });
                             let _ = rt.emit_event(DaemonEvent::VizTelemetry {
                                 kind: "outbound_compose_started".to_string(),
                                 payload: json!({}),
+                            });
+                        }
+                        OutboundBusEvent::ComposeFailed {
+                            batch_id,
+                            error,
+                            ..
+                        } => {
+                            let _ = rt.emit_event(DaemonEvent::VizTelemetry {
+                                kind: "outbound_compose_failed".to_string(),
+                                payload: json!({
+                                    "batch_id": batch_id,
+                                    "error": error,
+                                }),
                             });
                         }
                         other => {
@@ -8697,7 +10411,60 @@ impl AnvilRuntime {
 
         // 7. BurstPipeline consumer + CategorizerEvent forwarder.
         if let Some(pipe) = pipeline {
-            tasks.push(pipe.spawn_consumer(burst_rx));
+            let rt_pipe = self.clone();
+            let pipe_runner = pipe.clone();
+            tasks.push(tokio::spawn(async move {
+                while let Some(burst) = burst_rx.recv().await {
+                    let dest = burst
+                        .messages
+                        .last()
+                        .map(|m| m.destination().to_string())
+                        .unwrap_or_else(|| "local_chat".to_string());
+                    let msg_ids: Vec<String> =
+                        burst.messages.iter().map(|m| m.id.to_string()).collect();
+                    rt_pipe.record_burst_destination(&burst.id.to_string(), dest.clone(), msg_ids.clone());
+                    match pipe_runner.process_burst(&burst).await {
+                        Ok(processed) => {
+                            // If every clause was silent (e.g. DroppedFluff) and nothing was published
+                            // onto OutboundChatBus, explicitly return chat activity to Idle so the
+                            // client never hangs indefinitely in Thinking/Buffering.
+                            if processed.replies.is_empty() {
+                                let _ = rt_pipe.emit_event(DaemonEvent::ChatActivityChanged {
+                                    destination: dest,
+                                    project_id: None,
+                                    activity: ChatActivityState::Idle,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            // `CategorizationFailed` is emitted inside `process_burst` when the LLM
+                            // call itself fails; handle any pre/post-categorizer error (e.g. store/routing)
+                            // so clients always get Idle + actionable failure feedback.
+                            let err_str = err.to_string();
+                            let _ = rt_pipe.emit_event(DaemonEvent::ChatActivityChanged {
+                                destination: dest.clone(),
+                                project_id: None,
+                                activity: ChatActivityState::Idle,
+                            });
+                            if !err_str.contains("categoriz")
+                                && !err_str.contains("LLM")
+                                && !err_str.contains("provider")
+                            {
+                                let _ = rt_pipe.emit_event(DaemonEvent::MessageProcessingFailed {
+                                    message_ids: msg_ids,
+                                    burst_id: Some(burst.id.to_string()),
+                                    destination: dest,
+                                    stage: anvil_protocol::ChatProcessingStage::Routing,
+                                    actionable_hint: actionable_hint_for_llm_error(&err_str),
+                                    error: err_str,
+                                    retryable: true,
+                                    failed_at: Utc::now(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }));
             let mut cat_rx = pipe.subscribe();
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
@@ -8709,11 +10476,34 @@ impl AnvilRuntime {
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
                 while let Some(burst) = burst_rx.recv().await {
+                    let dest = burst
+                        .messages
+                        .last()
+                        .map(|m| m.destination().to_string())
+                        .unwrap_or_else(|| "local_chat".to_string());
+                    let msg_ids: Vec<String> =
+                        burst.messages.iter().map(|m| m.id.to_string()).collect();
+                    let err_msg = "No LLM provider is configured or available on this daemon.";
+                    let _ = rt.emit_event(DaemonEvent::ChatActivityChanged {
+                        destination: dest.clone(),
+                        project_id: None,
+                        activity: ChatActivityState::Idle,
+                    });
+                    let _ = rt.emit_event(DaemonEvent::MessageProcessingFailed {
+                        message_ids: msg_ids,
+                        burst_id: Some(burst.id.to_string()),
+                        destination: dest,
+                        stage: anvil_protocol::ChatProcessingStage::Categorization,
+                        error: err_msg.to_string(),
+                        actionable_hint: "Configure an LLM provider API key (GEMINI_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY) or start a local model provider, then tap Retry on this message.".to_string(),
+                        retryable: true,
+                        failed_at: Utc::now(),
+                    });
                     let _ = rt.emit_event(DaemonEvent::VizTelemetry {
                         kind: "categorization_failed".to_string(),
                         payload: json!({
                             "burst_id": burst.id.to_string(),
-                            "error": "No LLM provider configured",
+                            "error": err_msg,
                         }),
                     });
                 }
@@ -8744,6 +10534,14 @@ impl AnvilRuntime {
                         }
                         IngressEvent::BurstFlushed { burst } => {
                             buffered = 0;
+                            let dest = burst
+                                .messages
+                                .last()
+                                .map(|m| m.destination().to_string())
+                                .unwrap_or_else(|| "local_chat".to_string());
+                            let msg_ids: Vec<String> =
+                                burst.messages.iter().map(|m| m.id.to_string()).collect();
+                            rt.record_burst_destination(&burst.id.to_string(), dest, msg_ids);
                             let (first_seq, last_seq) = burst.seq_range().unwrap_or((0, 0));
                             let message_seqs = burst.messages.iter().map(|m| m.seq).collect();
                             let _ = rt.emit_event(DaemonEvent::BurstFlushed {
@@ -8774,26 +10572,141 @@ impl AnvilRuntime {
         *self.tasks.lock().await = tasks;
     }
 
+    fn record_burst_destination(
+        &self,
+        burst_id: &str,
+        destination: String,
+        message_ids: Vec<String>,
+    ) {
+        let mut map = self
+            .burst_destinations
+            .write()
+            .expect("burst_destinations lock");
+        if map.len() > 256 {
+            map.clear();
+        }
+        map.insert(burst_id.to_string(), (destination, message_ids));
+    }
+
+    fn lookup_burst_context(&self, burst_id: &str) -> Option<(String, Vec<String>)> {
+        self.burst_destinations
+            .read()
+            .expect("burst_destinations lock")
+            .get(burst_id)
+            .cloned()
+    }
+
     fn forward_categorizer_event(&self, ev: CategorizerEvent) {
         match &ev {
-            CategorizerEvent::CategorizationStarted { preview, .. } => {
+            CategorizerEvent::CategorizationStarted {
+                burst_id,
+                preview,
+                destination,
+                message_ids,
+                ..
+            } => {
+                let dest = destination
+                    .clone()
+                    .or_else(|| self.lookup_burst_context(&burst_id.to_string()).map(|(d, _)| d))
+                    .unwrap_or_else(|| "local_chat".to_string());
+                if !message_ids.is_empty() {
+                    self.record_burst_destination(
+                        &burst_id.to_string(),
+                        dest.clone(),
+                        message_ids.clone(),
+                    );
+                }
                 let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
-                    destination: "local_chat".to_string(),
+                    destination: dest,
                     project_id: None,
                     activity: ChatActivityState::Thinking {
                         summary: format!("Routing: {}", truncate_chars(preview, 80)),
                     },
                 });
             }
-            CategorizerEvent::ResponderStarted {
-                lane, project_id, ..
+            CategorizerEvent::CategorizationFailed {
+                burst_id,
+                error,
+                destination,
+                message_ids,
+                ..
             } => {
+                let fallback = self.lookup_burst_context(&burst_id.to_string());
+                let dest = destination
+                    .clone()
+                    .or_else(|| fallback.as_ref().map(|(d, _)| d.clone()))
+                    .unwrap_or_else(|| "local_chat".to_string());
+                let ids = if !message_ids.is_empty() {
+                    message_ids.clone()
+                } else {
+                    fallback.map(|(_, ids)| ids).unwrap_or_default()
+                };
                 let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
-                    destination: "local_chat".to_string(),
+                    destination: dest.clone(),
+                    project_id: None,
+                    activity: ChatActivityState::Idle,
+                });
+                let _ = self.emit_event(DaemonEvent::MessageProcessingFailed {
+                    message_ids: ids,
+                    burst_id: Some(burst_id.to_string()),
+                    destination: dest,
+                    stage: anvil_protocol::ChatProcessingStage::Categorization,
+                    actionable_hint: actionable_hint_for_llm_error(error),
+                    error: error.clone(),
+                    retryable: true,
+                    failed_at: Utc::now(),
+                });
+            }
+            CategorizerEvent::ResponderStarted {
+                burst_id,
+                lane,
+                project_id,
+                ..
+            } => {
+                let dest = self
+                    .lookup_burst_context(&burst_id.to_string())
+                    .map(|(d, _)| d)
+                    .unwrap_or_else(|| "local_chat".to_string());
+                let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+                    destination: dest,
                     project_id: project_id.clone(),
                     activity: ChatActivityState::Thinking {
                         summary: format!("Responding ({lane})"),
                     },
+                });
+            }
+            CategorizerEvent::ResponderFailed {
+                burst_id,
+                project_id,
+                error,
+                destination,
+                message_ids,
+                ..
+            } => {
+                let fallback = self.lookup_burst_context(&burst_id.to_string());
+                let dest = destination
+                    .clone()
+                    .or_else(|| fallback.as_ref().map(|(d, _)| d.clone()))
+                    .unwrap_or_else(|| "local_chat".to_string());
+                let ids = if !message_ids.is_empty() {
+                    message_ids.clone()
+                } else {
+                    fallback.map(|(_, ids)| ids).unwrap_or_default()
+                };
+                let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+                    destination: dest.clone(),
+                    project_id: project_id.clone(),
+                    activity: ChatActivityState::Idle,
+                });
+                let _ = self.emit_event(DaemonEvent::MessageProcessingFailed {
+                    message_ids: ids,
+                    burst_id: Some(burst_id.to_string()),
+                    destination: dest,
+                    stage: anvil_protocol::ChatProcessingStage::Responder,
+                    actionable_hint: actionable_hint_for_llm_error(error),
+                    error: error.clone(),
+                    retryable: true,
+                    failed_at: Utc::now(),
                 });
             }
             CategorizerEvent::FactoryCapabilityStarted {
@@ -9090,7 +11003,7 @@ impl AnvilRuntime {
     }
 
     async fn forward_project_event(&self, ev: ProjectEvent) {
-        if !self.leadership.is_leader() {
+        if !self.leadership.is_writable_leader() {
             return;
         }
         match ev {
@@ -9324,6 +11237,16 @@ impl AnvilRuntime {
                     worker_id: thread.worker_id.to_string(),
                     harness: thread.harness_kind.to_string(),
                     model: thread.model,
+                    requested_model: thread.requested_model,
+                    effective_access: thread
+                        .effective_permissions
+                        .as_ref()
+                        .map(|p| p.effective_access.as_str().to_string()),
+                    effective_sandbox: thread
+                        .effective_permissions
+                        .as_ref()
+                        .map(|p| p.sandbox_mode.clone())
+                        .filter(|s| !s.is_empty()),
                     status: format!("{:?}", thread.status).to_lowercase(),
                     active_tool: None,
                     rolling_summary: thread.rolling_summary,
@@ -9722,6 +11645,8 @@ impl AnvilRuntime {
                                     project_id: Some(pid.to_string()),
                                     model: configured_model,
                                     error: err.to_string(),
+                                    destination: None,
+                                    message_ids: Vec::new(),
                                 });
                                 let signal = ProjectSignalPacket::new(
                                     rid.clone(),
@@ -9819,7 +11744,7 @@ impl AnvilRuntime {
     /// Fire any configured `AgentTrigger::OnStackDrained` Event Listeners when a project's
     /// active + queued work stack is completely drained AND all open leases are settled/released.
     async fn check_stack_drained_listeners(&self, project_id: &ProjectId) {
-        if !self.leadership.is_leader() {
+        if !self.leadership.is_writable_leader() {
             return;
         }
         let Ok(Some(proj)) = self.registry().get_project(project_id).await else {
@@ -10389,11 +12314,138 @@ fn runtime_err_to_wire(err: RuntimeError) -> WireError {
     }
 }
 
+/// Canonical fine-grained scope matrix separating viewing, execution, and administration (`ANV-04`).
+pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
+    match req {
+        // Read-only / viewing operations
+        ClientRequest::Hello { .. }
+        | ClientRequest::Ping
+        | ClientRequest::GetHealth
+        | ClientRequest::GetClusterStatus
+        | ClientRequest::GetClusterDoctor
+        | ClientRequest::GetReconciliationStatus
+        | ClientRequest::DiscoverMeshPeers
+        | ClientRequest::ProbePeer { .. }
+        | ClientRequest::InspectSubscriptionQuotas { .. }
+        | ClientRequest::InspectNodeResources { .. }
+        | ClientRequest::GetGoalDirectorOverview { .. }
+        | ClientRequest::GetDailyUsageAnalytics { .. }
+        | ClientRequest::GetOpsPolicy
+        | ClientRequest::ListBrowserHandoffs
+        | ClientRequest::CaptureBrowserHandoffFrame { .. }
+        | ClientRequest::ListProfiles
+        | ClientRequest::GetChatTimeline { .. }
+        | ClientRequest::GetPendingReplies { .. }
+        | ClientRequest::ListQuestionPrompts { .. }
+        | ClientRequest::ListChats { .. }
+        | ClientRequest::SearchChatArchive { .. }
+        | ClientRequest::Subscribe { .. }
+        | ClientRequest::FetchEventsPage { .. }
+        | ClientRequest::Unsubscribe
+        | ClientRequest::ListProjects
+        | ClientRequest::GetGlobalContext
+        | ClientRequest::InspectWorkspaceFsTree { .. }
+        | ClientRequest::InspectWorkspaceFileDiff { .. }
+        | ClientRequest::ListWorkspaceSyncConflicts { .. }
+        | ClientRequest::ListHarnesses
+        | ClientRequest::GetBuildingModels
+        | ClientRequest::ListAgentProfiles { .. }
+        | ClientRequest::ListScheduledTasks { .. }
+        | ClientRequest::ListComposableContexts
+        | ClientRequest::PreviewComposedContexts { .. }
+        | ClientRequest::ListAvailableSkills { .. }
+        | ClientRequest::GetProjectThreads { .. }
+        | ClientRequest::GetProjectHarnessEvents { .. }
+        | ClientRequest::GetProjectEvidence { .. }
+        | ClientRequest::GetProjectLeases { .. }
+        | ClientRequest::ClaimPairingCode { .. } => AuthScope::View,
+
+        // Interactive execution operations
+        ClientRequest::SendMessage { .. }
+        | ClientRequest::RetryMessageProcessing { .. }
+        | ClientRequest::FlushBurst
+        | ClientRequest::PublishOutbound { .. }
+        | ClientRequest::FlushOutbound
+        | ClientRequest::ResolvePendingReply { .. }
+        | ClientRequest::AnswerQuestion { .. }
+        | ClientRequest::DismissQuestion { .. }
+        | ClientRequest::CreateChat { .. }
+        | ClientRequest::RegisterProject { .. }
+        | ClientRequest::EnqueueWork { .. }
+        | ClientRequest::ClaimNextWork { .. }
+        | ClientRequest::UpdateWorkProgress { .. }
+        | ClientRequest::SteerWork { .. }
+        | ClientRequest::CompleteWork { .. }
+        | ClientRequest::FailWork { .. }
+        | ClientRequest::CancelWork { .. }
+        | ClientRequest::RerouteWork { .. }
+        | ClientRequest::WriteKbDoc { .. }
+        | ClientRequest::SetBuilderPaused { .. }
+        | ClientRequest::SetBuilderHarness { .. }
+        | ClientRequest::AbortBuilder { .. }
+        | ClientRequest::TriggerFeeder { .. }
+        | ClientRequest::FireProjectSignal { .. }
+        | ClientRequest::FireScheduledTask { .. }
+        | ClientRequest::VetoGoalDispatch { .. }
+        | ClientRequest::ExecuteGoalDispatchNow { .. }
+        | ClientRequest::TriggerGoalDirectorSweep { .. }
+        | ClientRequest::DispatchBrowserHandoffInput { .. }
+        | ClientRequest::RelayBrowserOAuthCallback { .. }
+        | ClientRequest::CompleteBrowserHandoff { .. }
+        | ClientRequest::CloseBrowserHandoff { .. }
+        | ClientRequest::SyncProjectWorkspace { .. }
+        | ClientRequest::ResolveWorkspaceSyncConflict { .. } => AuthScope::Execute,
+
+        // Privileged administrative operations
+        ClientRequest::ConnectPeer { .. }
+        | ClientRequest::RemovePeer { .. }
+        | ClientRequest::SetNodeCapabilities { .. }
+        | ClientRequest::ReconcileCluster { .. }
+        | ClientRequest::RunOpsCode { .. }
+        | ClientRequest::CancelOpsCode { .. }
+        | ClientRequest::UpdateBurstConfig { .. }
+        | ClientRequest::ResetRuntime
+        | ClientRequest::CreateProfile { .. }
+        | ClientRequest::SwitchProfile { .. }
+        | ClientRequest::UpdateProfile { .. }
+        | ClientRequest::DeleteProfile { .. }
+        | ClientRequest::CaptureSnapshot { .. }
+        | ClientRequest::RestoreSnapshot { .. }
+        | ClientRequest::UpdateSnapshot { .. }
+        | ClientRequest::DeleteSnapshot { .. }
+        | ClientRequest::BindWorkspace { .. }
+        | ClientRequest::InitScratchWorkspace { .. }
+        | ClientRequest::DismissGitRepo { .. }
+        | ClientRequest::SetHarnessPersistSessions { .. }
+        | ClientRequest::SetBuildingModel { .. }
+        | ClientRequest::UpsertAgentProfile { .. }
+        | ClientRequest::DeleteAgentProfile { .. }
+        | ClientRequest::UpsertScheduledTask { .. }
+        | ClientRequest::DeleteScheduledTask { .. }
+        | ClientRequest::UpsertComposableContext { .. }
+        | ClientRequest::DeleteComposableContext { .. }
+        | ClientRequest::UpdateProjectContextConfig { .. }
+        | ClientRequest::UpsertGlobalGoal { .. }
+        | ClientRequest::DeleteGlobalGoal { .. }
+        | ClientRequest::UpdateGoalDirectorConfig { .. }
+        | ClientRequest::CreatePairingCode { .. }
+        | ClientRequest::ListDevices
+        | ClientRequest::UpdateDeviceScopes { .. }
+        | ClientRequest::RevokeDevice { .. }
+        | ClientRequest::ListActiveSessions
+        | ClientRequest::DisconnectSession { .. }
+        | ClientRequest::RegisterNotificationHook { .. }
+        | ClientRequest::ListNotificationHooks
+        | ClientRequest::RemoveNotificationHook { .. } => AuthScope::Admin,
+    }
+}
+
 fn request_requires_leader(req: &ClientRequest) -> bool {
     matches!(
         req,
         ClientRequest::SendMessage { .. }
-            | ClientRequest::GetClusterDoctor
+            | ClientRequest::RetryMessageProcessing { .. }
+            | ClientRequest::CreateChat { .. }
             | ClientRequest::FlushBurst
             | ClientRequest::UpdateBurstConfig { .. }
             | ClientRequest::ResetRuntime
@@ -10408,6 +12460,8 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::DeleteSnapshot { .. }
             | ClientRequest::ConnectPeer { .. }
             | ClientRequest::RemovePeer { .. }
+            | ClientRequest::SetNodeCapabilities { .. }
+            | ClientRequest::GetClusterDoctor
             | ClientRequest::RunOpsCode { .. }
             | ClientRequest::CancelOpsCode { .. }
             | ClientRequest::ListBrowserHandoffs
@@ -10425,9 +12479,16 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::BindWorkspace { .. }
             | ClientRequest::InitScratchWorkspace { .. }
             | ClientRequest::SyncProjectWorkspace { .. }
+            | ClientRequest::ResolveWorkspaceSyncConflict { .. }
             | ClientRequest::EnqueueWork { .. }
+            | ClientRequest::ClaimNextWork { .. }
+            | ClientRequest::UpdateWorkProgress { .. }
             | ClientRequest::SteerWork { .. }
+            | ClientRequest::CompleteWork { .. }
+            | ClientRequest::FailWork { .. }
             | ClientRequest::CancelWork { .. }
+            | ClientRequest::RerouteWork { .. }
+            | ClientRequest::DismissGitRepo { .. }
             | ClientRequest::WriteKbDoc { .. }
             | ClientRequest::SetBuilderPaused { .. }
             | ClientRequest::SetBuilderHarness { .. }
@@ -10454,6 +12515,8 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::TriggerGoalDirectorSweep { .. }
             | ClientRequest::VetoGoalDispatch { .. }
             | ClientRequest::ExecuteGoalDispatchNow { .. }
+            | ClientRequest::RegisterNotificationHook { .. }
+            | ClientRequest::RemoveNotificationHook { .. }
     )
 }
 
@@ -10829,6 +12892,8 @@ impl RuntimeProjectSystemOpsBridge {
                     project_id: Some(req.project_id.to_string()),
                     model: configured_model,
                     error: err.to_string(),
+                    destination: None,
+                    message_ids: Vec::new(),
                 });
                 Err(err.to_string())
             }
@@ -11817,6 +13882,42 @@ impl BuilderErrorDeduper {
 
 fn schedule_in_flight_key(task_id: &str, project_id: &ProjectId) -> String {
     format!("{task_id}::{}", project_id.as_str())
+}
+
+fn actionable_hint_for_llm_error(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("no llm")
+        || lower.contains("not configured")
+        || lower.contains("api_key")
+        || lower.contains("api key")
+        || lower.contains("missing key")
+    {
+        "Configure an LLM provider API key (GEMINI_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY) or a local model endpoint, then tap Retry.".to_string()
+    } else if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("authentication")
+        || lower.contains("invalid token")
+    {
+        "Verify your model provider credentials / OAuth login in Settings, then tap Retry.".to_string()
+    } else if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("quota")
+        || lower.contains("exhausted")
+    {
+        "Provider rate limit or quota reached — wait briefly or switch to another model/provider, then tap Retry.".to_string()
+    } else if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection refused")
+        || lower.contains("dns")
+        || lower.contains("network")
+        || lower.contains("unreachable")
+    {
+        "Model provider endpoint is unreachable or timed out — check network connectivity or local model server status, then tap Retry.".to_string()
+    } else {
+        "Inspect the failure stage and error details above, resolve the underlying provider issue, and tap Retry without duplicating your message.".to_string()
+    }
 }
 
 #[cfg(test)]

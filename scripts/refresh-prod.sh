@@ -58,7 +58,24 @@ PROD_UI_DIR="$HOME/.local/share/anvil-agents/prod/ui"
 STAGE_DIR="/mnt/wsl/anvil-stage"
 SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
 
-mkdir -p "$BIN_DIR" "$DATA_DIR" "$VIZ_RECORDINGS_DIR" "$(dirname "$PROD_UI_DIR")" "$SYSTEMD_USER_DIR"
+SECRETS_DIR="$HOME/.config/anvil-agents"
+SECRETS_FILE="$SECRETS_DIR/secrets.env"
+mkdir -p "$BIN_DIR" "$DATA_DIR" "$VIZ_RECORDINGS_DIR" "$(dirname "$PROD_UI_DIR")" "$SYSTEMD_USER_DIR" "$SECRETS_DIR"
+chmod 700 "$SECRETS_DIR"
+
+# ANV-04: Ensure strong cluster & admin tokens exist in 0600 secrets.env so remote administration
+# and peer-to-peer RPCs are always authenticated.
+if [[ ! -f "$SECRETS_FILE" ]]; then
+  touch "$SECRETS_FILE"
+  chmod 600 "$SECRETS_FILE"
+fi
+if ! grep -q '^ANVIL_CLUSTER_TOKEN=' "$SECRETS_FILE"; then
+  echo "ANVIL_CLUSTER_TOKEN=anv_cluster_$(openssl rand -hex 24 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(24))')" >> "$SECRETS_FILE"
+fi
+if ! grep -q '^ANVIL_ADMIN_TOKEN=' "$SECRETS_FILE"; then
+  echo "ANVIL_ADMIN_TOKEN=anv_admin_$(openssl rand -hex 24 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(24))')" >> "$SECRETS_FILE"
+fi
+chmod 600 "$SECRETS_FILE"
 
 if [[ "$SKIP_UI" -eq 0 ]]; then
   echo "[1/6] Building Studio WASM + production UI bundle..."
@@ -113,7 +130,7 @@ Type=simple
 WorkingDirectory=$DATA_DIR
 Environment=PATH=$SERVICE_PATH
 EnvironmentFile=-$HOME/.config/anvil-agents/secrets.env
-ExecStart=$BIN_DIR/anvil-agentd run --data-dir $DATA_DIR --http-bind 0.0.0.0:4180 --advertise http://${LEADER_IP}:4180 --node-label ubuntu-wsl --mesh static --failover availability --auth-mode local --peer http://${LEADER_IP}:4181
+ExecStart=$BIN_DIR/anvil-agentd run --data-dir $DATA_DIR --http-bind 127.0.0.1:4180 --advertise http://127.0.0.1:4180 --node-label ubuntu-wsl --mesh static --failover auto --auth-mode paired --peer http://127.0.0.1:4181
 Restart=always
 RestartSec=2
 
@@ -133,7 +150,7 @@ WorkingDirectory=$VIZ_DATA_DIR
 Environment=PATH=$SERVICE_PATH
 EnvironmentFile=-$HOME/.config/anvil-agents/secrets.env
 Environment=ANVIL_DAEMON_SOCKET=%t/anvil-agentd/daemon.sock
-Environment=ANVIL_VIZ_HOST=0.0.0.0
+Environment=ANVIL_VIZ_HOST=127.0.0.1
 Environment=ANVIL_VIZ_PORT=4177
 Environment=ANVIL_VIZ_RECORDINGS_DIR=$VIZ_RECORDINGS_DIR
 Environment=ANVIL_VIZ_STATIC_DIR=$PROD_UI_DIR
@@ -174,8 +191,13 @@ fi
 
 echo "[6/6] Checking archlinux peer refresh..."
 ARCH_REFRESHED=0
+CLUSTER_TOKEN_VAL="$(grep '^ANVIL_CLUSTER_TOKEN=' "$SECRETS_FILE" | head -n1 | cut -d= -f2- || true)"
+if [[ -n "$CLUSTER_TOKEN_VAL" && -d "$STAGE_DIR" ]]; then
+  umask 077
+  printf 'ANVIL_CLUSTER_TOKEN=%s\n' "$CLUSTER_TOKEN_VAL" > "$STAGE_DIR/cluster-secrets.env"
+fi
 if /mnt/c/Windows/System32/wsl.exe -l -q >/dev/null 2>&1; then
-  ARCH_FLAGS="--binary $STAGE_DIR/anvil-agentd --leader http://${LEADER_IP}:4180 --advertise http://${LEADER_IP}:4181"
+  ARCH_FLAGS="--binary $STAGE_DIR/anvil-agentd --leader http://127.0.0.1:4180 --advertise http://127.0.0.1:4181"
   if [[ "$FRESH_START" -eq 1 ]]; then
     ARCH_FLAGS="$ARCH_FLAGS --fresh-start"
   fi
@@ -191,8 +213,8 @@ echo "  Viz binary:     $BIN_DIR/anvil-viz-server (release)"
 echo "  Studio UI:      $PROD_UI_DIR"
 echo "  Leader data:    $DATA_DIR (persisted)"
 echo "  Recordings:     $VIZ_RECORDINGS_DIR (persisted)"
-echo "  Studio URL:     http://127.0.0.1:4177/  (LAN: http://${LEADER_IP}:4177/)"
-echo "  Daemon HTTP:    http://${LEADER_IP}:4180"
+echo "  Studio URL:     http://127.0.0.1:4177/ (loopback-bound, remote auth required)"
+echo "  Daemon HTTP:    http://127.0.0.1:4180 (auth_mode=paired, token-authenticated remote)"
 echo ""
 curl -sS http://127.0.0.1:4180/v1/cluster | python3 -m json.tool 2>/dev/null || curl -sS http://127.0.0.1:4180/v1/cluster
 echo ""

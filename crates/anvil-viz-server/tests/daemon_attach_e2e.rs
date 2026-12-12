@@ -52,6 +52,7 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_seeds_and_resets() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("ingest mobile surface via attached bridge");
@@ -98,6 +99,7 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_seeds_and_resets() {
                 }
                 _ => {}
             },
+            Ok(Ok(_)) => continue,
             _ => break,
         }
     }
@@ -208,6 +210,7 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_seeds_and_resets() {
                 }
                 _ => {}
             },
+            Ok(Ok(_)) => continue,
             _ => break,
         }
     }
@@ -643,6 +646,323 @@ async fn studio_profiles_and_snapshots_atomic_ws_reload() {
         "restoring Main profile must also re-hydrate durable Ops code runs"
     );
 
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[tokio::test]
+async fn anv01_pre_reset_recovery_snapshot_and_simulation_isolation() {
+    use anvil_protocol::DEFAULT_PROFILE_ID;
+    use anvil_viz_server::bridge::StudioRuntimeModeDto;
+
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-viz-anv01-{}",
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let sock = dir.join("daemon.sock");
+
+    let cfg = DaemonConfig {
+        data_dir: Some(dir.clone()),
+        socket_path: Some(sock.clone()),
+        http_bind: None,
+        advertise_addr: None,
+        node_id: Some("anv01-node".to_string()),
+        node_label: Some("studio-host".to_string()),
+        mesh_provider: MeshProviderKind::Static,
+        peers: Vec::new(),
+        failover_policy: FailoverPolicy::Auto,
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    };
+
+    let daemon = DaemonServer::start(cfg).await.expect("start anvil-agentd");
+    let client = DaemonClient::unix(&sock);
+    let bridge = LiveBridge::start_attached(client.clone(), BurstConfigDto::default())
+        .await
+        .expect("attach LiveBridge");
+
+    // 1. Seed production state on `main` profile.
+    bridge
+        .ingest_message("production-critical-message".into(), None)
+        .await
+        .expect("ingest prod message");
+    bridge
+        .register_project(
+            "prod-app".into(),
+            "Prod App".into(),
+            "Live production project".into(),
+            None,
+        )
+        .await
+        .expect("register prod project");
+    assert_eq!(bridge.runtime_mode().await, StudioRuntimeModeDto::Live);
+
+    // 2. Destructive Reset State MUST automatically create a recovery snapshot BEFORE wiping!
+    let recovery_id = bridge
+        .reset()
+        .await
+        .expect("reset with automatic recovery snapshot")
+        .expect("ANV-01: reset must return recovery_snapshot_id");
+    assert!(
+        client
+            .chat_timeline(Some("local_chat".into()), None, None, 20)
+            .await
+            .unwrap()
+            .entries
+            .is_empty(),
+        "reset must wipe active state"
+    );
+
+    // Restoring that automatic recovery snapshot recovers production history & projects!
+    bridge
+        .restore_snapshot(&recovery_id, false)
+        .await
+        .expect("restore automatic pre-reset recovery snapshot");
+    let restored_tl = client
+        .chat_timeline(Some("local_chat".into()), None, None, 20)
+        .await
+        .unwrap();
+    assert!(
+        restored_tl
+            .entries
+            .iter()
+            .any(|e| e.content == "production-critical-message"),
+        "ANV-01: restoring pre-reset recovery snapshot must recover wiped messages"
+    );
+    assert!(
+        client
+            .list_projects()
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.project_id == "prod-app"),
+        "ANV-01: restoring pre-reset recovery snapshot must recover wiped projects"
+    );
+
+    // 3. Running a simulation/demo MUST auto-isolate into a separate Simulation profile without wiping `main`!
+    let _deliveries = bridge
+        .run_queue_receipts_demo()
+        .await
+        .expect("run isolated queue receipts demo");
+    let sim_mode = bridge.runtime_mode().await;
+    match sim_mode {
+        StudioRuntimeModeDto::Simulation {
+            isolated_profile_id,
+            previous_profile_id,
+            ..
+        } => {
+            assert_ne!(
+                isolated_profile_id.as_deref(),
+                Some(DEFAULT_PROFILE_ID),
+                "ANV-01: simulation must run in an isolated profile, NOT main"
+            );
+            assert_eq!(previous_profile_id.as_deref(), Some(DEFAULT_PROFILE_ID));
+        }
+        other => panic!("ANV-01: expected StudioRuntimeModeDto::Simulation, got {other:?}"),
+    }
+
+    // 4. Exiting simulation isolation returns to LIVE `main` with ALL production data untouched!
+    let back_mode = bridge
+        .exit_simulation_isolation(true)
+        .await
+        .expect("exit simulation isolation");
+    assert_eq!(back_mode, StudioRuntimeModeDto::Live);
+    let main_tl = client
+        .chat_timeline(Some("local_chat".into()), None, None, 20)
+        .await
+        .unwrap();
+    assert!(
+        main_tl
+            .entries
+            .iter()
+            .any(|e| e.content == "production-critical-message"),
+        "ANV-01: main production conversation history must survive isolated simulation untouched"
+    );
+    assert!(
+        client
+            .list_projects()
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.project_id == "prod-app"),
+        "ANV-01: main production projects must survive isolated simulation untouched"
+    );
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn anv05_studio_authoritative_project_controls_and_error_propagation() {
+    use std::net::SocketAddr;
+
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-viz-anv05-{}",
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let sock = dir.join("daemon.sock");
+
+    let cfg = DaemonConfig {
+        data_dir: Some(dir.clone()),
+        socket_path: Some(sock.clone()),
+        http_bind: None,
+        advertise_addr: None,
+        node_id: Some("anv05-node".to_string()),
+        node_label: Some("studio-host".to_string()),
+        mesh_provider: MeshProviderKind::Static,
+        peers: Vec::new(),
+        failover_policy: FailoverPolicy::Auto,
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    };
+
+    let daemon = DaemonServer::start(cfg).await.expect("start anvil-agentd");
+    let client = DaemonClient::unix(&sock);
+    let bridge = LiveBridge::start_attached(client.clone(), BurstConfigDto::default())
+        .await
+        .expect("attach LiveBridge");
+
+    let router = anvil_viz_server::routes::build_router(bridge.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind studio test port");
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. ANV-05: Create project -> Enqueue task -> Claim -> Cancel via Studio HTTP API
+    //    MUST all execute against the authoritative daemon and mutate daemon state!
+    let create_res = http
+        .post(format!("{base}/api/projects"))
+        .json(&serde_json::json!({
+            "id": "alpha-ctrl",
+            "name": "Alpha Ctrl",
+            "summary": "ANV-05 control verification"
+        }))
+        .send()
+        .await
+        .expect("POST /api/projects");
+    assert_eq!(create_res.status(), 200);
+    assert!(
+        client
+            .list_projects()
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.project_id == "alpha-ctrl"),
+        "ANV-05: created project must exist on authoritative daemon"
+    );
+
+    let enq_res = http
+        .post(format!("{base}/api/projects/enqueue"))
+        .json(&serde_json::json!({
+            "project_id": "alpha-ctrl",
+            "title": "Build auth screen",
+            "description": "Implement device scope editor"
+        }))
+        .send()
+        .await
+        .expect("POST /api/projects/enqueue");
+    assert_eq!(enq_res.status(), 200);
+    let enq_json: serde_json::Value = enq_res.json().await.unwrap();
+    let work_id = enq_json["work_id"]
+        .as_str()
+        .expect("enqueue response must return work_id")
+        .to_string();
+
+    // Claim via Studio HTTP API -> MUST succeed and NOT report "project does not exist"!
+    let claim_res = http
+        .post(format!("{base}/api/projects/claim"))
+        .json(&serde_json::json!({ "project_id": "alpha-ctrl" }))
+        .send()
+        .await
+        .expect("POST /api/projects/claim");
+    let claim_status = claim_res.status();
+    let claim_json: serde_json::Value = claim_res.json().await.unwrap();
+    assert_eq!(
+        claim_status, 200,
+        "ANV-05: claiming queued task on daemon-backed project must succeed: {claim_json}"
+    );
+    assert_eq!(claim_json["ok"].as_bool(), Some(true));
+
+    let stack_after_claim = daemon
+        .runtime
+        .registry()
+        .project_stack(&anvil_projects::ProjectId::new("alpha-ctrl"))
+        .await
+        .expect("fetch authoritative stack after claim");
+    assert_eq!(
+        stack_after_claim.active.as_ref().map(|w| w.id.as_str()),
+        Some(work_id.as_str()),
+        "ANV-05: daemon stack must reflect claimed task as active"
+    );
+
+    // Cancel via Studio HTTP API -> MUST succeed on authoritative daemon!
+    let cancel_res = http
+        .post(format!("{base}/api/projects/cancel"))
+        .json(&serde_json::json!({
+            "project_id": "alpha-ctrl",
+            "work_id": work_id,
+            "reason": "operator cancelled via Studio"
+        }))
+        .send()
+        .await
+        .expect("POST /api/projects/cancel");
+    assert_eq!(cancel_res.status(), 200);
+    let stack_after_cancel = daemon
+        .runtime
+        .registry()
+        .project_stack(&anvil_projects::ProjectId::new("alpha-ctrl"))
+        .await
+        .expect("fetch authoritative stack after cancel");
+    assert!(
+        stack_after_cancel.active.is_none(),
+        "ANV-05: daemon stack must clear active task after Cancel"
+    );
+
+    // 2. ANV-05: Operations rejected by daemon (nonexistent project) MUST return HTTP 400 and NEVER ok: true!
+    let bad_claim = http
+        .post(format!("{base}/api/projects/claim"))
+        .json(&serde_json::json!({ "project_id": "nonexistent-project-xyz" }))
+        .send()
+        .await
+        .expect("POST bad claim");
+    assert_eq!(
+        bad_claim.status(),
+        400,
+        "ANV-05: claiming on nonexistent project must return HTTP 400"
+    );
+    let bad_claim_json: serde_json::Value = bad_claim.json().await.unwrap();
+    assert!(
+        bad_claim_json["error"].as_str().is_some(),
+        "ANV-05: rejected request must return explicit error message: {bad_claim_json}"
+    );
+
+    let bad_cancel = http
+        .post(format!("{base}/api/projects/cancel"))
+        .json(&serde_json::json!({
+            "project_id": "nonexistent-project-xyz",
+            "reason": "nope"
+        }))
+        .send()
+        .await
+        .expect("POST bad cancel");
+    assert_eq!(bad_cancel.status(), 400);
+
+    server_task.abort();
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

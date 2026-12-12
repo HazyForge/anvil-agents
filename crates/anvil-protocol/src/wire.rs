@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::auth::{
-    ClaimedDeviceTokenDto, NotificationHookDto, NotificationHookTarget, PairedDeviceDto,
-    PairingCodeDto,
+    ActiveSessionDto, AuthScope, ClaimedDeviceTokenDto, NotificationHookDto,
+    NotificationHookTarget, PairedDeviceDto, PairingCodeDto,
 };
 use crate::browser::{
     BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
@@ -19,12 +19,16 @@ use crate::goals::{
     DailyUsageAnalyticsDto, GlobalGoalDto, GoalDirectorConfigDto, GoalDirectorOverviewDto,
     GoalDispatchDto,
 };
-use crate::node::{ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodePlatform, NodeRole};
+use crate::node::{
+    ClusterHealthState, ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodePlatform,
+    NodeRole, ReconciliationStrategy, ReconciliationSummaryDto,
+};
 use crate::ops::{
     OpsCodeBatchResult, OpsCodeExecRequest, OpsPolicySummary,
 };
 use crate::peer::{
     ClusterResourcesSnapshot, PeerFsDiffResponse, PeerFsTreeResponse, SubscriptionQuotasSnapshot,
+    WorkspaceSyncConflictDto, WorkspaceSyncResolution,
 };
 use crate::profiles::{ProfileCatalogDto, ProfileSeedMode, RuntimeProfileDto, RuntimeSnapshotDto};
 
@@ -95,6 +99,12 @@ pub struct DaemonHealthDto {
     pub active_profile_name: Option<String>,
     #[serde(default)]
     pub state_epoch: u64,
+    #[serde(default = "default_true")]
+    pub writable: bool,
+    #[serde(default)]
+    pub cluster_health: ClusterHealthState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_scopes: Vec<AuthScope>,
 }
 
 /// Summary of one per-node workspace replica of a project.
@@ -162,6 +172,12 @@ pub enum ClientRequest {
     GetHealth,
     GetClusterStatus,
     GetClusterDoctor,
+    /// Inspect any pending partition-divergence reconciliation state on this node.
+    GetReconciliationStatus,
+    /// Explicitly reconcile diverged cluster state after connectivity returns.
+    ReconcileCluster {
+        strategy: ReconciliationStrategy,
+    },
     DiscoverMeshPeers,
     ConnectPeer {
         addr: String,
@@ -277,6 +293,12 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_worker: Option<String>,
     },
+    /// Retry downstream processing of an already-ingested message without creating a duplicate message.
+    RetryMessageProcessing {
+        message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+    },
     FlushBurst,
     UpdateBurstConfig {
         quiet_window_ms: u64,
@@ -325,6 +347,11 @@ pub enum ClientRequest {
         description: Option<String>,
         #[serde(default)]
         tags: Vec<String>,
+        /// When true, store as an incremental delta referencing `base_snapshot_id` (or latest snapshot).
+        #[serde(default)]
+        incremental: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_snapshot_id: Option<String>,
     },
     RestoreSnapshot {
         snapshot_id: String,
@@ -431,6 +458,16 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination: Option<String>,
     },
+    /// Paginated catch-up / gap-recovery fetch of durable events strictly after `after_seq`.
+    FetchEventsPage {
+        #[serde(default)]
+        topics: Vec<SubscriptionTopic>,
+        after_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default = "default_events_page_limit")]
+        limit: usize,
+    },
     Unsubscribe,
 
     // --- Projects, Stacks, KB & Builders ---
@@ -469,6 +506,20 @@ pub enum ClientRequest {
         target_path: Option<String>,
         #[serde(default)]
         promote_primary: bool,
+        #[serde(default)]
+        force_overwrite: bool,
+        #[serde(default)]
+        create_backup_ref: bool,
+    },
+    /// List unresolved workspace replication conflicts across all projects (or filtered by project).
+    ListWorkspaceSyncConflicts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
+    /// Explicitly resolve a workspace synchronization conflict surfaced in Studio or CLI.
+    ResolveWorkspaceSyncConflict {
+        conflict_id: String,
+        resolution: WorkspaceSyncResolution,
     },
     /// Read-only live inspection of a project's filesystem tree + git worktrees on any cluster node.
     InspectWorkspaceFsTree {
@@ -500,15 +551,65 @@ pub enum ClientRequest {
         #[serde(default)]
         priority: i32,
     },
+    ClaimNextWork {
+        project_id: String,
+    },
+    UpdateWorkProgress {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_id: Option<String>,
+        summary: String,
+    },
     SteerWork {
         project_id: String,
-        work_item_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_id: Option<String>,
         note: String,
+    },
+    CompleteWork {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_id: Option<String>,
+        summary: String,
+    },
+    FailWork {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_id: Option<String>,
+        reason: String,
     },
     CancelWork {
         project_id: String,
-        work_item_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_id: Option<String>,
         reason: String,
+    },
+    RerouteWork {
+        from_project_id: String,
+        to_project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    DismissGitRepo {
+        project_id: String,
+    },
+    GetProjectThreads {
+        project_id: String,
+    },
+    GetProjectHarnessEvents {
+        project_id: String,
+        #[serde(default = "default_harness_events_limit")]
+        limit: usize,
+    },
+    GetProjectEvidence {
+        project_id: String,
+    },
+    GetProjectLeases {
+        project_id: String,
+        #[serde(default = "default_leases_limit")]
+        limit: usize,
     },
     WriteKbDoc {
         project_id: String,
@@ -613,6 +714,8 @@ pub enum ClientRequest {
         surface: ClientSurface,
         #[serde(default = "default_pair_ttl_secs")]
         ttl_secs: u64,
+        #[serde(default)]
+        scopes: Vec<AuthScope>,
     },
     ClaimPairingCode {
         code: String,
@@ -622,8 +725,16 @@ pub enum ClientRequest {
         surface: Option<ClientSurface>,
     },
     ListDevices,
+    UpdateDeviceScopes {
+        device_id: String,
+        scopes: Vec<AuthScope>,
+    },
     RevokeDevice {
         device_id: String,
+    },
+    ListActiveSessions,
+    DisconnectSession {
+        session_id: String,
     },
     RegisterNotificationHook {
         label: String,
@@ -661,6 +772,18 @@ fn default_true() -> bool {
 
 fn default_usage_days() -> u32 {
     7
+}
+
+fn default_events_page_limit() -> usize {
+    500
+}
+
+fn default_harness_events_limit() -> usize {
+    200
+}
+
+fn default_leases_limit() -> usize {
+    50
 }
 
 /// Typed response payload inside [`DaemonWireFrame::Response`].
@@ -712,6 +835,23 @@ pub enum ClientResponsePayload {
     Devices {
         devices: Vec<PairedDeviceDto>,
     },
+    Device(PairedDeviceDto),
+    ActiveSessions {
+        sessions: Vec<ActiveSessionDto>,
+    },
+    EventsPage {
+        events: Vec<DaemonEventEnvelope>,
+        next_after_seq: u64,
+        has_more: bool,
+        head_cursor: EventCursor,
+        state_epoch: u64,
+    },
+    WorkspaceSyncConflicts {
+        conflicts: Vec<WorkspaceSyncConflictDto>,
+    },
+    ReconciliationStatus {
+        pending: Option<ReconciliationSummaryDto>,
+    },
     NotificationHook(NotificationHookDto),
     NotificationHooks {
         hooks: Vec<NotificationHookDto>,
@@ -762,9 +902,21 @@ pub enum DaemonWireFrame {
     Event {
         envelope: DaemonEventEnvelope,
     },
+    ReplayProgress {
+        replayed_count: u64,
+        total_to_replay: u64,
+        last_replayed_seq: u64,
+        head_cursor: EventCursor,
+    },
     ReplayComplete {
         subscribed_topics: Vec<SubscriptionTopic>,
         head_cursor: EventCursor,
+        #[serde(default)]
+        replayed_count: u64,
+        #[serde(default)]
+        last_replayed_seq: u64,
+        #[serde(default = "default_true")]
+        complete: bool,
     },
     Pong {
         server_time: DateTime<Utc>,

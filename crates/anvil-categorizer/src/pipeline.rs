@@ -200,19 +200,24 @@ impl BurstPipeline {
     /// every extracted clause onto `ProjectRegistry` (building project stacks / todo queues).
     pub async fn process_burst(&self, burst: &MessageBurst) -> Result<ProcessedBurst> {
         let categorizer_model = self.categorizer.resolved_model_name();
-        let _ = self.events.send(CategorizerEvent::CategorizationStarted {
-            burst_id: burst.id.clone(),
-            model: categorizer_model.clone(),
-            message_count: burst.len(),
-            preview: burst.coalesced_text(),
-        });
-
         let active_dest = burst
             .messages
             .last()
             .map(|m| OutboundDestination::from_key(m.destination()))
             .unwrap_or(OutboundDestination::LocalChat);
         let active_dest_key = active_dest.key();
+        let burst_message_ids: Vec<String> =
+            burst.messages.iter().map(|m| m.id.to_string()).collect();
+
+        let _ = self.events.send(CategorizerEvent::CategorizationStarted {
+            burst_id: burst.id.clone(),
+            model: categorizer_model.clone(),
+            message_count: burst.len(),
+            preview: burst.coalesced_text(),
+            destination: Some(active_dest_key.clone()),
+            message_ids: burst_message_ids.clone(),
+        });
+
         let history_tail = self
             .history
             .recent_for_destination(&active_dest_key, self.history_tail_limit)
@@ -244,6 +249,8 @@ impl BurstPipeline {
                         burst_id: burst.id.clone(),
                         model: categorizer_model,
                         error: err.to_string(),
+                        destination: Some(active_dest_key.clone()),
+                        message_ids: burst_message_ids.clone(),
                     });
                     return Err(err);
                 }
@@ -297,6 +304,7 @@ impl BurstPipeline {
             .emit_outbound_replies(
                 &burst.id,
                 &active_dest,
+                &burst_message_ids,
                 &actions,
                 &history_tail,
                 &global_context_mid,
@@ -320,6 +328,7 @@ impl BurstPipeline {
         &self,
         burst_id: &anvil_messages::BurstId,
         destination: &OutboundDestination,
+        message_ids: &[String],
         actions: &[RouteAction],
         history_tail: &[StoredMessage],
         global_context: &GlobalProjectContext,
@@ -616,6 +625,8 @@ impl BurstPipeline {
                                     project_id: Some(project_id.to_string()),
                                     model: configured_model,
                                     error: e.to_string(),
+                                    destination: Some(destination.key()),
+                                    message_ids: message_ids.to_vec(),
                                 });
                                 format!("Project agent for `{project_id}` failed to update stack: {e}")
                             }
@@ -835,6 +846,8 @@ impl BurstPipeline {
                                     project_id: Some(project_id.to_string()),
                                     model: configured_model,
                                     error: e.to_string(),
+                                    destination: Some(destination.key()),
+                                    message_ids: message_ids.to_vec(),
                                 });
                                 format!("Couldn't answer question for `{project_id}`: {e}")
                             }
@@ -900,6 +913,8 @@ impl BurstPipeline {
                                     project_id: None,
                                     model: configured_model,
                                     error: e.to_string(),
+                                    destination: Some(destination.key()),
+                                    message_ids: message_ids.to_vec(),
                                 });
                                 format!("System Ops gate failed while handling `{topic}`: {e}")
                             }
@@ -964,6 +979,8 @@ impl BurstPipeline {
                                     project_id: None,
                                     model: configured_model,
                                     error: e.to_string(),
+                                    destination: Some(destination.key()),
+                                    message_ids: message_ids.to_vec(),
                                 });
                                 format!("Goal Director failed while handling `{topic}`: {e}")
                             }
@@ -1041,6 +1058,8 @@ impl BurstPipeline {
                                     project_id: pid_str.clone(),
                                     model: configured_model,
                                     error: e.to_string(),
+                                    destination: Some(destination.key()),
+                                    message_ids: message_ids.to_vec(),
                                 });
                                 format!("Human Trier failed while testing `{topic}`: {e}")
                             }
@@ -1108,6 +1127,8 @@ impl BurstPipeline {
                                     project_id: None,
                                     model: configured_model,
                                     error: e.to_string(),
+                                    destination: Some(destination.key()),
+                                    message_ids: message_ids.to_vec(),
                                 });
                                 format!("Couldn't answer general question: {e}")
                             }
@@ -1183,6 +1204,8 @@ impl BurstPipeline {
                                     project_id: None,
                                     model: configured_model,
                                     error: e.to_string(),
+                                    destination: Some(destination.key()),
+                                    message_ids: message_ids.to_vec(),
                                 });
                                 categorizer_draft
                                     .map(str::to_string)
@@ -1476,6 +1499,8 @@ impl BurstPipeline {
                             project_id: None,
                             model: configured_model,
                             error: err.to_string(),
+                            destination: None,
+                            message_ids: Vec::new(),
                         });
                         Ok(vec![(
                             RouteAction::RoutedUnsure {

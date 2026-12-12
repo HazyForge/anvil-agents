@@ -39,6 +39,7 @@ pub enum MobileChatActivity {
     Buffering { count: u32 },
     Thinking { summary: String },
     Composing,
+    Failed { stage: String, summary: String },
 }
 
 /// Delivery status for user-authored chat messages.
@@ -156,6 +157,14 @@ pub struct MobileChatMessage {
     pub requires_reply: bool,
     pub delivery_state: MobileDeliveryState,
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub processing_error: Option<String>,
+    #[serde(default)]
+    pub failed_stage: Option<String>,
+    #[serde(default)]
+    pub actionable_hint: Option<String>,
+    #[serde(default)]
+    pub retryable: bool,
     pub created_at_epoch_ms: i64,
 }
 
@@ -224,6 +233,16 @@ pub struct MobileWorkerHost {
     pub harnesses: Vec<String>,
 }
 
+/// Event-log synchronization progress surfaced while paginated replay or gap recovery is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileSyncProgress {
+    pub replayed_count: u64,
+    pub total_to_replay: u64,
+    pub last_replayed_seq: u64,
+    pub is_syncing: bool,
+}
+
 /// Complete, immutable UI snapshot pushed from Rust to SwiftUI (or WASM React simulator) on every state change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "native", derive(uniffi::Record))]
@@ -232,10 +251,20 @@ pub struct MobileChatSnapshot {
     pub server_url: String,
     pub destination: String,
     pub device_label: Option<String>,
+    #[serde(default)]
+    pub active_profile_id: String,
+    #[serde(default)]
+    pub active_profile_name: String,
+    #[serde(default)]
+    pub state_epoch: u64,
+    #[serde(default)]
+    pub draft_text: String,
     pub cluster: Option<MobileClusterSummary>,
     pub available_workers: Vec<MobileWorkerHost>,
     pub selected_worker: Option<String>,
     pub activity: MobileChatActivity,
+    #[serde(default)]
+    pub sync_progress: Option<MobileSyncProgress>,
     pub messages: Vec<MobileChatMessage>,
     pub pending_replies: Vec<MobilePendingReply>,
     pub has_more_history: bool,

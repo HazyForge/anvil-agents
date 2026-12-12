@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS project_threads (
     harness_kind TEXT NOT NULL,
     session_ref TEXT NOT NULL,
     model TEXT NOT NULL,
+    requested_model TEXT,
+    effective_permissions_json TEXT,
     ownership TEXT NOT NULL,
     status TEXT NOT NULL,
     active_tool TEXT,
@@ -214,6 +216,11 @@ impl SqliteProjectStore {
         );
         let _ = conn.execute("ALTER TABLE work_items ADD COLUMN required_harness TEXT", []);
         let _ = conn.execute("ALTER TABLE work_items ADD COLUMN required_model TEXT", []);
+        let _ = conn.execute("ALTER TABLE project_threads ADD COLUMN requested_model TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE project_threads ADD COLUMN effective_permissions_json TEXT",
+            [],
+        );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -373,16 +380,24 @@ impl ProjectStore for SqliteProjectStore {
                 return Err(ProjectError::ProjectNotFound(thread.project_id.to_string()));
             }
             let active_ids_json = serde_json::to_string(&thread.active_work_ids)?;
+            let effective_permissions_json = thread
+                .effective_permissions
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
             conn.execute(
                 "INSERT INTO project_threads (
                     project_id, thread_id, worker_id, harness_kind, session_ref, model,
+                    requested_model, effective_permissions_json,
                     ownership, status, active_tool, cursor, rolling_summary, active_work_ids_json, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(project_id, thread_id) DO UPDATE SET
                    worker_id = excluded.worker_id,
                    harness_kind = excluded.harness_kind,
                    session_ref = excluded.session_ref,
                    model = excluded.model,
+                   requested_model = excluded.requested_model,
+                   effective_permissions_json = excluded.effective_permissions_json,
                    ownership = excluded.ownership,
                    status = excluded.status,
                    active_tool = excluded.active_tool,
@@ -397,6 +412,8 @@ impl ProjectStore for SqliteProjectStore {
                     thread.harness_kind.as_str(),
                     thread.session_ref,
                     thread.model,
+                    thread.requested_model,
+                    effective_permissions_json,
                     thread.ownership.as_str(),
                     thread.status.as_str(),
                     thread.active_tool,
@@ -418,6 +435,7 @@ impl ProjectStore for SqliteProjectStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT project_id, thread_id, worker_id, harness_kind, session_ref, model,
+                            requested_model, effective_permissions_json,
                             ownership, status, active_tool, cursor, rolling_summary,
                             active_work_ids_json, updated_at
                      FROM project_threads
@@ -561,26 +579,46 @@ impl ProjectStore for SqliteProjectStore {
 
     async fn list_leases(&self, project_id: &ProjectId, limit: usize) -> Result<Vec<StackLease>> {
         let pid = project_id.as_str().to_string();
-        let cap = limit.max(1) as i64;
         self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
-                            claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
-                            role, owned_paths_json, worktree_path, access, skills_json, context_policy,
-                            created_at, updated_at
-                     FROM project_leases
-                     WHERE project_id = ?1
-                     ORDER BY updated_at DESC
-                     LIMIT ?2",
-                )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(params![&pid, cap], map_lease_row)
-                .map_err(sqlite_err)?;
             let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(sqlite_err)??);
+            if limit == 0 {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
+                                claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                                role, owned_paths_json, worktree_path, access, skills_json, context_policy,
+                                created_at, updated_at
+                         FROM project_leases
+                         WHERE project_id = ?1
+                         ORDER BY updated_at DESC",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![&pid], map_lease_row)
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    out.push(row.map_err(sqlite_err)??);
+                }
+            } else {
+                let cap = limit as i64;
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
+                                claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                                role, owned_paths_json, worktree_path, access, skills_json, context_policy,
+                                created_at, updated_at
+                         FROM project_leases
+                         WHERE project_id = ?1
+                         ORDER BY updated_at DESC
+                         LIMIT ?2",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![&pid, cap], map_lease_row)
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    out.push(row.map_err(sqlite_err)??);
+                }
             }
             Ok(out)
         })
@@ -1722,15 +1760,20 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TrackedThr
     let harness_kind: String = row.get(3)?;
     let session_ref: String = row.get(4)?;
     let model: String = row.get(5)?;
-    let ownership: String = row.get(6)?;
-    let status: String = row.get(7)?;
-    let active_tool: Option<String> = row.get(8)?;
-    let cursor: i64 = row.get(9)?;
-    let rolling_summary: String = row.get(10)?;
-    let active_work_ids_json: String = row.get(11)?;
-    let updated_at: String = row.get(12)?;
+    let requested_model: Option<String> = row.get(6)?;
+    let effective_permissions_json: Option<String> = row.get(7)?;
+    let ownership: String = row.get(8)?;
+    let status: String = row.get(9)?;
+    let active_tool: Option<String> = row.get(10)?;
+    let cursor: i64 = row.get(11)?;
+    let rolling_summary: String = row.get(12)?;
+    let active_work_ids_json: String = row.get(13)?;
+    let updated_at: String = row.get(14)?;
 
     Ok((|| -> Result<TrackedThread> {
+        let effective_permissions = effective_permissions_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
         Ok(TrackedThread {
             thread_id,
             project_id: ProjectId::new(project_id),
@@ -1738,6 +1781,8 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TrackedThr
             harness_kind: HarnessKind::parse_loose(&harness_kind).unwrap_or_default(),
             session_ref,
             model,
+            requested_model,
+            effective_permissions,
             ownership: if ownership == "external" {
                 ThreadOwnership::External
             } else {

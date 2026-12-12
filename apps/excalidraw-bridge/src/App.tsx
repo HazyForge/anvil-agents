@@ -7,6 +7,8 @@ import type { ConveyorMotionMode } from "./conveyorRender";
 import { FileDiffModal } from "./FileDiffModal";
 import { AdoptRepoModal } from "./AdoptRepoModal";
 import { ProfilesModal } from "./ProfilesModal";
+import { DevicesSessionsModal } from "./DevicesSessionsModal";
+import { SyncConflictsModal } from "./SyncConflictsModal";
 import { QuotasResourcesModal, formatCompactQuotaPill } from "./QuotasResourcesModal";
 import {
   ClusterDoctorModal,
@@ -39,6 +41,7 @@ import type {
   BurstConfigDto,
   ChatArchiveSearchHit,
   ChatMessageItem,
+  ChatProcessingFailureDto,
   ChatStackSummary,
   ClusterDoctorReport,
   ClusterResourcesSnapshot,
@@ -58,6 +61,9 @@ import type {
   OpsCodeRunDto,
   OutboundDeliveryTelemetry,
   PartCatalogEntry,
+  ReconciliationStrategy,
+  StudioRuntimeModeDto,
+  WorkspaceSyncConflictDto,
   ProfileCatalogDto,
   QuestionAnswer,
   QuestionPromptWidget,
@@ -1792,6 +1798,13 @@ export default function App() {
   >(null);
   const [profilesCatalog, setProfilesCatalog] = useState<ProfileCatalogDto | null>(null);
   const [profilesModalOpen, setProfilesModalOpen] = useState(false);
+  const [devicesModalOpen, setDevicesModalOpen] = useState(false);
+  const [syncConflictsModalOpen, setSyncConflictsModalOpen] = useState(false);
+  const [runtimeMode, setRuntimeMode] = useState<StudioRuntimeModeDto>({ kind: "live" });
+  const [workspaceSyncConflicts, setWorkspaceSyncConflicts] = useState<WorkspaceSyncConflictDto[]>([]);
+  const [chatProcessingFailures, setChatProcessingFailures] = useState<ChatProcessingFailureDto[]>([]);
+  const [reconcilingCluster, setReconcilingCluster] = useState(false);
+  const [retryingMessageId, setRetryingMessageId] = useState<string | null>(null);
   const lastStateEpochRef = useRef<number | null>(null);
   const [promptsOpen, setPromptsOpen] = useState(true);
   const [scenarioIdx, setScenarioIdx] = useState<number>(0);
@@ -2679,6 +2692,15 @@ export default function App() {
             setGlobalPrompt(msg.global_context_prompt);
             setGlobalContext(msg.global_context ?? { projects: [] });
             setLlmStatus(msg.llm_status);
+            if (msg.runtime_mode) {
+              setRuntimeMode(msg.runtime_mode);
+            }
+            if (Array.isArray(msg.workspace_sync_conflicts)) {
+              setWorkspaceSyncConflicts(msg.workspace_sync_conflicts);
+            }
+            if (Array.isArray(msg.chat_processing_failures)) {
+              setChatProcessingFailures(msg.chat_processing_failures);
+            }
             if (Array.isArray(msg.ops_runs)) {
               setOpsRuns(msg.ops_runs);
             }
@@ -2757,6 +2779,12 @@ export default function App() {
             );
           } else if (msg.kind === "config_updated") {
             setBurstConfig(msg.burst_config);
+          } else if (msg.kind === "runtime_mode_updated") {
+            setRuntimeMode(msg.runtime_mode);
+          } else if (msg.kind === "workspace_sync_conflicts_updated") {
+            setWorkspaceSyncConflicts(Array.isArray(msg.conflicts) ? msg.conflicts : []);
+          } else if (msg.kind === "chat_processing_updated") {
+            setChatProcessingFailures(Array.isArray(msg.failures) ? msg.failures : []);
           } else if (msg.kind === "cluster_updated") {
             setDaemonCluster(msg.cluster ?? null);
           } else if (msg.kind === "contexts_updated") {
@@ -3517,6 +3545,13 @@ export default function App() {
       setGlobalPrompt(snap.global_context_prompt);
       setGlobalContext(snap.global_context ?? { projects: [] });
       setLlmStatus(snap.llm_status);
+      if (snap.runtime_mode) setRuntimeMode(snap.runtime_mode);
+      if (Array.isArray(snap.workspace_sync_conflicts)) {
+        setWorkspaceSyncConflicts(snap.workspace_sync_conflicts);
+      }
+      if (Array.isArray(snap.chat_processing_failures)) {
+        setChatProcessingFailures(snap.chat_processing_failures);
+      }
       setEventFeed([...filtered].reverse().slice(0, 120));
       lastStepAtRef.current = Date.now();
       renderAtCursor(filtered, filtered.length, true);
@@ -3544,13 +3579,27 @@ export default function App() {
   );
 
   // Poll live backend simulation status whenever connected & running (or once on connect)
+  const prevSimRunningRef = useRef(false);
   useEffect(() => {
     if (!connectedToRustServer) return;
     let disposed = false;
     const fetchStatus = async () => {
       try {
         const st = await bridgeApi.getSimulationStatus();
-        if (!disposed) setSimStatus(st);
+        if (!disposed) {
+          setSimStatus(st);
+          if (prevSimRunningRef.current && !st.running) {
+            void bridgeApi
+              .listRecordings()
+              .then((r) => {
+                if (!disposed && Array.isArray(r.recordings)) {
+                  setSavedRecordings(r.recordings);
+                }
+              })
+              .catch(() => {});
+          }
+          prevSimRunningRef.current = st.running;
+        }
       } catch {
         // ignore transient poll errors
       }
@@ -3575,8 +3624,65 @@ export default function App() {
     });
   };
 
-  const runServerAction = async (fn: () => Promise<unknown>) => {
+  const handleExitSimulationIsolation = async (deleteSimProfile = false) => {
+    await runServerAction(async () => {
+      const res = await bridgeApi.exitSimulationIsolation(deleteSimProfile);
+      setRuntimeMode(res.runtime_mode);
+      showToast("Returned to live production profile");
+    });
+  };
+
+  const handleReconcileCluster = async (strategy: ReconciliationStrategy) => {
+    if (activeRecordingRef.current) {
+      setActionError("Replay mode is read-only — exit recorded playback before reconciling cluster.");
+      return;
+    }
+    setReconcilingCluster(true);
     setActionError(null);
+    try {
+      await bridgeApi.reconcileCluster(strategy);
+      const cl = await bridgeApi.getDaemonCluster();
+      setDaemonCluster(cl.cluster ?? null);
+      showToast(`Cluster reconciled (${strategy.replace(/_/g, " ")})`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setActionError(msg);
+      showToast(`Reconcile failed: ${msg}`);
+    } finally {
+      setReconcilingCluster(false);
+    }
+  };
+
+  const handleRetryFailedMessage = async (failure: ChatProcessingFailureDto) => {
+    if (activeRecordingRef.current) {
+      setActionError("Replay mode is read-only — exit recorded playback to retry.");
+      return;
+    }
+    setRetryingMessageId(failure.message_id);
+    setActionError(null);
+    try {
+      await bridgeApi.retryMessageProcessing(failure.message_id, failure.destination);
+      showToast("Retrying message processing without duplicating history…");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setActionError(msg);
+      showToast(`Retry failed: ${msg}`);
+    } finally {
+      setRetryingMessageId(null);
+    }
+  };
+
+  const runServerAction = async (
+    fn: () => Promise<unknown>,
+    opts?: { allowDuringReplay?: boolean }
+  ) => {
+    setActionError(null);
+    if (!opts?.allowDuringReplay && activeRecordingRef.current) {
+      const msg = "Replay mode is read-only — exit recorded playback to modify live state.";
+      setActionError(msg);
+      showToast(msg);
+      return;
+    }
     if (!connectedToRustServer) {
       setActionError(
         "anvil-viz-server (:4177) is offline — start it with `cargo run -p anvil-viz-server`."
@@ -3584,9 +3690,12 @@ export default function App() {
       return;
     }
     try {
-      await fn();
+      return await fn();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setActionError(msg);
+      showToast(`Error: ${msg}`);
+      return undefined;
     }
   };
 
@@ -3595,44 +3704,69 @@ export default function App() {
     const content = msgInput.trim();
     if (!content) return;
     if (activeRecordingRef.current) {
-      await exitRecordingReplay();
+      const msg = "Replay mode is read-only — click 'Back to Live :4177' to send live messages.";
+      setActionError(msg);
+      showToast(msg);
+      return;
     }
-    setMsgInput("");
-    await runServerAction(async () => {
+    const idempotencyKey =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? `studio-${crypto.randomUUID()}`
+        : `studio-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const sent = await runServerAction(async () => {
       await bridgeApi.sendMessage(
         content,
         "user",
         "studio",
         undefined,
         selectedTargetWorker,
-        activeChatDestination
+        activeChatDestination,
+        idempotencyKey
       );
+      return true;
+    });
+    if (sent) {
+      setMsgInput("");
       bridgeApi
         .listChats(50)
         .then((res) => {
           if (Array.isArray(res?.chats)) setChatStacks(res.chats);
         })
         .catch(() => {});
-    });
+    }
   };
 
   const handleSendQuickReply = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const content = quickReplyInput.trim();
     if (!content) return;
-    setQuickReplyInput("");
-    setFloatingReply(null);
-    await runServerAction(async () => {
+    if (activeRecordingRef.current) {
+      const msg = "Replay mode is read-only — exit recorded playback to send replies.";
+      setActionError(msg);
+      showToast(msg);
+      return;
+    }
+    const idempotencyKey =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? `studio-qr-${crypto.randomUUID()}`
+        : `studio-qr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const sent = await runServerAction(async () => {
       await bridgeApi.sendMessage(
         content,
         "user",
         "studio",
         undefined,
         selectedTargetWorker,
-        activeChatDestination
+        activeChatDestination,
+        idempotencyKey
       );
       await bridgeApi.flushBurst();
+      return true;
     });
+    if (sent) {
+      setQuickReplyInput("");
+      setFloatingReply(null);
+    }
   };
 
   const availableChatStacks = useMemo(() => {
@@ -3929,7 +4063,33 @@ export default function App() {
   };
 
   const handleResetAll = async () => {
-    await runServerAction(() => bridgeApi.reset());
+    if (activeRecordingRef.current) {
+      const msg = "Replay mode is read-only — exit recorded playback before resetting live state.";
+      setActionError(msg);
+      showToast(msg);
+      return;
+    }
+    const modeLabel =
+      runtimeMode.kind === "simulation"
+        ? `isolated simulation profile (${runtimeMode.simulation_name})`
+        : `LIVE profile (${activeProfileName})`;
+    if (
+      !window.confirm(
+        `Reset all conversation and project state on ${modeLabel}?\n\nAn automatic pre-reset recovery snapshot will be captured first so you can restore it anytime from Profiles & Snapshots.`
+      )
+    ) {
+      return;
+    }
+    await runServerAction(async () => {
+      const res = await bridgeApi.reset();
+      if (res?.recovery_snapshot_id) {
+        showToast(
+          `State reset — recovery snapshot saved (${res.recovery_snapshot_id})`
+        );
+      } else {
+        showToast("State reset cleanly");
+      }
+    });
   };
 
   const updateRule = (updated: BehaviorRule) => {
@@ -4574,15 +4734,16 @@ export default function App() {
             <>
               <span
                 className="status-dot llm-busy"
-                title={`Replaying genuine recorded trace: ${activeRecording.name} (${activeRecording.eventCount} events · ${activeRecording.model})`}
+                style={{ background: "#fef3c7", color: "#92400e", border: "1px solid #f59e0b" }}
+                title={`Read-only recorded playback: ${activeRecording.name} (${activeRecording.eventCount} events · ${activeRecording.model}). Live daemon state cannot be modified during replay.`}
               >
-                ● RECORDED REPLAY · {activeRecording.eventCount}ev
+                ● REPLAY (READ-ONLY) · {activeRecording.eventCount}ev
               </span>
               {!showcaseMode && (
                 <button
                   className="pill-btn active"
                   onClick={() => void exitRecordingReplay()}
-                  title="Exit recorded playback and return to live :4177 stream"
+                  title="Exit read-only recorded playback and return to live :4177 stream"
                 >
                   Back to Live :4177
                 </button>
@@ -4590,12 +4751,31 @@ export default function App() {
             </>
           ) : (
             <>
-              {connectedToRustServer && daemonAttached && daemonHealth ? (
+              {runtimeMode.kind === "simulation" ? (
+                <>
+                  <span
+                    className="status-dot llm-busy"
+                    style={{ background: "#dbeafe", color: "#1d4ed8", border: "1px solid #60a5fa" }}
+                    title={`Isolated simulation profile (${runtimeMode.simulation_name}). Production profile "${runtimeMode.previous_profile_name ?? "Main"}" is untouched.`}
+                  >
+                    ◈ SIMULATION (ISOLATED) · {runtimeMode.simulation_name}
+                  </span>
+                  {!showcaseMode && (
+                    <button
+                      className="pill-btn"
+                      onClick={() => void handleExitSimulationIsolation(false)}
+                      title={`Return to ${runtimeMode.previous_profile_name ?? "Main"} live profile`}
+                    >
+                      Exit Sim
+                    </button>
+                  )}
+                </>
+              ) : connectedToRustServer && daemonAttached && daemonHealth ? (
                 <span
                   className="status-dot daemon-live"
-                  title={`Attached to anvil-agentd (${daemonHealth.node.node_id}) · role=${daemonHealth.role.role} · term=${daemonHealth.role.term} · mesh=${daemonHealth.mesh_provider} (${daemonHealth.mesh_ip ?? "-"}) · peers=${daemonCluster?.peers.length ?? 0}`}
+                  title={`LIVE · Attached to anvil-agentd (${daemonHealth.node.node_id}) · role=${daemonHealth.role.role} · term=${daemonHealth.role.term} · mesh=${daemonHealth.mesh_provider} (${daemonHealth.mesh_ip ?? "-"}) · peers=${daemonCluster?.peers.length ?? 0}`}
                 >
-                  ◎ {daemonHealth.role.role.toUpperCase()} t{daemonHealth.role.term} ·{" "}
+                  ● LIVE · {daemonHealth.role.role.toUpperCase()} t{daemonHealth.role.term} ·{" "}
                   {daemonHealth.node.label}
                   {daemonHealth.mesh_provider !== "static"
                     ? ` · ${daemonHealth.mesh_provider}`
@@ -4606,7 +4786,7 @@ export default function App() {
                 </span>
               ) : (
                 <span className={`status-dot ${connectedToRustServer ? "live" : "local"}`}>
-                  {connectedToRustServer ? "● RUST LIVE :4177" : "● SERVER OFFLINE"}
+                  {connectedToRustServer ? "● LIVE :4177" : "● SERVER OFFLINE"}
                 </span>
               )}
               {!showcaseMode && (
@@ -4625,6 +4805,30 @@ export default function App() {
                 </button>
               )}
             </>
+          )}
+          {!showcaseMode && workspaceSyncConflicts.length > 0 && (
+            <button
+              className="pill-btn"
+              style={{
+                background: "#fff7ed",
+                borderColor: "#f97316",
+                color: "#c2410c",
+                fontWeight: 700,
+              }}
+              onClick={() => setSyncConflictsModalOpen(true)}
+              title="Inspect and resolve divergent workspace sync conflicts before synchronizing"
+            >
+              ⚠ Sync Conflicts ({workspaceSyncConflicts.length})
+            </button>
+          )}
+          {!showcaseMode && connectedToRustServer && daemonAttached && (
+            <button
+              className={`pill-btn ${devicesModalOpen ? "active" : ""}`}
+              onClick={() => setDevicesModalOpen(true)}
+              title="Manage paired remote devices, View/Execute/Admin permissions, and active remote sessions"
+            >
+              Devices
+            </button>
           )}
           {liveUi && (
             <span
@@ -4776,6 +4980,75 @@ export default function App() {
         </div>
       </header>
       )}
+
+      {!showcaseMode &&
+        !activeRecording &&
+        daemonCluster &&
+        ((daemonCluster.health_state && daemonCluster.health_state !== "healthy") ||
+          daemonCluster.writable === false ||
+          daemonCluster.pending_reconciliation) && (
+          <div
+            style={{
+              background: "#fef2f2",
+              borderBottom: "1px solid #fca5a5",
+              color: "#991b1b",
+              padding: "8px 16px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+              fontSize: 12,
+              zIndex: 40,
+            }}
+          >
+            <div>
+              <strong>
+                ⚠ CLUSTER DEGRADED ({String(daemonCluster.health_state ?? "partitioned").toUpperCase()})
+              </strong>
+              {typeof daemonCluster.reachable_voters === "number" &&
+                typeof daemonCluster.total_voters === "number" && (
+                  <span>
+                    {" "}
+                    · Quorum {daemonCluster.reachable_voters}/{daemonCluster.total_voters} (need{" "}
+                    {daemonCluster.quorum_size ?? 1})
+                  </span>
+                )}
+              {daemonCluster.writable === false && (
+                <span> · Writes suspended until quorum returns</span>
+              )}
+              {daemonCluster.divergence_reason && (
+                <span> · {daemonCluster.divergence_reason}</span>
+              )}
+            </div>
+            {daemonCluster.pending_reconciliation && (
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  className="mini-btn"
+                  disabled={reconcilingCluster}
+                  onClick={() => void handleReconcileCluster("backup_and_adopt_leader")}
+                  style={{ background: "#fff", borderColor: "#dc2626", color: "#991b1b", fontWeight: 600 }}
+                >
+                  {reconcilingCluster ? "Reconciling…" : "Backup & Adopt Leader"}
+                </button>
+                <button
+                  className="mini-btn"
+                  disabled={reconcilingCluster}
+                  onClick={() => void handleReconcileCluster("adopt_leader")}
+                >
+                  Adopt Leader
+                </button>
+                <button
+                  className="mini-btn"
+                  disabled={reconcilingCluster}
+                  onClick={() => void handleReconcileCluster("acknowledge_local")}
+                >
+                  Acknowledge
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
       <div className="workspace-row">
         <div className="canvas-pane">
@@ -5401,11 +5674,19 @@ export default function App() {
         {studioOpen && (
           <aside className="studio-drawer">
             <div className="studio-header">
-              <h2>Anvil Studio</h2>
+              <h2>
+                Anvil Studio
+                {activeRecording ? " (Replay)" : runtimeMode.kind === "simulation" ? " (Sim)" : ""}
+              </h2>
               <button
                 className="pill-btn"
                 onClick={handleResetAll}
-                disabled={!connectedToRustServer}
+                disabled={!connectedToRustServer || Boolean(activeRecording)}
+                title={
+                  activeRecording
+                    ? "Replay mode is read-only — exit recorded playback before resetting live state"
+                    : "Reset state (captures an automatic pre-reset recovery snapshot first)"
+                }
               >
                 Reset State
               </button>
@@ -5754,40 +6035,82 @@ export default function App() {
                       <div
                         style={{
                           fontSize: 11,
-                          padding: "6px 8px",
+                          padding: "8px 10px",
                           borderRadius: 6,
                           background: simStatus.running
                             ? "#eff6ff"
                             : simStatus.state === "completed"
                               ? "#f0fdf4"
-                              : "#fef2f2",
+                              : simStatus.state === "partial"
+                                ? "#fffbeb"
+                                : "#fef2f2",
                           border: `1px solid ${
                             simStatus.running
                               ? "#bfdbfe"
                               : simStatus.state === "completed"
                                 ? "#bbf7d0"
-                                : "#fecaca"
+                                : simStatus.state === "partial"
+                                  ? "#fde68a"
+                                  : "#fecaca"
                           }`,
                           color: "#1e293b",
                           display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
+                          flexDirection: "column",
+                          gap: 6,
                         }}
                       >
-                        <span>
-                          <strong>
-                            {simStatus.running
-                              ? `LIVE SIM · Act ${simStatus.act}/${simStatus.total_acts}`
-                              : `LIVE SIM · ${simStatus.state.toUpperCase()}`}
-                          </strong>{" "}
-                          — {simStatus.phase}
-                        </span>
-                        {simStatus.running && (
-                          <button className="mini-btn" onClick={() => void handleStopLiveSim()}>
-                            Stop
-                          </button>
-                        )}
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                          }}
+                        >
+                          <span>
+                            <strong>
+                              {simStatus.running
+                                ? `ISOLATED SIM · Act ${simStatus.act}/${simStatus.total_acts}`
+                                : `SIM · ${simStatus.state.toUpperCase()}`}
+                            </strong>{" "}
+                            — {simStatus.phase}
+                          </span>
+                          <div style={{ display: "flex", gap: 4 }}>
+                            {simStatus.running && (
+                              <button className="mini-btn" onClick={() => void handleStopLiveSim()}>
+                                Stop
+                              </button>
+                            )}
+                            {!simStatus.running && simStatus.recording_id && (
+                              <button
+                                className="mini-btn"
+                                onClick={() => void loadSavedRecordingById(simStatus.recording_id!)}
+                                title="Open saved simulation recording in read-only Replay mode"
+                              >
+                                Inspect Recording
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {Array.isArray(simStatus.failed_expectations) &&
+                          simStatus.failed_expectations.length > 0 && (
+                            <div
+                              style={{
+                                fontSize: 10.5,
+                                color: "#991b1b",
+                                background: "rgba(255,255,255,0.7)",
+                                borderRadius: 4,
+                                padding: "4px 6px",
+                              }}
+                            >
+                              <strong>Failed expectations:</strong>
+                              <ul style={{ margin: "3px 0 0 16px", padding: 0 }}>
+                                {simStatus.failed_expectations.map((fe, idx) => (
+                                  <li key={idx}>{fe}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
                       </div>
                     )}
 
@@ -6191,6 +6514,55 @@ export default function App() {
                       );
                     })
                   )}
+
+                  {chatProcessingFailures
+                    .filter((f) => f.destination === activeChatDestination)
+                    .map((failure) => (
+                      <div
+                        key={`proc-err-${failure.message_id}`}
+                        style={{
+                          margin: "8px 0",
+                          padding: "10px 12px",
+                          borderRadius: 8,
+                          background: "#fef2f2",
+                          border: "1px solid #fca5a5",
+                          color: "#991b1b",
+                          fontSize: 12,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                          <strong>
+                            Processing failed at {failure.stage.replace(/_/g, " ")}
+                          </strong>
+                          {failure.retryable && (
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              disabled={
+                                Boolean(activeRecording) ||
+                                failure.retrying ||
+                                retryingMessageId === failure.message_id
+                              }
+                              onClick={() => void handleRetryFailedMessage(failure)}
+                              style={{ background: "#fff", borderColor: "#dc2626", color: "#991b1b", fontWeight: 600 }}
+                            >
+                              {failure.retrying || retryingMessageId === failure.message_id
+                                ? "Retrying…"
+                                : "Retry"}
+                            </button>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 11.5 }}>{failure.error}</div>
+                        {failure.actionable_hint && (
+                          <div style={{ fontSize: 11, color: "#7f1d1d" }}>
+                            Hint: {failure.actionable_hint}
+                          </div>
+                        )}
+                      </div>
+                    ))}
 
                   {activeTimer && (
                     <div className="chat-status-pill crate">
@@ -6994,11 +7366,12 @@ export default function App() {
                           />
                           <button
                             className="btn purple"
-                            disabled={!connectedToRustServer}
+                            disabled={!connectedToRustServer || Boolean(activeRecording)}
                             onClick={() =>
-                              runServerAction(() =>
-                                bridgeApi.registerProject(projId, projName, projSummary)
-                              )
+                              void runServerAction(async () => {
+                                await bridgeApi.registerProject(projId, projName, projSummary);
+                                showToast(`Registered project ${projId} on daemon`);
+                              })
                             }
                           >
                             Upsert
@@ -7021,11 +7394,19 @@ export default function App() {
                           />
                           <button
                             className="btn primary"
-                            disabled={!connectedToRustServer}
+                            disabled={!connectedToRustServer || Boolean(activeRecording)}
                             onClick={() =>
-                              runServerAction(() =>
-                                bridgeApi.enqueueWork(projId, workTitle, workPriority)
-                              )
+                              void runServerAction(async () => {
+                                const res = await bridgeApi.enqueueWork(
+                                  projId,
+                                  workTitle,
+                                  workPriority
+                                );
+                                if (res?.work_id) {
+                                  setActiveWorkId(res.work_id);
+                                  showToast(`Queued ${res.work_id} on ${projId}`);
+                                }
+                              })
                             }
                           >
                             Enqueue
@@ -7267,6 +7648,9 @@ export default function App() {
                     leaseState?: string;
                     claimed?: string[];
                     leaseNote?: string;
+                    requestedModel?: string;
+                    effectiveAccess?: string;
+                    effectiveSandbox?: string;
                   };
                   type SpecialistTimeState = {
                     profileId: string;
@@ -7378,6 +7762,9 @@ export default function App() {
                       if (typeof ev.model === "string" && ev.model.trim()) {
                         bay.model = ev.model.split("/").pop() ?? ev.model;
                       }
+                      if (typeof ev.requested_model === "string" && ev.requested_model.trim()) {
+                        bay.requestedModel = ev.requested_model.split("/").pop() ?? ev.requested_model;
+                      }
                       if (Array.isArray(ev.work_ids) && ev.work_ids.length > 0) {
                         bay.claimed = ev.work_ids as string[];
                       }
@@ -7404,6 +7791,15 @@ export default function App() {
                       if (typeof ev.model === "string" && ev.model.trim()) {
                         bay.model = ev.model.split("/").pop() ?? ev.model;
                         curr.model = bay.model;
+                      }
+                      if (typeof ev.requested_model === "string" && ev.requested_model.trim()) {
+                        bay.requestedModel = ev.requested_model.split("/").pop() ?? ev.requested_model;
+                      }
+                      if (typeof ev.effective_access === "string" && ev.effective_access.trim()) {
+                        bay.effectiveAccess = ev.effective_access.trim().toLowerCase();
+                      }
+                      if (typeof ev.effective_sandbox === "string" && ev.effective_sandbox.trim()) {
+                        bay.effectiveSandbox = ev.effective_sandbox.trim();
                       }
                       curr.harness = bay.harness;
                       curr.status = String(ev.status ?? curr.status);
@@ -7646,8 +8042,51 @@ export default function App() {
                                               >
                                                 {bay.harness.toUpperCase()}
                                                 {bay.role ? ` · ${bay.role.toUpperCase()}` : ""}
-                                                {bay.access === "read_only" ? " · RO" : ""}
+                                                {(bay.effectiveAccess ?? bay.access) === "read_only" ? " · RO" : ""}
                                               </span>
+                                              {bay.model && (
+                                                <span
+                                                  style={{
+                                                    fontFamily: "monospace",
+                                                    fontSize: 10,
+                                                    padding: "1px 5px",
+                                                    borderRadius: 4,
+                                                    background:
+                                                      bay.requestedModel &&
+                                                      bay.requestedModel !== bay.model
+                                                        ? "#fef3c7"
+                                                        : "#f1f5f9",
+                                                    color:
+                                                      bay.requestedModel &&
+                                                      bay.requestedModel !== bay.model
+                                                        ? "#92400e"
+                                                        : "#334155",
+                                                  }}
+                                                  title={
+                                                    bay.requestedModel
+                                                      ? `Requested model: ${bay.requestedModel} · Actual model: ${bay.model}`
+                                                      : `Actual model: ${bay.model}`
+                                                  }
+                                                >
+                                                  {bay.requestedModel && bay.requestedModel !== bay.model
+                                                    ? `req:${bay.requestedModel} → ${bay.model}`
+                                                    : bay.model}
+                                                </span>
+                                              )}
+                                              {bay.effectiveSandbox && (
+                                                <span
+                                                  style={{
+                                                    fontFamily: "monospace",
+                                                    fontSize: 10,
+                                                    padding: "1px 5px",
+                                                    borderRadius: 4,
+                                                    background: "#ecfdf5",
+                                                    color: "#065f46",
+                                                  }}
+                                                >
+                                                  {bay.effectiveSandbox}
+                                                </span>
+                                              )}
                                               <span style={{ color: "#334155", fontWeight: 600 }}>
                                                 {bay.activeTool ? `BUSY · ${bay.activeTool}` : bay.status}
                                               </span>
@@ -8888,12 +9327,34 @@ export default function App() {
         <ProfilesModal
           connected={connectedToRustServer}
           daemonAttached={daemonAttached}
+          readOnly={Boolean(activeRecording)}
           catalog={profilesCatalog}
           onCatalogUpdated={setProfilesCatalog}
           onNotify={showToast}
           onClose={() => setProfilesModalOpen(false)}
         />
       )}
+      <DevicesSessionsModal
+        open={devicesModalOpen}
+        connected={connectedToRustServer && daemonAttached}
+        readOnly={Boolean(activeRecording)}
+        onNotify={showToast}
+        onClose={() => setDevicesModalOpen(false)}
+      />
+      <SyncConflictsModal
+        open={syncConflictsModalOpen}
+        connected={connectedToRustServer && daemonAttached}
+        readOnly={Boolean(activeRecording)}
+        conflicts={workspaceSyncConflicts}
+        onResolved={() => {
+          void bridgeApi
+            .listWorkspaceSyncConflicts()
+            .then((r) => setWorkspaceSyncConflicts(r.conflicts ?? []))
+            .catch(() => {});
+        }}
+        onNotify={showToast}
+        onClose={() => setSyncConflictsModalOpen(false)}
+      />
       {deleteWorktreeModal && (
         <DeleteWorktreeModal
           worktree={deleteWorktreeModal}

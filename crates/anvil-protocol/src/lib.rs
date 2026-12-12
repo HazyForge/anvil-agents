@@ -17,8 +17,8 @@ pub mod profiles;
 pub mod wire;
 
 pub use auth::{
-    ClaimedDeviceTokenDto, NotificationHookDto, NotificationHookTarget, PairedDeviceDto,
-    PairingCodeDto,
+    ActiveSessionDto, AuthScope, ClaimedDeviceTokenDto, NotificationHookDto,
+    NotificationHookTarget, PairedDeviceDto, PairingCodeDto,
 };
 pub use browser::{
     BrowserBackendKind, BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
@@ -27,9 +27,9 @@ pub use browser::{
     PeerBrowserRpcResponse, RemoteMcpToolSpec,
 };
 pub use chat::{
-    ChatActivityState, ChatArchiveSearchHitDto, ChatDeliveryItemDto, ChatReceiptDto,
-    ChatReceiptItemDto, ChatStackSummaryDto, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto,
-    PendingReplyItem, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto,
+    ChatActivityState, ChatArchiveSearchHitDto, ChatDeliveryItemDto, ChatProcessingStage,
+    ChatReceiptDto, ChatReceiptItemDto, ChatStackSummaryDto, ChatTimelineEntry, ChatTimelinePage,
+    ChatWidgetDto, PendingReplyItem, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto,
     QuestionPromptSource, QuestionPromptStatus, StructuredQuestionDto,
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
@@ -42,9 +42,9 @@ pub use goals::{
     GoalProgressNoteDto, ProviderPaceInsightDto,
 };
 pub use node::{
-    ClusterStatus, DiscoveredMeshPeer, FailoverPolicy, LOCAL_NODE_ALIAS, MeshLocalEndpoint,
-    MeshPeerTrust, MeshProviderKind, NodeId, NodeIdentity, NodePlatform, NodeRole, PROTOCOL_VERSION,
-    PeerInfo,
+    ClusterHealthState, ClusterStatus, DiscoveredMeshPeer, FailoverPolicy, LOCAL_NODE_ALIAS,
+    MeshLocalEndpoint, MeshPeerTrust, MeshProviderKind, NodeId, NodeIdentity, NodePlatform,
+    NodeRole, PROTOCOL_VERSION, PeerInfo, ReconciliationStrategy, ReconciliationSummaryDto,
 };
 pub use ops::{
     OpsCallerPrincipal, OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeLanguage, OpsCodeMode,
@@ -60,7 +60,8 @@ pub use peer::{
     PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerTelemetryRequest,
     PeerTelemetryResponse, PeerVoteRequest, PeerVoteResponse, PeerWorktreeInfo, QuotaWindowDto,
     ReplicatedKbDoc, SubscriptionQuotaDto, SubscriptionQuotasSnapshot, TelemetryThresholdBreach,
-    TelemetryWatchConfig,
+    TelemetryWatchConfig, WorkspaceDirtyFile, WorkspaceSyncConflictDto,
+    WorkspaceSyncConflictFileDto, WorkspaceSyncResolution,
 };
 pub use profiles::{
     BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, ProfileCatalogDto,

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use anvil_projects::{HarnessKind, ProjectId, WorkerId};
+use anvil_projects::{EffectiveLaunchPermissions, HarnessKind, ProjectId, WorkerId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +47,8 @@ pub struct ManagedRuntimeState {
     pub thread_id: String,
     pub session_ref: String,
     pub model: String,
+    pub requested_model: Option<String>,
+    pub effective_permissions: Option<EffectiveLaunchPermissions>,
     pub workspace_path: String,
     pub is_busy: bool,
     pub active_turn_id: Option<String>,
@@ -80,7 +82,9 @@ impl ManagedRuntimeState {
             harness_kind,
             thread_id,
             session_ref,
+            requested_model: Some(model.clone()),
             model,
+            effective_permissions: None,
             workspace_path,
             is_busy: false,
             active_turn_id: None,
@@ -180,6 +184,8 @@ impl ManagedRuntimeState {
             worker_id: worker_id.clone(),
             harness_kind: self.harness_kind,
             model: self.model.clone(),
+            requested_model: self.requested_model.clone(),
+            effective_permissions: self.effective_permissions.clone(),
             session_ref: self.session_ref.clone(),
             is_busy: self.is_busy,
             active_tool: self.active_tool.clone(),

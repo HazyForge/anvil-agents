@@ -14,7 +14,7 @@ use crate::types::{
     MobileChatActivity, MobileChatMessage, MobileChatSnapshot, MobileClusterSummary,
     MobileConnectionPhase, MobileDeliveryState, MobilePendingReply, MobileQuestionAnswer,
     MobileQuestionOption, MobileQuestionPrompt, MobileQueueReceipt, MobileReceiptItem,
-    MobileSenderKind, MobileStructuredQuestion, MobileWorkerHost,
+    MobileSenderKind, MobileStructuredQuestion, MobileSyncProgress, MobileWorkerHost,
 };
 
 pub const DEFAULT_DESTINATION: &str = "local_chat";
@@ -24,8 +24,12 @@ pub struct MobileChatStore {
     pub server_url: String,
     pub destination: String,
     pub device_label: Option<String>,
+    pub active_profile_id: String,
+    pub active_profile_name: String,
+    pub state_epoch: u64,
     pub connection_phase: MobileConnectionPhase,
     pub head_cursor: EventCursor,
+    pub last_durable_seq: u64,
     pub oldest_seq: Option<u64>,
     pub has_more_history: bool,
     pub is_loading_history: bool,
@@ -34,6 +38,8 @@ pub struct MobileChatStore {
     pub cluster: Option<ClusterStatus>,
     pub selected_worker: Option<String>,
     pub activity: MobileChatActivity,
+    pub sync_progress: Option<MobileSyncProgress>,
+    drafts_by_profile: HashMap<String, String>,
     messages_by_id: HashMap<String, MobileChatMessage>,
     idempotency_to_id: HashMap<String, String>,
     pending_replies: HashMap<String, MobilePendingReply>,
@@ -51,8 +57,12 @@ impl MobileChatStore {
             server_url: String::new(),
             destination: dest,
             device_label: None,
+            active_profile_id: "main".to_string(),
+            active_profile_name: "Main".to_string(),
+            state_epoch: 0,
             connection_phase: MobileConnectionPhase::Disconnected,
             head_cursor: EventCursor::ZERO,
+            last_durable_seq: 0,
             oldest_seq: None,
             has_more_history: false,
             is_loading_history: false,
@@ -61,6 +71,8 @@ impl MobileChatStore {
             cluster: None,
             selected_worker: None,
             activity: MobileChatActivity::Idle,
+            sync_progress: None,
+            drafts_by_profile: HashMap::new(),
             messages_by_id: HashMap::new(),
             idempotency_to_id: HashMap::new(),
             pending_replies: HashMap::new(),
@@ -81,16 +93,100 @@ impl MobileChatStore {
     }
 
     pub fn clear_session_data(&mut self) {
+        self.clear_profile_conversation_state();
+        self.health = None;
+        self.cluster = None;
+        self.active_profile_id = "main".to_string();
+        self.active_profile_name = "Main".to_string();
+        self.state_epoch = 0;
+        self.drafts_by_profile.clear();
+    }
+
+    /// Clear all conversation/timeline state for the current profile while preserving per-profile
+    /// unsent drafts so switching Main -> Profile B -> Main restores Main's draft intact.
+    pub fn clear_profile_conversation_state(&mut self) {
         self.head_cursor = EventCursor::ZERO;
+        self.last_durable_seq = 0;
         self.oldest_seq = None;
         self.has_more_history = false;
         self.is_loading_history = false;
-        self.health = None;
-        self.cluster = None;
         self.activity = MobileChatActivity::Idle;
+        self.sync_progress = None;
+        self.last_error = None;
         self.messages_by_id.clear();
         self.idempotency_to_id.clear();
         self.pending_replies.clear();
+    }
+
+    pub fn set_draft(&mut self, text: String) {
+        if text.is_empty() {
+            self.drafts_by_profile.remove(&self.active_profile_id);
+        } else {
+            self.drafts_by_profile
+                .insert(self.active_profile_id.clone(), text);
+        }
+    }
+
+    pub fn current_draft(&self) -> String {
+        self.drafts_by_profile
+            .get(&self.active_profile_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn apply_replay_progress(
+        &mut self,
+        replayed_count: u64,
+        total_to_replay: u64,
+        last_replayed_seq: u64,
+    ) {
+        self.sync_progress = Some(MobileSyncProgress {
+            replayed_count,
+            total_to_replay,
+            last_replayed_seq,
+            is_syncing: true,
+        });
+    }
+
+    pub fn apply_replay_complete(
+        &mut self,
+        head_cursor: EventCursor,
+        last_replayed_seq: u64,
+        complete: bool,
+    ) -> bool {
+        let mut changed = self.sync_progress.take().is_some();
+        if complete && head_cursor.seq > self.head_cursor.seq {
+            self.head_cursor = head_cursor;
+            self.last_durable_seq = self.last_durable_seq.max(head_cursor.seq);
+            changed = true;
+        } else if last_replayed_seq > self.head_cursor.seq {
+            self.head_cursor = EventCursor::new(
+                self.head_cursor.term.max(head_cursor.term),
+                last_replayed_seq,
+            );
+            self.last_durable_seq = self.last_durable_seq.max(last_replayed_seq);
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn mark_processing_retrying(&mut self, message_id: &str) -> bool {
+        let Some(msg) = self.messages_by_id.get_mut(message_id) else {
+            return false;
+        };
+        msg.processing_error = None;
+        msg.failed_stage = None;
+        msg.actionable_hint = None;
+        msg.retryable = false;
+        self.last_error = None;
+        self.activity = MobileChatActivity::Buffering { count: 1 };
+        true
+    }
+
+    pub fn is_post_ingest_processing_failure(&self, message_id: &str) -> bool {
+        self.messages_by_id
+            .get(message_id)
+            .is_some_and(|m| m.processing_error.is_some() && m.seq > 0)
     }
 
     pub fn set_phase(&mut self, phase: MobileConnectionPhase, error: Option<String>) {
@@ -112,6 +208,29 @@ impl MobileChatStore {
         cluster: Option<ClusterStatus>,
     ) {
         if let Some(ref h) = health {
+            let incoming_profile = h
+                .active_profile_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main")
+                .to_string();
+            let incoming_name = h
+                .active_profile_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(incoming_profile.as_str())
+                .to_string();
+            let profile_or_epoch_changed = (self.state_epoch != 0
+                && h.state_epoch != self.state_epoch)
+                || (self.health.is_some() && incoming_profile != self.active_profile_id);
+            if profile_or_epoch_changed {
+                self.clear_profile_conversation_state();
+            }
+            self.active_profile_id = incoming_profile;
+            self.active_profile_name = incoming_name;
+            self.state_epoch = h.state_epoch;
             self.advance_cursor(h.head_cursor);
         }
         if let Some(ref c) = cluster {
@@ -126,15 +245,28 @@ impl MobileChatStore {
     }
 
     pub fn apply_timeline_page(&mut self, page: ChatTimelinePage, is_older_page: bool) {
-        self.advance_cursor(page.head_cursor);
-        self.has_more_history = page.has_more;
-        if let Some(oldest) = page.oldest_seq {
-            self.oldest_seq = Some(match (self.oldest_seq, is_older_page) {
-                (Some(prev), true) => prev.min(oldest),
-                (Some(prev), false) => prev.min(oldest),
-                (None, _) => oldest,
+        if !is_older_page {
+            // Fresh hydration replaces stale durable timeline entries from any prior profile/epoch.
+            self.messages_by_id.retain(|_, m| {
+                m.seq == 0
+                    && matches!(
+                        m.delivery_state,
+                        MobileDeliveryState::Sending | MobileDeliveryState::Failed { .. }
+                    )
             });
+            self.head_cursor = page.head_cursor;
+            self.last_durable_seq = page.head_cursor.seq;
+            self.oldest_seq = page.oldest_seq;
+        } else {
+            self.advance_cursor(page.head_cursor);
+            if let Some(oldest) = page.oldest_seq {
+                self.oldest_seq = Some(match self.oldest_seq {
+                    Some(prev) => prev.min(oldest),
+                    None => oldest,
+                });
+            }
         }
+        self.has_more_history = page.has_more;
         for entry in page.entries {
             self.upsert_timeline_entry(entry);
         }
@@ -217,6 +349,10 @@ impl MobileChatStore {
             requires_reply: false,
             delivery_state: MobileDeliveryState::Sending,
             idempotency_key: Some(idem.clone()),
+            processing_error: None,
+            failed_stage: None,
+            actionable_hint: None,
+            retryable: false,
             created_at_epoch_ms: Utc::now().timestamp_millis(),
         };
         self.idempotency_to_id.insert(idem.clone(), local_id.clone());
@@ -312,6 +448,10 @@ impl MobileChatStore {
                     requires_reply: false,
                     delivery_state: MobileDeliveryState::Sent,
                     idempotency_key: idempotency_key.clone(),
+                    processing_error: None,
+                    failed_stage: None,
+                    actionable_hint: None,
+                    retryable: false,
                     created_at_epoch_ms: env.timestamp.timestamp_millis(),
                 };
                 self.messages_by_id.insert(message_id.clone(), msg);
@@ -347,6 +487,10 @@ impl MobileChatStore {
                     requires_reply: *requires_reply,
                     delivery_state: MobileDeliveryState::Sent,
                     idempotency_key: None,
+                    processing_error: None,
+                    failed_stage: None,
+                    actionable_hint: None,
+                    retryable: false,
                     created_at_epoch_ms: env.timestamp.timestamp_millis(),
                 };
                 self.messages_by_id.insert(message_id.clone(), msg);
@@ -454,14 +598,80 @@ impl MobileChatStore {
                     false
                 }
             }
-            DaemonEvent::RuntimeReset => {
-                self.head_cursor = EventCursor::ZERO;
-                self.oldest_seq = None;
-                self.has_more_history = false;
+            DaemonEvent::MessageProcessingFailed {
+                message_ids,
+                destination,
+                stage,
+                error,
+                actionable_hint,
+                retryable,
+                ..
+            } => {
+                if destination != &self.destination {
+                    return false;
+                }
                 self.activity = MobileChatActivity::Idle;
-                self.messages_by_id.clear();
-                self.idempotency_to_id.clear();
-                self.pending_replies.clear();
+                let stage_str = stage.as_str().to_string();
+                let mut attached = false;
+                for mid in message_ids {
+                    if let Some(msg) = self.messages_by_id.get_mut(mid) {
+                        msg.processing_error = Some(error.clone());
+                        msg.failed_stage = Some(stage_str.clone());
+                        msg.actionable_hint = Some(actionable_hint.clone());
+                        msg.retryable = *retryable;
+                        attached = true;
+                    }
+                }
+                if !attached {
+                    // Attach to the most recent user message if IDs weren't loaded yet, and surface banner error.
+                    if let Some(latest_user) = self
+                        .messages_by_id
+                        .values_mut()
+                        .filter(|m| m.sender_kind == MobileSenderKind::User)
+                        .max_by_key(|m| (m.seq, m.created_at_epoch_ms))
+                    {
+                        latest_user.processing_error = Some(error.clone());
+                        latest_user.failed_stage = Some(stage_str.clone());
+                        latest_user.actionable_hint = Some(actionable_hint.clone());
+                        latest_user.retryable = *retryable;
+                    }
+                    self.last_error = Some(format!("[{stage_str}] {error} — {actionable_hint}"));
+                }
+                true
+            }
+            DaemonEvent::MessageProcessingRetrying {
+                message_id,
+                destination,
+                ..
+            } => {
+                if destination != &self.destination {
+                    return false;
+                }
+                self.mark_processing_retrying(message_id);
+                true
+            }
+            DaemonEvent::RuntimeStateLoaded {
+                active_profile_id,
+                active_profile_name,
+                state_epoch,
+                ..
+            } => {
+                self.clear_profile_conversation_state();
+                self.active_profile_id = if active_profile_id.trim().is_empty() {
+                    "main".to_string()
+                } else {
+                    active_profile_id.clone()
+                };
+                self.active_profile_name = if active_profile_name.trim().is_empty() {
+                    self.active_profile_id.clone()
+                } else {
+                    active_profile_name.clone()
+                };
+                self.state_epoch = *state_epoch;
+                true
+            }
+            DaemonEvent::RuntimeReset => {
+                self.clear_profile_conversation_state();
                 true
             }
             _ => false,
@@ -491,10 +701,15 @@ impl MobileChatStore {
             server_url: self.server_url.clone(),
             destination: self.destination.clone(),
             device_label: self.device_label.clone(),
+            active_profile_id: self.active_profile_id.clone(),
+            active_profile_name: self.active_profile_name.clone(),
+            state_epoch: self.state_epoch,
+            draft_text: self.current_draft(),
             cluster: self.build_cluster_summary(),
             available_workers: self.build_available_workers(),
             selected_worker: self.selected_worker.clone(),
             activity: self.activity.clone(),
+            sync_progress: self.sync_progress.clone(),
             messages,
             pending_replies: pending,
             has_more_history: self.has_more_history,
@@ -572,6 +787,10 @@ impl MobileChatStore {
             requires_reply: entry.requires_reply,
             delivery_state: MobileDeliveryState::Sent,
             idempotency_key: None,
+            processing_error: None,
+            failed_stage: None,
+            actionable_hint: None,
+            retryable: false,
             created_at_epoch_ms: entry.created_at.timestamp_millis(),
         };
         self.messages_by_id.insert(entry.message_id, msg);
@@ -804,6 +1023,10 @@ fn map_activity(activity: &ChatActivityState) -> MobileChatActivity {
             summary: summary.clone(),
         },
         ChatActivityState::Composing => MobileChatActivity::Composing,
+        ChatActivityState::Failed { stage, summary, .. } => MobileChatActivity::Failed {
+            stage: stage.as_str().to_string(),
+            summary: summary.clone(),
+        },
     }
 }
 

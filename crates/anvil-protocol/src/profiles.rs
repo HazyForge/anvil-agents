@@ -119,6 +119,22 @@ pub struct RuntimeSnapshotDto {
     pub size_bytes: u64,
     #[serde(default)]
     pub summary: ProfileStateSummary,
+    /// SHA-256 hex digest of the canonical materialized snapshot payload for integrity checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_sha256: Option<String>,
+    /// Parent snapshot ID when stored as an incremental delta snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_snapshot_id: Option<String>,
+    /// True when stored on disk as an incremental delta over `parent_snapshot_id`.
+    #[serde(default)]
+    pub incremental: bool,
+    /// True when completeness and checksum verification succeeded.
+    #[serde(default = "default_verified_true")]
+    pub verified: bool,
+}
+
+fn default_verified_true() -> bool {
+    true
 }
 
 /// Complete catalog of switchable runtime profiles and reusable immutable snapshots.

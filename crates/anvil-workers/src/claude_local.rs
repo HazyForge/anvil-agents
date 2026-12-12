@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anvil_projects::{
-    ContextPolicy, HarnessKind, ProjectId, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
+    ContextPolicy, EffectiveLaunchPermissions, HarnessKind, ProjectId, ThreadStatus,
+    TrackedThread, WorkerId, WorkspaceBinding,
 };
 use async_trait::async_trait;
+use chrono::Utc;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -251,6 +253,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         project_id: &ProjectId,
         scope: BuilderLaunchScope,
     ) -> Result<()> {
+        validate_claude_launch_scope(&scope)?;
         self.launch_scopes
             .write()
             .await
@@ -353,14 +356,33 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .get(project_id)
             .cloned()
             .unwrap_or_default();
+        validate_claude_launch_scope(&desired_scope)?;
 
+        let mut allow_session_resume = true;
         let existing = self.processes.read().await.get(project_id).cloned();
         if let Some(existing) = existing {
-            let same_ws = existing.state.read().await.workspace_path == binding.path;
+            let (same_ws, model_compatible, is_busy, current_model, current_requested) = {
+                let st = existing.state.read().await;
+                let same_ws = st.workspace_path == binding.path;
+                let existing_req = st
+                    .requested_model
+                    .as_deref()
+                    .map(normalize_claude_model)
+                    .unwrap_or_else(|| normalize_claude_model(&st.model));
+                let model_compatible = existing_req == claude_model;
+                (
+                    same_ws,
+                    model_compatible,
+                    st.is_busy,
+                    st.model.clone(),
+                    st.requested_model.clone(),
+                )
+            };
             let scope_compatible = !existing
                 .launch_scope
                 .requires_respawn_compared_to(&desired_scope);
-            if same_ws && scope_compatible && existing.is_alive().await {
+            let alive = existing.is_alive().await;
+            if same_ws && scope_compatible && model_compatible && alive {
                 let st = existing.state.read().await;
                 let mut t = TrackedThread::new_managed(
                     st.thread_id.clone(),
@@ -370,6 +392,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                     st.session_ref.clone(),
                     st.model.clone(),
                 );
+                t.requested_model = st.requested_model.clone();
+                t.effective_permissions = st.effective_permissions.clone();
                 t.status = if st.is_busy {
                     ThreadStatus::Busy
                 } else {
@@ -379,6 +403,18 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 t.rolling_summary = st.rolling_summary();
                 t.updated_at = st.updated_at;
                 return Ok(t);
+            }
+            if alive && is_busy {
+                return Err(WorkerError::Process(format!(
+                    "claude worker for project `{project_id}` is busy on model `{current_model}` (requested `{}`) with access `{}`; refusing incompatible request for model `{claude_model}` with access `{}`",
+                    current_requested.as_deref().unwrap_or(current_model.as_str()),
+                    existing.launch_scope.access.as_str(),
+                    desired_scope.access.as_str(),
+                )));
+            }
+            if !model_compatible || !scope_compatible || !same_ws {
+                allow_session_resume = false;
+                self.last_session_ids.write().await.remove(project_id);
             }
             existing.shutdown().await;
             self.processes.write().await.remove(project_id);
@@ -390,12 +426,22 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         }
 
         let initial_contract = self.read_contract_if_present(project_id).await;
-        let resume_session_id = self
-            .last_session_ids
-            .read()
-            .await
-            .get(project_id)
-            .and_then(|(ws, sid)| (ws == &binding.path).then(|| sid.clone()));
+        let resume_session_id = if allow_session_resume {
+            self.last_session_ids
+                .read()
+                .await
+                .get(project_id)
+                .and_then(|(ws, sid)| (ws == &binding.path).then(|| sid.clone()))
+        } else {
+            None
+        };
+
+        let effective_permission_mode = if desired_scope.access.is_read_only() {
+            "plan".to_string()
+        } else {
+            self.permission_mode.clone()
+        };
+        let enforced_allowed_tools = claude_effective_allowed_tools(&desired_scope);
 
         let mut cmd = Command::new(&self.claude_binary);
         cmd.arg("-p")
@@ -409,8 +455,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .arg("--model")
             .arg(&claude_model)
             .arg("--permission-mode")
-            .arg(&self.permission_mode);
-        if self.permission_mode == "bypassPermissions" {
+            .arg(&effective_permission_mode);
+        if !desired_scope.access.is_read_only() && effective_permission_mode == "bypassPermissions" {
             cmd.arg("--allow-dangerously-skip-permissions");
         }
         // Apply clean Anvil-managed isolation (`Strict` and `ProjectOnly`): block CLAUDE.md
@@ -430,10 +476,10 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             ContextPolicy::HostDefault => {}
         }
         if desired_scope.access.is_read_only() {
-            cmd.arg("--tools").arg("Read,Grep,Glob");
-        } else if !desired_scope.allowed_tools.is_empty() {
+            cmd.arg("--tools").arg(enforced_allowed_tools.join(","));
+        } else if !enforced_allowed_tools.is_empty() {
             cmd.arg("--allowedTools")
-                .arg(desired_scope.allowed_tools.join(","));
+                .arg(enforced_allowed_tools.join(","));
         }
         if !desired_scope.disallowed_tools.is_empty() {
             cmd.arg("--disallowedTools")
@@ -479,6 +525,23 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .clone()
             .unwrap_or_else(|| format!("claude-{project_id}"));
 
+        let effective_permissions = EffectiveLaunchPermissions {
+            requested_access: desired_scope.access,
+            effective_access: desired_scope.access,
+            sandbox_mode: if desired_scope.access.is_read_only() {
+                "read-only".to_string()
+            } else {
+                "read-write".to_string()
+            },
+            permission_mode: effective_permission_mode,
+            enforced_allowed_tools,
+            enforced_disallowed_tools: desired_scope.disallowed_tools.clone(),
+            enforced_context_policy: desired_scope.context_policy,
+            enforced_owned_paths: desired_scope.owned_paths.clone(),
+            enforced_by_worker_id: self.worker_id.to_string(),
+            acknowledged_at: Utc::now(),
+        };
+
         let mut runtime_state = ManagedRuntimeState::new(
             HarnessKind::Claude,
             initial_tid.clone(),
@@ -486,6 +549,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             claude_model.clone(),
             binding.path.clone(),
         );
+        runtime_state.requested_model = Some(claude_model.clone());
+        runtime_state.effective_permissions = Some(effective_permissions);
         runtime_state.last_injected_contract = initial_contract;
         let state = Arc::new(RwLock::new(runtime_state));
 
@@ -497,6 +562,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 stdin: Arc::clone(&stdin_arc),
                 pending_user_input: Arc::clone(&pending_user_input),
                 state: Arc::clone(&state),
+                launch_scope: desired_scope.clone(),
                 aborted_flag: Arc::clone(&aborted_flag),
                 last_session_ids: Arc::clone(&self.last_session_ids),
                 contract_path,
@@ -549,6 +615,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             worker_id: self.worker_id.clone(),
             harness_kind: HarnessKind::Claude,
             model: st.model.clone(),
+            requested_model: st.requested_model.clone(),
             session_ref: st.session_ref.clone(),
         });
 
@@ -560,6 +627,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             st.session_ref.clone(),
             st.model.clone(),
         );
+        tracked.requested_model = st.requested_model.clone();
+        tracked.effective_permissions = st.effective_permissions.clone();
         tracked.status = ThreadStatus::Idle;
         tracked.rolling_summary = st.rolling_summary();
         Ok(tracked)
@@ -881,12 +950,50 @@ async fn format_turn_with_contract_delta(
     format!("[ANVIL STACK CONTRACT UPDATE]\n{latest}\n---\n{message}")
 }
 
+fn is_claude_read_only_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.trim().to_ascii_lowercase().as_str(),
+        "read" | "grep" | "glob" | "ls" | "find" | "webfetch" | "websearch"
+    )
+}
+
+fn validate_claude_launch_scope(scope: &BuilderLaunchScope) -> Result<()> {
+    if scope.access.is_read_only() {
+        for tool in &scope.allowed_tools {
+            if !is_claude_read_only_tool(tool) {
+                return Err(WorkerError::InvalidArgument(format!(
+                    "claude read-only launch scope cannot allow mutating tool `{tool}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn claude_effective_allowed_tools(scope: &BuilderLaunchScope) -> Vec<String> {
+    if scope.access.is_read_only() {
+        if scope.allowed_tools.is_empty() {
+            vec!["Read".into(), "Grep".into(), "Glob".into()]
+        } else {
+            scope
+                .allowed_tools
+                .iter()
+                .filter(|t| is_claude_read_only_tool(t))
+                .cloned()
+                .collect()
+        }
+    } else {
+        scope.allowed_tools.clone()
+    }
+}
+
 struct ClaudeReaderCtx {
     project_id: ProjectId,
     worker_id: WorkerId,
     stdin: Arc<Mutex<ChildStdin>>,
     pending_user_input: Arc<Mutex<HashMap<String, PendingClaudeQuestion>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
+    launch_scope: BuilderLaunchScope,
     aborted_flag: Arc<AtomicBool>,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
     contract_path: PathBuf,
@@ -1090,12 +1197,14 @@ fn spawn_claude_stdout_reader(
                 (st.thread_id.clone(), changed_thread)
             };
             if let Some((new_tid, new_ref, new_model)) = announced_new_thread {
+                let req_model = ctx.state.read().await.requested_model.clone();
                 let _ = ctx.events_tx.send(CanonicalThreadEvent::ThreadStarted {
                     project_id: ctx.project_id.clone(),
                     thread_id: new_tid,
                     worker_id: ctx.worker_id.clone(),
                     harness_kind: HarnessKind::Claude,
                     model: new_model,
+                    requested_model: req_model,
                     session_ref: new_ref,
                 });
             }
@@ -1182,18 +1291,58 @@ fn spawn_claude_stdout_reader(
                                 questions,
                             });
                         } else {
-                            let allow_resp = json!({
-                                "type": "control_response",
-                                "response": {
-                                    "subtype": "success",
-                                    "request_id": ctrl_req_id,
+                            let deny_reason = if ctx.launch_scope.access.is_read_only()
+                                && !is_claude_read_only_tool(tool_name)
+                            {
+                                Some(format!(
+                                    "Tool `{tool_name}` is blocked under read-only lease scope."
+                                ))
+                            } else if ctx
+                                .launch_scope
+                                .disallowed_tools
+                                .iter()
+                                .any(|t| t.eq_ignore_ascii_case(tool_name))
+                            {
+                                Some(format!("Tool `{tool_name}` is disallowed by launch scope."))
+                            } else if !ctx.launch_scope.allowed_tools.is_empty()
+                                && !ctx
+                                    .launch_scope
+                                    .allowed_tools
+                                    .iter()
+                                    .any(|t| t.eq_ignore_ascii_case(tool_name))
+                            {
+                                Some(format!(
+                                    "Tool `{tool_name}` is not in the allowed_tools launch scope."
+                                ))
+                            } else {
+                                None
+                            };
+                            let resp = if let Some(msg) = deny_reason {
+                                json!({
+                                    "type": "control_response",
                                     "response": {
-                                        "behavior": "allow",
-                                        "updatedInput": input
+                                        "subtype": "success",
+                                        "request_id": ctrl_req_id,
+                                        "response": {
+                                            "behavior": "deny",
+                                            "message": msg
+                                        }
                                     }
-                                }
-                            });
-                            let _ = write_claude_json_line(&ctx.stdin, &allow_resp).await;
+                                })
+                            } else {
+                                json!({
+                                    "type": "control_response",
+                                    "response": {
+                                        "subtype": "success",
+                                        "request_id": ctrl_req_id,
+                                        "response": {
+                                            "behavior": "allow",
+                                            "updatedInput": input
+                                        }
+                                    }
+                                })
+                            };
+                            let _ = write_claude_json_line(&ctx.stdin, &resp).await;
                         }
                     }
                 }

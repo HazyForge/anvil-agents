@@ -6,12 +6,15 @@ use serde_json::Value;
 
 use crate::browser::BrowserHandoffSessionDto;
 use crate::chat::{
-    ChatActivityState, ChatDeliveryItemDto, ChatWidgetDto, QuestionPromptDto,
+    ChatActivityState, ChatDeliveryItemDto, ChatProcessingStage, ChatWidgetDto, QuestionPromptDto,
 };
 use crate::cursor::{ClientSurface, EventCursor, SubscriptionTopic};
 use crate::goals::{GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto};
-use crate::node::{NodeId, NodeRole, PeerInfo};
+use crate::node::{
+    ClusterHealthState, NodeId, NodeRole, PeerInfo, ReconciliationSummaryDto,
+};
 use crate::ops::{OpsCodeLanguage, OpsStreamKind};
+use crate::peer::{WorkspaceSyncConflictDto, WorkspaceSyncResolution};
 
 /// Availability status of the host that owns a project's bound git workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +143,27 @@ pub enum DaemonEvent {
     QuestionPromptUpdated {
         destination: String,
         prompt: QuestionPromptDto,
+    },
+    /// Durable failure notice emitted when accepted user message(s) fail downstream processing
+    /// (e.g. model provider unavailable during categorization or response generation).
+    MessageProcessingFailed {
+        #[serde(default)]
+        message_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        burst_id: Option<String>,
+        destination: String,
+        stage: ChatProcessingStage,
+        error: String,
+        #[serde(default)]
+        actionable_hint: String,
+        #[serde(default = "default_event_true")]
+        retryable: bool,
+        failed_at: DateTime<Utc>,
+    },
+    /// Ephemeral notice emitted when an already-ingested message is re-queued for retry without duplication.
+    MessageProcessingRetrying {
+        message_id: String,
+        destination: String,
     },
 
     // --- Projects Topic ---
@@ -368,6 +392,16 @@ pub enum DaemonEvent {
         #[serde(default)]
         promoted_primary: bool,
     },
+    /// Emitted when workspace replication halts to preserve divergent destination-only changes.
+    WorkspaceSyncConflictDetected {
+        conflict: WorkspaceSyncConflictDto,
+    },
+    /// Emitted when a workspace synchronization conflict is resolved or dismissed.
+    WorkspaceSyncConflictResolved {
+        conflict_id: String,
+        project_id: String,
+        resolution: WorkspaceSyncResolution,
+    },
     KbDocWritten {
         project_id: String,
         slug: String,
@@ -382,6 +416,12 @@ pub enum DaemonEvent {
         worker_id: String,
         harness: String,
         model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_access: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_sandbox: Option<String>,
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_tool: Option<String>,
@@ -441,6 +481,18 @@ pub enum DaemonEvent {
     },
     PeerStatusChanged {
         peer: PeerInfo,
+    },
+    /// Emitted when cluster quorum authority, degraded partition suspension, or reconciliation state changes.
+    ClusterQuorumChanged {
+        cluster_health: ClusterHealthState,
+        has_quorum: bool,
+        writable: bool,
+        reachable_voting_nodes: usize,
+        total_voting_nodes: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_reconciliation: Option<ReconciliationSummaryDto>,
     },
     /// Durable audit record emitted when an Ops code script starts executing on a cluster node.
     OpsCodeStarted {
@@ -556,6 +608,8 @@ impl DaemonEvent {
             | Self::ChatActivityChanged { .. }
             | Self::PendingReplyResolved { .. }
             | Self::QuestionPromptUpdated { .. }
+            | Self::MessageProcessingFailed { .. }
+            | Self::MessageProcessingRetrying { .. }
             | Self::RuntimeReset
             | Self::RuntimeStateLoaded { .. } => SubscriptionTopic::Chat,
 
@@ -572,6 +626,8 @@ impl DaemonEvent {
             | Self::ReadOnlyPmConsultUpdated { .. }
             | Self::WorkspaceHostStatusChanged { .. }
             | Self::WorkspaceReplicated { .. }
+            | Self::WorkspaceSyncConflictDetected { .. }
+            | Self::WorkspaceSyncConflictResolved { .. }
             | Self::KbDocWritten { .. }
             | Self::GlobalGoalUpdated { .. }
             | Self::GlobalGoalDeleted { .. }
@@ -594,6 +650,7 @@ impl DaemonEvent {
 
             Self::LeadershipChanged { .. }
             | Self::PeerStatusChanged { .. }
+            | Self::ClusterQuorumChanged { .. }
             | Self::OpsCodeStarted { .. }
             | Self::OpsCodeChunk { .. }
             | Self::OpsCodeFinished { .. }
@@ -612,7 +669,9 @@ impl DaemonEvent {
             | Self::OutboundDelivered { destination, .. }
             | Self::ChatActivityChanged { destination, .. }
             | Self::PendingReplyResolved { destination, .. }
-            | Self::QuestionPromptUpdated { destination, .. } => Some(destination.as_str()),
+            | Self::QuestionPromptUpdated { destination, .. }
+            | Self::MessageProcessingFailed { destination, .. }
+            | Self::MessageProcessingRetrying { destination, .. } => Some(destination.as_str()),
             _ => None,
         }
     }
@@ -623,6 +682,7 @@ impl DaemonEvent {
         !matches!(
             self,
             Self::ChatActivityChanged { .. }
+                | Self::MessageProcessingRetrying { .. }
                 | Self::VizTelemetry { .. }
                 | Self::RuntimeReset
                 | Self::RuntimeStateLoaded { .. }
@@ -630,8 +690,13 @@ impl DaemonEvent {
                 | Self::BurstConfigUpdated { .. }
                 | Self::LeadershipChanged { .. }
                 | Self::PeerStatusChanged { .. }
+                | Self::ClusterQuorumChanged { .. }
                 | Self::OpsCodeChunk { .. }
                 | Self::WorkspaceHostStatusChanged { .. }
         )
     }
+}
+
+fn default_event_true() -> bool {
+    true
 }

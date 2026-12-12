@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anvil_projects::{
-    ContextPolicy, DEFAULT_BUILDER_MODEL, HarnessKind, ProjectId, ThreadStatus, TrackedThread,
-    WorkerId, WorkspaceBinding,
+    ContextPolicy, DEFAULT_BUILDER_MODEL, EffectiveLaunchPermissions, HarnessKind, ProjectId,
+    ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
 };
 
 pub const DEFAULT_PI_MODEL: &str = DEFAULT_BUILDER_MODEL;
@@ -281,6 +281,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         project_id: &ProjectId,
         scope: BuilderLaunchScope,
     ) -> Result<()> {
+        validate_pi_launch_scope(&scope)?;
         self.launch_scopes
             .write()
             .await
@@ -421,23 +422,35 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .get(project_id)
             .cloned()
             .unwrap_or_default();
+        validate_pi_launch_scope(&desired_scope)?;
 
-        // Reuse existing live subprocess if pointing at the same workspace path, compatible scope,
-        // and matching model (unless actively mid-turn).
+        // Reuse existing live subprocess ONLY if pointing at the same workspace path, compatible scope,
+        // and matching requested model (including thinking-level suffix). Never silently reuse an
+        // incompatible worker, and refuse rather than killing an actively busy incompatible worker.
         let existing = self.processes.read().await.get(project_id).cloned();
         if let Some(existing) = existing {
-            let (same_ws, model_compatible) = {
+            let (same_ws, model_compatible, is_busy, current_model, current_requested) = {
                 let st = existing.state.read().await;
                 let same_ws = st.workspace_path == binding.path;
-                let desired_base = desired_model.split(':').next().unwrap_or(&desired_model);
-                let current_base = st.model.split(':').next().unwrap_or(&st.model);
-                let model_compatible = st.is_busy || current_base == desired_base;
-                (same_ws, model_compatible)
+                let existing_req = st
+                    .requested_model
+                    .as_deref()
+                    .map(normalize_pi_model)
+                    .unwrap_or_else(|| normalize_pi_model(&st.model));
+                let model_compatible = existing_req == desired_model;
+                (
+                    same_ws,
+                    model_compatible,
+                    st.is_busy,
+                    st.model.clone(),
+                    st.requested_model.clone(),
+                )
             };
             let scope_compatible = !existing
                 .launch_scope
                 .requires_respawn_compared_to(&desired_scope);
-            if same_ws && scope_compatible && model_compatible && existing.is_alive().await {
+            let alive = existing.is_alive().await;
+            if same_ws && scope_compatible && model_compatible && alive {
                 let st = existing.state.read().await;
                 let mut t = TrackedThread::new_managed(
                     st.thread_id.clone(),
@@ -447,6 +460,8 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                     st.session_ref.clone(),
                     st.model.clone(),
                 );
+                t.requested_model = st.requested_model.clone();
+                t.effective_permissions = st.effective_permissions.clone();
                 t.status = if st.is_busy {
                     ThreadStatus::Busy
                 } else {
@@ -456,6 +471,14 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                 t.rolling_summary = st.rolling_summary();
                 t.updated_at = st.updated_at;
                 return Ok(t);
+            }
+            if alive && is_busy {
+                return Err(WorkerError::Process(format!(
+                    "pi worker for project `{project_id}` is busy on model `{current_model}` (requested `{}`) with access `{}`; refusing incompatible request for model `{desired_model}` with access `{}`",
+                    current_requested.as_deref().unwrap_or(current_model.as_str()),
+                    existing.launch_scope.access.as_str(),
+                    desired_scope.access.as_str(),
+                )));
             }
             existing.shutdown().await;
             self.processes.write().await.remove(project_id);
@@ -498,10 +521,9 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         for skill in resolve_skill_sources(Some(&ws_path), &desired_scope.skills) {
             cmd.arg("--skill").arg(skill.path);
         }
-        if desired_scope.access.is_read_only() {
-            cmd.arg("--tools").arg("read,grep,find");
-        } else if !desired_scope.allowed_tools.is_empty() {
-            cmd.arg("--tools").arg(desired_scope.allowed_tools.join(","));
+        let enforced_allowed_tools = pi_effective_allowed_tools(&desired_scope);
+        if !enforced_allowed_tools.is_empty() {
+            cmd.arg("--tools").arg(enforced_allowed_tools.join(","));
         }
         if !desired_scope.disallowed_tools.is_empty() {
             cmd.arg("--exclude-tools")
@@ -539,14 +561,37 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             Arc::new(Mutex::new(HashMap::new()));
         let pending_user_input: Arc<Mutex<HashMap<String, PendingPiUiRequest>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let effective_permissions = EffectiveLaunchPermissions {
+            requested_access: desired_scope.access,
+            effective_access: desired_scope.access,
+            sandbox_mode: if desired_scope.access.is_read_only() {
+                "read-only-tools".to_string()
+            } else {
+                "read-write".to_string()
+            },
+            permission_mode: if desired_scope.access.is_read_only() {
+                "tools-restricted".to_string()
+            } else {
+                "default".to_string()
+            },
+            enforced_allowed_tools,
+            enforced_disallowed_tools: desired_scope.disallowed_tools.clone(),
+            enforced_context_policy: desired_scope.context_policy,
+            enforced_owned_paths: desired_scope.owned_paths.clone(),
+            enforced_by_worker_id: self.worker_id.to_string(),
+            acknowledged_at: Utc::now(),
+        };
         let thread_id = format!("pi-{project_id}");
-        let state = Arc::new(RwLock::new(ManagedRuntimeState::new(
+        let mut initial_state = ManagedRuntimeState::new(
             HarnessKind::Pi,
             thread_id,
             session_dir.to_string_lossy().into_owned(),
             desired_model.to_string(),
             binding.path.clone(),
-        )));
+        );
+        initial_state.requested_model = Some(desired_model.clone());
+        initial_state.effective_permissions = Some(effective_permissions);
+        let state = Arc::new(RwLock::new(initial_state));
 
         let reader_task = spawn_pi_stdout_reader(
             project_id.clone(),
@@ -641,6 +686,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             worker_id: self.worker_id.clone(),
             harness_kind: HarnessKind::Pi,
             model: st.model.clone(),
+            requested_model: st.requested_model.clone(),
             session_ref: st.session_ref.clone(),
         });
 
@@ -652,6 +698,8 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             st.session_ref.clone(),
             st.model.clone(),
         );
+        tracked.requested_model = st.requested_model.clone();
+        tracked.effective_permissions = st.effective_permissions.clone();
         tracked.status = if st.is_busy {
             ThreadStatus::Busy
         } else {
@@ -899,6 +947,43 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             proc_handle.shutdown().await;
         }
         Ok(())
+    }
+}
+
+fn is_pi_read_only_tool(tool: &str) -> bool {
+    matches!(
+        tool.trim().to_ascii_lowercase().as_str(),
+        "read" | "grep" | "find" | "ls"
+    )
+}
+
+fn validate_pi_launch_scope(scope: &BuilderLaunchScope) -> Result<()> {
+    if scope.access.is_read_only() {
+        for tool in &scope.allowed_tools {
+            if !is_pi_read_only_tool(tool) {
+                return Err(WorkerError::InvalidArgument(format!(
+                    "pi read-only launch scope cannot allow mutating tool `{tool}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pi_effective_allowed_tools(scope: &BuilderLaunchScope) -> Vec<String> {
+    if scope.access.is_read_only() {
+        if scope.allowed_tools.is_empty() {
+            vec!["read".into(), "grep".into(), "find".into()]
+        } else {
+            scope
+                .allowed_tools
+                .iter()
+                .filter(|t| is_pi_read_only_tool(t))
+                .cloned()
+                .collect()
+        }
+    } else {
+        scope.allowed_tools.clone()
     }
 }
 

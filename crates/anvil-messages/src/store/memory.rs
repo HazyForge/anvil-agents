@@ -200,6 +200,36 @@ impl HistoryStore for InMemoryHistoryStore {
         Ok(guard.messages.len() as u64)
     }
 
+    async fn bulk_restore(&self, mut messages: Vec<StoredMessage>) -> Result<()> {
+        messages.sort_by_key(|m| m.seq);
+        let mut guard = self.inner.write().await;
+        for stored in messages {
+            if guard.by_id.contains_key(&stored.id) {
+                continue;
+            }
+            if stored.seq > guard.next_seq {
+                guard.next_seq = stored.seq;
+            }
+            let dest = stored.destination().to_string();
+            let ts = stored.created_at;
+            let entry = guard.chat_stacks.entry(dest).or_insert_with(|| ChatStackMeta {
+                title: String::new(),
+                created_at: ts,
+                updated_at: ts,
+            });
+            if ts < entry.created_at {
+                entry.created_at = ts;
+            }
+            if ts > entry.updated_at {
+                entry.updated_at = ts;
+            }
+            let idx = guard.messages.len();
+            guard.by_id.insert(stored.id.clone(), idx);
+            guard.messages.push(stored);
+        }
+        Ok(())
+    }
+
     async fn register_chat_stack(
         &self,
         destination: &str,

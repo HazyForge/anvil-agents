@@ -26,10 +26,10 @@ use anvil_runtime::{
     AnvilRuntime, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
 };
 use anvil_workers::{
-    DEFAULT_MAX_PATH_ARCHIVE_BYTES, PathSyncReport, WorkerError, WorkspaceReplicationPort,
-    WorkspaceReplicationReport, apply_local_path_archive, apply_local_repo_bundle,
-    decode_bundle_base64, export_local_path_archive, export_local_repo_bundle,
-    inspect_local_repo_state,
+    ApplyRepoBundleOptions, DEFAULT_MAX_PATH_ARCHIVE_BYTES, PathSyncReport, WorkerError,
+    WorkspaceReplicationOptions, WorkspaceReplicationPort, WorkspaceReplicationReport,
+    apply_local_path_archive, apply_local_repo_bundle_with_options, decode_bundle_base64,
+    export_local_path_archive, export_local_repo_bundle, inspect_local_repo_state,
 };
 use async_trait::async_trait;
 use tokio::sync::{Mutex, mpsc, watch};
@@ -212,10 +212,42 @@ impl PeerMeshManager {
         frame: ClientRequestFrame,
         trusted_local: bool,
     ) -> DaemonWireFrame {
+        let scopes = if trusted_local {
+            anvil_protocol::AuthScope::full_admin()
+        } else {
+            anvil_protocol::AuthScope::default_paired()
+        };
+        self.execute_or_forward_with_scopes(frame, &scopes, None)
+            .await
+    }
+
+    /// Execute or forward a [`ClientRequestFrame`] carrying fine-grained [`AuthScope`] permissions (`ANV-04`).
+    pub async fn execute_or_forward_with_scopes(
+        &self,
+        frame: ClientRequestFrame,
+        caller_scopes: &[anvil_protocol::AuthScope],
+        caller_device_id: Option<&str>,
+    ) -> DaemonWireFrame {
+        let is_reconcile = matches!(
+            frame.request,
+            ClientRequest::ReconcileCluster {
+                strategy: anvil_protocol::ReconciliationStrategy::BackupAndAdoptLeader
+                    | anvil_protocol::ReconciliationStrategy::AdoptLeader,
+            }
+        );
         let resp = self
             .runtime
-            .execute_request(frame.clone(), trusted_local)
+            .execute_request_with_scopes(frame.clone(), caller_scopes, caller_device_id)
             .await;
+
+        if is_reconcile && matches!(&resp, DaemonWireFrame::Response { ok: true, .. }) {
+            // Operator explicitly approved adopting the authoritative leader state; trigger fresh snapshot sync.
+            self.snapshot_synced.store(false, Ordering::SeqCst);
+            if let Some(leader_addr) = self.runtime.leadership().leader_addr() {
+                let _ = self.replicate_once_from_leader(&leader_addr).await;
+            }
+            return resp;
+        }
 
         if let DaemonWireFrame::Response {
             ok: false,
@@ -228,10 +260,11 @@ impl PeerMeshManager {
             ..
         } = &resp
         {
-            match self.forward_to_leader(leader_addr, frame.clone()).await {
+            match self
+                .forward_to_leader(leader_addr, frame.clone(), caller_scopes, caller_device_id)
+                .await
+            {
                 Ok(forwarded) => {
-                    // Immediately replicate fresh events from the leader so subsequent reads on
-                    // this follower observe the mutation right away!
                     if !matches!(frame.request, ClientRequest::GetClusterDoctor) {
                         let _ = self.replicate_once_from_leader(leader_addr).await;
                     }
@@ -256,6 +289,8 @@ impl PeerMeshManager {
         &self,
         leader_addr: &str,
         frame: ClientRequestFrame,
+        caller_scopes: &[anvil_protocol::AuthScope],
+        caller_device_id: Option<&str>,
     ) -> Result<DaemonWireFrame, String> {
         let leader_id = self
             .runtime
@@ -283,6 +318,8 @@ impl PeerMeshManager {
         let payload = PeerForwardRequest {
             origin_peer: self.runtime.identity().node_id.clone(),
             frame,
+            caller_scopes: caller_scopes.to_vec(),
+            caller_device_id: caller_device_id.map(ToString::to_string),
         };
         let try_send = |base: &str| {
             let url = format!("{}/v1/peer/forward", base.trim_end_matches('/'));
@@ -364,6 +401,12 @@ impl PeerMeshManager {
                     }
 
                     if mgr.runtime.leadership().is_leader() {
+                        // ANV-07: Immediately fence writes and step down if continuing quorum lease expired.
+                        if mgr.runtime.leadership().enforce_leader_lease() {
+                            mgr.runtime.suspend_conflicting_execution().await;
+                            mgr.runtime.notify_leadership_changed().await;
+                            continue;
+                        }
                         if last_hb_sent.elapsed() >= mgr.heartbeat_interval {
                             last_hb_sent = std::time::Instant::now();
                             mgr.broadcast_heartbeats(&peers).await;
@@ -482,6 +525,8 @@ impl PeerMeshManager {
 
         let mut any_stepped_down = false;
         let mut any_peer_status_changed = false;
+        let current_term = hb_req.term;
+        let mut acks_in_term: usize = 1; // self
         for f in futs {
             let Ok((addr, res)) = f.await else {
                 continue;
@@ -489,6 +534,9 @@ impl PeerMeshManager {
             match res {
                 Some(ack) => {
                     self.missed_heartbeats.lock().await.remove(&addr);
+                    if ack.accepted && ack.term == current_term {
+                        acks_in_term += 1;
+                    }
                     let peer_id_str = ack.follower_id.to_string();
                     self.remember_reachable_peer_addr(&peer_id_str, &addr).await;
                     let peer_label = ack.follower_label.clone();
@@ -541,6 +589,19 @@ impl PeerMeshManager {
                     }
                 }
             }
+        }
+
+        // ANV-07: Enforce continuing quorum lease authority based on heartbeat acks in current term.
+        let lease_duration = (self.heartbeat_interval * 3).max(Duration::from_millis(600));
+        let (quorum_stepped_down, health_changed) = self
+            .runtime
+            .leadership()
+            .record_leader_heartbeat_round(acks_in_term, lease_duration);
+        if quorum_stepped_down {
+            any_stepped_down = true;
+            self.runtime.suspend_conflicting_execution().await;
+        } else if health_changed {
+            self.runtime.emit_cluster_quorum_changed();
         }
 
         if any_stepped_down {
@@ -714,11 +775,13 @@ impl PeerMeshManager {
             }
         }
 
-        if let Some(won_term) = self.runtime.leadership().complete_election(
+        let lease_duration = (self.heartbeat_interval * 3).max(Duration::from_millis(600));
+        if let Some(won_term) = self.runtime.leadership().complete_election_with_lease(
             election_term,
             votes_granted,
             reachable_peers,
             highest_seen_term,
+            lease_duration,
         ) {
             debug!(
                 node = %self.runtime.identity().node_id,
@@ -729,11 +792,18 @@ impl PeerMeshManager {
             );
             self.snapshot_synced.store(true, Ordering::SeqCst);
             self.runtime.notify_leadership_changed().await;
+            self.runtime.emit_cluster_quorum_changed();
             self.broadcast_heartbeats(peers).await;
+        } else {
+            self.runtime.emit_cluster_quorum_changed();
         }
     }
 
     pub async fn replicate_once_from_leader(&self, leader_addr: &str) -> Result<usize, String> {
+        // ANV-07: Do NOT silently overwrite diverged local state while explicit reconciliation is pending.
+        if self.runtime.leadership().pending_reconciliation().is_some() {
+            return Ok(0);
+        }
         let leader_id = self
             .runtime
             .leadership()
@@ -786,12 +856,12 @@ impl PeerMeshManager {
             }
         }
 
-        // Incremental `(term, seq)` tail replication.
+        // Incremental `(term, seq)` tail replication with split-brain term-divergence detection (`ANV-07`).
         let local_epoch = self.runtime.state_epoch();
         let fetch_events = |target_base: &str| {
             let events_url = format!(
-                "{target_base}/v1/peer/events?after_seq={}&limit=500&state_epoch={}",
-                head.seq, local_epoch
+                "{target_base}/v1/peer/events?after_seq={}&after_seq_term={}&limit=500&state_epoch={}",
+                head.seq, head.term, local_epoch
             );
             let mut req = self.http.get(&events_url).timeout(Duration::from_secs(5));
             if let Some(tok) = &self.cluster_token {
@@ -817,6 +887,41 @@ impl PeerMeshManager {
             return Err(format!("HTTP {}", resp.status()));
         }
         let batch: PeerEventsResponse = resp.json().await.map_err(|e| e.to_string())?;
+
+        // ANV-07: Detect split-brain divergence (either same-epoch term mismatch at `head.seq`, OR
+        // local log ahead of leader in same epoch) and surface explicit reconciliation instead of
+        // silently discarding or corrupting local history!
+        let diverged_same_epoch = batch.state_epoch == local_epoch
+            && head.seq > 0
+            && (batch.term_diverged || head.seq > batch.head_cursor.seq);
+        if diverged_same_epoch {
+            let reason = if batch.term_diverged {
+                format!(
+                    "Log term diverged at seq {} (local term {}, leader '{}' term {}); explicit reconciliation required",
+                    head.seq,
+                    head.term,
+                    batch.leader_id,
+                    batch.term_at_after_seq.unwrap_or(batch.term)
+                )
+            } else {
+                format!(
+                    "Local log (seq {}, term {}) is ahead of leader '{}' (seq {}, term {}) in epoch {}; explicit reconciliation required",
+                    head.seq, head.term, batch.leader_id, batch.head_cursor.seq, batch.term, local_epoch
+                )
+            };
+            self.runtime
+                .flag_partition_divergence(
+                    head.term,
+                    head.seq,
+                    batch.leader_id,
+                    batch.term,
+                    batch.head_cursor.seq,
+                    reason,
+                )
+                .await;
+            return Ok(0);
+        }
+
         if batch.snapshot_required || batch.state_epoch != local_epoch {
             self.snapshot_synced.store(false, Ordering::SeqCst);
             return Ok(0);
@@ -1804,13 +1909,14 @@ impl PeerMeshManager {
 
 #[async_trait]
 impl WorkspaceReplicationPort for PeerMeshManager {
-    async fn replicate_workspace(
+    async fn replicate_workspace_with_options(
         &self,
         project_id: &ProjectId,
         source_worker: &WorkerId,
         source_path: &str,
         target_worker: &WorkerId,
         target_path: Option<&str>,
+        options: WorkspaceReplicationOptions,
     ) -> anvil_workers::Result<WorkspaceReplicationReport> {
         let workers = self.runtime.workers();
         let source_is_local = workers.is_local_worker(source_worker).await;
@@ -1842,20 +1948,24 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                 branch: None,
                 head_commit: None,
                 sync_commit: None,
+                working_tree_oid: None,
                 has_dirty_snapshot: false,
                 bytes_transferred: 0,
                 incremental: true,
                 skipped_up_to_date: true,
                 restored_files_count: 0,
+                skipped_no_op: true,
+                backup_ref: None,
+                conflict: None,
             });
         }
 
         // Resolve canonical endpoints for remote source / target peers.
-        let (canonical_src, src_addr_opt) = if source_is_local {
-            (self_id.clone(), None)
+        let (canonical_src, src_label, src_addr_opt) = if source_is_local {
+            (self_id.clone(), self_label.clone(), None)
         } else {
-            let (wid, _label, addr) = self.resolve_peer_for_worker(source_worker).await?;
-            (wid, Some(addr))
+            let (wid, label, addr) = self.resolve_peer_for_worker(source_worker).await?;
+            (wid, label, Some(addr))
         };
         let (canonical_dst, dst_label, dst_addr_opt) = if target_is_local {
             (self_id.clone(), self_label.clone(), None)
@@ -1916,6 +2026,7 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                 head_commit: local_exp.head_commit,
                 sync_ref: local_exp.sync_ref,
                 sync_commit: local_exp.sync_commit,
+                working_tree_oid: local_exp.working_tree_oid,
                 has_dirty_snapshot: local_exp.has_dirty_snapshot,
                 empty_repo: local_exp.empty_repo,
                 incremental: local_exp.incremental,
@@ -1927,8 +2038,8 @@ impl WorkspaceReplicationPort for PeerMeshManager {
             }
         };
 
-        // 3. Apply bundle + restore branch/dirty tree onto target node.
-        let applied = if let Some(ref dst_addr) = dst_addr_opt {
+        // 3. Apply bundle + restore branch/dirty tree onto target node (with conflict protection).
+        let mut applied = if let Some(ref dst_addr) = dst_addr_opt {
             self.post_remote_repo_apply(
                 dst_addr,
                 &PeerRepoBundleApplyRequest {
@@ -1939,9 +2050,16 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                     head_commit: exported.head_commit.clone(),
                     sync_ref: exported.sync_ref.clone(),
                     sync_commit: exported.sync_commit.clone(),
+                    working_tree_oid: exported.working_tree_oid.clone(),
                     has_dirty_snapshot: exported.has_dirty_snapshot,
                     empty_repo: exported.empty_repo,
                     bundle_base64: exported.bundle_base64.clone(),
+                    source_tree_oid: exported.working_tree_oid.clone(),
+                    baseline_head: options.baseline_head.clone(),
+                    baseline_tree_oid: options.baseline_tree_oid.clone(),
+                    force_overwrite: options.force_overwrite,
+                    create_backup_ref: options.create_backup_ref,
+                    skipped_up_to_date: exported.skipped_up_to_date,
                 },
             )
             .await?
@@ -1949,7 +2067,22 @@ impl WorkspaceReplicationPort for PeerMeshManager {
             let local_dst = resolved_target_path_hint
                 .unwrap_or_else(|| workers.scratch_workspace_path(project_id));
             let raw_bytes = decode_bundle_base64(&exported.bundle_base64)?;
-            let res = apply_local_repo_bundle(
+            let apply_opts = ApplyRepoBundleOptions {
+                project_id: Some(project_id.to_string()),
+                source_worker: Some(canonical_src.to_string()),
+                source_label: Some(src_label.clone()),
+                source_path: Some(exported.resolved_path.clone()),
+                target_worker: Some(canonical_dst.to_string()),
+                target_label: Some(dst_label.clone()),
+                source_tree_oid: exported.working_tree_oid.clone(),
+                source_changed_files: exported.changed_files.clone(),
+                baseline_head: options.baseline_head.clone(),
+                baseline_tree_oid: options.baseline_tree_oid.clone(),
+                force_overwrite: options.force_overwrite,
+                create_backup_ref: options.create_backup_ref,
+                skipped_up_to_date: exported.skipped_up_to_date,
+            };
+            let res = apply_local_repo_bundle_with_options(
                 &local_dst,
                 exported.branch.as_deref(),
                 exported.head_commit.as_deref(),
@@ -1958,6 +2091,7 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                 exported.has_dirty_snapshot,
                 exported.empty_repo,
                 &raw_bytes,
+                apply_opts,
             )
             .await?;
             PeerRepoBundleApplyResponse {
@@ -1966,11 +2100,36 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                 branch: res.branch,
                 head_commit: res.head_commit,
                 sync_commit: res.sync_commit,
+                working_tree_oid: res.working_tree_oid,
                 dirty_restored: res.dirty_restored,
                 restored_files_count: res.restored_files_count,
+                skipped_no_op: res.skipped_no_op,
+                backup_ref: res.backup_ref,
+                conflict: res.conflict,
                 error: None,
             }
         };
+
+        if let Some(ref mut c) = applied.conflict {
+            if c.project_id.is_empty() {
+                c.project_id = project_id.to_string();
+            }
+            if c.source_worker.is_empty() {
+                c.source_worker = canonical_src.to_string();
+            }
+            if c.source_label.is_empty() {
+                c.source_label = src_label.clone();
+            }
+            if c.source_path.is_empty() {
+                c.source_path = exported.resolved_path.clone();
+            }
+            if c.target_worker.is_empty() {
+                c.target_worker = canonical_dst.to_string();
+            }
+            if c.target_label.is_empty() {
+                c.target_label = dst_label.clone();
+            }
+        }
 
         Ok(WorkspaceReplicationReport {
             project_id: project_id.to_string(),
@@ -1982,11 +2141,15 @@ impl WorkspaceReplicationPort for PeerMeshManager {
             branch: applied.branch.or(exported.branch),
             head_commit: applied.head_commit.or(exported.head_commit),
             sync_commit: applied.sync_commit.or(exported.sync_commit),
+            working_tree_oid: applied.working_tree_oid.or(exported.working_tree_oid),
             has_dirty_snapshot: exported.has_dirty_snapshot && applied.dirty_restored,
             bytes_transferred: exported.bundle_bytes_len,
             incremental: exported.incremental,
             skipped_up_to_date: exported.skipped_up_to_date,
             restored_files_count: applied.restored_files_count,
+            skipped_no_op: applied.skipped_no_op,
+            backup_ref: applied.backup_ref,
+            conflict: applied.conflict,
         })
     }
 
@@ -2050,8 +2213,10 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                     branch: s.branch,
                     head_commit: s.head_commit,
                     sync_commit: s.sync_commit,
+                    working_tree_oid: s.working_tree_oid,
                     is_dirty: s.is_dirty,
                     changed_files_count: s.changed_files_count,
+                    dirty_files: s.dirty_files,
                     known_oids: s.known_oids,
                 })
         };
@@ -2076,6 +2241,12 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                     Some(dst_trimmed),
                 )
                 .await?;
+            if let Some(conflict) = rep.conflict {
+                return Err(WorkerError::Process(format!(
+                    "workspace sync conflict on `{}:{}`: {}",
+                    conflict.target_label, conflict.target_path, conflict.reason
+                )));
+            }
             return Ok(PathSyncReport {
                 mode: "git_bundle".to_string(),
                 source_worker: canonical_src,

@@ -15,8 +15,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anvil_projects::{ProjectId, WorkerId};
+use anvil_protocol::{
+    WorkspaceDirtyFile, WorkspaceSyncConflictDto, WorkspaceSyncConflictFileDto,
+};
 use async_trait::async_trait;
 use base64::Engine as _;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use uuid::Uuid;
@@ -35,8 +39,12 @@ pub struct LocalRepoSyncState {
     pub branch: Option<String>,
     pub head_commit: Option<String>,
     pub sync_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_tree_oid: Option<String>,
     pub is_dirty: bool,
     pub changed_files_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_files: Vec<WorkspaceDirtyFile>,
     pub known_oids: Vec<String>,
 }
 
@@ -48,6 +56,8 @@ pub struct ExportedRepoBundle {
     pub head_commit: Option<String>,
     pub sync_ref: Option<String>,
     pub sync_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_tree_oid: Option<String>,
     pub has_dirty_snapshot: bool,
     pub empty_repo: bool,
     pub incremental: bool,
@@ -66,6 +76,50 @@ impl ExportedRepoBundle {
     }
 }
 
+/// Safety, baseline, and conflict-resolution options passed to [`apply_local_repo_bundle_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyRepoBundleOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_tree_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_tree_oid: Option<String>,
+    #[serde(default)]
+    pub force_overwrite: bool,
+    #[serde(default)]
+    pub create_backup_ref: bool,
+    #[serde(default)]
+    pub skipped_up_to_date: bool,
+}
+
+/// Options controlling conflict handling for [`WorkspaceReplicationPort::replicate_workspace_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceReplicationOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_tree_oid: Option<String>,
+    #[serde(default)]
+    pub force_overwrite: bool,
+    #[serde(default)]
+    pub create_backup_ref: bool,
+}
+
 /// Outcome of applying a git bundle onto a target node via [`apply_local_repo_bundle`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedRepoBundle {
@@ -73,8 +127,16 @@ pub struct AppliedRepoBundle {
     pub branch: Option<String>,
     pub head_commit: Option<String>,
     pub sync_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_tree_oid: Option<String>,
     pub dirty_restored: bool,
     pub restored_files_count: usize,
+    #[serde(default)]
+    pub skipped_no_op: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<WorkspaceSyncConflictDto>,
 }
 
 /// End-to-end report returned by [`WorkspaceReplicationPort::replicate_workspace`].
@@ -89,11 +151,19 @@ pub struct WorkspaceReplicationReport {
     pub branch: Option<String>,
     pub head_commit: Option<String>,
     pub sync_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_tree_oid: Option<String>,
     pub has_dirty_snapshot: bool,
     pub bytes_transferred: usize,
     pub incremental: bool,
     pub skipped_up_to_date: bool,
     pub restored_files_count: usize,
+    #[serde(default)]
+    pub skipped_no_op: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<WorkspaceSyncConflictDto>,
 }
 
 /// End-to-end report returned by [`WorkspaceReplicationPort::sync_path_between_nodes`].
@@ -164,6 +234,26 @@ pub trait WorkspaceReplicationPort: Send + Sync {
         source_path: &str,
         target_worker: &WorkerId,
         target_path: Option<&str>,
+    ) -> Result<WorkspaceReplicationReport> {
+        self.replicate_workspace_with_options(
+            project_id,
+            source_worker,
+            source_path,
+            target_worker,
+            target_path,
+            WorkspaceReplicationOptions::default(),
+        )
+        .await
+    }
+
+    async fn replicate_workspace_with_options(
+        &self,
+        project_id: &ProjectId,
+        source_worker: &WorkerId,
+        source_path: &str,
+        target_worker: &WorkerId,
+        target_path: Option<&str>,
+        options: WorkspaceReplicationOptions,
     ) -> Result<WorkspaceReplicationReport>;
 
     /// Copy or sync any path (git repo, arbitrary directory, or single file) Just-In-Time from
@@ -227,8 +317,10 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
             branch: None,
             head_commit: None,
             sync_commit: None,
+            working_tree_oid: None,
             is_dirty: false,
             changed_files_count: 0,
+            dirty_files: Vec::new(),
             known_oids: Vec::new(),
         });
     }
@@ -245,8 +337,10 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
             branch: None,
             head_commit: None,
             sync_commit: None,
+            working_tree_oid: None,
             is_dirty: false,
             changed_files_count: 0,
+            dirty_files: Vec::new(),
             known_oids: Vec::new(),
         });
     }
@@ -262,9 +356,10 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let ev = inspect_local_workspace_diff(&resolved_path).await?;
-    let is_dirty = !ev.changed_files.is_empty();
-    let changed_files_count = ev.changed_files.len();
+    let dirty_files = inspect_dirty_files(&p).await;
+    let is_dirty = !dirty_files.is_empty();
+    let changed_files_count = dirty_files.len();
+    let working_tree_oid = capture_working_tree_oid_readonly(&p, head_commit.is_some()).await.ok();
 
     let mut known_set: BTreeSet<String> = BTreeSet::new();
     let mut latest_sync_commit: Option<String> = None;
@@ -313,8 +408,10 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
         branch,
         head_commit,
         sync_commit: latest_sync_commit,
+        working_tree_oid,
         is_dirty,
         changed_files_count,
+        dirty_files,
         known_oids: known_set.into_iter().collect(),
     })
 }
@@ -382,16 +479,11 @@ pub async fn export_local_repo_bundle(
     let mut sync_ref: Option<String> = None;
     let mut sync_commit: Option<String> = None;
     let mut has_dirty_snapshot = false;
+    let mut working_tree_oid: Option<String> = head_tree.clone();
 
     if include_dirty {
-        let tmp_index =
-            std::env::temp_dir().join(format!("anvil-sync-idx-{}", Uuid::new_v4().simple()));
-        let _ = std::fs::remove_file(&tmp_index);
-
-        let snap_result = capture_working_tree_oid(&repo_dir, &tmp_index, head_commit.is_some()).await;
-        let _ = std::fs::remove_file(&tmp_index);
-
-        let tree_oid = snap_result?;
+        let tree_oid = capture_working_tree_oid_readonly(&repo_dir, head_commit.is_some()).await?;
+        working_tree_oid = Some(tree_oid.clone());
         let is_empty_tree = tree_oid == EMPTY_GIT_TREE_OID;
         let matches_head_tree = head_tree.as_deref() == Some(tree_oid.as_str());
 
@@ -489,6 +581,7 @@ pub async fn export_local_repo_bundle(
             head_commit: None,
             sync_ref: None,
             sync_commit: None,
+            working_tree_oid,
             has_dirty_snapshot: false,
             empty_repo: true,
             incremental: false,
@@ -507,6 +600,7 @@ pub async fn export_local_repo_bundle(
             head_commit,
             sync_ref,
             sync_commit,
+            working_tree_oid,
             has_dirty_snapshot,
             empty_repo: false,
             incremental: true,
@@ -590,6 +684,7 @@ pub async fn export_local_repo_bundle(
         head_commit,
         sync_ref,
         sync_commit,
+        working_tree_oid,
         has_dirty_snapshot,
         empty_repo: false,
         incremental,
@@ -601,6 +696,9 @@ pub async fn export_local_repo_bundle(
 
 /// Unpack a git bundle onto a target workspace directory and restore the exact branch, commit,
 /// and optional dirty working-tree snapshot cleanly without adding any WIP commits to `git log`.
+///
+/// Uses default safe conflict-detection options (`force_overwrite: false`): divergent destination
+/// commits, modified tracked files, and untracked files are NEVER silently destroyed.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_local_repo_bundle(
     target_path: &str,
@@ -612,6 +710,34 @@ pub async fn apply_local_repo_bundle(
     empty_repo: bool,
     bundle_bytes: &[u8],
 ) -> Result<AppliedRepoBundle> {
+    apply_local_repo_bundle_with_options(
+        target_path,
+        branch,
+        head_commit,
+        sync_ref,
+        sync_commit,
+        has_dirty_snapshot,
+        empty_repo,
+        bundle_bytes,
+        ApplyRepoBundleOptions::default(),
+    )
+    .await
+}
+
+/// Unpack a git bundle onto a target workspace directory with explicit baseline tracking,
+/// divergence/conflict detection, no-op short-circuiting, and optional backup ref creation.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_local_repo_bundle_with_options(
+    target_path: &str,
+    branch: Option<&str>,
+    head_commit: Option<&str>,
+    sync_ref: Option<&str>,
+    sync_commit: Option<&str>,
+    has_dirty_snapshot: bool,
+    empty_repo: bool,
+    bundle_bytes: &[u8],
+    options: ApplyRepoBundleOptions,
+) -> Result<AppliedRepoBundle> {
     let trimmed = target_path.trim();
     if trimmed.is_empty() {
         return Err(WorkerError::InvalidArgument(
@@ -619,13 +745,15 @@ pub async fn apply_local_repo_bundle(
         ));
     }
     let p = PathBuf::from(trimmed);
+    let existed_dir = p.is_dir();
     tokio::fs::create_dir_all(&p).await?;
 
-    let is_git = git_ok(&p, &["rev-parse", "--is-inside-work-tree"])
-        .await
-        .map(|s| s.trim() == "true")
-        .unwrap_or(false);
-    if !is_git {
+    let target_existed_git = existed_dir
+        && git_ok(&p, &["rev-parse", "--is-inside-work-tree"])
+            .await
+            .map(|s| s.trim() == "true")
+            .unwrap_or(false);
+    if !target_existed_git {
         let mut init_args = vec!["init"];
         if let Some(br) = branch.filter(|b| !b.trim().is_empty()) {
             init_args.push("-b");
@@ -642,34 +770,63 @@ pub async fn apply_local_repo_bundle(
         .into_owned();
     let repo_dir = PathBuf::from(&resolved_path);
 
-    if empty_repo {
-        if let Some(br) = branch.filter(|b| !b.trim().is_empty()) {
-            let _ = git_ok(&repo_dir, &["symbolic-ref", "HEAD", &format!("refs/heads/{br}")]).await;
-        }
-        return Ok(AppliedRepoBundle {
-            resolved_path,
-            branch: branch.map(ToString::to_string),
-            head_commit: None,
-            sync_commit: None,
-            dirty_restored: false,
-            restored_files_count: 0,
-        });
-    }
+    // Inspect target's live state BEFORE mutating any branch, ref, index, or working-tree file.
+    let target_branch_before = if target_existed_git {
+        git_ok(&repo_dir, &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let target_head_before = if target_existed_git {
+        git_ok(&repo_dir, &["rev-parse", "--verify", "HEAD^{commit}"])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let target_head_tree_before = if target_head_before.is_some() {
+        git_ok(&repo_dir, &["rev-parse", "--verify", "HEAD^{tree}"])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let target_dirty_before = if target_existed_git {
+        inspect_dirty_files(&repo_dir).await
+    } else {
+        Vec::new()
+    };
+    let target_tree_before = if target_existed_git {
+        capture_working_tree_oid_readonly(&repo_dir, target_head_before.is_some())
+            .await
+            .ok()
+    } else {
+        None
+    };
 
-    let mut fetched_heads: Vec<(String, String)> = Vec::new();
-    if !bundle_bytes.is_empty() {
+    // Fetch bundle objects into isolated `refs/anvil/incoming/*` namespaces ONLY (zero mutation
+    // to HEAD, refs/heads/*, refs/tags/*, index, or working tree).
+    let mut fetched = FetchedBundleRefs::default();
+    if !empty_repo && !bundle_bytes.is_empty() {
         let tmp_bundle = std::env::temp_dir().join(format!(
             "anvil-apply-{}.bundle",
             Uuid::new_v4().simple()
         ));
         tokio::fs::write(&tmp_bundle, bundle_bytes).await?;
 
-        let apply_res = fetch_bundle_into_repo(&repo_dir, &tmp_bundle).await;
+        let apply_res = fetch_bundle_into_incoming(&repo_dir, &tmp_bundle).await;
         let _ = std::fs::remove_file(&tmp_bundle);
-        fetched_heads = apply_res?;
+        fetched = apply_res?;
     }
 
-    // Determine target branch & HEAD commit OID to materialize.
+    // Determine incoming branch, HEAD commit OID, and desired source tree OID.
     let mut target_branch = branch
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -681,17 +838,309 @@ pub async fn apply_local_repo_bundle(
 
     if target_head_oid.is_none()
         && let Some(ref br) = target_branch
-        && let Some((_, oid)) = fetched_heads.iter().find(|(name, _)| name == br)
+        && let Some((_, oid)) = fetched.heads.iter().find(|(name, _)| name == br)
     {
         target_head_oid = Some(oid.clone());
     }
     if target_branch.is_none()
-        && let Some((first_br, first_oid)) = fetched_heads.first()
+        && let Some((first_br, first_oid)) = fetched.heads.first()
     {
         target_branch = Some(first_br.clone());
         if target_head_oid.is_none() {
             target_head_oid = Some(first_oid.clone());
         }
+    }
+
+    let resolved_sync_oid = sync_commit
+        .map(str::trim)
+        .filter(|s| is_valid_oid(s))
+        .map(ToString::to_string);
+    let effective_sync_oid = if has_dirty_snapshot {
+        if let Some(oid) = resolved_sync_oid {
+            Some(oid)
+        } else if let Some(sref) = sync_ref {
+            let incoming_sync_ref = incoming_sync_ref_name(sref);
+            git_ok(&repo_dir, &["rev-parse", "--verify", &incoming_sync_ref])
+                .await
+                .ok()
+                .or_else(|| None)
+                .map(|s| s.trim().to_string())
+                .filter(|s| is_valid_oid(s))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let desired_source_tree_oid = if let Some(ref tree) = options.source_tree_oid {
+        Some(tree.clone())
+    } else if has_dirty_snapshot {
+        if let Some(ref soid) = effective_sync_oid {
+            git_ok(&repo_dir, &["rev-parse", "--verify", &format!("{soid}^{{tree}}")])
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| is_valid_oid(s))
+        } else {
+            None
+        }
+    } else if let Some(ref hoid) = target_head_oid {
+        git_ok(&repo_dir, &["rev-parse", "--verify", &format!("{hoid}^{{tree}}")])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_oid(s))
+    } else {
+        None
+    };
+
+    // Fast-path 1: destination already matches source commit, working tree, and branch identically.
+    // Never touch disk or run `git clean -fd` / `git checkout -f` on a true no-op!
+    if target_existed_git
+        && !empty_repo
+        && target_head_before == target_head_oid
+        && desired_source_tree_oid.is_some()
+        && target_tree_before == desired_source_tree_oid
+        && (target_branch.is_none() || target_branch_before == target_branch)
+    {
+        cleanup_incoming_refs(&repo_dir).await;
+        return Ok(AppliedRepoBundle {
+            resolved_path,
+            branch: target_branch_before.or(target_branch),
+            head_commit: target_head_before,
+            sync_commit: effective_sync_oid,
+            working_tree_oid: target_tree_before,
+            dirty_restored: has_dirty_snapshot,
+            restored_files_count: target_dirty_before.len(),
+            skipped_no_op: true,
+            backup_ref: None,
+            conflict: None,
+        });
+    }
+
+    // Divergence & destination-only change protection (unless operator explicitly approved overwrite).
+    if target_existed_git && !options.force_overwrite {
+        // 1. Detect destination-only commits (target HEAD is not an ancestor of incoming HEAD).
+        let mut destination_commits_ahead: usize = 0;
+        let mut target_strictly_behind = false;
+        match (&target_head_before, &target_head_oid) {
+            (Some(th), Some(sh)) if th != sh => {
+                let is_ancestor = git_ok(&repo_dir, &["merge-base", "--is-ancestor", th, sh])
+                    .await
+                    .is_ok();
+                if is_ancestor {
+                    target_strictly_behind = true;
+                } else {
+                    destination_commits_ahead = git_ok(
+                        &repo_dir,
+                        &["rev-list", "--count", &format!("{sh}..{th}")],
+                    )
+                    .await
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(1);
+                }
+            }
+            (Some(_), None) => {
+                // Destination has commits while source is unborn/empty.
+                destination_commits_ahead = 1;
+            }
+            _ => {}
+        }
+
+        // 2. Detect destination-only working-tree modifications / untracked files / deletions.
+        let target_is_dirty = !target_dirty_before.is_empty()
+            || (target_head_tree_before.is_some()
+                && target_tree_before.is_some()
+                && target_tree_before != target_head_tree_before);
+
+        let mut target_matches_known_sync_baseline = false;
+        if target_is_dirty && let Some(ref t_tree) = target_tree_before {
+            if desired_source_tree_oid.as_deref() == Some(t_tree.as_str()) {
+                target_matches_known_sync_baseline = true;
+            } else if options.baseline_tree_oid.as_deref() == Some(t_tree.as_str())
+                && (target_strictly_behind
+                    || (options.baseline_head.is_some()
+                        && options.baseline_head != target_head_oid))
+            {
+                target_matches_known_sync_baseline = true;
+            } else if target_strictly_behind
+                && let Some(ref th) = target_head_before
+                && matches_existing_sync_ref_tree(&repo_dir, th, t_tree).await
+            {
+                // Target exported this exact dirty snapshot earlier and source advanced past it.
+                target_matches_known_sync_baseline = true;
+            }
+        }
+
+        let has_dest_only_worktree_edits = target_is_dirty && !target_matches_known_sync_baseline;
+
+        if destination_commits_ahead > 0 || has_dest_only_worktree_edits {
+            let mut conflict_files: Vec<WorkspaceSyncConflictFileDto> = Vec::new();
+            let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+            let source_changed_set: BTreeSet<String> = options
+                .source_changed_files
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            for df in &target_dirty_before {
+                let conflict_kind = if source_changed_set.contains(&df.path) {
+                    "both_modified".to_string()
+                } else {
+                    match df.status.as_str() {
+                        "untracked" => "destination_untracked".to_string(),
+                        "deleted" => "destination_deleted".to_string(),
+                        _ => "destination_modified".to_string(),
+                    }
+                };
+                if seen_paths.insert(df.path.clone()) {
+                    conflict_files.push(WorkspaceSyncConflictFileDto {
+                        path: df.path.clone(),
+                        conflict_kind,
+                        source_status: source_changed_set
+                            .contains(&df.path)
+                            .then(|| "modified".to_string()),
+                        target_status: Some(df.status.clone()),
+                    });
+                }
+            }
+
+            if destination_commits_ahead > 0
+                && let (Some(th), Some(sh)) = (&target_head_before, &target_head_oid)
+                && let Ok(diff_out) =
+                    git_ok(&repo_dir, &["diff", "--name-status", &format!("{sh}..{th}")]).await
+            {
+                for line in diff_out.lines() {
+                    let mut parts = line.split('\t');
+                    let Some(st) = parts.next() else { continue };
+                    let Some(rel_path) = parts.last() else { continue };
+                    let rel = rel_path.trim().to_string();
+                    if !rel.is_empty() && seen_paths.insert(rel.clone()) {
+                        conflict_files.push(WorkspaceSyncConflictFileDto {
+                            path: rel,
+                            conflict_kind: "commit_diverged".to_string(),
+                            source_status: None,
+                            target_status: Some(st.trim().to_string()),
+                        });
+                    }
+                }
+            }
+
+            let mut reasons = Vec::new();
+            if has_dest_only_worktree_edits {
+                reasons.push(format!(
+                    "destination has {} uncommitted local file change(s) not present in source",
+                    target_dirty_before.len().max(1)
+                ));
+            }
+            if destination_commits_ahead > 0 {
+                reasons.push(format!(
+                    "destination has {destination_commits_ahead} commit(s) not present in source"
+                ));
+            }
+            if options.skipped_up_to_date && bundle_bytes.is_empty() {
+                reasons.push(
+                    "zero-byte delta sync refused to clean divergent destination files".to_string(),
+                );
+            }
+
+            let conflict = WorkspaceSyncConflictDto {
+                conflict_id: format!("sync-conflict-{}", Uuid::new_v4().simple()),
+                project_id: options.project_id.unwrap_or_default(),
+                source_worker: options.source_worker.unwrap_or_default(),
+                source_label: options.source_label.unwrap_or_default(),
+                source_path: options.source_path.unwrap_or_default(),
+                target_worker: options.target_worker.unwrap_or_default(),
+                target_label: options.target_label.unwrap_or_default(),
+                target_path: resolved_path.clone(),
+                source_branch: target_branch.clone(),
+                target_branch: target_branch_before.clone(),
+                source_head: target_head_oid.clone(),
+                target_head: target_head_before.clone(),
+                baseline_head: options.baseline_head.clone(),
+                baseline_tree_oid: options.baseline_tree_oid.clone(),
+                source_tree_oid: desired_source_tree_oid.clone(),
+                target_tree_oid: target_tree_before.clone(),
+                reason: reasons.join("; "),
+                destination_commits_ahead,
+                files: conflict_files,
+                detected_at: Utc::now(),
+            };
+
+            cleanup_incoming_refs(&repo_dir).await;
+            return Ok(AppliedRepoBundle {
+                resolved_path,
+                branch: target_branch_before,
+                head_commit: target_head_before,
+                sync_commit: None,
+                working_tree_oid: target_tree_before,
+                dirty_restored: false,
+                restored_files_count: 0,
+                skipped_no_op: true,
+                backup_ref: None,
+                conflict: Some(conflict),
+            });
+        }
+    }
+
+    if empty_repo {
+        if let Some(br) = branch.filter(|b| !b.trim().is_empty()) {
+            let _ = git_ok(
+                &repo_dir,
+                &["symbolic-ref", "HEAD", &format!("refs/heads/{br}")],
+            )
+            .await;
+        }
+        cleanup_incoming_refs(&repo_dir).await;
+        return Ok(AppliedRepoBundle {
+            resolved_path,
+            branch: branch.map(ToString::to_string),
+            head_commit: None,
+            sync_commit: None,
+            working_tree_oid: target_tree_before,
+            dirty_restored: false,
+            restored_files_count: 0,
+            skipped_no_op: false,
+            backup_ref: None,
+            conflict: None,
+        });
+    }
+
+    // Optional recovery backup ref BEFORE applying an explicit force-overwrite on a divergent repo.
+    let mut backup_ref: Option<String> = None;
+    if target_existed_git
+        && options.force_overwrite
+        && options.create_backup_ref
+        && let Some(ref t_tree) = target_tree_before
+    {
+        if let Ok(backup_oid) =
+            create_sync_snapshot_commit(&repo_dir, t_tree, target_head_before.as_deref()).await
+        {
+            let short_id = &Uuid::new_v4().simple().to_string()[..8];
+            let ref_name = format!(
+                "refs/anvil/backup/{}-{}",
+                Utc::now().format("%Y%m%dT%H%M%SZ"),
+                short_id
+            );
+            if git_ok(&repo_dir, &["update-ref", &ref_name, &backup_oid])
+                .await
+                .is_ok()
+            {
+                backup_ref = Some(ref_name);
+            }
+        }
+    }
+
+    // Safe to promote incoming tags and sync refs now that conflict checks passed!
+    for (tag_name, oid) in &fetched.tags {
+        let _ = git_ok(&repo_dir, &["update-ref", &format!("refs/tags/{tag_name}"), oid]).await;
+    }
+    for (orig_sync_ref, oid) in &fetched.sync_refs {
+        let _ = git_ok(&repo_dir, &["update-ref", orig_sync_ref, oid]).await;
     }
 
     // Checkout target branch at exact HEAD commit (or prepare unborn branch), preserving
@@ -704,7 +1153,7 @@ pub async fn apply_local_repo_bundle(
         )
         .await?;
         // Update all OTHER local branches fetched from the bundle cleanly.
-        for (br_name, oid) in &fetched_heads {
+        for (br_name, oid) in &fetched.heads {
             if br_name != checkout_branch {
                 let _ = git_ok(
                     &repo_dir,
@@ -729,28 +1178,6 @@ pub async fn apply_local_repo_bundle(
 
     // Materialize dirty working-tree edits transparently without adding any WIP commit to `git log`!
     let mut dirty_restored = false;
-    let resolved_sync_oid = sync_commit
-        .map(str::trim)
-        .filter(|s| is_valid_oid(s))
-        .map(ToString::to_string)
-        .or_else(|| None);
-
-    let effective_sync_oid = if has_dirty_snapshot {
-        if let Some(oid) = resolved_sync_oid {
-            Some(oid)
-        } else if let Some(sref) = sync_ref {
-            git_ok(&repo_dir, &["rev-parse", "--verify", sref])
-                .await
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| is_valid_oid(s))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     if has_dirty_snapshot
         && let Some(ref sync_oid) = effective_sync_oid
     {
@@ -761,7 +1188,8 @@ pub async fn apply_local_repo_bundle(
         if let Some(ref head_oid) = target_head_oid {
             git_ok(&repo_dir, &["reset", "--mixed", head_oid]).await?;
         } else {
-            let _ = git_ok(&repo_dir, &["rm", "--cached", "-r", "-q", "--ignore-unmatch", "."]).await;
+            let _ =
+                git_ok(&repo_dir, &["rm", "--cached", "-r", "-q", "--ignore-unmatch", "."]).await;
         }
         dirty_restored = true;
     }
@@ -771,18 +1199,40 @@ pub async fn apply_local_repo_bundle(
 
     let final_ev = inspect_local_workspace_diff(&resolved_path).await?;
     let restored_files_count = final_ev.changed_files.len();
+    let final_tree_oid =
+        capture_working_tree_oid_readonly(&repo_dir, target_head_oid.is_some())
+            .await
+            .ok();
 
     Ok(AppliedRepoBundle {
         resolved_path,
         branch: target_branch.or(final_ev.branch),
         head_commit: target_head_oid,
         sync_commit: effective_sync_oid,
+        working_tree_oid: final_tree_oid,
         dirty_restored,
         restored_files_count,
+        skipped_no_op: false,
+        backup_ref,
+        conflict: None,
     })
 }
 
-async fn fetch_bundle_into_repo(repo_dir: &Path, bundle_path: &Path) -> Result<Vec<(String, String)>> {
+#[derive(Default)]
+struct FetchedBundleRefs {
+    heads: Vec<(String, String)>,
+    tags: Vec<(String, String)>,
+    sync_refs: Vec<(String, String)>,
+}
+
+fn incoming_sync_ref_name(orig_ref: &str) -> String {
+    let suffix = orig_ref
+        .strip_prefix("refs/anvil/sync/")
+        .unwrap_or(orig_ref);
+    format!("refs/anvil/incoming/sync/{}", sanitize_sync_ref_segment(suffix))
+}
+
+async fn fetch_bundle_into_incoming(repo_dir: &Path, bundle_path: &Path) -> Result<FetchedBundleRefs> {
     cleanup_incoming_refs(repo_dir).await;
 
     let bundle_str = bundle_path.to_string_lossy().into_owned();
@@ -790,7 +1240,7 @@ async fn fetch_bundle_into_repo(repo_dir: &Path, bundle_path: &Path) -> Result<V
 
     let mut has_heads = false;
     let mut has_tags = false;
-    let mut sync_refs: Vec<String> = Vec::new();
+    let mut sync_refs: Vec<(String, String)> = Vec::new();
     for line in heads_listing.lines() {
         let mut parts = line.split_whitespace();
         let Some(_oid) = parts.next() else {
@@ -804,7 +1254,7 @@ async fn fetch_bundle_into_repo(repo_dir: &Path, bundle_path: &Path) -> Result<V
         } else if refname.starts_with("refs/tags/") {
             has_tags = true;
         } else if refname.starts_with("refs/anvil/sync/") {
-            sync_refs.push(refname.to_string());
+            sync_refs.push((refname.to_string(), incoming_sync_ref_name(refname)));
         }
     }
 
@@ -818,10 +1268,10 @@ async fn fetch_bundle_into_repo(repo_dir: &Path, bundle_path: &Path) -> Result<V
         fetch_args.push("+refs/heads/*:refs/anvil/incoming/heads/*".into());
     }
     if has_tags {
-        fetch_args.push("+refs/tags/*:refs/tags/*".into());
+        fetch_args.push("+refs/tags/*:refs/anvil/incoming/tags/*".into());
     }
-    for sref in &sync_refs {
-        fetch_args.push(format!("+{sref}:{sref}"));
+    for (orig, incoming) in &sync_refs {
+        fetch_args.push(format!("+{orig}:{incoming}"));
     }
     if fetch_args.len() == 4 {
         // Only HEAD was in the bundle
@@ -834,7 +1284,7 @@ async fn fetch_bundle_into_repo(repo_dir: &Path, bundle_path: &Path) -> Result<V
         )));
     }
 
-    let mut incoming_heads = Vec::new();
+    let mut result = FetchedBundleRefs::default();
     if let Ok(raw) = git_ok(
         repo_dir,
         &[
@@ -851,12 +1301,127 @@ async fn fetch_bundle_into_repo(repo_dir: &Path, bundle_path: &Path) -> Result<V
                 && let Some(short) = r.strip_prefix("refs/anvil/incoming/heads/")
                 && is_valid_oid(oid)
             {
-                incoming_heads.push((short.to_string(), oid.to_string()));
+                result.heads.push((short.to_string(), oid.to_string()));
+            }
+        }
+    }
+    if let Ok(raw) = git_ok(
+        repo_dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/anvil/incoming/tags",
+        ],
+    )
+    .await
+    {
+        for line in raw.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(r), Some(oid)) = (parts.next(), parts.next())
+                && let Some(short) = r.strip_prefix("refs/anvil/incoming/tags/")
+                && is_valid_oid(oid)
+            {
+                result.tags.push((short.to_string(), oid.to_string()));
+            }
+        }
+    }
+    for (orig, incoming) in sync_refs {
+        if let Ok(oid) = git_ok(repo_dir, &["rev-parse", "--verify", &incoming]).await {
+            let trimmed = oid.trim().to_string();
+            if is_valid_oid(&trimmed) {
+                result.sync_refs.push((orig, trimmed));
             }
         }
     }
 
-    Ok(incoming_heads)
+    Ok(result)
+}
+
+async fn inspect_dirty_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
+    let Ok(raw) = git_ok(repo_dir, &["status", "--porcelain=v1", "-uall"]).await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let xy = &line[..2];
+        let raw_path = line[3..].trim();
+        let path = if let Some((_, rhs)) = raw_path.split_once(" -> ") {
+            rhs.trim().trim_matches('"').to_string()
+        } else {
+            raw_path.trim_matches('"').to_string()
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let status = if xy == "??" {
+            "untracked"
+        } else if xy.contains('D') {
+            "deleted"
+        } else if xy.contains('R') {
+            "renamed"
+        } else if xy.contains('A') {
+            "added"
+        } else {
+            "modified"
+        };
+        out.push(WorkspaceDirtyFile {
+            path,
+            status: status.to_string(),
+        });
+    }
+    out
+}
+
+async fn capture_working_tree_oid_readonly(repo_dir: &Path, has_head: bool) -> Result<String> {
+    let tmp_index =
+        std::env::temp_dir().join(format!("anvil-sync-idx-{}", Uuid::new_v4().simple()));
+    let _ = std::fs::remove_file(&tmp_index);
+    let res = capture_working_tree_oid(repo_dir, &tmp_index, has_head).await;
+    let _ = std::fs::remove_file(&tmp_index);
+    res
+}
+
+async fn matches_existing_sync_ref_tree(
+    repo_dir: &Path,
+    expected_parent: &str,
+    target_tree_oid: &str,
+) -> bool {
+    let Ok(raw) = git_ok(
+        repo_dir,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/anvil/sync",
+        ],
+    )
+    .await
+    else {
+        return false;
+    };
+    for oid in raw.lines().map(str::trim).filter(|s| is_valid_oid(s)) {
+        let tree_ok = git_ok(repo_dir, &["rev-parse", "--verify", &format!("{oid}^{{tree}}")])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .as_deref()
+            == Some(target_tree_oid);
+        if !tree_ok {
+            continue;
+        }
+        let parent_ok = git_ok(repo_dir, &["rev-parse", "--verify", &format!("{oid}^1")])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .as_deref()
+            == Some(expected_parent);
+        if parent_ok {
+            return true;
+        }
+    }
+    false
 }
 
 async fn cleanup_incoming_refs(repo_dir: &Path) {
@@ -1592,6 +2157,149 @@ mod tests {
         // Path traversal guard check
         assert!(validate_safe_archive_rel_path(Path::new("../escape.txt")).is_err());
         assert!(validate_safe_archive_rel_path(Path::new("/etc/passwd")).is_err());
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn anv02_zero_byte_sync_preserves_destination_edits_and_surfaces_conflicts() {
+        let src = temp_repo_dir("anv02-src");
+        let dst = temp_repo_dir("anv02-dst");
+
+        // 1. Initialize source repo and perform clean initial sync to destination.
+        git_ok(&src, &["init", "-b", "main"]).await.unwrap();
+        std::fs::write(src.join("tracked.txt"), "baseline-v1\n").unwrap();
+        git_commit_all(&src, "initial commit").await;
+
+        let init_exp = export_local_repo_bundle(&src.to_string_lossy(), "node-a", &[], true)
+            .await
+            .expect("initial export");
+        let init_app = apply_local_repo_bundle(
+            &dst.to_string_lossy(),
+            init_exp.branch.as_deref(),
+            init_exp.head_commit.as_deref(),
+            init_exp.sync_ref.as_deref(),
+            init_exp.sync_commit.as_deref(),
+            init_exp.has_dirty_snapshot,
+            init_exp.empty_repo,
+            &init_exp.bundle_bytes,
+        )
+        .await
+        .expect("initial apply");
+        assert!(init_app.conflict.is_none());
+        let baseline_head = init_app.head_commit.clone();
+        let baseline_tree_oid = init_app.working_tree_oid.clone();
+
+        // 2. Make destination-only modifications (modified tracked file + brand new untracked file).
+        std::fs::write(dst.join("tracked.txt"), "destination-only-change\n").unwrap();
+        std::fs::write(dst.join("dst_untracked.txt"), "precious-local-draft\n").unwrap();
+
+        // 3. Source is UNCHANGED -> incremental bundle transfers ZERO bytes!
+        let dst_state = inspect_local_repo_state(&dst.to_string_lossy())
+            .await
+            .expect("inspect dst");
+        let zero_exp = export_local_repo_bundle(
+            &src.to_string_lossy(),
+            "node-a",
+            &dst_state.known_oids,
+            true,
+        )
+        .await
+        .expect("zero-byte export");
+        assert!(
+            zero_exp.bundle_bytes.is_empty() && zero_exp.skipped_up_to_date,
+            "ANV-02 repro: unchanged source must produce a 0-byte bundle"
+        );
+
+        let src_state = inspect_local_repo_state(&src.to_string_lossy())
+            .await
+            .expect("inspect src");
+        let opts = ApplyRepoBundleOptions {
+            project_id: Some("anv02-proj".into()),
+            source_worker: Some("node-a".into()),
+            source_label: Some("wsl".into()),
+            source_path: Some(src.to_string_lossy().to_string()),
+            target_worker: Some("node-b".into()),
+            target_label: Some("arch".into()),
+            source_tree_oid: src_state.working_tree_oid.clone(),
+            baseline_head: baseline_head.clone(),
+            baseline_tree_oid: baseline_tree_oid.clone(),
+            force_overwrite: false,
+            create_backup_ref: false,
+            skipped_up_to_date: true,
+            ..ApplyRepoBundleOptions::default()
+        };
+
+        let guarded = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            zero_exp.branch.as_deref(),
+            zero_exp.head_commit.as_deref(),
+            zero_exp.sync_ref.as_deref(),
+            zero_exp.sync_commit.as_deref(),
+            zero_exp.has_dirty_snapshot,
+            zero_exp.empty_repo,
+            &zero_exp.bundle_bytes,
+            opts.clone(),
+        )
+        .await
+        .expect("conflict-guarded apply");
+
+        let conflict = guarded
+            .conflict
+            .expect("ANV-02: 0-byte sync over dirty destination MUST surface a conflict");
+        assert!(
+            conflict.files.iter().any(|f| f.path == "tracked.txt"),
+            "ANV-02: conflict must report modified tracked.txt: {:?}",
+            conflict.files
+        );
+        assert!(
+            conflict.files.iter().any(|f| f.path == "dst_untracked.txt"),
+            "ANV-02: conflict must report untracked dst_untracked.txt: {:?}",
+            conflict.files
+        );
+        // Destination work MUST be 100% preserved!
+        assert_eq!(
+            std::fs::read_to_string(dst.join("tracked.txt")).unwrap(),
+            "destination-only-change\n",
+            "ANV-02: destination tracked edit must NOT be destroyed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("dst_untracked.txt")).unwrap(),
+            "precious-local-draft\n",
+            "ANV-02: destination untracked file must NOT be deleted"
+        );
+
+        // 4. Explicit resolution (`force_overwrite + create_backup_ref`) preserves backup ref before overwriting.
+        let mut resolve_opts = opts;
+        resolve_opts.force_overwrite = true;
+        resolve_opts.create_backup_ref = true;
+        let resolved = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            zero_exp.branch.as_deref(),
+            zero_exp.head_commit.as_deref(),
+            zero_exp.sync_ref.as_deref(),
+            zero_exp.sync_commit.as_deref(),
+            zero_exp.has_dirty_snapshot,
+            zero_exp.empty_repo,
+            &zero_exp.bundle_bytes,
+            resolve_opts,
+        )
+        .await
+        .expect("backup and apply resolution");
+        assert!(resolved.conflict.is_none());
+        let backup_ref = resolved
+            .backup_ref
+            .expect("ANV-02: explicit resolution must save refs/anvil/backup/* ref");
+        assert!(backup_ref.starts_with("refs/anvil/backup/"));
+        let backup_files = git_ok(&dst, &["ls-tree", "-r", "--name-only", &backup_ref])
+            .await
+            .expect("inspect backup ref tree");
+        assert!(backup_files.contains("dst_untracked.txt"));
+        assert_eq!(
+            std::fs::read_to_string(dst.join("tracked.txt")).unwrap(),
+            "baseline-v1\n"
+        );
 
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);

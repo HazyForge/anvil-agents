@@ -25,7 +25,8 @@ use crate::workspace::{
     sanitize_worktree_slug,
 };
 use crate::workspace_sync::{
-    PathSyncReport, WorkspaceReplicationPort, WorkspaceReplicationReport,
+    PathSyncReport, WorkspaceReplicationOptions, WorkspaceReplicationPort,
+    WorkspaceReplicationReport,
 };
 
 type AdapterKey = (WorkerId, HarnessKind);
@@ -347,18 +348,40 @@ impl WorkerRegistry {
         target_worker: &WorkerId,
         target_path: Option<&str>,
     ) -> Result<WorkspaceReplicationReport> {
+        self.replicate_workspace_with_options(
+            project_id,
+            source_worker,
+            source_path,
+            target_worker,
+            target_path,
+            WorkspaceReplicationOptions::default(),
+        )
+        .await
+    }
+
+    /// Replicate a project's git repository with explicit baseline & conflict-handling options.
+    pub async fn replicate_workspace_with_options(
+        &self,
+        project_id: &ProjectId,
+        source_worker: &WorkerId,
+        source_path: &str,
+        target_worker: &WorkerId,
+        target_path: Option<&str>,
+        options: WorkspaceReplicationOptions,
+    ) -> Result<WorkspaceReplicationReport> {
         let port = self.replicator.read().await.clone().ok_or_else(|| {
             WorkerError::Process(
                 "cross-node workspace replication is unavailable in standalone single-node mode"
                     .into(),
             )
         })?;
-        port.replicate_workspace(
+        port.replicate_workspace_with_options(
             project_id,
             source_worker,
             source_path,
             target_worker,
             target_path,
+            options,
         )
         .await
     }
