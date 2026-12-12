@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anvil_messages::{HistoryStore, MessageBurst, StoredMessage};
@@ -335,6 +336,174 @@ impl BurstPipeline {
     ) -> Result<Vec<AssistantReply>> {
         let mut outbound_items: Vec<OutboundItem> = Vec::new();
 
+        // AA-013: Execute `DelegatedToProjectAgent` actions in PARALLEL across distinct projects
+        // while strictly preserving FIFO serialization for multiple clauses on the SAME project!
+        let mut delegated_by_project: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (action_idx, action) in actions.iter().enumerate() {
+            if let RouteAction::DelegatedToProjectAgent { project_id, .. } = action {
+                delegated_by_project
+                    .entry(project_id.to_string())
+                    .or_default()
+                    .push(action_idx);
+            }
+        }
+        let mut precomputed_delegations: HashMap<usize, Option<OutboundItem>> = HashMap::new();
+        if delegated_by_project.len() > 1 {
+            let mut join_set = tokio::task::JoinSet::new();
+            for (_proj_key, indices) in delegated_by_project {
+                let registry = self.registry.clone();
+                let events = self.events.clone();
+                let organizer = self.project_organizer.clone();
+                let cluster_provider = self.cluster_context_provider.clone();
+                let burst_id_c = burst_id.clone();
+                let dest_key = destination.key();
+                let msg_ids = message_ids.to_vec();
+                let hist = history_tail.to_vec();
+                let fallback_global = global_context.clone();
+                let slice: Vec<(usize, RouteAction)> = indices
+                    .into_iter()
+                    .map(|idx| (idx, actions[idx].clone()))
+                    .collect();
+                join_set.spawn(async move {
+                    let mut results = Vec::with_capacity(slice.len());
+                    for (action_idx, act) in slice {
+                        let RouteAction::DelegatedToProjectAgent {
+                            project_id,
+                            intent,
+                            title,
+                            directive,
+                            priority,
+                            source_message_ids,
+                            target_work_id,
+                        } = act
+                        else {
+                            continue;
+                        };
+                        let call_id = format!("call-{burst_id_c}-{action_idx}");
+                        let mut live_global = registry
+                            .global_context()
+                            .await
+                            .unwrap_or_else(|_| fallback_global.clone());
+                        if let Some(ref provider) = cluster_provider {
+                            live_global.nodes = provider.cluster_nodes().await;
+                        } else if live_global.nodes.is_empty() {
+                            live_global.nodes = fallback_global.nodes.clone();
+                        }
+                        let project_context = match registry.project_plinth(&project_id, 1500, 3).await {
+                            Ok(plinth) => {
+                                let mut s = plinth.snapshot.render_compact();
+                                if !plinth.kb_summary.trim().is_empty() {
+                                    s.push_str("\nKB:\n");
+                                    s.push_str(plinth.kb_summary.trim());
+                                }
+                                s
+                            }
+                            Err(_) => format!("Project `{project_id}`"),
+                        };
+                        let mut already_published = false;
+                        let mut accepted_receipt_hint = None;
+                        let summary_text = if let Some(ref org) = organizer {
+                            let configured_model = org.resolved_model_name(&project_id);
+                            let _ = events.send(CategorizerEvent::ResponderStarted {
+                                call_id: call_id.clone(),
+                                burst_id: burst_id_c.clone(),
+                                lane: "project".to_string(),
+                                project_id: Some(project_id.to_string()),
+                                model: configured_model.clone(),
+                                uses_global_context: true,
+                                input_preview: format!("[{}] {title}: {directive}", intent.as_str()),
+                                context_preview: project_context.clone(),
+                            });
+                            let req = ProjectOrganizeRequest {
+                                call_id: call_id.clone(),
+                                burst_id: burst_id_c.clone(),
+                                project_id: project_id.clone(),
+                                intent,
+                                title: title.clone(),
+                                directive: directive.clone(),
+                                priority,
+                                source_message_ids: source_message_ids.clone(),
+                                target_work_id: target_work_id.clone(),
+                                history_tail: hist.clone(),
+                                global_context: live_global,
+                                project_context,
+                            };
+                            match org.organize(req, &registry, &events).await {
+                                Ok(out) => {
+                                    already_published = out.published_to_outbound;
+                                    accepted_receipt_hint = out.accepted_receipt_hint;
+                                    let _ = events.send(CategorizerEvent::ContextMeasured {
+                                        call_id: call_id.clone(),
+                                        lane: "project".to_string(),
+                                        project_id: Some(project_id.to_string()),
+                                        cached_input_tokens: out.cached_input_tokens,
+                                        uncached_input_tokens: out.uncached_input_tokens,
+                                        context_report_json: out.context_report_json,
+                                        latency_json: None,
+                                    });
+                                    let _ = events.send(CategorizerEvent::ResponderCompleted {
+                                        call_id: call_id.clone(),
+                                        burst_id: burst_id_c.clone(),
+                                        lane: "project".to_string(),
+                                        project_id: Some(project_id.to_string()),
+                                        model: out.model.or(configured_model),
+                                        input_tokens: out.input_tokens,
+                                        output_tokens: out.output_tokens,
+                                        output_preview: out.summary.clone(),
+                                    });
+                                    out.summary
+                                }
+                                Err(e) => {
+                                    let _ = events.send(CategorizerEvent::ResponderFailed {
+                                        call_id: call_id.clone(),
+                                        burst_id: burst_id_c.clone(),
+                                        lane: "project".to_string(),
+                                        project_id: Some(project_id.to_string()),
+                                        model: configured_model,
+                                        error: e.to_string(),
+                                        destination: Some(dest_key.clone()),
+                                        message_ids: msg_ids.clone(),
+                                    });
+                                    format!("Project agent for `{project_id}` failed to update stack: {e}")
+                                }
+                            }
+                        } else {
+                            format!("Delegated {title} to `{project_id}` agent.")
+                        };
+                        let item = if !already_published {
+                            let facts = OutboundFacts::default()
+                                .with_subject(title.clone())
+                                .with_fact(directive.clone());
+                            let mut it = OutboundItem::progress_report(
+                                format!("project:{project_id}"),
+                                summary_text,
+                            )
+                            .with_lane("project")
+                            .with_project(project_id.to_string())
+                            .with_burst(burst_id_c.to_string())
+                            .with_facts(facts)
+                            .with_title(format!("Project Agent ({project_id})"));
+                            if let Some(hint) = accepted_receipt_hint {
+                                it = it.with_receipt_hint(hint);
+                            }
+                            Some(it)
+                        } else {
+                            None
+                        };
+                        results.push((action_idx, item));
+                    }
+                    results
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok(entries) = joined {
+                    for (idx, item) in entries {
+                        precomputed_delegations.insert(idx, item);
+                    }
+                }
+            }
+        }
+
         for (action_idx, action) in actions.iter().enumerate() {
             let call_id = format!("call-{burst_id}-{action_idx}");
             match action {
@@ -549,6 +718,12 @@ impl BurstPipeline {
                     source_message_ids,
                     target_work_id,
                 } => {
+                    if let Some(maybe_item) = precomputed_delegations.remove(&action_idx) {
+                        if let Some(item) = maybe_item {
+                            outbound_items.push(item);
+                        }
+                        continue;
+                    }
                     let mut live_global = self
                         .registry
                         .global_context()
@@ -605,6 +780,15 @@ impl BurstPipeline {
                             Ok(out) => {
                                 already_published = out.published_to_outbound;
                                 accepted_receipt_hint = out.accepted_receipt_hint;
+                                let _ = self.events.send(CategorizerEvent::ContextMeasured {
+                                    call_id: call_id.clone(),
+                                    lane: "project".to_string(),
+                                    project_id: Some(project_id.to_string()),
+                                    cached_input_tokens: out.cached_input_tokens,
+                                    uncached_input_tokens: out.uncached_input_tokens,
+                                    context_report_json: out.context_report_json,
+                                    latency_json: None,
+                                });
                                 let _ = self.events.send(CategorizerEvent::ResponderCompleted {
                                     call_id: call_id.clone(),
                                     burst_id: burst_id.clone(),

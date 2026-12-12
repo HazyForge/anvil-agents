@@ -123,9 +123,76 @@ impl ProjectSnapshot {
     }
 }
 
+/// Live resource, storage, shared-host, and warm-cache placement telemetry attached to a
+/// [`ClusterNodeSummary`] (`Eq`-safe fixed-point representation so placement stays canonical and
+/// deterministic across every scheduler and Project Manager call site; AA-010 / AA-011).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodePlacementTelemetry {
+    /// Deterministic underlying physical/VM host identifier (shared across sibling WSL2 distros; AA-011).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_host_id: Option<String>,
+    /// Available non-root disk capacity in MiB (independent per node even on shared WSL2 hosts; AA-009/AA-010).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_available_mib: Option<u64>,
+    /// Total disk capacity in MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_total_mib: Option<u64>,
+    /// Canonical available disk percentage in tenths of a percent (`0..=1000` => `0.0%..=100.0%`; AA-009).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_available_tenths_pct: Option<u16>,
+    /// Observed CPU usage in tenths of a percent (`0..=1000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_used_tenths_pct: Option<u16>,
+    /// Observed RAM usage in tenths of a percent (`0..=1000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_used_tenths_pct: Option<u16>,
+    /// Active builders currently running on this specific node.
+    #[serde(default)]
+    pub active_builders: usize,
+    /// Combined active builders running across ALL sibling nodes sharing `physical_host_id` (AA-011).
+    #[serde(default)]
+    pub combined_host_active_builders: usize,
+    /// Project IDs that already have an existing git workspace or fresh replica on this node (AA-010).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub existing_repo_projects: Vec<String>,
+    /// Project IDs that have warm build caches (`target/`, `node_modules/`, `.venv/`) on this node (AA-010).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warm_cache_projects: Vec<String>,
+}
+
+impl NodePlacementTelemetry {
+    pub fn disk_available_gib(&self) -> Option<f64> {
+        self.disk_available_mib.map(|m| ((m as f64 / 1024.0) * 10.0).round() / 10.0)
+    }
+
+    pub fn disk_available_percent(&self) -> Option<f64> {
+        self.disk_available_tenths_pct.map(|t| (t as f64) / 10.0)
+    }
+
+    pub fn cpu_used_percent(&self) -> Option<f64> {
+        self.cpu_used_tenths_pct.map(|t| (t as f64) / 10.0)
+    }
+
+    pub fn mem_used_percent(&self) -> Option<f64> {
+        self.mem_used_tenths_pct.map(|t| (t as f64) / 10.0)
+    }
+
+    pub fn has_existing_repo(&self, project_id: &str) -> bool {
+        self.existing_repo_projects
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(project_id))
+    }
+
+    pub fn has_warm_cache(&self, project_id: &str) -> bool {
+        self.warm_cache_projects
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(project_id))
+    }
+}
+
 /// Compact summary of one cluster daemon node (local leader or connected peer) with its
 /// OS/environment, capabilities (e.g. `macos`, `ios`, `xcode`, `linux`, `wsl`, `archlinux`, `gpu`),
-/// and available coding harnesses.
+/// available coding harnesses, and optional live placement telemetry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterNodeSummary {
     pub node_id: String,
@@ -145,6 +212,8 @@ pub struct ClusterNodeSummary {
     pub harnesses: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise_addr: Option<String>,
+    #[serde(default)]
+    pub telemetry: NodePlacementTelemetry,
 }
 
 impl ClusterNodeSummary {
@@ -199,8 +268,22 @@ impl ClusterNodeSummary {
         } else {
             format!(" harnesses=[{}]", self.harnesses.join(", "))
         };
+        let disk_tag = match (
+            self.telemetry.disk_available_gib(),
+            self.telemetry.disk_available_percent(),
+        ) {
+            (Some(gib), Some(pct)) => format!(" disk_avail={gib:.1}GiB({pct:.1}%)"),
+            (Some(gib), None) => format!(" disk_avail={gib:.1}GiB"),
+            _ => String::new(),
+        };
+        let host_tag = self
+            .telemetry
+            .physical_host_id
+            .as_deref()
+            .map(|h| format!(" host={h}"))
+            .unwrap_or_default();
         format!(
-            "- `{}` (id=`{}` · {}{local_tag} · {status} · {plat}{caps}{harnesses})\n",
+            "- `{}` (id=`{}` · {}{local_tag} · {status} · {plat}{caps}{harnesses}{disk_tag}{host_tag})\n",
             self.label, self.node_id, self.role
         )
     }
@@ -331,15 +414,166 @@ fn contains_any_token(haystack: &str, patterns: &[&str]) -> bool {
     })
 }
 
-/// Resolve the ideal target node for a task given the live cluster nodes, an optional explicit
-/// target host (`target_worker` chip or mention), and the natural-language task hint.
+/// Workload storage/compute size classification used by disk-aware automatic placement (AA-010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadSizeClass {
+    Lightweight,
+    Standard,
+    HeavyBuild,
+}
+
+impl WorkloadSizeClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lightweight => "lightweight",
+            Self::Standard => "standard",
+            Self::HeavyBuild => "heavy_build",
+        }
+    }
+}
+
+/// Per-node breakdown produced by [`resolve_node_placement_detailed`] (AA-010 / AA-011).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScoredNodeCandidate {
+    pub node: ClusterNodeSummary,
+    pub eligible: bool,
+    pub score: i32,
+    pub has_existing_repo: bool,
+    pub has_warm_build_cache: bool,
+    pub rejection_reason: Option<String>,
+    pub notes: Vec<String>,
+}
+
+/// Full canonical output of [`resolve_node_placement_detailed`] shared by both real execution
+/// routing and Studio/DB placement audit records (AA-010).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedNodePlacement {
+    pub decision: NodePlacementDecision,
+    pub workload_size: WorkloadSizeClass,
+    pub strategy: String,
+    pub reasons: Vec<String>,
+    pub candidates: Vec<ScoredNodeCandidate>,
+}
+
+/// Classify a task hint into `Lightweight`, `Standard`, or `HeavyBuild` for disk-aware scheduling (AA-010).
+pub fn classify_workload_size(text_hint: &str) -> WorkloadSizeClass {
+    let lower = text_hint.to_ascii_lowercase();
+    if contains_any_token(
+        &lower,
+        &[
+            "cargo",
+            "rust",
+            "compile",
+            "full-stack",
+            "fullstack",
+            "sqlite",
+            "tauri",
+            "wasm",
+            "docker",
+            "unreal",
+            "android",
+            "xcode",
+            "monorepo",
+            "benchmark",
+            "webpack",
+            "vite",
+            "next.js",
+            "nextjs",
+            "react app",
+            "build app",
+            "build a ",
+            "build an ",
+            "application",
+            "service",
+            "server",
+            "database",
+            "concurrent",
+            "forgeplan",
+            "stockroom",
+        ],
+    ) {
+        return WorkloadSizeClass::HeavyBuild;
+    }
+    if contains_any_token(
+        &lower,
+        &[
+            "readme",
+            "docs",
+            "documentation",
+            "note",
+            "typo",
+            "rename",
+            "config",
+            "lightweight",
+            "small script",
+            "quick fix",
+            "minutejar",
+        ],
+    ) {
+        return WorkloadSizeClass::Lightweight;
+    }
+    WorkloadSizeClass::Standard
+}
+
+/// Resolve the ideal target node for a task given live cluster nodes (including disk headroom,
+/// shared physical-host pressure, warm caches, and required capabilities/toolchains), an optional
+/// explicit target host, and the natural-language task hint (AA-010 / AA-011 / AA-014).
 pub fn resolve_node_placement(
     nodes: &[ClusterNodeSummary],
     explicit_target: Option<&str>,
     text_hint: &str,
 ) -> NodePlacementDecision {
-    let required = infer_required_capabilities(text_hint);
+    resolve_node_placement_detailed(nodes, explicit_target, text_hint, None, &[]).decision
+}
+
+/// Canonical unified placement scorer returning BOTH the authoritative [`NodePlacementDecision`]
+/// and full per-node scores & human-readable rationale (AA-010 / AA-011 / AA-014).
+pub fn resolve_node_placement_detailed(
+    nodes: &[ClusterNodeSummary],
+    explicit_target: Option<&str>,
+    text_hint: &str,
+    project_id: Option<&str>,
+    extra_required_capabilities: &[String],
+) -> DetailedNodePlacement {
+    let workload_size = classify_workload_size(text_hint);
+    let mut required: Vec<String> = infer_required_capabilities(text_hint)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for extra in extra_required_capabilities {
+        let norm = extra.trim().to_ascii_lowercase();
+        if !norm.is_empty() && !required.iter().any(|r| r.eq_ignore_ascii_case(&norm)) {
+            required.push(norm);
+        }
+    }
+    // AA-014: Infer Python requirement when the prompt explicitly calls for Python AND at least
+    // one online node advertises `python` (avoids breaking minimal synthetic test fixtures while
+    // routing real Python workloads away from hosts like Arch that lack Python).
+    let lower_hint = text_hint.to_ascii_lowercase();
+    let mentions_python = contains_any_token(
+        &lower_hint,
+        &[
+            "python script",
+            "python app",
+            "python3",
+            "pytest",
+            "pyproject.toml",
+            "fastapi",
+            "django",
+            "flask",
+            "poetry",
+            "virtualenv",
+        ],
+    );
     let online_nodes: Vec<&ClusterNodeSummary> = nodes.iter().filter(|n| n.online).collect();
+    if mentions_python
+        && online_nodes.iter().any(|n| n.has_capability("python"))
+        && !required.iter().any(|r| r.eq_ignore_ascii_case("python"))
+    {
+        required.push("python".to_string());
+    }
+
     let available_summary: Vec<String> = online_nodes
         .iter()
         .map(|n| {
@@ -350,17 +584,185 @@ pub fn resolve_node_placement(
             } else {
                 "unknown"
             };
-            format!("{} ({env})", n.label)
+            if let Some(gib) = n.telemetry.disk_available_gib() {
+                format!("{} ({env}, {gib:.1} GiB avail)", n.label)
+            } else {
+                format!("{} ({env})", n.label)
+            }
         })
         .collect();
 
-    // 1. Honor explicit user target when provided (e.g. user pinned `archlinux` or wrote "on archlinux").
+    let required_refs: Vec<&str> = required.iter().map(String::as_str).collect();
+    let has_any_disk_telemetry = online_nodes
+        .iter()
+        .any(|n| n.telemetry.disk_available_mib.is_some());
+    let has_healthy_disk_alternative = online_nodes.iter().any(|n| {
+        let caps_ok = required_refs.is_empty() || n.satisfies_all(&required_refs);
+        let gib = n.telemetry.disk_available_gib().unwrap_or(100.0);
+        let pct = n.telemetry.disk_available_percent().unwrap_or(50.0);
+        caps_ok && gib >= 10.0 && pct >= 8.0
+    });
+
+    // Score every node uniformly for both decision making AND transparent audit explanations.
+    let mut candidates = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let caps_ok = required_refs.is_empty()
+            || node.satisfies_all(&required_refs)
+            || (required_refs.contains(&"macos")
+                && required_refs.len() <= 2
+                && node.has_capability("macos"));
+        let disk_gib = node.telemetry.disk_available_gib();
+        let disk_pct = node.telemetry.disk_available_percent();
+        let cpu = node.telemetry.cpu_used_percent();
+        let mem = node.telemetry.mem_used_percent();
+        let has_repo = project_id.is_some_and(|pid| node.telemetry.has_existing_repo(pid));
+        let has_cache = project_id.is_some_and(|pid| node.telemetry.has_warm_cache(pid));
+
+        let critically_low_disk = disk_gib.is_some_and(|g| g < 2.0)
+            || disk_pct.is_some_and(|p| p < 2.0);
+        let low_disk_for_heavy = workload_size == WorkloadSizeClass::HeavyBuild
+            && (disk_gib.is_some_and(|g| g < 10.0) || disk_pct.is_some_and(|p| p < 6.0));
+
+        let mut eligible = node.online && caps_ok;
+        let mut rejection_reason = if !node.online {
+            Some("Machine is offline".to_string())
+        } else if !caps_ok {
+            Some(format!(
+                "Missing required capabilities/toolchains [{}]",
+                required.join(", ")
+            ))
+        } else {
+            None
+        };
+
+        if eligible && critically_low_disk && has_healthy_disk_alternative {
+            eligible = false;
+            rejection_reason = Some(format!(
+                "Critically low available disk ({:.1} GiB, {:.1}% free)",
+                disk_gib.unwrap_or(0.0),
+                disk_pct.unwrap_or(0.0)
+            ));
+        }
+
+        let mut score = 100i32;
+        let mut notes = Vec::new();
+
+        // 1. Disk headroom scoring (AA-010 + AA-009 canonical available space)
+        if let Some(gib) = disk_gib {
+            let pct_val = disk_pct.unwrap_or(50.0);
+            match workload_size {
+                WorkloadSizeClass::HeavyBuild => {
+                    if gib >= 200.0 && pct_val >= 20.0 {
+                        score += 36;
+                        notes.push(format!("high disk capacity ({gib:.1} GiB / {pct_val:.1}% avail)"));
+                    } else if gib >= 50.0 && pct_val >= 15.0 {
+                        score += 24;
+                        notes.push(format!("ample disk capacity ({gib:.1} GiB / {pct_val:.1}% avail)"));
+                    } else if gib >= 20.0 && pct_val >= 10.0 {
+                        score += 10;
+                        notes.push(format!("healthy disk ({gib:.1} GiB / {pct_val:.1}% avail)"));
+                    } else if low_disk_for_heavy {
+                        score -= 75;
+                        notes.push(format!("low disk for heavy build ({gib:.1} GiB / {pct_val:.1}% avail)"));
+                    } else {
+                        score -= 25;
+                        notes.push(format!("tight disk ({gib:.1} GiB / {pct_val:.1}% avail)"));
+                    }
+                }
+                WorkloadSizeClass::Standard => {
+                    if gib >= 100.0 && pct_val >= 15.0 {
+                        score += 22;
+                        notes.push(format!("high disk headroom ({gib:.1} GiB / {pct_val:.1}% avail)"));
+                    } else if gib >= 25.0 && pct_val >= 10.0 {
+                        score += 12;
+                        notes.push(format!("healthy disk ({gib:.1} GiB / {pct_val:.1}% avail)"));
+                    } else if gib < 8.0 || pct_val < 5.0 {
+                        score -= 60;
+                        notes.push(format!("low disk ({gib:.1} GiB / {pct_val:.1}% avail)"));
+                    }
+                }
+                WorkloadSizeClass::Lightweight => {
+                    if gib < 3.0 || pct_val < 3.0 {
+                        score -= 55;
+                        notes.push(format!("critically low disk ({gib:.1} GiB / {pct_val:.1}% avail)"));
+                    } else if gib < 8.0 || pct_val < 6.0 {
+                        score -= 12;
+                        notes.push(format!("limited disk ({gib:.1} GiB / {pct_val:.1}% avail)"));
+                    } else if gib >= 50.0 {
+                        score += 6;
+                        notes.push(format!("ample disk ({gib:.1} GiB / {pct_val:.1}% avail)"));
+                    }
+                }
+            }
+        }
+
+        // 2. Existing repo & warm build cache affinity (AA-010) — only rewarded when disk is safe
+        let disk_safe_for_affinity = !low_disk_for_heavy
+            && disk_gib.is_none_or(|g| g >= 8.0)
+            && disk_pct.is_none_or(|p| p >= 5.0);
+        if has_repo && disk_safe_for_affinity {
+            score += 18;
+            notes.push("existing repo/replica on node (+18)".to_string());
+        }
+        if has_cache && disk_safe_for_affinity {
+            score += 12;
+            notes.push("warm build cache on node (+12)".to_string());
+        }
+
+        // 3. Combined physical-host builder & CPU/RAM load pressure (AA-010 + AA-011)
+        if let Some(c) = cpu {
+            score -= (c * 0.35) as i32;
+        }
+        if let Some(m) = mem {
+            score -= (m * 0.30) as i32;
+        }
+        let own_builders = node.telemetry.active_builders;
+        let combined_builders = node
+            .telemetry
+            .combined_host_active_builders
+            .max(own_builders);
+        let sibling_builders = combined_builders.saturating_sub(own_builders);
+        score -= (own_builders as i32) * 14;
+        if sibling_builders > 0 {
+            score -= (sibling_builders as i32) * 7;
+            notes.push(format!(
+                "shared physical-host load ({combined_builders} combined active builders)"
+            ));
+        }
+
+        // Gentle tie-breaker for local leader ONLY when disk telemetry is absent or disk is healthy
+        if node.is_local
+            && (!has_any_disk_telemetry
+                || (disk_gib.is_none_or(|g| g >= 20.0)
+                    && disk_pct.is_none_or(|p| p >= 12.0)
+                    && workload_size == WorkloadSizeClass::Lightweight))
+        {
+            score += 2;
+        }
+
+        if !eligible {
+            score = -100;
+        }
+
+        candidates.push(ScoredNodeCandidate {
+            node: node.clone(),
+            eligible,
+            score,
+            has_existing_repo: has_repo,
+            has_warm_build_cache: has_cache,
+            rejection_reason,
+            notes,
+        });
+    }
+
+    // 1. Honor explicit operator placement strictly (AA-010 #5) — including rejecting unknown pins!
     if let Some(raw_target) = explicit_target.map(str::trim).filter(|s| !s.is_empty())
         && !raw_target.eq_ignore_ascii_case("auto")
     {
         if let Some(matched) = online_nodes.iter().find(|n| n.matches_target(raw_target)) {
-            let warning = if !required.is_empty() && !matched.satisfies_all(&required) {
-                Some(format!(
+            let mut warnings = Vec::new();
+            if !required_refs.is_empty() && !matched.satisfies_all(&required_refs) {
+                warnings.push(format!(
                     "Target node `{}` ({}) does not advertise required capabilities [{}].",
                     matched.label,
                     if matched.environment.is_empty() {
@@ -369,87 +771,169 @@ pub fn resolve_node_placement(
                         &matched.environment
                     },
                     required.join(", ")
-                ))
-            } else {
-                None
-            };
-            return NodePlacementDecision::Explicit {
-                node: (*matched).clone(),
-                warning,
+                ));
+            }
+            if let Some(gib) = matched.telemetry.disk_available_gib()
+                && (gib < 5.0 || matched.telemetry.disk_available_percent().is_some_and(|p| p < 5.0))
+            {
+                warnings.push(format!(
+                    "Target node `{}` has low available disk ({gib:.1} GiB / {:.1}% free).",
+                    matched.label,
+                    matched.telemetry.disk_available_percent().unwrap_or(0.0)
+                ));
+            }
+            let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+            let mut reasons = vec![format!(
+                "Explicitly pinned by operator to `{}` ({}/{})",
+                matched.label, matched.os, matched.environment
+            )];
+            if let Some(ref w) = warning {
+                reasons.push(format!("Warning: {w}"));
+            }
+            return DetailedNodePlacement {
+                decision: NodePlacementDecision::Explicit {
+                    node: (*matched).clone(),
+                    warning,
+                },
+                workload_size,
+                strategy: "explicit".to_string(),
+                reasons,
+                candidates,
             };
         }
-        // Check if it's a known but currently offline node
         if let Some(offline) = nodes.iter().find(|n| n.matches_target(raw_target)) {
-            return NodePlacementDecision::UnsatisfiedRequirement {
-                required_capabilities: vec![offline.label.clone()],
-                reason: format!(
-                    "Requested node `{}` is currently offline or unreachable.",
-                    offline.label
-                ),
-                available_nodes: available_summary,
+            let reason = format!(
+                "Requested node `{}` is currently offline or unreachable.",
+                offline.label
+            );
+            return DetailedNodePlacement {
+                decision: NodePlacementDecision::UnsatisfiedRequirement {
+                    required_capabilities: vec![offline.label.clone()],
+                    reason: reason.clone(),
+                    available_nodes: available_summary,
+                },
+                workload_size,
+                strategy: "unsatisfied".to_string(),
+                reasons: vec![reason],
+                candidates,
             };
         }
+        let reason = format!(
+            "Explicitly requested node `{raw_target}` was not found in cluster (online nodes: {}).",
+            if available_summary.is_empty() {
+                "none".to_string()
+            } else {
+                available_summary.join(", ")
+            }
+        );
+        return DetailedNodePlacement {
+            decision: NodePlacementDecision::UnsatisfiedRequirement {
+                required_capabilities: vec![raw_target.to_string()],
+                reason: reason.clone(),
+                available_nodes: available_summary,
+            },
+            workload_size,
+            strategy: "unsatisfied".to_string(),
+            reasons: vec![reason],
+            candidates,
+        };
     }
 
-    // 2. If hard capabilities are required (e.g. iOS -> macOS + ios/xcode), auto-select a matching online node!
+    // 2. Pick highest-scoring eligible online node!
+    let best_eligible = candidates
+        .iter()
+        .filter(|c| c.eligible)
+        .max_by_key(|c| {
+            let exact_caps = u8::from(required_refs.is_empty() || c.node.satisfies_all(&required_refs));
+            let disk_mib = c.node.telemetry.disk_available_mib.unwrap_or(0);
+            (c.score, exact_caps, disk_mib, u8::from(c.node.is_local))
+        })
+        .cloned();
+
     if !required.is_empty() {
-        // Strict match: satisfies all inferred capabilities (e.g. macos + ios)
-        if let Some(best) = online_nodes
-            .iter()
-            .find(|n| n.satisfies_all(&required))
-            // Soft fallback: for ["macos", "ios"], accept any online macOS node if Xcode wasn't explicitly probed
-            .or_else(|| {
-                if required.contains(&"macos") {
-                    online_nodes.iter().find(|n| n.has_capability("macos"))
-                } else {
-                    None
-                }
-            })
-        {
-            return NodePlacementDecision::AutoMatched {
-                node: (*best).clone(),
-                required_capabilities: required.iter().map(|s| (*s).to_string()).collect(),
-                reason: format!(
-                    "Auto-routed to `{}` because this task requires [{}].",
-                    best.label,
-                    required.join(", ")
-                ),
+        if let Some(best) = best_eligible {
+            let mut reasons = vec![format!(
+                "Auto-routed {} workload to `{}` (score {}) because it satisfies required capabilities [{}].",
+                workload_size.as_str(),
+                best.node.label,
+                best.score,
+                required.join(", ")
+            )];
+            if !best.notes.is_empty() {
+                reasons.push(format!("Placement factors: {}", best.notes.join("; ")));
+            }
+            return DetailedNodePlacement {
+                decision: NodePlacementDecision::AutoMatched {
+                    node: best.node,
+                    required_capabilities: required,
+                    reason: reasons.join(" "),
+                },
+                workload_size,
+                strategy: "capability_and_disk_match".to_string(),
+                reasons,
+                candidates,
             };
         }
 
-        let req_list: Vec<String> = required.iter().map(|s| (*s).to_string()).collect();
-        let reason = if required.contains(&"macos") && required.contains(&"ios") {
+        let reason = if required_refs.contains(&"macos") && required_refs.contains(&"ios") {
             "iOS / Xcode builds can only run on a macOS node, and no online macOS daemon is currently connected.".to_string()
-        } else if required.contains(&"macos") {
+        } else if required_refs.contains(&"macos") {
             "macOS-native builds require a macOS node, and no online macOS daemon is currently connected.".to_string()
         } else {
             format!(
-                "No online node advertises the required capabilities [{}].",
-                req_list.join(", ")
+                "No online node satisfies required capabilities/toolchains [{}].",
+                required.join(", ")
             )
         };
-        return NodePlacementDecision::UnsatisfiedRequirement {
-            required_capabilities: req_list,
-            reason,
-            available_nodes: available_summary,
+        return DetailedNodePlacement {
+            decision: NodePlacementDecision::UnsatisfiedRequirement {
+                required_capabilities: required,
+                reason: reason.clone(),
+                available_nodes: available_summary,
+            },
+            workload_size,
+            strategy: "unsatisfied".to_string(),
+            reasons: vec![reason],
+            candidates,
         };
     }
 
-    // 3. Smooth zero-friction Auto default: prefer local leader, else first online node.
-    if let Some(default_node) = online_nodes
-        .iter()
-        .find(|n| n.is_local)
-        .or_else(|| online_nodes.first())
-    {
-        return NodePlacementDecision::AutoDefault {
-            node: (*default_node).clone(),
+    if let Some(best) = best_eligible {
+        let mut reasons = vec![format!(
+            "Selected `{}` (score {}, workload={}) among {} online node(s).",
+            best.node.label,
+            best.score,
+            workload_size.as_str(),
+            online_nodes.len()
+        )];
+        if !best.notes.is_empty() {
+            reasons.push(format!("Placement factors: {}", best.notes.join("; ")));
+        }
+        let strategy = if has_any_disk_telemetry {
+            "disk_and_capacity_balanced".to_string()
+        } else {
+            "auto_default".to_string()
+        };
+        return DetailedNodePlacement {
+            decision: NodePlacementDecision::AutoDefault { node: best.node },
+            workload_size,
+            strategy,
+            reasons,
+            candidates,
         };
     }
 
-    NodePlacementDecision::UnsatisfiedRequirement {
-        required_capabilities: Vec::new(),
-        reason: "No online cluster nodes are currently registered.".to_string(),
-        available_nodes: Vec::new(),
+    let reason = "No online cluster nodes are currently registered.".to_string();
+    DetailedNodePlacement {
+        decision: NodePlacementDecision::UnsatisfiedRequirement {
+            required_capabilities: Vec::new(),
+            reason: reason.clone(),
+            available_nodes: Vec::new(),
+        },
+        workload_size,
+        strategy: "unsatisfied".to_string(),
+        reasons: vec![reason],
+        candidates,
     }
 }
 
@@ -514,6 +998,7 @@ mod tests {
                 capabilities: vec!["linux".into(), "wsl".into(), "rust".into(), "node".into()],
                 harnesses: vec!["pi".into(), "codex".into(), "claude".into(), "agy".into()],
                 advertise_addr: Some("http://100.78.1.1:4180".into()),
+                telemetry: NodePlacementTelemetry::default(),
             },
             ClusterNodeSummary {
                 node_id: "node-arch".into(),
@@ -532,6 +1017,7 @@ mod tests {
                 ],
                 harnesses: vec!["pi".into(), "codex".into()],
                 advertise_addr: Some("http://100.78.1.2:4180".into()),
+                telemetry: NodePlacementTelemetry::default(),
             },
         ];
         if include_mac {
@@ -552,6 +1038,7 @@ mod tests {
                 ],
                 harnesses: vec!["codex".into(), "claude".into()],
                 advertise_addr: Some("http://100.78.1.3:4180".into()),
+                telemetry: NodePlacementTelemetry::default(),
             });
         }
         nodes
@@ -632,6 +1119,106 @@ mod tests {
                 assert_eq!(node.label, "ubuntu-wsl");
             }
             other => panic!("expected AutoDefault, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn aa010_disk_aware_placement_prefers_high_capacity_arch_for_heavy_builds_and_respects_explicit_and_cache() {
+        let mut nodes = sample_nodes(false);
+        // Simulate real review scenario: Ubuntu WSL has 5.7 GiB (0.6% free), Arch has 950 GiB (94.3% free)
+        nodes[0].capabilities.push("python".into());
+        nodes[0].telemetry = NodePlacementTelemetry {
+            physical_host_id: Some("wsl2-shared".into()),
+            disk_available_mib: Some(5836), // ~5.7 GiB
+            disk_total_mib: Some(1_024_000),
+            disk_available_tenths_pct: Some(6), // 0.6%
+            cpu_used_tenths_pct: Some(150),
+            mem_used_tenths_pct: Some(300),
+            active_builders: 0,
+            combined_host_active_builders: 0,
+            existing_repo_projects: vec!["forgeplan".into()],
+            warm_cache_projects: vec!["forgeplan".into()],
+        };
+        nodes[1].telemetry = NodePlacementTelemetry {
+            physical_host_id: Some("wsl2-shared".into()),
+            disk_available_mib: Some(972_800), // ~950 GiB
+            disk_total_mib: Some(1_024_000),
+            disk_available_tenths_pct: Some(943), // 94.3%
+            cpu_used_tenths_pct: Some(150),
+            mem_used_tenths_pct: Some(300),
+            active_builders: 0,
+            combined_host_active_builders: 0,
+            existing_repo_projects: vec![],
+            warm_cache_projects: vec![],
+        };
+
+        // 1. Heavy Rust build MUST auto-place on Arch (950 GiB) over local Ubuntu (5.7 GiB / 0.6%)!
+        let heavy = resolve_node_placement_detailed(
+            &nodes,
+            None,
+            "Build the Forgeplan Rust workspace application and run cargo test",
+            Some("forgeplan"),
+            &[],
+        );
+        assert_eq!(heavy.workload_size, WorkloadSizeClass::HeavyBuild);
+        match heavy.decision {
+            NodePlacementDecision::AutoDefault { ref node } => {
+                assert_eq!(node.label, "archlinux");
+            }
+            other => panic!("expected AutoDefault archlinux, got {other:?}"),
+        }
+        assert!(heavy.reasons.iter().any(|r| r.contains("950") || r.contains("disk")));
+
+        // 2. Explicit operator placement to ubuntu-wsl MUST still be respected with low-disk warning!
+        let explicit = resolve_node_placement_detailed(
+            &nodes,
+            Some("ubuntu-wsl"),
+            "Build Forgeplan Rust app",
+            Some("forgeplan"),
+            &[],
+        );
+        match explicit.decision {
+            NodePlacementDecision::Explicit { node, warning } => {
+                assert_eq!(node.label, "ubuntu-wsl");
+                assert!(warning.as_deref().unwrap_or("").contains("low available disk"));
+            }
+            other => panic!("expected Explicit ubuntu-wsl, got {other:?}"),
+        }
+
+        // 3. Unknown explicit host MUST be rejected instead of silently falling back to AutoDefault!
+        let unknown = resolve_node_placement(&nodes, Some("nonexistent-box"), "build app");
+        assert!(matches!(unknown, NodePlacementDecision::UnsatisfiedRequirement { .. }));
+
+        // 4. Warm repo + build cache affinity wins when BOTH nodes have healthy disk headroom!
+        nodes[0].telemetry.disk_available_mib = Some(120 * 1024); // 120 GiB
+        nodes[0].telemetry.disk_available_tenths_pct = Some(400); // 40%
+        let warm = resolve_node_placement_detailed(
+            &nodes,
+            None,
+            "Implement new feature in forgeplan",
+            Some("forgeplan"),
+            &[],
+        );
+        match warm.decision {
+            NodePlacementDecision::AutoDefault { ref node } => {
+                assert_eq!(node.label, "ubuntu-wsl");
+            }
+            other => panic!("expected warm repo+cache affinity on ubuntu-wsl, got {other:?}"),
+        }
+
+        // 5. Python workload routes to Ubuntu (which has python) instead of Arch (which lacks python)!
+        let py = resolve_node_placement_detailed(
+            &nodes,
+            None,
+            "Create a Python app with pytest and pyproject.toml",
+            None,
+            &[],
+        );
+        match py.decision {
+            NodePlacementDecision::AutoMatched { ref node, .. } => {
+                assert_eq!(node.label, "ubuntu-wsl");
+            }
+            other => panic!("expected Python task to auto-match ubuntu-wsl, got {other:?}"),
         }
     }
 }

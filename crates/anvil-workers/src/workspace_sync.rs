@@ -46,6 +46,12 @@ pub struct LocalRepoSyncState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirty_files: Vec<WorkspaceDirtyFile>,
     pub known_oids: Vec<String>,
+    #[serde(default)]
+    pub has_staged_changes: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integrity_issues: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_toolchains: Vec<String>,
 }
 
 /// Portable git bundle payload produced by [`export_local_repo_bundle`].
@@ -322,6 +328,9 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
             changed_files_count: 0,
             dirty_files: Vec::new(),
             known_oids: Vec::new(),
+            has_staged_changes: false,
+            integrity_issues: vec!["workspace directory does not exist".to_string()],
+            detected_toolchains: Vec::new(),
         });
     }
 
@@ -342,6 +351,9 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
             changed_files_count: 0,
             dirty_files: Vec::new(),
             known_oids: Vec::new(),
+            has_staged_changes: false,
+            integrity_issues: vec!["directory is not a valid git working tree".to_string()],
+            detected_toolchains: detect_workspace_manifest_toolchains(&p),
         });
     }
 
@@ -357,9 +369,12 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
         .filter(|s| !s.is_empty());
 
     let dirty_files = inspect_dirty_files(&p).await;
-    let is_dirty = !dirty_files.is_empty();
+    let staged_files = inspect_staged_files(&p).await;
+    let has_staged_changes = !staged_files.is_empty();
+    let is_dirty = !dirty_files.is_empty() || has_staged_changes;
     let changed_files_count = dirty_files.len();
     let working_tree_oid = capture_working_tree_oid_readonly(&p, head_commit.is_some()).await.ok();
+    let integrity_issues = inspect_repo_integrity_issues(&p, head_commit.is_some()).await;
 
     let mut known_set: BTreeSet<String> = BTreeSet::new();
     let mut latest_sync_commit: Option<String> = None;
@@ -401,6 +416,8 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
         known_set.insert(h.clone());
     }
 
+    let detected_toolchains = detect_workspace_manifest_toolchains(&p);
+
     Ok(LocalRepoSyncState {
         resolved_path,
         exists: true,
@@ -413,7 +430,47 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
         changed_files_count,
         dirty_files,
         known_oids: known_set.into_iter().collect(),
+        has_staged_changes,
+        integrity_issues,
+        detected_toolchains,
     })
+}
+
+/// Detect build/runtime toolchains required by project manifest files in `repo_dir` (AA-008 / AA-014).
+pub fn detect_workspace_manifest_toolchains(repo_dir: &Path) -> Vec<String> {
+    let mut tools = BTreeSet::<String>::new();
+    if repo_dir.join("Cargo.toml").is_file() {
+        tools.insert("rust".to_string());
+    }
+    if repo_dir.join("package.json").is_file() {
+        tools.insert("node".to_string());
+    }
+    if repo_dir.join("pyproject.toml").is_file()
+        || repo_dir.join("requirements.txt").is_file()
+        || repo_dir.join("setup.py").is_file()
+        || repo_dir.join("setup.cfg").is_file()
+        || repo_dir.join("Pipfile").is_file()
+    {
+        tools.insert("python".to_string());
+    }
+    if repo_dir.join("go.mod").is_file() {
+        tools.insert("go".to_string());
+    }
+    if repo_dir.join("Package.swift").is_file() {
+        tools.insert("swift".to_string());
+    }
+    if let Ok(entries) = std::fs::read_dir(repo_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".py") {
+                tools.insert("python".to_string());
+            } else if name.ends_with(".xcodeproj") || name.ends_with(".xcworkspace") {
+                tools.insert("xcode".to_string());
+                tools.insert("macos".to_string());
+            }
+        }
+    }
+    tools.into_iter().collect()
 }
 
 /// Export a local git workspace (including optional dirty working-tree changes via an isolated
@@ -753,6 +810,65 @@ pub async fn apply_local_repo_bundle_with_options(
             .await
             .map(|s| s.trim() == "true")
             .unwrap_or(false);
+
+    // Protect pre-existing non-git target directories containing local files from being
+    // initialized and wiped by `git clean -fd` (AA-001).
+    if existed_dir && !target_existed_git && !options.force_overwrite {
+        let existing_entries = list_non_git_dir_entries(&p, 64);
+        if !existing_entries.is_empty() {
+            let resolved_path = std::fs::canonicalize(&p)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned();
+            let conflict_files = existing_entries
+                .iter()
+                .map(|rel| WorkspaceSyncConflictFileDto {
+                    path: rel.clone(),
+                    conflict_kind: "destination_untracked".to_string(),
+                    source_status: None,
+                    target_status: Some("preexisting_non_git".to_string()),
+                })
+                .collect::<Vec<_>>();
+            let conflict = WorkspaceSyncConflictDto {
+                conflict_id: format!("sync-conflict-{}", Uuid::new_v4().simple()),
+                project_id: options.project_id.unwrap_or_default(),
+                source_worker: options.source_worker.unwrap_or_default(),
+                source_label: options.source_label.unwrap_or_default(),
+                source_path: options.source_path.unwrap_or_default(),
+                target_worker: options.target_worker.unwrap_or_default(),
+                target_label: options.target_label.unwrap_or_default(),
+                target_path: resolved_path.clone(),
+                source_branch: branch.map(ToString::to_string),
+                target_branch: None,
+                source_head: head_commit.map(ToString::to_string),
+                target_head: None,
+                baseline_head: options.baseline_head.clone(),
+                baseline_tree_oid: options.baseline_tree_oid.clone(),
+                source_tree_oid: options.source_tree_oid.clone(),
+                target_tree_oid: None,
+                reason: format!(
+                    "destination directory already contains {} pre-existing file(s) and is not a git repository",
+                    existing_entries.len()
+                ),
+                destination_commits_ahead: 0,
+                files: conflict_files,
+                detected_at: Utc::now(),
+            };
+            return Ok(AppliedRepoBundle {
+                resolved_path,
+                branch: None,
+                head_commit: None,
+                sync_commit: None,
+                working_tree_oid: None,
+                dirty_restored: false,
+                restored_files_count: 0,
+                skipped_no_op: true,
+                backup_ref: None,
+                conflict: Some(conflict),
+            });
+        }
+    }
+
     if !target_existed_git {
         let mut init_args = vec!["init"];
         if let Some(br) = branch.filter(|b| !b.trim().is_empty()) {
@@ -803,6 +919,12 @@ pub async fn apply_local_repo_bundle_with_options(
     } else {
         Vec::new()
     };
+    let target_staged_before = if target_existed_git {
+        inspect_staged_files(&repo_dir).await
+    } else {
+        Vec::new()
+    };
+    let target_has_staged_changes = !target_staged_before.is_empty();
     let target_tree_before = if target_existed_git {
         capture_working_tree_oid_readonly(&repo_dir, target_head_before.is_some())
             .await
@@ -895,10 +1017,114 @@ pub async fn apply_local_repo_bundle_with_options(
         None
     };
 
-    // Fast-path 1: destination already matches source commit, working tree, and branch identically.
+    // Inspect non-HEAD branches and tags in the fetched bundle BEFORE fast-pathing or mutating
+    // so local commits on non-HEAD branches or divergent local tags are never silently rewound (AA-001).
+    let mut diverged_other_branches: Vec<(String, String, String, usize)> = Vec::new();
+    let mut diverged_tags: Vec<(String, String, String)> = Vec::new();
+    let mut other_refs_need_update = false;
+    if target_existed_git {
+        for (br_name, incoming_oid) in &fetched.heads {
+            if target_branch.as_deref() == Some(br_name.as_str()) {
+                continue;
+            }
+            let existing_oid = git_ok(
+                &repo_dir,
+                &["rev-parse", "--verify", &format!("refs/heads/{br_name}^{{commit}}")],
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_oid(s));
+            match existing_oid {
+                Some(dest_oid) if dest_oid == *incoming_oid => {}
+                Some(dest_oid) => {
+                    let is_ff = git_ok(
+                        &repo_dir,
+                        &["merge-base", "--is-ancestor", &dest_oid, incoming_oid],
+                    )
+                    .await
+                    .is_ok();
+                    if is_ff {
+                        other_refs_need_update = true;
+                    } else {
+                        let ahead = git_ok(
+                            &repo_dir,
+                            &[
+                                "rev-list",
+                                "--count",
+                                &format!("{incoming_oid}..{dest_oid}"),
+                            ],
+                        )
+                        .await
+                        .ok()
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .filter(|&n| n > 0)
+                        .unwrap_or(1);
+                        diverged_other_branches.push((
+                            br_name.clone(),
+                            dest_oid,
+                            incoming_oid.clone(),
+                            ahead,
+                        ));
+                    }
+                }
+                None => {
+                    other_refs_need_update = true;
+                }
+            }
+        }
+        for (tag_name, incoming_oid) in &fetched.tags {
+            let existing_oid = git_ok(
+                &repo_dir,
+                &["rev-parse", "--verify", &format!("refs/tags/{tag_name}")],
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_oid(s));
+            match existing_oid {
+                Some(dest_oid) if dest_oid == *incoming_oid => {}
+                Some(dest_oid) => {
+                    diverged_tags.push((tag_name.clone(), dest_oid, incoming_oid.clone()));
+                }
+                None => {
+                    other_refs_need_update = true;
+                }
+            }
+        }
+    }
+
+    // Fast-path 0: clean unborn/empty repo matching expected branch with zero local changes.
+    if target_existed_git
+        && empty_repo
+        && target_head_before.is_none()
+        && target_dirty_before.is_empty()
+        && !target_has_staged_changes
+        && (target_branch.is_none() || target_branch_before == target_branch)
+    {
+        cleanup_incoming_refs(&repo_dir).await;
+        return Ok(AppliedRepoBundle {
+            resolved_path,
+            branch: target_branch_before.or(target_branch),
+            head_commit: None,
+            sync_commit: None,
+            working_tree_oid: target_tree_before,
+            dirty_restored: false,
+            restored_files_count: 0,
+            skipped_no_op: true,
+            backup_ref: None,
+            conflict: None,
+        });
+    }
+
+    // Fast-path 1: destination already matches source commit, working tree, index, branches, and tags identically.
     // Never touch disk or run `git clean -fd` / `git checkout -f` on a true no-op!
     if target_existed_git
         && !empty_repo
+        && !target_has_staged_changes
+        && !other_refs_need_update
+        && diverged_other_branches.is_empty()
+        && diverged_tags.is_empty()
         && target_head_before == target_head_oid
         && desired_source_tree_oid.is_some()
         && target_tree_before == desired_source_tree_oid
@@ -950,21 +1176,26 @@ pub async fn apply_local_repo_bundle_with_options(
             _ => {}
         }
 
-        // 2. Detect destination-only working-tree modifications / untracked files / deletions.
+        for (_, _, _, ahead) in &diverged_other_branches {
+            destination_commits_ahead = destination_commits_ahead.saturating_add(*ahead);
+        }
+
+        // 2. Detect destination-only working-tree modifications, staged index edits, untracked files, or deletions.
         let target_is_dirty = !target_dirty_before.is_empty()
             || (target_head_tree_before.is_some()
                 && target_tree_before.is_some()
                 && target_tree_before != target_head_tree_before);
 
         let mut target_matches_known_sync_baseline = false;
-        if target_is_dirty && let Some(ref t_tree) = target_tree_before {
+        if target_is_dirty && !target_has_staged_changes && let Some(ref t_tree) = target_tree_before {
             if desired_source_tree_oid.as_deref() == Some(t_tree.as_str()) {
                 target_matches_known_sync_baseline = true;
             } else if options.baseline_tree_oid.as_deref() == Some(t_tree.as_str())
-                && (target_strictly_behind
-                    || (options.baseline_head.is_some()
-                        && options.baseline_head != target_head_oid))
+                && (options.baseline_head == target_head_before || target_strictly_behind)
             {
+                // Destination still has the exact HEAD and working tree recorded at the last sync
+                // (and zero staged changes), so updating from source (new commit OR updated dirty edits
+                // on the same HEAD) will not lose any destination-only changes.
                 target_matches_known_sync_baseline = true;
             } else if target_strictly_behind
                 && let Some(ref th) = target_head_before
@@ -975,9 +1206,13 @@ pub async fn apply_local_repo_bundle_with_options(
             }
         }
 
-        let has_dest_only_worktree_edits = target_is_dirty && !target_matches_known_sync_baseline;
+        let has_dest_only_worktree_edits =
+            target_has_staged_changes || (target_is_dirty && !target_matches_known_sync_baseline);
 
-        if destination_commits_ahead > 0 || has_dest_only_worktree_edits {
+        if destination_commits_ahead > 0
+            || has_dest_only_worktree_edits
+            || !diverged_tags.is_empty()
+        {
             let mut conflict_files: Vec<WorkspaceSyncConflictFileDto> = Vec::new();
             let mut seen_paths: BTreeSet<String> = BTreeSet::new();
             let source_changed_set: BTreeSet<String> = options
@@ -986,6 +1221,24 @@ pub async fn apply_local_repo_bundle_with_options(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+
+            for sf in &target_staged_before {
+                let conflict_kind = if source_changed_set.contains(&sf.path) {
+                    "both_modified".to_string()
+                } else {
+                    "destination_staged".to_string()
+                };
+                if seen_paths.insert(sf.path.clone()) {
+                    conflict_files.push(WorkspaceSyncConflictFileDto {
+                        path: sf.path.clone(),
+                        conflict_kind,
+                        source_status: source_changed_set
+                            .contains(&sf.path)
+                            .then(|| "modified".to_string()),
+                        target_status: Some(format!("staged_{}", sf.status)),
+                    });
+                }
+            }
 
             for df in &target_dirty_before {
                 let conflict_kind = if source_changed_set.contains(&df.path) {
@@ -1030,8 +1283,37 @@ pub async fn apply_local_repo_bundle_with_options(
                 }
             }
 
+            for (br_name, _, _, ahead) in &diverged_other_branches {
+                let ref_label = format!("refs/heads/{br_name}");
+                if seen_paths.insert(ref_label.clone()) {
+                    conflict_files.push(WorkspaceSyncConflictFileDto {
+                        path: ref_label,
+                        conflict_kind: "branch_diverged".to_string(),
+                        source_status: Some("branch_updated".to_string()),
+                        target_status: Some(format!("{ahead}_commits_ahead")),
+                    });
+                }
+            }
+            for (tag_name, _, _) in &diverged_tags {
+                let ref_label = format!("refs/tags/{tag_name}");
+                if seen_paths.insert(ref_label.clone()) {
+                    conflict_files.push(WorkspaceSyncConflictFileDto {
+                        path: ref_label,
+                        conflict_kind: "tag_diverged".to_string(),
+                        source_status: Some("tag_updated".to_string()),
+                        target_status: Some("tag_diverged".to_string()),
+                    });
+                }
+            }
+
             let mut reasons = Vec::new();
-            if has_dest_only_worktree_edits {
+            if target_has_staged_changes {
+                reasons.push(format!(
+                    "destination has {} staged index change(s) not present in source",
+                    target_staged_before.len()
+                ));
+            }
+            if target_is_dirty && !target_matches_known_sync_baseline {
                 reasons.push(format!(
                     "destination has {} uncommitted local file change(s) not present in source",
                     target_dirty_before.len().max(1)
@@ -1041,6 +1323,22 @@ pub async fn apply_local_repo_bundle_with_options(
                 reasons.push(format!(
                     "destination has {destination_commits_ahead} commit(s) not present in source"
                 ));
+            }
+            if !diverged_other_branches.is_empty() {
+                let names = diverged_other_branches
+                    .iter()
+                    .map(|(b, _, _, n)| format!("{b} (+{n})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                reasons.push(format!("local non-HEAD branch(es) diverged: {names}"));
+            }
+            if !diverged_tags.is_empty() {
+                let names = diverged_tags
+                    .iter()
+                    .map(|(t, _, _)| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                reasons.push(format!("local tag(s) diverged: {names}"));
             }
             if options.skipped_up_to_date && bundle_bytes.is_empty() {
                 reasons.push(
@@ -1372,6 +1670,122 @@ async fn inspect_dirty_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
             status: status.to_string(),
         });
     }
+    out
+}
+
+async fn inspect_staged_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
+    let Ok(raw) = git_ok(repo_dir, &["status", "--porcelain=v1", "-uall"]).await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let x = bytes[0] as char;
+        if x == ' ' || x == '?' || x == '!' {
+            continue;
+        }
+        let raw_path = line[3..].trim();
+        let path = if let Some((_, rhs)) = raw_path.split_once(" -> ") {
+            rhs.trim().trim_matches('"').to_string()
+        } else {
+            raw_path.trim_matches('"').to_string()
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let status = match x {
+            'A' => "added",
+            'D' => "deleted",
+            'R' => "renamed",
+            'C' => "copied",
+            'U' => "unmerged",
+            _ => "modified",
+        };
+        out.push(WorkspaceDirtyFile {
+            path,
+            status: status.to_string(),
+        });
+    }
+    out
+}
+
+async fn inspect_repo_integrity_issues(repo_dir: &Path, has_head: bool) -> Vec<String> {
+    let mut issues = Vec::new();
+    let git_dir_path = git_ok(repo_dir, &["rev-parse", "--git-dir"])
+        .await
+        .ok()
+        .map(|s| {
+            let p = PathBuf::from(s.trim());
+            if p.is_absolute() { p } else { repo_dir.join(p) }
+        });
+
+    if let Some(gd) = git_dir_path {
+        if gd.join("index.lock").exists() {
+            issues.push("stale .git/index.lock detected".to_string());
+        }
+        if gd.join("MERGE_HEAD").exists() {
+            issues.push("merge in progress (MERGE_HEAD present)".to_string());
+        }
+        if gd.join("REBASE_HEAD").exists()
+            || gd.join("rebase-merge").exists()
+            || gd.join("rebase-apply").exists()
+        {
+            issues.push("rebase in progress".to_string());
+        }
+        if gd.join("CHERRY_PICK_HEAD").exists() {
+            issues.push("cherry-pick in progress".to_string());
+        }
+    } else {
+        issues.push("unable to resolve .git directory".to_string());
+    }
+
+    if let Ok(raw) = git_ok(repo_dir, &["status", "--porcelain=v1", "-uall"]).await {
+        let mut unmerged = 0usize;
+        for line in raw.lines() {
+            if line.len() >= 2 {
+                let xy = &line[..2];
+                if matches!(xy, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU") {
+                    unmerged += 1;
+                }
+            }
+        }
+        if unmerged > 0 {
+            issues.push(format!("{unmerged} unmerged conflict path(s) in git index"));
+        }
+    } else {
+        issues.push("git status failed on workspace".to_string());
+    }
+
+    if has_head
+        && git_ok(repo_dir, &["rev-parse", "--verify", "HEAD^{tree}"])
+            .await
+            .is_err()
+    {
+        issues.push("HEAD commit tree object is corrupt or missing".to_string());
+    }
+
+    issues
+}
+
+fn list_non_git_dir_entries(dir: &Path, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" || name.is_empty() {
+            continue;
+        }
+        out.push(name);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out.sort();
     out
 }
 
@@ -2303,5 +2717,290 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn aa001_protects_staged_changes_non_head_branches_non_git_dirs_and_same_head_dirty_updates() {
+        let src = temp_repo_dir("aa001-src");
+        let dst = temp_repo_dir("aa001-dst");
+        let nongit_dst = temp_repo_dir("aa001-nongit");
+
+        // Setup source repo
+        git_ok(&src, &["init", "-b", "main"]).await.unwrap();
+        std::fs::write(src.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(src.join("app.rs"), "pub fn v1() {}\n").unwrap();
+        git_commit_all(&src, "initial").await;
+        let c1 = git_ok(&src, &["rev-parse", "HEAD"]).await.unwrap().trim().to_string();
+
+        // 1. Pre-existing non-git directory with local files MUST raise a conflict without wiping files.
+        std::fs::write(nongit_dst.join("precious.txt"), "do-not-delete\n").unwrap();
+        let exp0 = export_local_repo_bundle(&src.to_string_lossy(), "node-a", &[], true)
+            .await
+            .unwrap();
+        let ng_apply = apply_local_repo_bundle_with_options(
+            &nongit_dst.to_string_lossy(),
+            exp0.branch.as_deref(),
+            exp0.head_commit.as_deref(),
+            exp0.sync_ref.as_deref(),
+            exp0.sync_commit.as_deref(),
+            exp0.has_dirty_snapshot,
+            exp0.empty_repo,
+            &exp0.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp0.working_tree_oid.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            ng_apply.conflict.is_some(),
+            "AA-001: pre-existing non-git target dir with files MUST return conflict"
+        );
+        assert_eq!(
+            std::fs::read_to_string(nongit_dst.join("precious.txt")).unwrap(),
+            "do-not-delete\n"
+        );
+        assert!(
+            !nongit_dst.join(".git").exists(),
+            "AA-001: non-git target dir must not be initialized on conflict"
+        );
+
+        // 2. Initial clean sync src -> dst
+        let applied1 = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp0.branch.as_deref(),
+            exp0.head_commit.as_deref(),
+            exp0.sync_ref.as_deref(),
+            exp0.sync_commit.as_deref(),
+            exp0.has_dirty_snapshot,
+            exp0.empty_repo,
+            &exp0.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp0.working_tree_oid.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(applied1.conflict.is_none());
+
+        // 3. Staged-only change on dst (`git rm --cached app.rs`, working file untouched so tree == HEAD!)
+        //    MUST be protected when source commits C2!
+        git_ok(&dst, &["rm", "--cached", "app.rs"]).await.unwrap();
+        std::fs::write(src.join("app.rs"), "pub fn v2() {}\n").unwrap();
+        git_commit_all(&src, "commit v2").await;
+        let dst_state = inspect_local_repo_state(&dst.to_string_lossy()).await.unwrap();
+        assert!(dst_state.has_staged_changes);
+        let exp2 = export_local_repo_bundle(
+            &src.to_string_lossy(),
+            "node-a",
+            &dst_state.known_oids,
+            true,
+        )
+        .await
+        .unwrap();
+        let staged_guard = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp2.branch.as_deref(),
+            exp2.head_commit.as_deref(),
+            exp2.sync_ref.as_deref(),
+            exp2.sync_commit.as_deref(),
+            exp2.has_dirty_snapshot,
+            exp2.empty_repo,
+            &exp2.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp2.working_tree_oid.clone(),
+                source_changed_files: exp2.changed_files.clone(),
+                baseline_head: Some(c1.clone()),
+                baseline_tree_oid: applied1.working_tree_oid.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let staged_conflict = staged_guard
+            .conflict
+            .expect("AA-001: staged index change (`git rm --cached`) MUST trigger conflict");
+        assert!(
+            staged_conflict
+                .files
+                .iter()
+                .any(|f| f.path == "app.rs" && f.conflict_kind == "destination_staged"),
+            "AA-001: expected destination_staged conflict for app.rs, got {:?}",
+            staged_conflict.files
+        );
+        // Verify staged state on dst was NOT wiped!
+        let dst_state_after = inspect_local_repo_state(&dst.to_string_lossy()).await.unwrap();
+        assert!(
+            dst_state_after.has_staged_changes,
+            "AA-001: staged index on destination must remain untouched"
+        );
+
+        // Restore dst index so we can test non-HEAD branch protection & dirty-same-HEAD update
+        git_ok(&dst, &["reset", "--mixed", "HEAD"]).await.unwrap();
+
+        // 4. Non-HEAD local branch protection: create `feature` on both with diverged commits while
+        //    both sit on `main`. Sync MUST NOT rewind dst's `feature` branch!
+        git_ok(&src, &["branch", "feature", &c1]).await.unwrap();
+        git_ok(&dst, &["checkout", "-b", "feature", &c1]).await.unwrap();
+        std::fs::write(dst.join("feat_dst.txt"), "dst-feature-commit\n").unwrap();
+        git_commit_all(&dst, "dst local feature commit").await;
+        let dst_feat_oid = git_ok(&dst, &["rev-parse", "refs/heads/feature"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        git_ok(&dst, &["checkout", "main"]).await.unwrap();
+
+        git_ok(&src, &["checkout", "feature"]).await.unwrap();
+        std::fs::write(src.join("feat_src.txt"), "src-feature-commit\n").unwrap();
+        git_commit_all(&src, "src feature commit").await;
+        git_ok(&src, &["checkout", "main"]).await.unwrap();
+
+        let dst_state2 = inspect_local_repo_state(&dst.to_string_lossy()).await.unwrap();
+        let exp3 = export_local_repo_bundle(
+            &src.to_string_lossy(),
+            "node-a",
+            &dst_state2.known_oids,
+            true,
+        )
+        .await
+        .unwrap();
+        let branch_guard = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp3.branch.as_deref(),
+            exp3.head_commit.as_deref(),
+            exp3.sync_ref.as_deref(),
+            exp3.sync_commit.as_deref(),
+            exp3.has_dirty_snapshot,
+            exp3.empty_repo,
+            &exp3.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp3.working_tree_oid.clone(),
+                baseline_head: Some(c1.clone()),
+                baseline_tree_oid: applied1.working_tree_oid.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let br_conflict = branch_guard
+            .conflict
+            .expect("AA-001: diverged non-HEAD branch MUST return conflict");
+        assert!(
+            br_conflict
+                .files
+                .iter()
+                .any(|f| f.path == "refs/heads/feature" && f.conflict_kind == "branch_diverged"),
+            "AA-001: expected branch_diverged for refs/heads/feature, got {:?}",
+            br_conflict.files
+        );
+        assert_eq!(
+            git_ok(&dst, &["rev-parse", "refs/heads/feature"])
+                .await
+                .unwrap()
+                .trim(),
+            dst_feat_oid,
+            "AA-001: non-HEAD local branch must NOT be rewound"
+        );
+
+        // Delete diverged feature branch on dst & sync cleanly to C2
+        git_ok(&dst, &["branch", "-D", "feature"]).await.unwrap();
+        let applied_c2 = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp3.branch.as_deref(),
+            exp3.head_commit.as_deref(),
+            exp3.sync_ref.as_deref(),
+            exp3.sync_commit.as_deref(),
+            exp3.has_dirty_snapshot,
+            exp3.empty_repo,
+            &exp3.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp3.working_tree_oid.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(applied_c2.conflict.is_none());
+
+        // 5. Same-HEAD dirty update without destination edits MUST NOT falsely conflict!
+        std::fs::write(src.join("app.rs"), "pub fn v2_dirty1() {}\n").unwrap();
+        let st_before_d1 = inspect_local_repo_state(&dst.to_string_lossy()).await.unwrap();
+        let exp_d1 = export_local_repo_bundle(
+            &src.to_string_lossy(),
+            "node-a",
+            &st_before_d1.known_oids,
+            true,
+        )
+        .await
+        .unwrap();
+        let applied_d1 = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp_d1.branch.as_deref(),
+            exp_d1.head_commit.as_deref(),
+            exp_d1.sync_ref.as_deref(),
+            exp_d1.sync_commit.as_deref(),
+            exp_d1.has_dirty_snapshot,
+            exp_d1.empty_repo,
+            &exp_d1.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp_d1.working_tree_oid.clone(),
+                baseline_head: applied_c2.head_commit.clone(),
+                baseline_tree_oid: applied_c2.working_tree_oid.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(applied_d1.conflict.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dst.join("app.rs")).unwrap(),
+            "pub fn v2_dirty1() {}\n"
+        );
+
+        // Source edits dirty file again on the SAME HEAD commit; destination stayed untouched.
+        std::fs::write(src.join("app.rs"), "pub fn v2_dirty2() {}\n").unwrap();
+        let st_before_d2 = inspect_local_repo_state(&dst.to_string_lossy()).await.unwrap();
+        let exp_d2 = export_local_repo_bundle(
+            &src.to_string_lossy(),
+            "node-a",
+            &st_before_d2.known_oids,
+            true,
+        )
+        .await
+        .unwrap();
+        let applied_d2 = apply_local_repo_bundle_with_options(
+            &dst.to_string_lossy(),
+            exp_d2.branch.as_deref(),
+            exp_d2.head_commit.as_deref(),
+            exp_d2.sync_ref.as_deref(),
+            exp_d2.sync_commit.as_deref(),
+            exp_d2.has_dirty_snapshot,
+            exp_d2.empty_repo,
+            &exp_d2.bundle_bytes,
+            ApplyRepoBundleOptions {
+                source_tree_oid: exp_d2.working_tree_oid.clone(),
+                baseline_head: applied_d1.head_commit.clone(),
+                baseline_tree_oid: applied_d1.working_tree_oid.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            applied_d2.conflict.is_none(),
+            "AA-001: updating dirty edits on same HEAD with untouched destination must NOT falsely conflict: {:?}",
+            applied_d2.conflict
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("app.rs")).unwrap(),
+            "pub fn v2_dirty2() {}\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+        let _ = std::fs::remove_dir_all(&nongit_dst);
     }
 }

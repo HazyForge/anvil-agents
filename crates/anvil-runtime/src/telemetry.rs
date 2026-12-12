@@ -887,11 +887,125 @@ pub async fn sample_local_node_resources(
         disk_used_gib: 0.0,
         disk_available_gib: 0.0,
         disk_used_percent: 0.0,
+        disk_total_bytes: 0,
+        disk_used_bytes: 0,
+        disk_available_bytes: 0,
+        disk_reserved_bytes: 0,
+        disk_available_percent: 0.0,
         active_builders,
         active_harnesses: Vec::new(),
+        physical_host_id: None,
+        physical_host_label: None,
+        shared_hardware_peers: Vec::new(),
         sampled_at: Utc::now().to_rfc3339(),
         error: Some(format!("resource sampling task failed: {err}")),
     })
+}
+
+/// Group online nodes by underlying `physical_host_id` (e.g. WSL2 Ubuntu + Arch sharing one
+/// Windows VM), deduplicating shared CPU & RAM while summing combined active builders and keeping
+/// per-node disk metrics independent (AA-011).
+pub fn compute_shared_host_pools(
+    nodes: &mut [NodeResourceSnapshot],
+) -> Vec<anvil_protocol::SharedHostPoolDto> {
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if !node.online {
+            continue;
+        }
+        let host_key = node
+            .physical_host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| node.node_id.clone());
+        groups.entry(host_key).or_default().push(idx);
+    }
+
+    let mut pools = Vec::with_capacity(groups.len());
+    for (host_id, member_indices) in groups {
+        let member_node_ids: Vec<String> = member_indices
+            .iter()
+            .map(|&i| nodes[i].node_id.clone())
+            .collect();
+        let member_node_labels: Vec<String> = member_indices
+            .iter()
+            .map(|&i| nodes[i].node_label.clone())
+            .collect();
+
+        if member_indices.len() > 1 {
+            for &i in &member_indices {
+                let my_id = nodes[i].node_id.clone();
+                let siblings: Vec<String> = member_indices
+                    .iter()
+                    .filter(|&&j| nodes[j].node_id != my_id)
+                    .map(|&j| nodes[j].node_label.clone())
+                    .collect();
+                nodes[i].shared_hardware_peers = siblings;
+            }
+        }
+
+        let host_label = member_indices
+            .iter()
+            .find_map(|&i| nodes[i].physical_host_label.clone())
+            .unwrap_or_else(|| {
+                if member_node_labels.len() > 1 {
+                    format!("Shared Host ({})", member_node_labels.join(" + "))
+                } else {
+                    member_node_labels
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| host_id.clone())
+                }
+            });
+
+        // Deduplicated physical CPU & RAM: take max across sibling distros sharing one VM/host,
+        // NEVER sum! Active builders ARE summed across sibling nodes sharing the hardware!
+        let logical_cpus = member_indices
+            .iter()
+            .map(|&i| nodes[i].logical_cpus as u32)
+            .max()
+            .unwrap_or(0);
+        let cpu_usage_percent = member_indices
+            .iter()
+            .filter_map(|&i| nodes[i].cpu_usage_percent)
+            .reduce(f64::max);
+        let mem_total_mib = member_indices
+            .iter()
+            .map(|&i| nodes[i].mem_total_mib)
+            .max()
+            .unwrap_or(0);
+        let mem_used_mib = member_indices
+            .iter()
+            .map(|&i| nodes[i].mem_used_mib)
+            .max()
+            .unwrap_or(0);
+        let mem_used_percent = member_indices
+            .iter()
+            .filter(|&&i| nodes[i].mem_total_mib > 0)
+            .map(|&i| nodes[i].mem_used_percent)
+            .reduce(f64::max);
+        let combined_active_builders: usize = member_indices
+            .iter()
+            .map(|&i| nodes[i].active_builders)
+            .sum();
+
+        pools.push(anvil_protocol::SharedHostPoolDto {
+            physical_host_id: host_id,
+            physical_host_label: host_label,
+            member_node_ids,
+            member_node_labels,
+            logical_cpus,
+            cpu_usage_percent,
+            mem_total_mib,
+            mem_used_mib,
+            mem_used_percent,
+            combined_active_builders,
+            independent_disks_count: member_indices.len(),
+        });
+    }
+    pools
 }
 
 fn sample_local_node_resources_blocking(
@@ -921,8 +1035,24 @@ fn sample_local_node_resources_blocking(
     } else {
         Path::new("/")
     };
-    let (disk_total_gib, disk_used_gib, disk_available_gib, disk_used_percent) =
-        read_df_disk_usage(effective_disk_path).unwrap_or((0.0, 0.0, 0.0, 0.0));
+    let disk = read_df_disk_usage(effective_disk_path).unwrap_or_else(|| {
+        anvil_protocol::compute_disk_space_stats(0, 0, 0)
+    });
+
+    let (physical_host_id, physical_host_label) = {
+        let os = std::env::consts::OS;
+        let is_wsl = std::env::var("WSL_DISTRO_NAME")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+            || std::fs::read_to_string("/proc/version")
+                .ok()
+                .is_some_and(|v| {
+                    let low = v.to_ascii_lowercase();
+                    low.contains("microsoft") || low.contains("wsl")
+                });
+        let env = if is_wsl { "wsl" } else { os };
+        crate::capabilities::detect_physical_host_fingerprint(os, env)
+    };
 
     NodeResourceSnapshot {
         node_id: node_id.to_string(),
@@ -941,12 +1071,20 @@ fn sample_local_node_resources_blocking(
         swap_total_mib,
         swap_used_mib,
         disk_path: effective_disk_path.to_string_lossy().to_string(),
-        disk_total_gib,
-        disk_used_gib,
-        disk_available_gib,
-        disk_used_percent,
+        disk_total_gib: disk.total_gib,
+        disk_used_gib: disk.used_gib,
+        disk_available_gib: disk.available_gib,
+        disk_used_percent: disk.effective_used_percent,
+        disk_total_bytes: disk.total_bytes,
+        disk_used_bytes: disk.used_bytes,
+        disk_available_bytes: disk.available_bytes,
+        disk_reserved_bytes: disk.reserved_bytes,
+        disk_available_percent: disk.available_percent,
         active_builders,
         active_harnesses,
+        physical_host_id,
+        physical_host_label,
+        shared_hardware_peers: Vec::new(),
         sampled_at: Utc::now().to_rfc3339(),
         error: None,
     }
@@ -1046,31 +1184,34 @@ fn read_linux_meminfo() -> (u64, u64, u64, u64) {
     }
 }
 
-pub(crate) fn parse_df_kp_output(stdout: &str) -> Option<(f64, f64, f64, f64)> {
+pub(crate) fn parse_df_kp_output(stdout: &str) -> Option<anvil_protocol::DiskSpaceStats> {
     // POSIX `df -kP <path>` output:
     // Filesystem 1024-blocks Used Available Capacity Mounted on
-    // /dev/sdd   1055762868  949... 54...    95%      /
+    // /dev/sdd   1055762868  902912060 99147336 91% /
+    // Locate the `%` capacity token so filesystem names containing spaces still parse cleanly.
     let data_line = stdout.lines().skip(1).find(|l| !l.trim().is_empty())?;
     let cols: Vec<&str> = data_line.split_whitespace().collect();
     if cols.len() < 5 {
         return None;
     }
-    let total_kib = cols[1].parse::<u64>().ok()? as f64;
-    let used_kib = cols[2].parse::<u64>().ok()? as f64;
-    let avail_kib = cols[3].parse::<u64>().ok()? as f64;
-    let kib_per_gib = 1024.0 * 1024.0;
-    let total_gib = round1(total_kib / kib_per_gib);
-    let used_gib = round1(used_kib / kib_per_gib);
-    let avail_gib = round1(avail_kib / kib_per_gib);
-    let pct = if total_kib > 0.0 {
-        clamp_pct((used_kib / total_kib) * 100.0)
-    } else {
-        0.0
-    };
-    Some((total_gib, used_gib, avail_gib, pct))
+    let cap_idx = cols
+        .iter()
+        .rposition(|c| c.ends_with('%') && c[..c.len() - 1].chars().all(|ch| ch.is_ascii_digit()))
+        .unwrap_or(4);
+    if cap_idx < 4 {
+        return None;
+    }
+    let total_kib = cols[cap_idx - 3].parse::<u64>().ok()?;
+    let used_kib = cols[cap_idx - 2].parse::<u64>().ok()?;
+    let avail_kib = cols[cap_idx - 1].parse::<u64>().ok()?;
+    Some(anvil_protocol::compute_disk_space_stats(
+        total_kib.saturating_mul(1024),
+        used_kib.saturating_mul(1024),
+        avail_kib.saturating_mul(1024),
+    ))
 }
 
-fn read_df_disk_usage(path: &Path) -> Option<(f64, f64, f64, f64)> {
+fn read_df_disk_usage(path: &Path) -> Option<anvil_protocol::DiskSpaceStats> {
     let out = std::process::Command::new("df")
         .arg("-kP")
         .arg(path)
@@ -1161,19 +1302,45 @@ impl TelemetryThresholdWatcher {
         let req = cfg.consecutive_samples_required;
         let buf = cfg.hysteresis_buffer_percent;
         let mut breaches = Vec::new();
+        // AA-011: Deduplicate shared-host CPU & RAM alert keys by physical_host_id so sibling
+        // WSL2 distros (e.g. Ubuntu + Arch) do not emit duplicate CPU/RAM alerts while keeping
+        // independent per-node disk_low alerts.
+        let mut evaluated_mem_hosts = std::collections::HashSet::<String>::new();
+        let mut evaluated_cpu_hosts = std::collections::HashSet::<String>::new();
 
         for node in &snap.nodes {
             if !node.online {
                 continue;
             }
+            let host_key = node
+                .physical_host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&node.node_id)
+                .to_string();
+            let host_subject = if node.shared_hardware_peers.is_empty() {
+                node.node_label.clone()
+            } else {
+                node.physical_host_label
+                    .clone()
+                    .unwrap_or_else(|| format!("{} (+{})", node.node_label, node.shared_hardware_peers.join(", ")))
+            };
 
-            // 1. Low disk free %
-            if cfg.disk_free_warn_percent > 0.0 && node.disk_total_gib > 0.0 {
-                let free_pct = clamp_pct(100.0 - node.disk_used_percent);
+            // 1. Low disk free % (strictly per-node; canonical available_bytes / total_bytes; AA-009)
+            if cfg.disk_free_warn_percent > 0.0
+                && let Some(free_pct) = node.canonical_disk_available_percent()
+            {
                 let key = format!("disk_low:{}", node.node_id);
                 let breached = free_pct < cfg.disk_free_warn_percent;
                 let recovered = free_pct >= cfg.disk_free_warn_percent + buf;
                 if self.step_alert(&key, breached, recovered, req, cooldown, now) {
+                    let reserved_gib = node.canonical_disk_reserved_gib();
+                    let reserved_note = if reserved_gib >= 0.5 {
+                        format!(", {reserved_gib:.1} GiB reserved")
+                    } else {
+                        String::new()
+                    };
                     breaches.push(TelemetryThresholdBreach {
                         alert_key: key,
                         kind: "disk_low".to_string(),
@@ -1181,11 +1348,12 @@ impl TelemetryThresholdWatcher {
                         measured_percent: free_pct,
                         threshold_percent: cfg.disk_free_warn_percent,
                         detail: format!(
-                            "Node `{}` disk free dropped to {:.1}% ({:.1} GiB free / {:.1} GiB total on {}, threshold < {:.1}%)",
+                            "Node `{}` disk available dropped to {:.1}% ({:.1} GiB available / {:.1} GiB total{} on {}, threshold < {:.1}%)",
                             node.node_label,
                             free_pct,
                             node.disk_available_gib,
                             node.disk_total_gib,
+                            reserved_note,
                             node.disk_path,
                             cfg.disk_free_warn_percent
                         ),
@@ -1193,21 +1361,24 @@ impl TelemetryThresholdWatcher {
                 }
             }
 
-            // 2. High RAM usage %
-            if cfg.mem_used_warn_percent > 0.0 && node.mem_total_mib > 0 {
-                let key = format!("memory_high:{}", node.node_id);
+            // 2. High RAM usage % (deduplicated per physical host when nodes share RAM; AA-011)
+            if cfg.mem_used_warn_percent > 0.0
+                && node.mem_total_mib > 0
+                && evaluated_mem_hosts.insert(host_key.clone())
+            {
+                let key = format!("memory_high:{host_key}");
                 let breached = node.mem_used_percent > cfg.mem_used_warn_percent;
                 let recovered = node.mem_used_percent <= (cfg.mem_used_warn_percent - buf).max(0.0);
                 if self.step_alert(&key, breached, recovered, req, cooldown, now) {
                     breaches.push(TelemetryThresholdBreach {
                         alert_key: key,
                         kind: "memory_high".to_string(),
-                        subject: node.node_label.clone(),
+                        subject: host_subject.clone(),
                         measured_percent: node.mem_used_percent,
                         threshold_percent: cfg.mem_used_warn_percent,
                         detail: format!(
-                            "Node `{}` RAM usage sustained at {:.1}% ({:.1}/{:.1} GiB used, {} active builders, threshold > {:.1}%)",
-                            node.node_label,
+                            "Host `{}` RAM usage sustained at {:.1}% ({:.1}/{:.1} GiB used, {} active builders, threshold > {:.1}%)",
+                            host_subject,
                             node.mem_used_percent,
                             node.mem_used_mib as f64 / 1024.0,
                             node.mem_total_mib as f64 / 1024.0,
@@ -1218,11 +1389,12 @@ impl TelemetryThresholdWatcher {
                 }
             }
 
-            // 3. Sustained high CPU %
+            // 3. Sustained high CPU % (deduplicated per physical host when nodes share CPU; AA-011)
             if cfg.cpu_used_warn_percent > 0.0
                 && let Some(cpu_pct) = node.cpu_usage_percent
+                && evaluated_cpu_hosts.insert(host_key.clone())
             {
-                let key = format!("cpu_high:{}", node.node_id);
+                let key = format!("cpu_high:{host_key}");
                 let breached = cpu_pct > cfg.cpu_used_warn_percent;
                 let recovered = cpu_pct <= (cfg.cpu_used_warn_percent - buf).max(0.0);
                 if self.step_alert(&key, breached, recovered, req, cooldown, now) {
@@ -1233,12 +1405,12 @@ impl TelemetryThresholdWatcher {
                     breaches.push(TelemetryThresholdBreach {
                         alert_key: key,
                         kind: "cpu_high".to_string(),
-                        subject: node.node_label.clone(),
+                        subject: host_subject.clone(),
                         measured_percent: cpu_pct,
                         threshold_percent: cfg.cpu_used_warn_percent,
                         detail: format!(
-                            "Node `{}` CPU sustained at {:.1}% ({}, {} vCPU, {} active builders, threshold > {:.1}%)",
-                            node.node_label,
+                            "Host `{}` CPU sustained at {:.1}% ({}, {} vCPU, {} active builders, threshold > {:.1}%)",
+                            host_subject,
                             cpu_pct,
                             load_str,
                             node.logical_cpus,
@@ -1435,7 +1607,142 @@ mod tests {
             "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sdd 1048576000 943718400 104857600 90% /\n",
         )
         .unwrap();
-        assert_eq!(df, (1000.0, 900.0, 100.0, 90.0));
+        assert_eq!(df.total_gib, 1000.0);
+        assert_eq!(df.used_gib, 900.0);
+        assert_eq!(df.available_gib, 100.0);
+        assert_eq!(df.reserved_gib, 0.0);
+        assert_eq!(df.available_percent, 10.0);
+        assert_eq!(df.effective_used_percent, 90.0);
+
+        // AA-009: ext4 5.1% root-reserved blocks fixture (0.6% actually available, NOT 5.7%!)
+        let df_ext4 = parse_df_kp_output(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sdd 1055762868 995580000 6334577 100% /\n",
+        )
+        .unwrap();
+        assert_eq!(df_ext4.available_percent, 0.6);
+        assert_eq!(df_ext4.effective_used_percent, 99.4);
+        assert!(df_ext4.reserved_bytes > 50 * 1024 * 1024 * 1024);
+
+        // AA-009: Verify live host `df -kP /` agrees with read_df_disk_usage(/)!
+        if let Some(live) = read_df_disk_usage(Path::new("/")) {
+            let out = std::process::Command::new("df")
+                .args(["-kP", "/"])
+                .output()
+                .expect("run df -kP /");
+            assert!(out.status.success());
+            let expected = parse_df_kp_output(&String::from_utf8_lossy(&out.stdout)).unwrap();
+            assert!((live.available_percent - expected.available_percent).abs() <= 0.2);
+            assert_eq!(
+                live.reserved_bytes,
+                live.total_bytes
+                    .saturating_sub(live.used_bytes.saturating_add(live.available_bytes))
+            );
+        }
+    }
+
+    #[test]
+    fn aa009_disk_low_watcher_accounts_for_reserved_blocks_and_tests_warning_and_recovery_thresholds() {
+        let mut watcher = TelemetryThresholdWatcher::new();
+        let cfg = TelemetryWatchConfig {
+            enabled: true,
+            quota_remaining_warn_percent: 15.0,
+            disk_free_warn_percent: 5.0,
+            mem_used_warn_percent: 95.0,
+            cpu_used_warn_percent: 95.0,
+            consecutive_samples_required: 2,
+            hysteresis_buffer_percent: 5.0,
+            cooldown_secs: 600,
+            ..TelemetryWatchConfig::default()
+        };
+        let t0 = std::time::Instant::now();
+        // Construct snapshot with ext4 5% reserved space: total=1000 GiB, reserved=51 GiB
+        let mk_disk = |avail_gib: f64| {
+            let total_bytes = (1000.0 * 1024.0 * 1024.0 * 1024.0) as u64;
+            let avail_bytes = (avail_gib * 1024.0 * 1024.0 * 1024.0) as u64;
+            let reserved_bytes = (51.0 * 1024.0 * 1024.0 * 1024.0) as u64;
+            let used_bytes = total_bytes.saturating_sub(avail_bytes + reserved_bytes);
+            let st = anvil_protocol::compute_disk_space_stats(total_bytes, used_bytes, avail_bytes);
+            ClusterResourcesSnapshot {
+                sampled_at: Utc::now().to_rfc3339(),
+                nodes: vec![NodeResourceSnapshot {
+                    node_id: "node-ubuntu".into(),
+                    node_label: "ubuntu-wsl".into(),
+                    role: "leader".into(),
+                    online: true,
+                    logical_cpus: 24,
+                    cpu_usage_percent: Some(10.0),
+                    load_avg_1m: Some(1.0),
+                    load_avg_5m: Some(1.0),
+                    load_avg_15m: Some(1.0),
+                    mem_total_mib: 64000,
+                    mem_used_mib: 16000,
+                    mem_available_mib: 48000,
+                    mem_used_percent: 25.0,
+                    swap_total_mib: 16000,
+                    swap_used_mib: 0,
+                    disk_path: "/".into(),
+                    disk_total_gib: st.total_gib,
+                    disk_used_gib: st.used_gib,
+                    disk_available_gib: st.available_gib,
+                    disk_used_percent: st.effective_used_percent,
+                    disk_total_bytes: st.total_bytes,
+                    disk_used_bytes: st.used_bytes,
+                    disk_available_bytes: st.available_bytes,
+                    disk_reserved_bytes: st.reserved_bytes,
+                    disk_available_percent: st.available_percent,
+                    active_builders: 0,
+                    active_harnesses: Vec::new(),
+                    physical_host_id: Some("wsl2-shared-1".into()),
+                    physical_host_label: Some("WSL2 Shared VM".into()),
+                    shared_hardware_peers: Vec::new(),
+                    sampled_at: Utc::now().to_rfc3339(),
+                    error: None,
+                }],
+                shared_host_pools: Vec::new(),
+            }
+        };
+
+        // 0.6% available (6 GiB / 1000 GiB, with 51 GiB reserved -> naive used/total would say 5.7% free!)
+        // Must breach < 5.0% after 2 consecutive samples and report ~0.6%, NOT 5.7%!
+        assert!(watcher.evaluate_resources(&cfg, &mk_disk(6.0), t0).is_empty());
+        let fired = watcher.evaluate_resources(&cfg, &mk_disk(6.0), t0 + Duration::from_secs(30));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, "disk_low");
+        assert!((fired[0].measured_percent - 0.6).abs() < 0.05);
+
+        // Inside hysteresis band (7.5% free: >= 5.0% warn, < 10.0% recovery) -> stays disarmed!
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_disk(75.0), t0 + Duration::from_secs(700))
+                .is_empty()
+        );
+        // Dropping back to 2% before full recovery must NOT re-fire!
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_disk(20.0), t0 + Duration::from_secs(730))
+                .is_empty()
+        );
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_disk(20.0), t0 + Duration::from_secs(760))
+                .is_empty()
+        );
+
+        // Full recovery (>= 10.0% free) re-arms alert; next sustained drop after cooldown fires again!
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_disk(120.0), t0 + Duration::from_secs(800))
+                .is_empty()
+        );
+        assert!(
+            watcher
+                .evaluate_resources(&cfg, &mk_disk(20.0), t0 + Duration::from_secs(830))
+                .is_empty()
+        );
+        let refired = watcher.evaluate_resources(&cfg, &mk_disk(20.0), t0 + Duration::from_secs(860));
+        assert_eq!(refired.len(), 1);
+        assert_eq!(refired[0].kind, "disk_low");
+        assert!((refired[0].measured_percent - 2.0).abs() < 0.05);
     }
 
     #[test]
@@ -1476,11 +1783,20 @@ mod tests {
                 disk_used_gib: disk_used * 10.0,
                 disk_available_gib: (100.0 - disk_used) * 10.0,
                 disk_used_percent: disk_used,
+                disk_total_bytes: 0,
+                disk_used_bytes: 0,
+                disk_available_bytes: 0,
+                disk_reserved_bytes: 0,
+                disk_available_percent: 100.0 - disk_used,
                 active_builders: 1,
                 active_harnesses: vec!["codex".into()],
+                physical_host_id: Some("wsl2-shared-1".into()),
+                physical_host_label: Some("WSL2 Shared VM".into()),
+                shared_hardware_peers: Vec::new(),
                 sampled_at: Utc::now().to_rfc3339(),
                 error: None,
             }],
+            shared_host_pools: Vec::new(),
         };
 
         // 1st transient CPU spike (95%) must NOT fire yet (requires 2 consecutive samples).
@@ -1578,5 +1894,109 @@ mod tests {
         assert_eq!(qfired.len(), 1);
         assert_eq!(qfired[0].kind, "quota_low");
         assert_eq!(qfired[0].subject, "anthropic-claude/claude-seven_day");
+    }
+
+    #[test]
+    fn aa011_shared_wsl_host_deduplicates_cpu_ram_retains_independent_disks_and_deduplicates_alerts() {
+        let mut nodes = vec![
+            NodeResourceSnapshot {
+                node_id: "node-ubuntu".into(),
+                node_label: "ubuntu-wsl".into(),
+                role: "leader".into(),
+                online: true,
+                logical_cpus: 24,
+                cpu_usage_percent: Some(95.0),
+                load_avg_1m: Some(18.0),
+                load_avg_5m: None,
+                load_avg_15m: None,
+                mem_total_mib: 64200,
+                mem_used_mib: 59000,
+                mem_available_mib: 5200,
+                mem_used_percent: 91.9,
+                swap_total_mib: 16000,
+                swap_used_mib: 0,
+                disk_path: "/".into(),
+                disk_total_gib: 1006.9,
+                disk_used_gib: 949.0,
+                disk_available_gib: 5.7,
+                disk_used_percent: 99.4,
+                disk_total_bytes: 0,
+                disk_used_bytes: 0,
+                disk_available_bytes: 0,
+                disk_reserved_bytes: 0,
+                disk_available_percent: 0.6,
+                active_builders: 1,
+                active_harnesses: vec!["pi".into()],
+                physical_host_id: Some("wsl2-abc123".into()),
+                physical_host_label: Some("WSL2 Shared VM (DESKTOP)".into()),
+                shared_hardware_peers: Vec::new(),
+                sampled_at: Utc::now().to_rfc3339(),
+                error: None,
+            },
+            NodeResourceSnapshot {
+                node_id: "node-arch".into(),
+                node_label: "archlinux".into(),
+                role: "follower".into(),
+                online: true,
+                logical_cpus: 24,
+                cpu_usage_percent: Some(94.0),
+                load_avg_1m: Some(18.0),
+                load_avg_5m: None,
+                load_avg_15m: None,
+                mem_total_mib: 64200,
+                mem_used_mib: 59000,
+                mem_available_mib: 5200,
+                mem_used_percent: 91.9,
+                swap_total_mib: 16000,
+                swap_used_mib: 0,
+                disk_path: "/".into(),
+                disk_total_gib: 1006.9,
+                disk_used_gib: 6.0,
+                disk_available_gib: 950.0,
+                disk_used_percent: 5.7,
+                disk_total_bytes: 0,
+                disk_used_bytes: 0,
+                disk_available_bytes: 0,
+                disk_reserved_bytes: 0,
+                disk_available_percent: 94.3,
+                active_builders: 2,
+                active_harnesses: vec!["codex".into()],
+                physical_host_id: Some("wsl2-abc123".into()),
+                physical_host_label: Some("WSL2 Shared VM (DESKTOP)".into()),
+                shared_hardware_peers: Vec::new(),
+                sampled_at: Utc::now().to_rfc3339(),
+                error: None,
+            },
+        ];
+
+        let pools = compute_shared_host_pools(&mut nodes);
+        assert_eq!(pools.len(), 1, "Ubuntu and Arch on same WSL2 host must collapse into 1 physical host pool");
+        assert_eq!(pools[0].logical_cpus, 24, "CPU cores must NOT be double-counted (24, not 48)");
+        assert_eq!(pools[0].mem_total_mib, 64200, "RAM must NOT be double-counted");
+        assert_eq!(pools[0].combined_active_builders, 3, "combined builders must sum across sibling nodes (1 + 2 = 3)");
+        assert_eq!(pools[0].independent_disks_count, 2, "independent VHDX disks must stay separate");
+        assert_eq!(nodes[0].shared_hardware_peers, vec!["archlinux".to_string()]);
+        assert_eq!(nodes[1].shared_hardware_peers, vec!["ubuntu-wsl".to_string()]);
+
+        // Verify CPU/RAM alerts deduplicate by physical_host_id while disk_low stays strictly per-node!
+        let snap = ClusterResourcesSnapshot {
+            sampled_at: Utc::now().to_rfc3339(),
+            nodes,
+            shared_host_pools: pools,
+        };
+        let cfg = TelemetryWatchConfig {
+            enabled: true,
+            disk_free_warn_percent: 5.0,
+            mem_used_warn_percent: 88.0,
+            cpu_used_warn_percent: 90.0,
+            consecutive_samples_required: 1,
+            cooldown_secs: 600,
+            ..TelemetryWatchConfig::default()
+        };
+        let mut watcher = TelemetryThresholdWatcher::new();
+        let fired = watcher.evaluate_resources(&cfg, &snap, std::time::Instant::now());
+        assert_eq!(fired.iter().filter(|b| b.kind == "disk_low").count(), 1, "only Ubuntu disk is low");
+        assert_eq!(fired.iter().filter(|b| b.kind == "memory_high").count(), 1, "shared RAM must alert ONCE, not twice");
+        assert_eq!(fired.iter().filter(|b| b.kind == "cpu_high").count(), 1, "shared CPU must alert ONCE, not twice");
     }
 }

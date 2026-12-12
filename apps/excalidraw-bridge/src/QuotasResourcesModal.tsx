@@ -303,7 +303,7 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                     </div>
                     <div style={{ fontSize: 11, color: "#475569" }}>
                       {n.online
-                        ? `${n.logical_cpus} vCPU · ${n.active_builders} active builder${n.active_builders === 1 ? "" : "s"}${n.active_harnesses.length ? ` (${n.active_harnesses.join(", ")})` : ""}`
+                        ? `${n.logical_cpus} vCPU · ${n.active_builders} active builder${n.active_builders === 1 ? "" : "s"}${n.active_harnesses.length ? ` (${n.active_harnesses.join(", ")})` : ""}${n.shared_hardware_peers && n.shared_hardware_peers.length > 0 ? ` · shared CPU/RAM w/ ${n.shared_hardware_peers.join(", ")}` : ""}`
                         : "Unreachable"}
                     </div>
                   </div>
@@ -359,10 +359,13 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                             fontWeight: n.disk_used_percent >= 90 ? 700 : 400,
                           }}
                         >
-                          Disk {n.disk_used_percent.toFixed(0)}%
+                          Disk{" "}
+                          {n.disk_available_percent != null
+                            ? `${n.disk_available_percent.toFixed(1)}% free`
+                            : `${(100 - n.disk_used_percent).toFixed(1)}% free`}
                         </div>
                         <div style={{ fontSize: 10.5, color: "#64748b" }}>
-                          {n.disk_available_gib.toFixed(0)} GiB free
+                          {n.disk_available_gib.toFixed(1)}/{n.disk_total_gib.toFixed(0)} GiB avail
                         </div>
                         <div style={{ height: 5, borderRadius: 999, background: "#e2e8f0", marginTop: 3 }}>
                           <div

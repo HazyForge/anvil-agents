@@ -40,6 +40,7 @@ dependencies = [
  "futures-util",
  "harness",
  "reqwest 0.12.28",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

@@ -2014,9 +2014,12 @@ impl LiveBridge {
             Vec::new(),
         )
         .await;
+        let mut nodes = vec![snap];
+        let shared_host_pools = anvil_agentd::telemetry::compute_shared_host_pools(&mut nodes);
         Ok(anvil_protocol::ClusterResourcesSnapshot {
             sampled_at: chrono::Utc::now().to_rfc3339(),
-            nodes: vec![snap],
+            nodes,
+            shared_host_pools,
         })
     }
 
@@ -9423,7 +9426,9 @@ async fn handle_categorizer_event_viz(
     tx: &broadcast::Sender<ServerWireMsg>,
     aux_tx: &mpsc::UnboundedSender<VizEvent>,
 ) {
-    let viz = map_categorizer_event(ev);
+    let Some(viz) = map_categorizer_event(ev) else {
+        return;
+    };
     let maybe_wt_refresh = match &viz {
         VizEvent::ProjectToolCallCompleted {
             project_id,
@@ -9754,8 +9759,8 @@ fn map_flush_reason(reason: FlushReason) -> BurstFlushReason {
     }
 }
 
-pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
-    match ev {
+pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> Option<VizEvent> {
+    Some(match ev {
         CategorizerEvent::CategorizationStarted {
             burst_id,
             model,
@@ -10275,7 +10280,8 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> VizEvent {
             input_tokens,
             output_tokens,
         },
-    }
+        CategorizerEvent::ContextMeasured { .. } => return None,
+    })
 }
 
 fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
@@ -10628,6 +10634,20 @@ pub(crate) fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
                                     status: it.status.as_str().to_string(),
                                 })
                                 .collect(),
+                            work_item_ids: r.work_item_ids,
+                            active_work_item_id: r.active_work_item_id,
+                            executing_node: r.executing_node,
+                            project_remaining_active: r.project_remaining_active,
+                            project_remaining_queued: r.project_remaining_queued,
+                            cluster_remaining_active: r.cluster_remaining_active,
+                            cluster_remaining_queued: r.cluster_remaining_queued,
+                            cluster_active_projects: r.cluster_active_projects,
+                            warnings: r.warnings,
+                            dependency_issues: r.dependency_issues,
+                            technical_caveats: r.technical_caveats,
+                            files_modified: r.files_modified,
+                            verification_evidence: r.verification_evidence,
+                            artifact_paths: r.artifact_paths,
                         })
                     }
                     ChatWidget::GoalDispatchNotice(n) => {
@@ -10891,6 +10911,9 @@ mod tests {
                 model: Some("test-org-model".to_string()),
                 input_tokens: 20,
                 output_tokens: 10,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 20,
+                context_report_json: None,
                 tool_calls_executed: 1,
                 mutated_stack: true,
                 published_to_outbound: false,

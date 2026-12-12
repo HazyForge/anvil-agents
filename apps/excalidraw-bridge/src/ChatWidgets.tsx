@@ -118,6 +118,14 @@ export function parseChatWidgets(raw: unknown): ChatWidget[] {
       }
     }
 
+    const parseStringList = (val: unknown): string[] | undefined => {
+      if (!Array.isArray(val)) return undefined;
+      const list = val.filter((v): v is string => isNonEmptyString(v)).map((v) => v.trim());
+      return list.length > 0 ? list : undefined;
+    };
+    const parseCount = (val: unknown): number | undefined =>
+      typeof val === "number" && Number.isFinite(val) && val >= 0 ? Math.floor(val) : undefined;
+
     valid.push({
       kind: "project_queue_receipt",
       version: 1,
@@ -131,6 +139,22 @@ export function parseChatWidgets(raw: unknown): ChatWidget[] {
       next_step: obj.next_step.trim(),
       stack_revision,
       items: parsedItems.length > 0 ? parsedItems : undefined,
+      work_item_ids: parseStringList(obj.work_item_ids),
+      active_work_item_id: isNonEmptyString(obj.active_work_item_id)
+        ? obj.active_work_item_id.trim()
+        : null,
+      executing_node: isNonEmptyString(obj.executing_node) ? obj.executing_node.trim() : null,
+      project_remaining_active: parseCount(obj.project_remaining_active),
+      project_remaining_queued: parseCount(obj.project_remaining_queued),
+      cluster_remaining_active: parseCount(obj.cluster_remaining_active),
+      cluster_remaining_queued: parseCount(obj.cluster_remaining_queued),
+      cluster_active_projects: parseStringList(obj.cluster_active_projects),
+      warnings: parseStringList(obj.warnings),
+      dependency_issues: parseStringList(obj.dependency_issues),
+      technical_caveats: parseStringList(obj.technical_caveats),
+      files_modified: parseStringList(obj.files_modified),
+      verification_evidence: parseStringList(obj.verification_evidence),
+      artifact_paths: parseStringList(obj.artifact_paths),
     });
   }
   return valid;
@@ -274,6 +298,23 @@ const ProjectQueueReceiptCard: React.FC<ReceiptCardProps> = React.memo(({ receip
         <span className="queue-receipt-project">
           <span className="queue-receipt-dot" aria-hidden="true" />
           <span>{receipt.project_name}</span>
+          {receipt.executing_node && (
+            <span
+              className="queue-receipt-node-badge"
+              style={{
+                marginLeft: 6,
+                fontSize: "0.72rem",
+                padding: "1px 6px",
+                borderRadius: 999,
+                background: "rgba(56, 189, 248, 0.14)",
+                color: "#38bdf8",
+                fontWeight: 500,
+              }}
+              title={`Executing node: ${receipt.executing_node}`}
+            >
+              @ {receipt.executing_node}
+            </span>
+          )}
         </span>
         <span className={`queue-receipt-badge status-${receipt.status}`}>
           {headerStatusText}
@@ -298,6 +339,88 @@ const ProjectQueueReceiptCard: React.FC<ReceiptCardProps> = React.memo(({ receip
             </li>
           ))}
         </ul>
+      )}
+
+      {((receipt.warnings && receipt.warnings.length > 0) ||
+        (receipt.dependency_issues && receipt.dependency_issues.length > 0) ||
+        (receipt.technical_caveats && receipt.technical_caveats.length > 0)) && (
+        <div
+          className="queue-receipt-advisories"
+          style={{
+            marginTop: 8,
+            padding: "6px 8px",
+            borderRadius: 6,
+            background: "rgba(245, 158, 11, 0.1)",
+            border: "1px solid rgba(245, 158, 11, 0.28)",
+            fontSize: "0.78rem",
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+          }}
+        >
+          {receipt.warnings?.map((w, i) => (
+            <div key={`warn-${i}`}>
+              <strong>Warning:</strong> {w}
+            </div>
+          ))}
+          {receipt.dependency_issues?.map((d, i) => (
+            <div key={`dep-${i}`}>
+              <strong>Dependency:</strong> {d}
+            </div>
+          ))}
+          {receipt.technical_caveats?.map((c, i) => (
+            <div key={`cav-${i}`} style={{ whiteSpace: "pre-wrap" }}>
+              <strong>Caveat:</strong> {c}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {((receipt.verification_evidence && receipt.verification_evidence.length > 0) ||
+        (receipt.files_modified && receipt.files_modified.length > 0) ||
+        (receipt.artifact_paths && receipt.artifact_paths.length > 0)) && (
+        <details
+          className="queue-receipt-evidence"
+          style={{ marginTop: 8, fontSize: "0.76rem", opacity: 0.92 }}
+        >
+          <summary style={{ cursor: "pointer", fontWeight: 500 }}>
+            Evidence &amp; Artifacts (
+            {(receipt.verification_evidence?.length ?? 0) +
+              (receipt.files_modified?.length ?? 0) +
+              (receipt.artifact_paths?.length ?? 0)}
+            )
+          </summary>
+          <div style={{ marginTop: 4, display: "flex", flexDirection: "column", gap: 3 }}>
+            {receipt.verification_evidence?.map((ev, i) => (
+              <div key={`ev-${i}`}>• {ev}</div>
+            ))}
+            {receipt.files_modified && receipt.files_modified.length > 0 && (
+              <div>
+                <strong>Files:</strong> <code>{receipt.files_modified.join(", ")}</code>
+              </div>
+            )}
+            {receipt.artifact_paths?.map((ap, i) => (
+              <div key={`art-${i}`}>
+                <strong>Artifact:</strong> <code>{ap}</code>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+
+      {((receipt.cluster_remaining_active ?? 0) > 0 ||
+        (receipt.cluster_remaining_queued ?? 0) > 0) && (
+        <div
+          className="queue-receipt-cluster-scope"
+          style={{ marginTop: 6, fontSize: "0.75rem", opacity: 0.85 }}
+        >
+          Other cluster work still open: {receipt.cluster_remaining_active ?? 0} active,{" "}
+          {receipt.cluster_remaining_queued ?? 0} queued
+          {receipt.cluster_active_projects && receipt.cluster_active_projects.length > 0
+            ? ` (${receipt.cluster_active_projects.join(", ")})`
+            : ""}
+          .
+        </div>
       )}
 
       <div className="queue-receipt-foot">

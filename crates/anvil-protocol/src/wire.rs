@@ -124,11 +124,52 @@ pub struct WorkspaceReplicaDto {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_tree_oid: Option<String>,
     #[serde(default)]
     pub has_dirty_snapshot: bool,
     #[serde(default)]
     pub sync_generation: u64,
     pub last_synced_at: DateTime<Utc>,
+}
+
+/// Per-replica safety evaluation produced when assessing recovery from an offline primary host (AA-008).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaRecoveryCandidateDto {
+    pub worker_id: String,
+    pub worker_label: String,
+    pub path: String,
+    pub eligible: bool,
+    pub online: bool,
+    pub sync_generation: u64,
+    pub primary_sync_generation: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_toolchains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_toolchains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integrity_issues: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blockers: Vec<String>,
+}
+
+/// Cluster-wide safe execution recovery assessment for a project whose primary workspace host is offline (AA-008).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaRecoveryAssessmentDto {
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_worker_id: Option<String>,
+    pub primary_offline: bool,
+    pub recoverable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_worker_label: Option<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<ReplicaRecoveryCandidateDto>,
 }
 
 /// Compact project overview with live host availability status and replicated copies.
@@ -152,6 +193,10 @@ pub struct ProjectOverviewDto {
     pub queued_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replicas: Vec<WorkspaceReplicaDto>,
+    /// Populated when `host_status` is offline to indicate whether a safe replica is eligible for
+    /// promotion and explain any blockers preventing automatic recovery (AA-008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_assessment: Option<ReplicaRecoveryAssessmentDto>,
 }
 
 /// Request wrapper sent by clients over UDS (JSONL), WebSocket, or `POST /v1/rpc`.
@@ -526,6 +571,20 @@ pub enum ClientRequest {
     ResolveWorkspaceSyncConflict {
         conflict_id: String,
         resolution: WorkspaceSyncResolution,
+    },
+    /// Assess whether a project with an offline primary workspace host can safely recover on an
+    /// available online replica (checking freshness, integrity, conflicts, and toolchains) (AA-008).
+    InspectReplicaRecovery {
+        project_id: String,
+    },
+    /// Safely promote an eligible online replica to primary so execution can resume after primary
+    /// host failure (refuses stale, conflicting, corrupt, or missing-toolchain replicas) (AA-008).
+    PromoteReplicaForRecovery {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_worker: Option<String>,
+        #[serde(default)]
+        force: bool,
     },
     /// Read-only live inspection of a project's filesystem tree + git worktrees on any cluster node.
     InspectWorkspaceFsTree {

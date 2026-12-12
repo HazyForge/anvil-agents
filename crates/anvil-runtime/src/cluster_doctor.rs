@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use anvil_protocol::{
     ClusterDoctorReport, ClusterStatus, DoctorCheckDto, DoctorOverallStatus, DoctorSeverity,
-    GlobalGoalStatus, GoalDispatchStatus, NodeResourceSnapshot, PeerBrowserRpcRequest,
-    PeerBrowserRpcResponse, PeerTelemetryRequest,
+    GlobalGoalStatus, GoalDispatchStatus, NodeResourceSnapshot, OperationalProjectDigest,
+    OperationalStateSummaryDto, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
+    PeerTelemetryRequest,
 };
 use chrono::Utc;
 use futures_util::future::join_all;
@@ -23,15 +24,17 @@ impl AnvilRuntime {
         let cluster = self.cluster_status().await;
         let active_profile_id = self.active_profile_info().0;
         let state_epoch = self.state_epoch();
-        let (parity, resources, browser, goals, quotas) = tokio::join!(
+        let (parity, operational_consistency, resources, browser, build_readiness, goals, quotas) = tokio::join!(
             self.doctor_profile_parity(&cluster, &active_profile_id, state_epoch),
+            self.doctor_operational_state_consistency(&cluster),
             tokio::time::timeout(PROBE_TIMEOUT, self.inspect_node_resources(None)),
             self.doctor_browser_readiness(&cluster),
+            self.doctor_build_readiness(&cluster),
             self.doctor_goal_director(),
             tokio::time::timeout(PROBE_TIMEOUT, self.inspect_subscription_quotas(false)),
         );
 
-        let mut checks = vec![leadership_check(&cluster), parity];
+        let mut checks = vec![leadership_check(&cluster), parity, operational_consistency];
         let resource_check = match resources {
             Ok(snapshot) => {
                 let mut severity = Pass;
@@ -62,7 +65,7 @@ impl AnvilRuntime {
             "disk_and_memory", "Disk and memory", resource_check.0, resource_check.1,
             "Free disk space or reduce memory pressure on affected nodes. Verify telemetry if unavailable.",
         ));
-        checks.extend([browser, goals]);
+        checks.extend([browser, build_readiness, goals]);
 
         let llm = self.llm_status();
         let mut severity = Pass;
@@ -144,6 +147,7 @@ impl AnvilRuntime {
                             include_resources: false,
                             include_quotas: false,
                             refresh_quotas: false,
+                            include_operational_state: false,
                         },
                     ),
                 )
@@ -192,6 +196,187 @@ impl AnvilRuntime {
         );
         if let [label] = affected.as_slice() {
             result.node = Some((*label).clone());
+        }
+        result
+    }
+
+    /// AA-006: Compare materialized operational state (projects, queues/work items, threads,
+    /// execution leases, and workspace replicas) between the leader and every online peer,
+    /// detecting persistent divergence even when event replication lag is zero.
+    async fn doctor_operational_state_consistency(&self, cluster: &ClusterStatus) -> DoctorCheckDto {
+        let online_peers: Vec<_> = cluster.peers.iter().filter(|p| p.online).collect();
+        if online_peers.is_empty() {
+            return check(
+                "operational_state_consistency",
+                "Operational state consistency",
+                Pass,
+                "Single active node; no online peers to compare".into(),
+                "",
+            );
+        }
+
+        let Some(ops) = self.peer_ops() else {
+            return check(
+                "operational_state_consistency",
+                "Operational state consistency",
+                Warn,
+                "Peer mesh bridge unavailable for operational state verification".into(),
+                "Verify peer mesh connectivity and re-run `anvil-agentd doctor`.",
+            );
+        };
+
+        let leader_before = self.build_operational_state_summary().await;
+        let probes = join_all(online_peers.iter().map(|peer| {
+            let ops = ops.clone();
+            async move {
+                let resp = tokio::time::timeout(
+                    PROBE_TIMEOUT,
+                    ops.inspect_peer_telemetry(
+                        peer.node_id.as_str(),
+                        &peer.label,
+                        PeerTelemetryRequest {
+                            include_resources: false,
+                            include_quotas: false,
+                            refresh_quotas: false,
+                            include_operational_state: true,
+                        },
+                    ),
+                )
+                .await
+                .ok()
+                .filter(|r| r.ok);
+                (*peer, resp.and_then(|r| r.operational_state))
+            }
+        }))
+        .await;
+
+        let mut severity = Pass;
+        let mut details = vec![format!(
+            "Leader {} at {} ({} projects)",
+            leader_before.node_label,
+            leader_before.head_cursor,
+            leader_before.projects.len()
+        )];
+        let mut affected_nodes = Vec::new();
+
+        for (peer, maybe_peer_state) in probes {
+            let Some(peer_state_1) = maybe_peer_state else {
+                severity = worst_severity(severity, Warn);
+                affected_nodes.push(peer.label.clone());
+                details.push(format!(
+                    "{}: operational state digest unavailable",
+                    peer.label
+                ));
+                continue;
+            };
+
+            let diffs_1 = diff_operational_summaries(&leader_before, &peer_state_1);
+            if diffs_1.is_empty() {
+                details.push(format!(
+                    "{}: consistent at {} (lag=0)",
+                    peer.label, peer_state_1.head_cursor
+                ));
+                continue;
+            }
+
+            // Distinguish temporary replication lag from persistent divergence:
+            // If cursor positions differed during initial sample, pause briefly and re-probe once.
+            let lag_1 = leader_before
+                .head_cursor
+                .seq
+                .abs_diff(peer_state_1.head_cursor.seq);
+            let (final_leader, final_peer, final_diffs) = if lag_1 > 0
+                || leader_before.head_cursor.term != peer_state_1.head_cursor.term
+            {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                let leader_after = self.build_operational_state_summary().await;
+                let peer_after = tokio::time::timeout(
+                    PROBE_TIMEOUT,
+                    ops.inspect_peer_telemetry(
+                        peer.node_id.as_str(),
+                        &peer.label,
+                        PeerTelemetryRequest {
+                            include_resources: false,
+                            include_quotas: false,
+                            refresh_quotas: false,
+                            include_operational_state: true,
+                        },
+                    ),
+                )
+                .await
+                .ok()
+                .filter(|r| r.ok)
+                .and_then(|r| r.operational_state);
+                match peer_after {
+                    Some(p2) => {
+                        let diffs_2 = diff_operational_summaries(&leader_after, &p2);
+                        (leader_after, p2, diffs_2)
+                    }
+                    None => (leader_before.clone(), peer_state_1.clone(), diffs_1),
+                }
+            } else {
+                (leader_before.clone(), peer_state_1.clone(), diffs_1)
+            };
+
+            if final_diffs.is_empty() {
+                details.push(format!(
+                    "{}: converged after brief replication lag ({})",
+                    peer.label, final_peer.head_cursor
+                ));
+                continue;
+            }
+
+            affected_nodes.push(peer.label.clone());
+            let final_lag = final_leader
+                .head_cursor
+                .seq
+                .saturating_sub(final_peer.head_cursor.seq);
+            let still_advancing = final_peer.head_cursor.seq > peer_state_1.head_cursor.seq
+                && final_peer.head_cursor.seq < final_leader.head_cursor.seq;
+
+            let sample_diffs = final_diffs.iter().take(6).cloned().collect::<Vec<_>>();
+            let extra = final_diffs.len().saturating_sub(sample_diffs.len());
+            let suffix = if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            };
+
+            if still_advancing {
+                severity = worst_severity(severity, Warn);
+                details.push(format!(
+                    "{}: temporary replication lag ({} behind leader {}; advancing {} -> {}); transient diffs: {}{}",
+                    peer.label,
+                    final_lag,
+                    final_leader.head_cursor,
+                    peer_state_1.head_cursor,
+                    final_peer.head_cursor,
+                    sample_diffs.join(", "),
+                    suffix
+                ));
+            } else {
+                severity = Fail;
+                details.push(format!(
+                    "{}: PERSISTENT DIVERGENCE at lag={} (leader={}, peer={}) — {}{}",
+                    peer.label,
+                    final_lag,
+                    final_leader.head_cursor,
+                    final_peer.head_cursor,
+                    sample_diffs.join(", "),
+                    suffix
+                ));
+            }
+        }
+
+        let mut result = check(
+            "operational_state_consistency",
+            "Operational state consistency",
+            severity,
+            details.join("; "),
+            "On diverged follower(s), run `anvil-agentd cluster reconcile --strategy backup` (BackupAndAdoptLeader) to back up local DB state and cleanly adopt a full authoritative leader snapshot without modifying workspace files.",
+        );
+        if let [label] = affected_nodes.as_slice() {
+            result.node = Some(label.clone());
         }
         result
     }
@@ -275,6 +460,116 @@ impl AnvilRuntime {
             severity,
             details.join("; "),
             "Check node connectivity and harness configuration. Install or repair Chromium, Xvfb on Linux, and cua-driver as needed.",
+        )
+    }
+
+    /// AA-014: Report discovered build toolchains & versions across nodes and inspect bound local
+    /// workspaces for missing required tools or yanked Cargo.lock dependencies.
+    async fn doctor_build_readiness(&self, cluster: &ClusterStatus) -> DoctorCheckDto {
+        let mut severity = Pass;
+        let mut details = Vec::new();
+        let mut remediations = Vec::new();
+
+        for (label, platform, online) in std::iter::once((
+            &cluster.self_node.label,
+            &cluster.self_platform,
+            true,
+        ))
+        .chain(
+            cluster
+                .peers
+                .iter()
+                .map(|p| (&p.label, &p.platform, p.online)),
+        ) {
+            if !online {
+                continue;
+            }
+            let tc_summary = if platform.toolchains.is_empty() {
+                let caps: Vec<&str> = platform
+                    .capabilities
+                    .iter()
+                    .filter(|c| matches!(c.as_str(), "rust" | "python" | "node" | "go" | "swift" | "docker"))
+                    .map(String::as_str)
+                    .collect();
+                if caps.is_empty() {
+                    "none probed".to_string()
+                } else {
+                    caps.join(", ")
+                }
+            } else {
+                platform
+                    .toolchains
+                    .iter()
+                    .map(|t| match &t.version {
+                        Some(v) => format!("{} ({})", t.name, v),
+                        None => t.name.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            details.push(format!("{label}: [{tc_summary}]"));
+        }
+
+        // Inspect bound local projects for missing toolchains or yanked Cargo.lock dependencies
+        if let Ok(projects) = self.registry().list_projects().await {
+            for p in projects {
+                let Some(binding) = p.properties.git_repo.as_acquired() else {
+                    continue;
+                };
+                let is_self = binding.worker_id.is_local()
+                    || binding
+                        .worker_id
+                        .as_str()
+                        .eq_ignore_ascii_case(cluster.self_node.node_id.as_str())
+                    || binding
+                        .worker_id
+                        .as_str()
+                        .eq_ignore_ascii_case(&cluster.self_node.label);
+                if !is_self {
+                    continue;
+                }
+                let path = std::path::Path::new(&binding.path);
+                if !path.is_dir() {
+                    continue;
+                }
+                let rep = crate::readiness::inspect_workspace_readiness(
+                    path,
+                    &cluster.self_platform,
+                    None,
+                    false,
+                );
+                if !rep.yanked_crates.is_empty() || !rep.missing_toolchains.is_empty() {
+                    severity = worst_severity(severity, Warn);
+                    if !rep.missing_toolchains.is_empty() {
+                        details.push(format!(
+                            "project {} missing toolchains: {}",
+                            p.id,
+                            rep.missing_toolchains.join(", ")
+                        ));
+                    }
+                    if !rep.yanked_crates.is_empty() {
+                        details.push(format!(
+                            "project {} has yanked crate(s): {}",
+                            p.id,
+                            rep.yanked_crates.join(", ")
+                        ));
+                    }
+                    remediations.extend(rep.remediations);
+                }
+            }
+        }
+
+        let rem = if remediations.is_empty() {
+            "Install required toolchains or route builds to nodes advertising matching capabilities.".to_string()
+        } else {
+            remediations.join(" ")
+        };
+        check(
+            "build_readiness",
+            "Build toolchains and dependencies",
+            severity,
+            details.join("; "),
+            &rem,
         )
     }
 
@@ -391,22 +686,117 @@ fn leadership_check(cluster: &ClusterStatus) -> DoctorCheckDto {
     )
 }
 
+fn diff_operational_summaries(
+    leader: &OperationalStateSummaryDto,
+    peer: &OperationalStateSummaryDto,
+) -> Vec<String> {
+    let mut diffs = Vec::new();
+    for (pid, lproj) in &leader.projects {
+        match peer.projects.get(pid) {
+            None => diffs.push(format!("project {pid}: missing on peer")),
+            Some(pproj) => diff_project_digests(pid, lproj, pproj, &mut diffs),
+        }
+    }
+    for pid in peer.projects.keys() {
+        if !leader.projects.contains_key(pid) {
+            diffs.push(format!("project {pid}: extra project on peer"));
+        }
+    }
+    diffs
+}
+
+fn diff_project_digests(
+    pid: &str,
+    leader: &OperationalProjectDigest,
+    peer: &OperationalProjectDigest,
+    diffs: &mut Vec<String>,
+) {
+    if leader.primary_worker_id != peer.primary_worker_id
+        || leader.primary_path != peer.primary_path
+    {
+        diffs.push(format!(
+            "{pid}: primary workspace mismatch (leader={:?}:{:?}, peer={:?}:{:?})",
+            leader.primary_worker_id, leader.primary_path, peer.primary_worker_id, peer.primary_path
+        ));
+    }
+    if leader.builder_paused != peer.builder_paused {
+        diffs.push(format!(
+            "{pid}: builder_paused mismatch (leader={}, peer={})",
+            leader.builder_paused, peer.builder_paused
+        ));
+    }
+    if leader.preferred_harness != peer.preferred_harness {
+        diffs.push(format!(
+            "{pid}: preferred_harness mismatch (leader={}, peer={})",
+            leader.preferred_harness, peer.preferred_harness
+        ));
+    }
+    diff_named_map(pid, "work_item", &leader.work_items, &peer.work_items, diffs);
+    diff_named_map(pid, "thread", &leader.threads, &peer.threads, diffs);
+    diff_named_map(pid, "lease", &leader.leases, &peer.leases, diffs);
+    diff_named_map(pid, "replica", &leader.replicas, &peer.replicas, diffs);
+}
+
+fn diff_named_map(
+    pid: &str,
+    kind: &str,
+    leader: &std::collections::BTreeMap<String, String>,
+    peer: &std::collections::BTreeMap<String, String>,
+    diffs: &mut Vec<String>,
+) {
+    for (k, lv) in leader {
+        match peer.get(k) {
+            None => diffs.push(format!("{pid}: missing {kind} {k}")),
+            Some(pv) if pv != lv => {
+                diffs.push(format!("{pid}: {kind} {k} mismatch (leader=[{lv}], peer=[{pv}])"));
+            }
+            Some(_) => {}
+        }
+    }
+    for k in peer.keys() {
+        if !leader.contains_key(k) {
+            diffs.push(format!("{pid}: extra {kind} {k} on peer"));
+        }
+    }
+}
+
 fn resource_health(node: &NodeResourceSnapshot) -> (DoctorSeverity, String) {
-    let disk_free_percent =
-        (node.disk_total_gib > 0.0).then(|| 100.0 * node.disk_available_gib / node.disk_total_gib);
+    let disk_free_percent = node.canonical_disk_available_percent();
     let ram_used_percent = (node.mem_total_mib > 0).then_some(node.mem_used_percent);
     let mut severity =
         disk_free_percent.map_or(Warn, |free| disk_severity(free, node.disk_available_gib));
     severity = worst_severity(severity, ram_used_percent.map_or(Warn, memory_severity));
     let disk = disk_free_percent.map_or_else(
         || "disk telemetry unavailable".into(),
-        |free| format!("disk {:.1} GiB free ({free:.1}%)", node.disk_available_gib),
+        |free| {
+            let reserved = node.canonical_disk_reserved_gib();
+            if reserved >= 0.5 {
+                format!(
+                    "disk {:.1}/{:.1} GiB avail ({free:.1}% free, {reserved:.1} GiB fs-reserved)",
+                    node.disk_available_gib, node.disk_total_gib
+                )
+            } else {
+                format!(
+                    "disk {:.1}/{:.1} GiB avail ({free:.1}% free)",
+                    node.disk_available_gib, node.disk_total_gib
+                )
+            }
+        },
     );
     let ram = ram_used_percent.map_or_else(
         || "RAM telemetry unavailable".into(),
         |used| format!("RAM {used:.1}% used"),
     );
-    let mut summary = format!("{disk}, {ram}");
+    let builders = if node.active_harnesses.is_empty() {
+        format!("builders={}", node.active_builders)
+    } else {
+        format!(
+            "builders={} ({})",
+            node.active_builders,
+            node.active_harnesses.join(",")
+        )
+    };
+    let mut summary = format!("{disk}, {ram}, {builders}");
     if let Some(error) = &node.error {
         severity = worst_severity(severity, Warn);
         summary.push_str(&format!("; {error}"));

@@ -119,6 +119,12 @@ pub trait WorkerHarnessAdapter: Send + Sync {
     /// Read the current compact runtime snapshot of `project_id`'s managed thread (if running).
     async fn thread_snapshot(&self, project_id: &ProjectId) -> Result<Option<ThreadSnapshot>>;
 
+    /// List snapshots for all currently managed threads on this adapter, verifying subprocess
+    /// liveness (`is_alive`) so dead/crashed processes never falsely report `is_busy = true` (AA-003/AA-004).
+    async fn list_active_snapshots(&self) -> Vec<ThreadSnapshot> {
+        Vec::new()
+    }
+
     /// Drain new compact delta entries since the Project Floor Agent's last inspection.
     async fn take_delta_since_last_check(
         &self,

@@ -876,6 +876,65 @@ impl DaemonClient {
         }
     }
 
+    pub async fn inspect_replica_recovery(
+        &self,
+        project_id: &str,
+    ) -> Result<anvil_protocol::ReplicaRecoveryAssessmentDto, String> {
+        match self
+            .call(
+                ClientRequest::InspectReplicaRecovery {
+                    project_id: project_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Json(v)),
+                ..
+            } => serde_json::from_value(v)
+                .map_err(|e| format!("decode replica recovery assessment: {e}")),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected inspect_replica_recovery response: {other:?}")),
+        }
+    }
+
+    pub async fn promote_replica_for_recovery(
+        &self,
+        project_id: &str,
+        target_worker: Option<String>,
+        force: bool,
+    ) -> Result<serde_json::Value, String> {
+        match self
+            .call(
+                ClientRequest::PromoteReplicaForRecovery {
+                    project_id: project_id.to_string(),
+                    target_worker,
+                    force,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Json(v)),
+                ..
+            } => Ok(v),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected promote_replica_for_recovery response: {other:?}")),
+        }
+    }
+
     pub async fn reconcile_cluster(
         &self,
         strategy: ReconciliationStrategy,

@@ -45,6 +45,9 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
 }) => {
   const [expandedPlacement, setExpandedPlacement] = useState<string | null>(null);
   const machines = report?.machines ?? [];
+  const sharedPools = (report?.shared_host_pools ?? []).filter(
+    (p) => p.member_node_ids.length > 1
+  );
   const quotas = report?.provider_quotas ?? [];
   const placements = report?.recent_placements ?? [];
 
@@ -81,6 +84,60 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
       </header>
 
       <div className="wb-view-scroll">
+        {/* Shared Physical Hardware Pools (AA-011) */}
+        {sharedPools.length > 0 && (
+          <section className="wb-section-block" data-testid="shared-hardware-pools">
+            <h3 className="wb-block-heading">
+              Shared Physical Hardware Pools ({sharedPools.length})
+            </h3>
+            <div style={{ display: "grid", gap: 10 }}>
+              {sharedPools.map((pool) => (
+                <div
+                  key={pool.physical_host_id}
+                  style={{
+                    border: "1px solid #cbd5e1",
+                    borderLeft: "4px solid #0284c7",
+                    borderRadius: 10,
+                    padding: "10px 14px",
+                    background: "#f8fafc",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    fontSize: 12.5,
+                  }}
+                >
+                  <div>
+                    <strong>{pool.physical_host_label}</strong>{" "}
+                    <span className="wb-muted">
+                      ({pool.member_node_labels.join(" + ")} share physical CPU &amp; RAM;{" "}
+                      {pool.independent_disks_count} independent filesystems)
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+                    <span>
+                      <strong>{pool.logical_cpus}</strong> shared vCPU
+                      {pool.cpu_usage_percent != null
+                        ? ` (${Math.round(pool.cpu_usage_percent)}%)`
+                        : ""}
+                    </span>
+                    <span>
+                      <strong>
+                        {(pool.mem_used_mib / 1024).toFixed(1)}/
+                        {(pool.mem_total_mib / 1024).toFixed(1)} GiB
+                      </strong>{" "}
+                      shared RAM
+                    </span>
+                    <span>
+                      <strong>{pool.combined_active_builders}</strong> combined active builders
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
         {/* Machines Grid */}
         <section className="wb-section-block">
           <h3 className="wb-block-heading">Machines ({machines.length})</h3>
@@ -104,6 +161,9 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                         <h4>{m.node_label}</h4>
                         <div className="wb-meta-xs">
                           {m.os} ({m.arch}) · {m.environment} · role: {m.role}
+                          {m.shared_hardware_peers && m.shared_hardware_peers.length > 0 && (
+                            <> · shared CPU/RAM with {m.shared_hardware_peers.join(", ")}</>
+                          )}
                         </div>
                       </div>
                       <span
@@ -156,9 +216,17 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
 
                       <div className="wb-meter-row">
                         <span>
-                          Disk ({m.disk_used_gib.toFixed(0)}/{m.disk_total_gib.toFixed(0)} GiB)
+                          Disk ({m.disk_available_gib.toFixed(1)}/{m.disk_total_gib.toFixed(0)} GiB avail
+                          {m.disk_reserved_gib && m.disk_reserved_gib >= 0.5
+                            ? `, ${m.disk_reserved_gib.toFixed(1)} GiB reserved`
+                            : ""}
+                          )
                         </span>
-                        <strong>{diskP}%</strong>
+                        <strong>
+                          {m.disk_available_percent != null
+                            ? `${m.disk_available_percent.toFixed(1)}% free`
+                            : `${diskP}%`}
+                        </strong>
                       </div>
                       <div className="wb-meter-track">
                         <div

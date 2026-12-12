@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{debug, warn};
 
-use crate::peer_mesh::CLUSTER_TOKEN_HEADER;
+use crate::peer_mesh::{CLUSTER_TOKEN_HEADER, LEADER_ID_HEADER, LEADER_TERM_HEADER};
 
 /// Typed RPC envelope sent from Leader (`RemotePeerWorkerAdapter`) to a remote peer's
 /// `POST /v1/peer/worker/rpc` endpoint.
@@ -115,6 +115,27 @@ pub enum PeerWorkerRpcRequest {
         harness: HarnessKind,
         project_id: ProjectId,
     },
+    /// Enumerate all live running managed builder thread snapshots on this peer (AA-003 / AA-004).
+    ListRunningProcesses,
+}
+
+impl PeerWorkerRpcRequest {
+    /// Returns true for execution/mutation operations that MUST be fenced by active leader term & ID (AA-003).
+    pub fn is_mutating_exec(&self) -> bool {
+        matches!(
+            self,
+            Self::SetPersistExternalSessions { .. }
+                | Self::InitGitWorkspace { .. }
+                | Self::SyncStackContract { .. }
+                | Self::ConfigureLaunchScope { .. }
+                | Self::EnsureManagedThread { .. }
+                | Self::Dispatch { .. }
+                | Self::RespondToUserInput { .. }
+                | Self::Abort { .. }
+                | Self::ClearQueue { .. }
+                | Self::ShutdownProject { .. }
+        )
+    }
 }
 
 /// JSON response returned by `POST /v1/peer/worker/rpc`.
@@ -305,6 +326,8 @@ pub async fn execute_peer_worker_rpc(
                     if let Some(ref mut perms) = tracked.effective_permissions {
                         perms.enforced_by_worker_id = self_wid.to_string();
                     }
+                    // AA-004: Persist managed thread row on executing node so DB stays synced.
+                    let _ = runtime.registry().store().upsert_thread(&tracked).await;
                     PeerWorkerRpcResponse::ok_val(tracked)
                 }
                 Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
@@ -320,7 +343,52 @@ pub async fn execute_peer_worker_rpc(
                 .dispatch(&project_id, &local_wid, harness, mode, &message)
                 .await
             {
-                Ok(status) => PeerWorkerRpcResponse::ok_val(status),
+                Ok(status) => {
+                    // AA-004: Immediately persist Busy status on the executing node!
+                    let mut thread = match workers.thread_snapshot(&project_id, &local_wid, harness).await.ok().flatten() {
+                        Some(snap) => {
+                            let mut t = TrackedThread::new_managed(
+                                snap.thread_id,
+                                project_id.clone(),
+                                self_wid.clone(),
+                                snap.harness_kind,
+                                snap.session_ref,
+                                snap.model,
+                            );
+                            t.requested_model = snap.requested_model;
+                            t.effective_permissions = snap.effective_permissions;
+                            t.rolling_summary = snap.rolling_summary;
+                            t
+                        }
+                        None => runtime
+                            .registry()
+                            .store()
+                            .list_threads(&project_id)
+                            .await
+                            .ok()
+                            .and_then(|list| {
+                                list.into_iter().find(|t| {
+                                    t.harness_kind == harness
+                                        && (t.worker_id == self_wid || t.worker_id.is_local())
+                                })
+                            })
+                            .unwrap_or_else(|| {
+                                TrackedThread::new_managed(
+                                    format!("remote-{}-{}", harness.as_str(), project_id),
+                                    project_id.clone(),
+                                    self_wid.clone(),
+                                    harness,
+                                    "",
+                                    String::new(),
+                                )
+                            }),
+                    };
+                    thread.worker_id = self_wid.clone();
+                    thread.status = anvil_projects::ThreadStatus::Busy;
+                    thread.updated_at = chrono::Utc::now();
+                    let _ = runtime.registry().store().upsert_thread(&thread).await;
+                    PeerWorkerRpcResponse::ok_val(status)
+                }
                 Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
             }
         }
@@ -342,8 +410,14 @@ pub async fn execute_peer_worker_rpc(
             harness,
             project_id,
         } => match workers.abort(&project_id, &local_wid, harness).await {
-            Ok(()) => PeerWorkerRpcResponse::ok_val(true),
-            Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            Ok(()) => {
+                clear_local_thread_busy(runtime, &project_id, &self_wid, harness).await;
+                PeerWorkerRpcResponse::ok_val(true)
+            }
+            Err(e) => {
+                clear_local_thread_busy(runtime, &project_id, &self_wid, harness).await;
+                PeerWorkerRpcResponse::err(e.to_string())
+            }
         },
         PeerWorkerRpcRequest::ClearQueue {
             harness,
@@ -389,11 +463,42 @@ pub async fn execute_peer_worker_rpc(
             project_id,
         } => match workers.adapter_for(&local_wid, harness).await {
             Ok(adapter) => match adapter.shutdown_project(&project_id).await {
-                Ok(()) => PeerWorkerRpcResponse::ok_val(true),
+                Ok(()) => {
+                    clear_local_thread_busy(runtime, &project_id, &self_wid, harness).await;
+                    PeerWorkerRpcResponse::ok_val(true)
+                }
                 Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
             },
             Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
         },
+        PeerWorkerRpcRequest::ListRunningProcesses => {
+            let mut snaps = workers.list_local_active_snapshots().await;
+            for snap in &mut snaps {
+                snap.worker_id = self_wid.clone();
+            }
+            PeerWorkerRpcResponse::ok_val(snaps)
+        }
+    }
+}
+
+async fn clear_local_thread_busy(
+    runtime: &AnvilRuntime,
+    project_id: &ProjectId,
+    self_wid: &WorkerId,
+    harness: HarnessKind,
+) {
+    if let Ok(threads) = runtime.registry().store().list_threads(project_id).await {
+        for mut t in threads {
+            if t.harness_kind == harness
+                && (t.worker_id == *self_wid || t.worker_id.is_local())
+                && t.status == anvil_projects::ThreadStatus::Busy
+            {
+                t.worker_id = self_wid.clone();
+                t.status = anvil_projects::ThreadStatus::Idle;
+                t.updated_at = chrono::Utc::now();
+                let _ = runtime.registry().store().upsert_thread(&t).await;
+            }
+        }
     }
 }
 
@@ -554,6 +659,10 @@ pub struct RemotePeerWorkerAdapter {
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     _relay_guard: Option<Arc<PeerWorkerEventRelay>>,
+    /// Local leadership handle so obsolete leaders refuse mutating execution RPCs and active
+    /// leaders stamp `(x-anvil-leader-term, x-anvil-leader-id)` fencing tokens (AA-003).
+    leadership: Option<Arc<anvil_runtime::LeadershipController>>,
+    local_node_id: Option<String>,
 }
 
 impl RemotePeerWorkerAdapter {
@@ -563,6 +672,26 @@ impl RemotePeerWorkerAdapter {
         peer_addr: String,
         cluster_token: Option<String>,
         relay_if_primary: Option<Arc<PeerWorkerEventRelay>>,
+    ) -> Self {
+        Self::new_with_fencing(
+            worker_id,
+            harness_kind,
+            peer_addr,
+            cluster_token,
+            relay_if_primary,
+            None,
+            None,
+        )
+    }
+
+    pub fn new_with_fencing(
+        worker_id: WorkerId,
+        harness_kind: HarnessKind,
+        peer_addr: String,
+        cluster_token: Option<String>,
+        relay_if_primary: Option<Arc<PeerWorkerEventRelay>>,
+        leadership: Option<Arc<anvil_runtime::LeadershipController>>,
+        local_node_id: Option<String>,
     ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(75))
@@ -594,6 +723,8 @@ impl RemotePeerWorkerAdapter {
             events_tx,
             raw_events_tx,
             _relay_guard: relay_if_primary,
+            leadership,
+            local_node_id,
         }
     }
 
@@ -601,10 +732,35 @@ impl RemotePeerWorkerAdapter {
         &self,
         req_body: PeerWorkerRpcRequest,
     ) -> WorkerResult<T> {
+        let is_mutating = req_body.is_mutating_exec();
+        // AA-003: Refuse mutating remote execution locally if this node lost writable leadership
+        // (allow Abort/ShutdownProject cleanup to still be attempted if needed, fenced by term).
+        let is_cleanup = matches!(
+            req_body,
+            PeerWorkerRpcRequest::Abort { .. } | PeerWorkerRpcRequest::ShutdownProject { .. }
+        );
+        if is_mutating
+            && !is_cleanup
+            && let Some(ref leadership) = self.leadership
+            && !leadership.is_writable_leader()
+        {
+            return Err(WorkerError::Process(format!(
+                "refused mutating remote worker RPC on '{}': local node is no longer writable leader (term {})",
+                self.worker_id,
+                leadership.current_term()
+            )));
+        }
+
         let url = format!("{}/v1/peer/worker/rpc", self.peer_addr);
         let mut req = self.http.post(&url).json(&req_body);
         if let Some(ref tok) = self.cluster_token {
             req = req.header(CLUSTER_TOKEN_HEADER, tok);
+        }
+        if let Some(ref leadership) = self.leadership {
+            req = req.header(LEADER_TERM_HEADER, leadership.current_term().to_string());
+        }
+        if let Some(ref nid) = self.local_node_id {
+            req = req.header(LEADER_ID_HEADER, nid.as_str());
         }
         let resp = req.send().await.map_err(|e| {
             WorkerError::Process(format!(
@@ -613,10 +769,11 @@ impl RemotePeerWorkerAdapter {
             ))
         })?;
         if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
             return Err(WorkerError::Process(format!(
-                "remote worker '{}' returned HTTP {}",
-                self.worker_id,
-                resp.status()
+                "remote worker '{}' returned HTTP {}: {}",
+                self.worker_id, status, body
             )));
         }
         let parsed: PeerWorkerRpcResponse = resp.json().await.map_err(|e| {

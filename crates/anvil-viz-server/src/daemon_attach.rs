@@ -254,6 +254,20 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                                     status: it.status.clone(),
                                 })
                                 .collect(),
+                            work_item_ids: r.work_item_ids.clone(),
+                            active_work_item_id: r.active_work_item_id.clone(),
+                            executing_node: r.executing_node.clone(),
+                            project_remaining_active: r.project_remaining_active,
+                            project_remaining_queued: r.project_remaining_queued,
+                            cluster_remaining_active: r.cluster_remaining_active,
+                            cluster_remaining_queued: r.cluster_remaining_queued,
+                            cluster_active_projects: r.cluster_active_projects.clone(),
+                            warnings: r.warnings.clone(),
+                            dependency_issues: r.dependency_issues.clone(),
+                            technical_caveats: r.technical_caveats.clone(),
+                            files_modified: r.files_modified.clone(),
+                            verification_evidence: r.verification_evidence.clone(),
+                            artifact_paths: r.artifact_paths.clone(),
                         })
                     }
                     ChatWidgetDto::GoalDispatchNotice(n) => {
@@ -416,6 +430,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             skills,
             context_policy,
             summary,
+            ..
         } => vec![VizEvent::LeaseUpdated {
             project_id: project_id.clone(),
             lease_id: lease_id.clone(),
@@ -664,6 +679,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             status,
             active_tool,
             rolling_summary,
+            ..
         } => vec![VizEvent::BuilderThreadUpdated {
             project_id: project_id.clone(),
             thread_id: thread_id.clone(),
@@ -753,6 +769,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             target_path,
             branch,
             head_commit,
+            sync_generation,
             has_dirty_snapshot,
             bytes_transferred,
             ..
@@ -765,7 +782,11 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             commit_sha: head_commit.clone(),
             dirty_snapshot: *has_dirty_snapshot,
             bytes_transferred: *bytes_transferred as u64,
-            sync_generation: env.cursor.seq,
+            sync_generation: if *sync_generation > 0 {
+                *sync_generation
+            } else {
+                env.cursor.seq
+            },
         }],
         DaemonEvent::GlobalGoalUpdated { goal } => vec![VizEvent::GoalDirectorStatus {
             enabled: None,
@@ -864,7 +885,8 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
         DaemonEvent::VizTelemetry { kind, payload } => match kind.as_str() {
             "categorizer_event" => serde_json::from_value::<CategorizerEvent>(payload.clone())
                 .ok()
-                .map(|ev| vec![map_categorizer_event(ev)])
+                .and_then(map_categorizer_event)
+                .map(|ev| vec![ev])
                 .unwrap_or_default(),
             "outbound_bus_event" => serde_json::from_value::<OutboundBusEvent>(payload.clone())
                 .ok()

@@ -17,6 +17,7 @@ pub mod mesh;
 pub mod notifications;
 pub mod ops_code;
 pub mod profiles;
+pub mod readiness;
 pub mod runtime;
 pub mod system_ops;
 pub mod telemetry;
@@ -29,7 +30,8 @@ pub use browser::{
 pub use capabilities::{
     LocalBrowserOsEndpoint, apply_capability_updates, detect_local_browser_binary,
     detect_local_browseros_neo, detect_local_cua_driver_binary, detect_local_xvfb_binary,
-    normalize_capability_tag, probe_local_platform,
+    detect_physical_host_fingerprint, normalize_capability_tag, probe_local_platform,
+    probe_local_toolchains,
 };
 pub use error::{Result, RuntimeError};
 pub use event_log::DaemonStore;
@@ -53,6 +55,11 @@ pub use ops_code::{
 pub use profiles::{
     ProfileCatalogStore, StoredRuntimeSnapshot, build_empty_snapshot,
     build_seeded_fixtures_snapshot, summarize_snapshot,
+};
+pub use readiness::{
+    LockedCrate, VerifiedCacheSyncSummary, WorkspaceReadinessReport, check_cargo_index_yanked,
+    inspect_workspace_readiness, parse_cargo_lock_packages, prepare_verified_cargo_crate_cache,
+    remediation_for_missing_tool, sha256_hex,
 };
 pub use runtime::{AnvilRuntime, AnvilRuntimeConfig, AnvilRuntimeOverrides};
 pub use system_ops::{

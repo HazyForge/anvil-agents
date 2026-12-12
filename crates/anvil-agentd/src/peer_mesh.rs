@@ -41,6 +41,9 @@ use crate::remote_worker::{PeerWorkerEventRelay, RemotePeerWorkerAdapter};
 
 /// Header carrying the shared cluster secret on `/v1/peer/*` RPCs.
 pub const CLUSTER_TOKEN_HEADER: &str = "x-anvil-cluster-token";
+/// Fencing token headers carrying the active leader's election term and node ID (AA-003).
+pub const LEADER_TERM_HEADER: &str = "x-anvil-leader-term";
+pub const LEADER_ID_HEADER: &str = "x-anvil-leader-id";
 
 #[derive(Clone)]
 pub struct PeerMeshManager {
@@ -52,6 +55,7 @@ pub struct PeerMeshManager {
     replication_interval: Duration,
     mesh_discovery_interval: Duration,
     snapshot_synced: Arc<AtomicBool>,
+    force_full_snapshot_replace: Arc<AtomicBool>,
     missed_heartbeats: Arc<Mutex<HashMap<String, u32>>>,
     remote_worker_relays: Arc<Mutex<HashMap<String, Arc<PeerWorkerEventRelay>>>>,
     /// Verified reachable HTTP base URLs keyed by peer `node_id` (e.g. from `--peer` or live
@@ -82,6 +86,7 @@ impl PeerMeshManager {
             replication_interval,
             mesh_discovery_interval,
             snapshot_synced: Arc::new(AtomicBool::new(false)),
+            force_full_snapshot_replace: Arc::new(AtomicBool::new(false)),
             missed_heartbeats: Arc::new(Mutex::new(HashMap::new())),
             remote_worker_relays: Arc::new(Mutex::new(HashMap::new())),
             reachable_peer_addrs: Arc::new(Mutex::new(HashMap::new())),
@@ -241,7 +246,8 @@ impl PeerMeshManager {
             .await;
 
         if is_reconcile && matches!(&resp, DaemonWireFrame::Response { ok: true, .. }) {
-            // Operator explicitly approved adopting the authoritative leader state; trigger fresh snapshot sync.
+            // Operator explicitly approved adopting the authoritative leader state; force full snapshot replace (AA-006/AA-007).
+            self.force_full_snapshot_replace.store(true, Ordering::SeqCst);
             self.snapshot_synced.store(false, Ordering::SeqCst);
             if let Some(leader_addr) = self.runtime.leadership().leader_addr() {
                 let _ = self.replicate_once_from_leader(&leader_addr).await;
@@ -542,10 +548,11 @@ impl PeerMeshManager {
                     let peer_label = ack.follower_label.clone();
                     let peer_harnesses = ack.follower_harnesses.clone();
                     let peer_platform = ack.follower_platform.clone();
+                    let my_head_seq = self.runtime.head_cursor().seq;
                     let (changed, stepped_down) = self
                         .runtime
                         .leadership()
-                        .record_peer_heartbeat_ack(&addr, ack);
+                        .record_peer_heartbeat_ack_with_head(&addr, ack, my_head_seq);
                     self.ensure_remote_peer_workers_registered(
                         &peer_id_str,
                         &peer_label,
@@ -555,10 +562,20 @@ impl PeerMeshManager {
                     )
                     .await;
                     if let Some(peer) = changed {
+                        let reconnected_online = peer.online;
+                        let reconnected_id = peer.node_id.to_string();
                         let _ = self
                             .runtime
                             .emit_event(DaemonEvent::PeerStatusChanged { peer });
                         any_peer_status_changed = true;
+                        if reconnected_online {
+                            let rt_clone = self.runtime.clone();
+                            tokio::spawn(async move {
+                                rt_clone
+                                    .check_reconnected_peer_workspace_conflicts(&reconnected_id)
+                                    .await;
+                            });
+                        }
                     }
                     if stepped_down {
                         any_stepped_down = true;
@@ -599,12 +616,13 @@ impl PeerMeshManager {
             .record_leader_heartbeat_round(acks_in_term, lease_duration);
         if quorum_stepped_down {
             any_stepped_down = true;
-            self.runtime.suspend_conflicting_execution().await;
-        } else if health_changed {
+        } else if health_changed && !any_stepped_down {
             self.runtime.emit_cluster_quorum_changed();
         }
 
         if any_stepped_down {
+            // AA-003: Always suspend conflicting execution on EVERY step-down path (higher term OR quorum loss).
+            self.runtime.suspend_conflicting_execution().await;
             self.runtime.notify_leadership_changed().await;
         } else if any_peer_status_changed {
             self.runtime.refresh_workspace_host_statuses().await;
@@ -663,12 +681,14 @@ impl PeerMeshManager {
                     Some(relay)
                 }
             };
-            let adapter = Arc::new(RemotePeerWorkerAdapter::new(
+            let adapter = Arc::new(RemotePeerWorkerAdapter::new_with_fencing(
                 wid.clone(),
                 kind,
                 peer_addr.to_string(),
                 self.cluster_token.clone(),
                 relay_if_primary,
+                Some(self.runtime.leadership().clone()),
+                Some(self.runtime.identity().node_id.to_string()),
             ));
             workers.register_remote(adapter).await;
             registered_any = true;
@@ -813,6 +833,75 @@ impl PeerMeshManager {
             .resolve_reachable_peer_addr(leader_id.as_deref(), leader_addr)
             .await;
         let head = self.runtime.head_cursor();
+        let local_epoch = self.runtime.state_epoch();
+        let force_replace = self.force_full_snapshot_replace.load(Ordering::SeqCst);
+
+        // AA-007: Even on restart (`!snapshot_synced`) when local log is non-empty (`head.seq > 0`)
+        // and no explicit reconciliation was forced, check term divergence first so diverged
+        // durable user/domain mutations are NEVER silently merged or discarded.
+        // If the ONLY diverged tail events on the returning node are ephemeral operational/lifecycle
+        // events (e.g. `LeadershipChanged`, `ClusterQuorumChanged`, `WorkspaceHostStatusChanged`),
+        // cleanly force-adopt the new Leader's authoritative snapshot instead of false-freezing!
+        if !self.snapshot_synced.load(Ordering::SeqCst) && head.seq > 0 && !force_replace {
+            let probe_url = format!(
+                "{base}/v1/peer/events?after_seq={}&after_seq_term={}&limit=1&state_epoch={}",
+                head.seq, head.term, local_epoch
+            );
+            let mut req = self.http.get(&probe_url).timeout(Duration::from_secs(5));
+            if let Some(tok) = &self.cluster_token {
+                req = req.header(CLUSTER_TOKEN_HEADER, tok);
+            }
+            if let Ok(resp) = req.send().await
+                && resp.status().is_success()
+                && let Ok(batch) = resp.json::<PeerEventsResponse>().await
+                && batch.state_epoch == local_epoch
+                && (batch.term_diverged || head.seq > batch.head_cursor.seq)
+            {
+                let check_from = head
+                    .seq
+                    .min(batch.head_cursor.seq)
+                    .saturating_sub(1);
+                let tail_events = self
+                    .runtime
+                    .store()
+                    .all_events_after(check_from, 64)
+                    .unwrap_or_default();
+                let has_diverged_durable_mutation = tail_events.iter().any(|env| {
+                    env.cursor.term == head.term
+                        && (env.cursor.seq >= head.seq || env.cursor.seq > batch.head_cursor.seq)
+                        && env.event.is_durable_state_mutation()
+                });
+                if !has_diverged_durable_mutation && head.term < batch.term {
+                    self.force_full_snapshot_replace.store(true, Ordering::SeqCst);
+                } else {
+                    let reason = if batch.term_diverged {
+                        format!(
+                            "Log term diverged on reconnect at seq {} (local term {}, leader '{}' term {}); explicit reconciliation required",
+                            head.seq,
+                            head.term,
+                            batch.leader_id,
+                            batch.term_at_after_seq.unwrap_or(batch.term)
+                        )
+                    } else {
+                        format!(
+                            "Local log on reconnect (seq {}, term {}) is ahead of leader '{}' (seq {}, term {}) in epoch {}; explicit reconciliation required",
+                            head.seq, head.term, batch.leader_id, batch.head_cursor.seq, batch.term, local_epoch
+                        )
+                    };
+                    self.runtime
+                        .flag_partition_divergence(
+                            head.term,
+                            head.seq,
+                            batch.leader_id,
+                            batch.term,
+                            batch.head_cursor.seq,
+                            reason,
+                        )
+                        .await;
+                    return Ok(0);
+                }
+            }
+        }
 
         // First join or empty local log: pull a full portable snapshot to hydrate projects, KB, messages, and events.
         if !self.snapshot_synced.load(Ordering::SeqCst) || head.seq == 0 {
@@ -842,8 +931,11 @@ impl PeerMeshManager {
                 Ok(r) if r.status().is_success() => {
                     let snap: PeerRuntimeSnapshot = r.json().await.map_err(|e| e.to_string())?;
                     let count = snap.events.len();
+                    let do_force = self
+                        .force_full_snapshot_replace
+                        .swap(false, Ordering::SeqCst);
                     self.runtime
-                        .apply_snapshot(snap)
+                        .apply_snapshot_with_options(snap, do_force)
                         .await
                         .map_err(|e| e.to_string())?;
                     self.snapshot_synced.store(true, Ordering::SeqCst);
@@ -856,90 +948,100 @@ impl PeerMeshManager {
             }
         }
 
-        // Incremental `(term, seq)` tail replication with split-brain term-divergence detection (`ANV-07`).
-        let local_epoch = self.runtime.state_epoch();
-        let fetch_events = |target_base: &str| {
-            let events_url = format!(
-                "{target_base}/v1/peer/events?after_seq={}&after_seq_term={}&limit=500&state_epoch={}",
-                head.seq, head.term, local_epoch
-            );
-            let mut req = self.http.get(&events_url).timeout(Duration::from_secs(5));
-            if let Some(tok) = &self.cluster_token {
-                req = req.header(CLUSTER_TOKEN_HEADER, tok);
+        // Incremental `(term, seq)` tail replication with split-brain term-divergence detection (`ANV-07`)
+        // and multi-page catch-up draining (`AA-007`).
+        let mut total_applied = 0usize;
+        for _page in 0..64 {
+            let cur_head = self.runtime.head_cursor();
+            let cur_epoch = self.runtime.state_epoch();
+            let fetch_events = |target_base: &str| {
+                let events_url = format!(
+                    "{target_base}/v1/peer/events?after_seq={}&after_seq_term={}&limit=500&state_epoch={}",
+                    cur_head.seq, cur_head.term, cur_epoch
+                );
+                let mut req = self.http.get(&events_url).timeout(Duration::from_secs(5));
+                if let Some(tok) = &self.cluster_token {
+                    req = req.header(CLUSTER_TOKEN_HEADER, tok);
+                }
+                req.send()
+            };
+            let resp = match fetch_events(&base).await {
+                Ok(r) => r,
+                Err(err) => {
+                    if let Some(fallback) = self
+                        .discover_fallback_peer_addr(leader_id.as_deref(), &base)
+                        .await
+                    {
+                        base = fallback;
+                        fetch_events(&base).await.map_err(|e| e.to_string())?
+                    } else {
+                        return Err(err.to_string());
+                    }
+                }
+            };
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status()));
             }
-            req.send()
-        };
-        let resp = match fetch_events(&base).await {
-            Ok(r) => r,
-            Err(err) => {
-                if let Some(fallback) = self
-                    .discover_fallback_peer_addr(leader_id.as_deref(), &base)
-                    .await
-                {
-                    base = fallback;
-                    fetch_events(&base).await.map_err(|e| e.to_string())?
+            let batch: PeerEventsResponse = resp.json().await.map_err(|e| e.to_string())?;
+
+            // ANV-07: Detect split-brain divergence (either same-epoch term mismatch at `head.seq`, OR
+            // local log ahead of leader in same epoch) and surface explicit reconciliation instead of
+            // silently discarding or corrupting local history!
+            let diverged_same_epoch = batch.state_epoch == cur_epoch
+                && cur_head.seq > 0
+                && (batch.term_diverged || cur_head.seq > batch.head_cursor.seq);
+            if diverged_same_epoch {
+                let reason = if batch.term_diverged {
+                    format!(
+                        "Log term diverged at seq {} (local term {}, leader '{}' term {}); explicit reconciliation required",
+                        cur_head.seq,
+                        cur_head.term,
+                        batch.leader_id,
+                        batch.term_at_after_seq.unwrap_or(batch.term)
+                    )
                 } else {
-                    return Err(err.to_string());
+                    format!(
+                        "Local log (seq {}, term {}) is ahead of leader '{}' (seq {}, term {}) in epoch {}; explicit reconciliation required",
+                        cur_head.seq, cur_head.term, batch.leader_id, batch.head_cursor.seq, batch.term, cur_epoch
+                    )
+                };
+                self.runtime
+                    .flag_partition_divergence(
+                        cur_head.term,
+                        cur_head.seq,
+                        batch.leader_id,
+                        batch.term,
+                        batch.head_cursor.seq,
+                        reason,
+                    )
+                    .await;
+                return Ok(total_applied);
+            }
+
+            if batch.snapshot_required || batch.state_epoch != cur_epoch {
+                self.snapshot_synced.store(false, Ordering::SeqCst);
+                return Ok(total_applied);
+            }
+            let has_more = batch.has_more;
+            let mut page_applied = 0usize;
+            for env in batch.events {
+                if self
+                    .runtime
+                    .apply_replicated_event(env)
+                    .await
+                    .unwrap_or(false)
+                {
+                    page_applied += 1;
                 }
             }
-        };
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status()));
-        }
-        let batch: PeerEventsResponse = resp.json().await.map_err(|e| e.to_string())?;
-
-        // ANV-07: Detect split-brain divergence (either same-epoch term mismatch at `head.seq`, OR
-        // local log ahead of leader in same epoch) and surface explicit reconciliation instead of
-        // silently discarding or corrupting local history!
-        let diverged_same_epoch = batch.state_epoch == local_epoch
-            && head.seq > 0
-            && (batch.term_diverged || head.seq > batch.head_cursor.seq);
-        if diverged_same_epoch {
-            let reason = if batch.term_diverged {
-                format!(
-                    "Log term diverged at seq {} (local term {}, leader '{}' term {}); explicit reconciliation required",
-                    head.seq,
-                    head.term,
-                    batch.leader_id,
-                    batch.term_at_after_seq.unwrap_or(batch.term)
-                )
-            } else {
-                format!(
-                    "Local log (seq {}, term {}) is ahead of leader '{}' (seq {}, term {}) in epoch {}; explicit reconciliation required",
-                    head.seq, head.term, batch.leader_id, batch.head_cursor.seq, batch.term, local_epoch
-                )
-            };
+            total_applied += page_applied;
             self.runtime
-                .flag_partition_divergence(
-                    head.term,
-                    head.seq,
-                    batch.leader_id,
-                    batch.term,
-                    batch.head_cursor.seq,
-                    reason,
-                )
-                .await;
-            return Ok(0);
-        }
-
-        if batch.snapshot_required || batch.state_epoch != local_epoch {
-            self.snapshot_synced.store(false, Ordering::SeqCst);
-            return Ok(0);
-        }
-        let mut applied = 0usize;
-        for env in batch.events {
-            if self
-                .runtime
-                .apply_replicated_event(env)
-                .await
-                .unwrap_or(false)
-            {
-                applied += 1;
+                .apply_replicated_chat_activities(batch.chat_activities);
+            if !has_more || page_applied == 0 {
+                break;
             }
         }
-        self.runtime
-            .apply_replicated_chat_activities(batch.chat_activities);
-        Ok(applied)
+        Ok(total_applied)
     }
 
     pub fn invalidate_snapshot_sync(&self) {
@@ -1647,6 +1749,7 @@ impl PeerOpsPort for PeerMeshManager {
                 state_epoch: None,
                 resources: None,
                 subscriptions: Vec::new(),
+                operational_state: None,
                 error: Some(format!(
                     "no reachable HTTP endpoint resolved for peer '{target_node_label}' ({target_node_id})"
                 )),
@@ -1672,6 +1775,7 @@ impl PeerOpsPort for PeerMeshManager {
                         state_epoch: None,
                         resources: None,
                         subscriptions: Vec::new(),
+                        operational_state: None,
                         error: Some(format!(
                             "invalid JSON from peer '{target_node_label}' /v1/peer/telemetry: {err}"
                         )),
@@ -1684,6 +1788,7 @@ impl PeerOpsPort for PeerMeshManager {
                 state_epoch: None,
                 resources: None,
                 subscriptions: Vec::new(),
+                operational_state: None,
                 error: Some(format!(
                     "peer '{target_node_label}' returned HTTP {} for /v1/peer/telemetry",
                     resp.status()
@@ -1695,9 +1800,65 @@ impl PeerOpsPort for PeerMeshManager {
                 state_epoch: None,
                 resources: None,
                 subscriptions: Vec::new(),
+                operational_state: None,
                 error: Some(format!("POST {url} failed: {err}")),
             },
         }
+    }
+
+    async fn list_peer_running_processes(
+        &self,
+        target_node_id: &str,
+    ) -> std::result::Result<Vec<anvil_workers::ThreadSnapshot>, String> {
+        let (_, _, peer_addr) = self
+            .resolve_peer_for_worker(&WorkerId::new(target_node_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        let url = format!("{}/v1/peer/worker/rpc", peer_addr.trim_end_matches('/'));
+        let mut req = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(6))
+            .json(&crate::remote_worker::PeerWorkerRpcRequest::ListRunningProcesses);
+        if let Some(ref tok) = self.cluster_token {
+            req = req.header(CLUSTER_TOKEN_HEADER, tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("POST {url} failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("POST {url} returned HTTP {}", resp.status()));
+        }
+        let parsed: crate::remote_worker::PeerWorkerRpcResponse =
+            resp.json().await.map_err(|e| e.to_string())?;
+        if !parsed.ok {
+            return Err(parsed
+                .error
+                .unwrap_or_else(|| "list_running_processes failed".to_string()));
+        }
+        serde_json::from_value(parsed.payload).map_err(|e| e.to_string())
+    }
+
+    async fn fetch_peer_repo_state(
+        &self,
+        target_node_id: &str,
+        project_id: &str,
+        path: Option<&str>,
+    ) -> std::result::Result<PeerRepoStateResponse, String> {
+        let (_, _, peer_addr) = self
+            .resolve_peer_for_worker(&WorkerId::new(target_node_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        self.fetch_remote_repo_state(
+            &peer_addr,
+            &PeerRepoStateRequest {
+                project_id: project_id.to_string(),
+                path: path.map(ToString::to_string),
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -1819,6 +1980,11 @@ impl PeerMeshManager {
         let url = format!("{}/v1/peer/repo/apply", peer_addr.trim_end_matches('/'));
         let resp = self
             .with_cluster_token(client.post(&url).json(req))
+            .header(
+                LEADER_TERM_HEADER,
+                self.runtime.leadership().current_term().to_string(),
+            )
+            .header(LEADER_ID_HEADER, self.runtime.identity().node_id.as_str())
             .send()
             .await
             .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
@@ -1883,6 +2049,11 @@ impl PeerMeshManager {
         let url = format!("{}/v1/peer/fs/apply", peer_addr.trim_end_matches('/'));
         let resp = self
             .with_cluster_token(client.post(&url).json(req))
+            .header(
+                LEADER_TERM_HEADER,
+                self.runtime.leadership().current_term().to_string(),
+            )
+            .header(LEADER_ID_HEADER, self.runtime.identity().node_id.as_str())
             .send()
             .await
             .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
@@ -1926,34 +2097,71 @@ impl WorkspaceReplicationPort for PeerMeshManager {
 
         if workers.is_same_worker(source_worker, target_worker).await {
             let resolved_local = source_path.trim().to_string();
+            let canonical_wid = if source_is_local {
+                self_id.clone()
+            } else {
+                source_worker.clone()
+            };
+            let label = if target_is_local {
+                self_label
+            } else {
+                workers.worker_label_for(target_worker).await
+            };
+            // Inspect actual repo state so same-worker sync never wipes branch/commit/tree metadata (AA-005).
+            let probed = if source_is_local {
+                inspect_local_repo_state(&resolved_local).await.ok().map(|s| {
+                    (
+                        s.resolved_path,
+                        s.branch,
+                        s.head_commit,
+                        s.sync_commit,
+                        s.working_tree_oid,
+                        s.is_dirty,
+                        s.changed_files_count,
+                    )
+                })
+            } else if let Ok((_, _, addr)) = self.resolve_peer_for_worker(source_worker).await {
+                self.fetch_remote_repo_state(
+                    &addr,
+                    &PeerRepoStateRequest {
+                        project_id: project_id.to_string(),
+                        path: Some(resolved_local.clone()),
+                    },
+                )
+                .await
+                .ok()
+                .map(|s| {
+                    (
+                        s.resolved_path,
+                        s.branch,
+                        s.head_commit,
+                        s.sync_commit,
+                        s.working_tree_oid,
+                        s.is_dirty,
+                        s.changed_files_count,
+                    )
+                })
+            } else {
+                None
+            };
+            let (final_path, branch, head_commit, sync_commit, working_tree_oid, is_dirty, dirty_cnt) =
+                probed.unwrap_or((resolved_local, None, None, None, None, false, 0));
             return Ok(WorkspaceReplicationReport {
                 project_id: project_id.to_string(),
-                source_worker: if source_is_local {
-                    self_id.clone()
-                } else {
-                    source_worker.clone()
-                },
-                source_path: resolved_local.clone(),
-                target_worker: if target_is_local {
-                    self_id
-                } else {
-                    target_worker.clone()
-                },
-                target_label: if target_is_local {
-                    self_label
-                } else {
-                    workers.worker_label_for(target_worker).await
-                },
-                target_path: resolved_local,
-                branch: None,
-                head_commit: None,
-                sync_commit: None,
-                working_tree_oid: None,
-                has_dirty_snapshot: false,
+                source_worker: canonical_wid.clone(),
+                source_path: final_path.clone(),
+                target_worker: canonical_wid,
+                target_label: label,
+                target_path: final_path,
+                branch,
+                head_commit,
+                sync_commit,
+                working_tree_oid,
+                has_dirty_snapshot: is_dirty,
                 bytes_transferred: 0,
                 incremental: true,
                 skipped_up_to_date: true,
-                restored_files_count: 0,
+                restored_files_count: dirty_cnt,
                 skipped_no_op: true,
                 backup_ref: None,
                 conflict: None,
@@ -2060,6 +2268,9 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                     force_overwrite: options.force_overwrite,
                     create_backup_ref: options.create_backup_ref,
                     skipped_up_to_date: exported.skipped_up_to_date,
+                    source_label: Some(src_label.clone()),
+                    source_path: Some(exported.resolved_path.clone()),
+                    source_changed_files: exported.changed_files.clone(),
                 },
             )
             .await?
@@ -2129,6 +2340,7 @@ impl WorkspaceReplicationPort for PeerMeshManager {
             if c.target_label.is_empty() {
                 c.target_label = dst_label.clone();
             }
+            self.runtime.record_workspace_sync_conflict(c.clone());
         }
 
         Ok(WorkspaceReplicationReport {
@@ -2218,6 +2430,9 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                     changed_files_count: s.changed_files_count,
                     dirty_files: s.dirty_files,
                     known_oids: s.known_oids,
+                    has_staged_changes: s.has_staged_changes,
+                    integrity_issues: s.integrity_issues,
+                    detected_toolchains: s.detected_toolchains,
                 })
         };
 
@@ -2285,6 +2500,7 @@ impl WorkspaceReplicationPort for PeerMeshManager {
             .await?;
             let archive_base64 = exp.archive_base64();
             let archive_bytes_len = exp.archive_bytes.len();
+            let sha256 = Some(anvil_runtime::sha256_hex(&exp.archive_bytes));
             PeerFsExportResponse {
                 ok: true,
                 resolved_path: exp.resolved_path,
@@ -2293,6 +2509,7 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                 uncompressed_bytes: exp.uncompressed_bytes,
                 archive_bytes_len,
                 archive_base64,
+                sha256,
                 error: None,
             }
         };
@@ -2304,11 +2521,21 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                     target_path: dst_trimmed.to_string(),
                     entry_kind: exported.entry_kind.clone(),
                     archive_base64: exported.archive_base64.clone(),
+                    expected_sha256: exported.sha256.clone(),
                 },
             )
             .await?
         } else {
             let raw = decode_bundle_base64(&exported.archive_base64)?;
+            if let Some(ref expected) = exported.sha256 {
+                let actual = anvil_runtime::sha256_hex(&raw);
+                if !actual.eq_ignore_ascii_case(expected.trim()) {
+                    return Err(WorkerError::Process(format!(
+                        "local archive SHA-256 mismatch: expected {}, got {actual}",
+                        expected.trim()
+                    )));
+                }
+            }
             let app = apply_local_path_archive(dst_trimmed, &exported.entry_kind, &raw).await?;
             PeerFsApplyResponse {
                 ok: true,

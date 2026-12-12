@@ -310,7 +310,24 @@ impl DaemonStore {
                 decision_json TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_placement_decisions_created
-                ON placement_decisions(created_at DESC);",
+                ON placement_decisions(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS workspace_sync_conflicts (
+                conflict_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                detected_at TEXT NOT NULL,
+                conflict_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_workspace_sync_conflicts_project
+                ON workspace_sync_conflicts(project_id, detected_at DESC);
+
+            CREATE TABLE IF NOT EXISTS completion_notifications (
+                dedup_key TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                work_item_id TEXT NOT NULL,
+                message_id TEXT,
+                delivered_at TEXT NOT NULL
+            );",
         )
         .map_err(sqlite_err)?;
 
@@ -402,7 +419,9 @@ impl DaemonStore {
                  DELETE FROM execution_spans;
                  DELETE FROM execution_checkpoints;
                  DELETE FROM interventions;
-                 DELETE FROM placement_decisions;",
+                 DELETE FROM placement_decisions;
+                 DELETE FROM workspace_sync_conflicts;
+                 DELETE FROM completion_notifications;",
             )
             .map_err(sqlite_err)?;
             Ok(())
@@ -2600,6 +2619,157 @@ impl DaemonStore {
                 }
             }
             Ok(out)
+        })
+    }
+
+    pub fn list_all_execution_checkpoints(&self) -> Result<Vec<ExecutionCheckpointDto>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT checkpoint_json FROM execution_checkpoints
+                     ORDER BY created_at ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let Ok(cp) =
+                    serde_json::from_str::<ExecutionCheckpointDto>(&row.map_err(sqlite_err)?)
+                {
+                    out.push(cp);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_workspace_sync_conflict(
+        &self,
+        conflict: &anvil_protocol::WorkspaceSyncConflictDto,
+    ) -> Result<()> {
+        let json = serde_json::to_string(conflict)?;
+        let detected = format_ts(&conflict.detected_at);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO workspace_sync_conflicts (
+                    conflict_id, project_id, detected_at, conflict_json
+                 ) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(conflict_id) DO UPDATE SET
+                    project_id = excluded.project_id,
+                    detected_at = excluded.detected_at,
+                    conflict_json = excluded.conflict_json",
+                params![
+                    &conflict.conflict_id,
+                    &conflict.project_id,
+                    &detected,
+                    &json
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_workspace_sync_conflict(&self, conflict_id: &str) -> Result<bool> {
+        self.with_conn(|conn| {
+            let changed = conn
+                .execute(
+                    "DELETE FROM workspace_sync_conflicts WHERE conflict_id = ?1",
+                    params![conflict_id],
+                )
+                .map_err(sqlite_err)?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn list_workspace_sync_conflicts(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<anvil_protocol::WorkspaceSyncConflictDto>> {
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            if let Some(pid) = project_id {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT conflict_json FROM workspace_sync_conflicts
+                         WHERE project_id = ?1
+                         ORDER BY detected_at DESC",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![pid], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    if let Ok(c) = serde_json::from_str::<anvil_protocol::WorkspaceSyncConflictDto>(
+                        &row.map_err(sqlite_err)?,
+                    ) {
+                        out.push(c);
+                    }
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT conflict_json FROM workspace_sync_conflicts
+                         ORDER BY detected_at DESC",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    if let Ok(c) = serde_json::from_str::<anvil_protocol::WorkspaceSyncConflictDto>(
+                        &row.map_err(sqlite_err)?,
+                    ) {
+                        out.push(c);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Record a delivered completion notification for `(project_id, work_item_id)`.
+    /// Returns `Ok(true)` if newly inserted, `Ok(false)` if already delivered (AA-007).
+    pub fn record_completion_notification(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+        message_id: Option<&str>,
+        delivered_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        let dedup_key = format!("{project_id}::{work_item_id}");
+        let ts = format_ts(&delivered_at);
+        self.with_conn(|conn| {
+            let changed = conn
+                .execute(
+                    "INSERT OR IGNORE INTO completion_notifications (
+                        dedup_key, project_id, work_item_id, message_id, delivered_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![&dedup_key, project_id, work_item_id, message_id, &ts],
+                )
+                .map_err(sqlite_err)?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn has_completion_notification(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+    ) -> Result<bool> {
+        let dedup_key = format!("{project_id}::{work_item_id}");
+        self.with_conn(|conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM completion_notifications WHERE dedup_key = ?1",
+                    params![&dedup_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Ok(exists.is_some())
         })
     }
 

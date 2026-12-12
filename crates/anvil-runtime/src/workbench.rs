@@ -18,7 +18,7 @@ use anvil_project_manager::{
 use anvil_projects::{
     ContextPolicy, HarnessKind, LeaseAccess, LeaseState, NodePlacementDecision, ProjectId,
     ThreadStatus, WorkItem, WorkItemId, WorkItemStatus, WorkReviewStatus,
-    WorkVerificationEvidence, WorkerId, infer_required_capabilities, resolve_node_placement,
+    WorkVerificationEvidence, WorkerId, resolve_node_placement_detailed,
 };
 use anvil_protocol::{
     BrowserHandoffStatus, BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto,
@@ -37,7 +37,7 @@ use anvil_protocol::{
 };
 use anvil_tools::CompositionRole;
 use anvil_workers::{
-    DispatchMode, WorkspaceReplicationOptions, capture_local_workspace_checkpoint,
+    DispatchMode, capture_local_workspace_checkpoint,
     compute_workspace_fingerprint, discover_available_skills, read_project_root_instructions,
 };
 use chrono::Utc;
@@ -186,6 +186,8 @@ impl AnvilRuntime {
                     input_tokens: 0,
                     output_tokens: 0,
                     cached_input_tokens: 0,
+                    uncached_input_tokens: 0,
+                    latency: None,
                     reasoning_summary: None,
                     tool_calls: Vec::new(),
                     started_at: now,
@@ -228,6 +230,8 @@ impl AnvilRuntime {
                         input_tokens: 0,
                         output_tokens: 0,
                         cached_input_tokens: 0,
+                        uncached_input_tokens: 0,
+                        latency: None,
                         reasoning_summary: None,
                         tool_calls: Vec::new(),
                         started_at: now,
@@ -241,6 +245,9 @@ impl AnvilRuntime {
                 span.model = cut.model.clone();
                 span.input_tokens = cut.input_tokens;
                 span.output_tokens = cut.output_tokens;
+                span.uncached_input_tokens = span
+                    .input_tokens
+                    .saturating_sub(span.cached_input_tokens);
                 span.output_text = clauses_summary;
                 span.reasoning_summary = Some(format!(
                     "Segmented burst into {} clause(s) using {}",
@@ -283,6 +290,8 @@ impl AnvilRuntime {
                         input_tokens: 0,
                         output_tokens: 0,
                         cached_input_tokens: 0,
+                        uncached_input_tokens: 0,
+                        latency: None,
                         reasoning_summary: None,
                         tool_calls: Vec::new(),
                         started_at: now,
@@ -340,6 +349,8 @@ impl AnvilRuntime {
                     input_tokens: 0,
                     output_tokens: 0,
                     cached_input_tokens: 0,
+                    uncached_input_tokens: 0,
+                    latency: None,
                     reasoning_summary: None,
                     tool_calls: Vec::new(),
                     started_at: now,
@@ -397,6 +408,96 @@ impl AnvilRuntime {
                     }
                 });
             }
+            CategorizerEvent::ContextMeasured {
+                call_id,
+                lane,
+                project_id,
+                cached_input_tokens,
+                uncached_input_tokens,
+                context_report_json,
+                latency_json,
+            } => {
+                let parsed_report = context_report_json
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value::<ContextCompositionReportDto>(v.clone()).ok());
+                let parsed_latency = latency_json
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value::<anvil_protocol::WorkLatencyMetricsDto>(v.clone()).ok());
+                if call_id.starts_with("fast-dispatch-") {
+                    if let Some(pid) = project_id.as_deref() {
+                        let builder_key = format!("builder:{pid}:{lane}");
+                        self.mutate_in_flight_span(&builder_key, |span| {
+                            if let Some(ref lat) = parsed_latency {
+                                span.latency = Some(lat.clone());
+                            }
+                        });
+                    }
+                    let (building_id, building_label) =
+                        lane_to_building_id("project", project_id.as_deref());
+                    let fast_span = ExecutionSpanDto {
+                        span_id: call_id.clone(),
+                        building_id,
+                        building_label,
+                        kind: "fast_dispatch".to_string(),
+                        project_id: project_id.clone(),
+                        work_item_id: call_id.rsplit('-').next().map(str::to_string),
+                        burst_id: None,
+                        source_message_ids: Vec::new(),
+                        status: "completed".to_string(),
+                        input_text: "Deterministic post-settlement follow-up dispatch (0 LLM turns)"
+                            .to_string(),
+                        output_text: parsed_latency
+                            .as_ref()
+                            .map(|l| {
+                                format!(
+                                    "followup_dispatch={}ms (settlement={}ms, dispatch={}ms, queue_wait={}ms)",
+                                    l.followup_dispatch_ms.unwrap_or(0),
+                                    l.settlement_ms,
+                                    l.dispatch_ms,
+                                    l.queue_wait_ms
+                                )
+                            })
+                            .unwrap_or_default(),
+                        actual_prompt: String::new(),
+                        supplied_context: "deterministic_fast_path".to_string(),
+                        context_report: parsed_report,
+                        model: "deterministic-fast-path".to_string(),
+                        requested_model: None,
+                        harness: Some(lane.clone()),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                        uncached_input_tokens: 0,
+                        latency: parsed_latency.clone(),
+                        reasoning_summary: Some(
+                            "Bypassed PM LLM turn to immediately dispatch eligible queued follow-up"
+                                .to_string(),
+                        ),
+                        tool_calls: Vec::new(),
+                        started_at: now,
+                        finished_at: Some(now),
+                        duration_ms: parsed_latency
+                            .as_ref()
+                            .and_then(|l| l.followup_dispatch_ms)
+                            .unwrap_or(0),
+                        failure_detail: None,
+                        db_changes: Vec::new(),
+                    };
+                    self.persist_span(fast_span);
+                } else {
+                    let span_key = format!("resp-{call_id}");
+                    self.mutate_in_flight_span(&span_key, |span| {
+                        span.cached_input_tokens = *cached_input_tokens;
+                        span.uncached_input_tokens = *uncached_input_tokens;
+                        if let Some(ref report) = parsed_report {
+                            span.context_report = Some(report.clone());
+                        }
+                        if let Some(ref lat) = parsed_latency {
+                            span.latency = Some(lat.clone());
+                        }
+                    });
+                }
+            }
             CategorizerEvent::ResponderCompleted {
                 call_id,
                 burst_id,
@@ -436,6 +537,8 @@ impl AnvilRuntime {
                         input_tokens: 0,
                         output_tokens: 0,
                         cached_input_tokens: 0,
+                        uncached_input_tokens: 0,
+                        latency: None,
                         reasoning_summary: None,
                         tool_calls: Vec::new(),
                         started_at: now,
@@ -450,6 +553,9 @@ impl AnvilRuntime {
                 span.output_text = output_preview.clone();
                 span.input_tokens = *input_tokens;
                 span.output_tokens = *output_tokens;
+                span.uncached_input_tokens = span
+                    .input_tokens
+                    .saturating_sub(span.cached_input_tokens);
                 span.finished_at = Some(now);
                 span.duration_ms = now
                     .signed_duration_since(span.started_at)
@@ -490,6 +596,8 @@ impl AnvilRuntime {
                         input_tokens: 0,
                         output_tokens: 0,
                         cached_input_tokens: 0,
+                        uncached_input_tokens: 0,
+                        latency: None,
                         reasoning_summary: None,
                         tool_calls: Vec::new(),
                         started_at: now,
@@ -543,6 +651,8 @@ impl AnvilRuntime {
                     input_tokens: 0,
                     output_tokens: 0,
                     cached_input_tokens: 0,
+                    uncached_input_tokens: 0,
+                    latency: None,
                     reasoning_summary: None,
                     tool_calls: Vec::new(),
                     started_at: now,
@@ -629,6 +739,9 @@ impl AnvilRuntime {
             span.cached_input_tokens = span
                 .cached_input_tokens
                 .saturating_add(cached_input_tokens);
+            span.uncached_input_tokens = span
+                .input_tokens
+                .saturating_sub(span.cached_input_tokens);
         });
     }
 
@@ -741,6 +854,7 @@ impl AnvilRuntime {
             total_input_tokens: total_in,
             total_output_tokens: total_out,
             total_cached_input_tokens: total_cached,
+            total_uncached_input_tokens: total_in.saturating_sub(total_cached),
             generated_at: Utc::now(),
         })
     }
@@ -1125,7 +1239,9 @@ impl AnvilRuntime {
 
         // Built-in role system instruction
         let role_sys_chars = match role_enum {
-            CompositionRole::ProjectManager => 4200,
+            CompositionRole::ProjectManager => {
+                anvil_project_manager::PROJECT_FLOOR_SYSTEM_PROMPT_CHARS
+            }
             CompositionRole::ReadOnlyPm => 1600,
             CompositionRole::Builder => 1800,
             CompositionRole::Specialist => 2100,
@@ -1357,6 +1473,10 @@ impl AnvilRuntime {
                 total_estimated_tokens,
                 excluded_estimated_tokens,
             },
+            repeated_unchanged_blocks: Vec::new(),
+            repeated_unchanged_estimated_tokens: 0,
+            stable_prefix_estimated_tokens: instructions_tokens,
+            tool_schema_estimated_tokens: 0,
             composed_prompt_preview,
             generated_at: Utc::now(),
         })
@@ -2919,21 +3039,23 @@ impl AnvilRuntime {
             let _ = self.registry().set_builder_paused(&pid, false).await;
         }
 
-        // Replicate workspace if moving to another machine
+        // Replicate workspace if moving to another machine via canonical conflict-protected sync (AA-001/AA-005).
         if let Some(binding) = project.properties.git_repo.as_acquired()
-            && binding.worker_id.as_str() != chosen_worker
-        {
-            let _ = self
+            && !self
                 .workers()
-                .replicate_workspace_with_options(
-                    &pid,
-                    &binding.worker_id,
-                    &binding.path,
-                    &WorkerId::new(&chosen_worker),
-                    None,
-                    WorkspaceReplicationOptions::default(),
-                )
-                .await;
+                .is_same_worker(&binding.worker_id, &WorkerId::new(&chosen_worker))
+                .await
+        {
+            self.sync_project_workspace_with_options(
+                &pid,
+                &chosen_worker,
+                Some(binding.worker_id.as_str()),
+                None,
+                true,
+                false,
+                false,
+            )
+            .await?;
         }
 
         let mut prompt = assessment.recommended_resume_prompt.clone();
@@ -2959,27 +3081,66 @@ impl AnvilRuntime {
             }
         }
 
-        // Attempt direct dispatch if workspace is bound; always also wake the PM floor
+        // Attempt direct dispatch if workspace is bound, enforcing single-owner StackLease (AA-003);
+        // fall back to waking the PM floor if direct dispatch cannot acquire ownership.
         let mut dispatch_note = String::new();
         if let Some(binding) = project.properties.git_repo.as_acquired() {
             let wid_obj = WorkerId::new(&chosen_worker);
             let mut target_binding = binding.clone();
             target_binding.worker_id = wid_obj.clone();
-            if self
-                .workers()
-                .ensure_managed_thread(&pid, &target_binding, chosen_harness, &chosen_model)
-                .await
-                .is_ok()
-            {
-                if self
-                    .workers()
-                    .dispatch(&pid, &wid_obj, chosen_harness, DispatchMode::Prompt, &prompt)
-                    .await
-                    .is_ok()
-                {
-                    dispatch_note = format!(
-                        "Dispatched recovery directly to {chosen_harness} ({chosen_model}) on {chosen_worker}."
-                    );
+            let claimed_ids: Vec<WorkItemId> = cp
+                .work_item_ids
+                .iter()
+                .map(|w| WorkItemId::new(w.as_str()))
+                .collect();
+            let mut lease = anvil_projects::StackLease::new(
+                format!("lease-resume-{}", uuid::Uuid::new_v4().simple()),
+                pid.clone(),
+                String::new(),
+                wid_obj.clone(),
+                chosen_harness,
+                project.stack_revision,
+                claimed_ids,
+            );
+            lease.baseline_git_head = cp.git_head.clone();
+            lease.note = Some(format!("Resumed from checkpoint {}", cp.checkpoint_id));
+            match self.registry().upsert_lease(lease.clone()).await {
+                Ok(()) => {
+                    if let Ok(tracked) = self
+                        .workers()
+                        .ensure_managed_thread(&pid, &target_binding, chosen_harness, &chosen_model)
+                        .await
+                    {
+                        if self
+                            .workers()
+                            .dispatch(&pid, &wid_obj, chosen_harness, DispatchMode::Prompt, &prompt)
+                            .await
+                            .is_ok()
+                        {
+                            lease.thread_id = tracked.thread_id;
+                            lease.updated_at = Utc::now();
+                            let _ = self.registry().upsert_lease(lease).await;
+                            dispatch_note = format!(
+                                "Dispatched recovery directly to {chosen_harness} ({chosen_model}) on {chosen_worker}."
+                            );
+                        } else {
+                            lease.state = anvil_projects::LeaseState::Released;
+                            lease.note = Some("Recovery dispatch failed; lease released".to_string());
+                            lease.updated_at = Utc::now();
+                            let _ = self.registry().upsert_lease(lease).await;
+                        }
+                    } else {
+                        lease.state = anvil_projects::LeaseState::Released;
+                        lease.note = Some("Recovery thread startup failed; lease released".to_string());
+                        lease.updated_at = Utc::now();
+                        let _ = self.registry().upsert_lease(lease).await;
+                    }
+                }
+                Err(conflict_err) => {
+                    return Err(RuntimeError::Conflict(format!(
+                        "cannot resume checkpoint '{}': {conflict_err}",
+                        cp.checkpoint_id
+                    )));
                 }
             }
         }
@@ -3261,34 +3422,18 @@ impl AnvilRuntime {
                     if let Some(binding) = proj.properties.git_repo.as_acquired() {
                         let _ = self.workers().abort(&pid, &binding.worker_id, h).await;
                         match self
-                            .workers()
-                            .replicate_workspace_with_options(
+                            .sync_project_workspace_with_options(
                                 &pid,
-                                &binding.worker_id,
-                                &binding.path,
-                                &WorkerId::new(target_worker_id),
+                                target_worker_id,
+                                Some(binding.worker_id.as_str()),
                                 None,
-                                WorkspaceReplicationOptions::default(),
+                                true,
+                                false,
+                                false,
                             )
                             .await
                         {
-                            Ok(rep) => {
-                                let replica = anvil_projects::WorkspaceReplica {
-                                    worker_id: WorkerId::new(target_worker_id),
-                                    worker_label: target_worker_id.clone(),
-                                    path: rep.target_path.clone(),
-                                    branch: rep.branch.clone(),
-                                    head_commit: rep.head_commit.clone(),
-                                    sync_commit: rep.sync_commit.clone(),
-                                    working_tree_oid: None,
-                                    has_dirty_snapshot: rep.has_dirty_snapshot,
-                                    sync_generation: 0,
-                                    last_synced_at: Utc::now(),
-                                };
-                                let _ = self
-                                    .registry()
-                                    .record_workspace_replica(&pid, replica, true)
-                                    .await;
+                            Ok(_rep) => {
                                 let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
                                     project_id: pid,
                                     reason: format!("reassigned_to:{target_worker_id}"),
@@ -3551,7 +3696,22 @@ impl AnvilRuntime {
         let node_summaries = self.leadership().cluster_node_summaries();
         let global_ctx = self.registry().global_context().await.unwrap_or_default();
 
-        // Collect active & waiting agents grouped by machine
+        // Collect active & waiting agents grouped by canonical node_id (AA-004).
+        let self_node_id = self.identity().node_id.to_string();
+        let self_label = self.identity().label.clone();
+        let resolve_node_key = |raw: &str| -> String {
+            if raw.eq_ignore_ascii_case("local") || raw.eq_ignore_ascii_case(&self_label) {
+                return self_node_id.clone();
+            }
+            if let Some(s) = node_summaries
+                .iter()
+                .find(|n| n.node_id.eq_ignore_ascii_case(raw) || n.label.eq_ignore_ascii_case(raw))
+            {
+                return s.node_id.clone();
+            }
+            raw.to_string()
+        };
+
         let mut active_by_node: HashMap<String, Vec<MachineActiveAgentDto>> = HashMap::new();
         let mut waiting_by_node: HashMap<String, usize> = HashMap::new();
 
@@ -3562,8 +3722,8 @@ impl AnvilRuntime {
                 .properties
                 .git_repo
                 .as_acquired()
-                .map(|b| b.worker_id.to_string())
-                .unwrap_or_else(|| self.identity().node_id.to_string());
+                .map(|b| resolve_node_key(b.worker_id.as_str()))
+                .unwrap_or_else(|| self_node_id.clone());
             let waiting_items = snap.stack.queued.len();
             if waiting_items > 0 {
                 *waiting_by_node.entry(bound_node.clone()).or_insert(0) += waiting_items;
@@ -3585,11 +3745,17 @@ impl AnvilRuntime {
                         work_title: wi.map(|w| w.title.clone()),
                     };
                     active_by_node
-                        .entry(t.worker_id.to_string())
+                        .entry(resolve_node_key(t.worker_id.as_str()))
                         .or_default()
                         .push(entry);
                 }
             }
+        }
+
+        let cluster_status = self.cluster_status().await;
+        let mut combined_by_host: HashMap<String, usize> = HashMap::new();
+        for pool in &resources.shared_host_pools {
+            combined_by_host.insert(pool.physical_host_id.clone(), pool.combined_active_builders);
         }
 
         let mut machines = Vec::new();
@@ -3597,11 +3763,55 @@ impl AnvilRuntime {
             let summary = node_summaries
                 .iter()
                 .find(|n| n.node_id == res.node_id || n.label == res.node_label);
-            let active_agents = active_by_node
+            let toolchains = if res.node_id.eq_ignore_ascii_case(&self_node_id) {
+                cluster_status.self_platform.toolchains.clone()
+            } else {
+                cluster_status
+                    .peers
+                    .iter()
+                    .find(|p| p.node_id.as_str().eq_ignore_ascii_case(&res.node_id))
+                    .map(|p| p.platform.toolchains.clone())
+                    .unwrap_or_default()
+            };
+            let host_key = res
+                .physical_host_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&res.node_id);
+            let combined_host_active_builders = combined_by_host
+                .get(host_key)
+                .copied()
+                .unwrap_or(res.active_builders);
+            let mut active_agents = active_by_node
                 .get(&res.node_id)
                 .or_else(|| active_by_node.get(&res.node_label))
                 .cloned()
                 .unwrap_or_default();
+            // AA-004: Reconcile Studio's machine capacity view with the executing node's live
+            // active_builders count so CLI, Studio, Doctor, and scheduler agree.
+            if res.online && res.error.is_none() {
+                if res.active_builders > active_agents.len() {
+                    let missing = res.active_builders - active_agents.len();
+                    for idx in 0..missing {
+                        let harness = res
+                            .active_harnesses
+                            .get(idx)
+                            .or_else(|| res.active_harnesses.first())
+                            .cloned()
+                            .unwrap_or_else(|| "builder".to_string());
+                        active_agents.push(MachineActiveAgentDto {
+                            project_id: "active-remote-builder".to_string(),
+                            harness,
+                            model: String::new(),
+                            status: "busy".to_string(),
+                            work_item_id: None,
+                            work_title: None,
+                        });
+                    }
+                } else if active_agents.len() > res.active_builders {
+                    active_agents.truncate(res.active_builders);
+                }
+            }
             let waiting_count = *waiting_by_node
                 .get(&res.node_id)
                 .or_else(|| waiting_by_node.get(&res.node_label))
@@ -3610,11 +3820,15 @@ impl AnvilRuntime {
                 .map(|s| s.harnesses.clone())
                 .filter(|h| !h.is_empty())
                 .unwrap_or_else(|| res.active_harnesses.clone());
+            // AA-009: Use canonical unavailable disk percentage (accounting for fs-reserved blocks)
+            // so Studio capacity pressure matches Cluster Doctor and Telemetry alerts.
+            let disk_unavailable_pct = res.canonical_disk_unavailable_percent();
+            let disk_available_pct = res.canonical_disk_available_percent();
             let pressure_level = compute_pressure_level(
                 res.online,
                 res.cpu_usage_percent,
                 Some(res.mem_used_percent),
-                Some(res.disk_used_percent),
+                disk_unavailable_pct,
             );
             let (availability_score, estimated_availability) = compute_availability(
                 res.online,
@@ -3659,7 +3873,14 @@ impl AnvilRuntime {
                 disk_total_gib: res.disk_total_gib,
                 disk_used_gib: res.disk_used_gib,
                 disk_available_gib: res.disk_available_gib,
-                disk_used_percent: Some(res.disk_used_percent),
+                disk_used_percent: disk_unavailable_pct,
+                disk_available_percent: disk_available_pct,
+                disk_reserved_gib: res.canonical_disk_reserved_gib(),
+                physical_host_id: res.physical_host_id.clone(),
+                physical_host_label: res.physical_host_label.clone(),
+                shared_hardware_peers: res.shared_hardware_peers.clone(),
+                combined_host_active_builders,
+                toolchains,
                 pressure_level,
                 active_agents,
                 waiting_agents_count: waiting_count,
@@ -3682,13 +3903,15 @@ impl AnvilRuntime {
         Ok(ClusterCapacityReportDto {
             sampled_at,
             machines,
+            shared_host_pools: resources.shared_host_pools,
             provider_quotas: quotas.subscriptions,
             recent_placements,
         })
     }
 
-    /// Evaluate cluster machines with capability + live CPU/RAM/builder-load awareness, explain
-    /// why the chosen machine was selected, persist the decision, and emit `PlacementDecisionRecorded`.
+    /// Evaluate cluster machines with unified disk, shared-host, warm-cache, capability, and live
+    /// CPU/RAM/builder-load awareness, explain why the chosen machine was selected, persist the
+    /// decision, and emit `PlacementDecisionRecorded` (AA-010 / AA-011 / AA-014).
     pub async fn evaluate_and_record_placement(
         &self,
         project_id: Option<&str>,
@@ -3697,134 +3920,82 @@ impl AnvilRuntime {
         explicit_target: Option<&str>,
         text_hint: &str,
     ) -> PlacementDecisionRecordDto {
-        let nodes = self.leadership().cluster_node_summaries();
+        let mut nodes = self.leadership().cluster_node_summaries();
         let res_snap = self.inspect_node_resources(None).await;
-        let required_caps = infer_required_capabilities(text_hint);
-        let base_decision = resolve_node_placement(&nodes, explicit_target, text_hint);
+        let projects = self.registry().list_projects().await.unwrap_or_default();
+        self.apply_telemetry_to_node_summaries(&mut nodes, &res_snap, &projects);
 
-        let mut candidates = Vec::new();
-        for node in &nodes {
-            let metrics = res_snap
-                .nodes
-                .iter()
-                .find(|r| r.node_id == node.node_id || r.label_matches(&node.label));
-            let cpu = metrics.and_then(|m| m.cpu_usage_percent);
-            let mem = metrics.map(|m| m.mem_used_percent);
-            let active = metrics.map(|m| m.active_builders).unwrap_or(0);
-            let caps_ok = required_caps.is_empty() || node.satisfies_all(&required_caps);
-            let eligible = node.online && caps_ok;
-            let rejection_reason = if !node.online {
-                Some("Machine is offline".to_string())
-            } else if !caps_ok {
-                Some(format!(
-                    "Missing required capabilities [{}]",
-                    required_caps.join(", ")
-                ))
-            } else {
-                None
-            };
-            let mut score = 100i32;
-            if let Some(c) = cpu {
-                score -= (c * 0.45) as i32;
-            }
-            if let Some(m) = mem {
-                score -= (m * 0.35) as i32;
-            }
-            score -= (active as i32) * 15;
-            if node.is_local {
-                score += 5;
-            }
-            if !eligible {
-                score = -100;
-            }
-            candidates.push(PlacementCandidateScoreDto {
-                node_id: node.node_id.clone(),
-                node_label: node.label.clone(),
-                online: node.online,
-                eligible,
-                score,
-                cpu_usage_percent: cpu,
-                mem_used_percent: mem,
-                active_builders: active,
-                rejection_reason,
-            });
+        // Include manifest-inferred toolchains if `project_id` has a local bound workspace (AA-014).
+        let mut extra_caps: Vec<String> = Vec::new();
+        if let Some(pid_str) = project_id
+            && let Some(p) = projects.iter().find(|p| p.id.as_str().eq_ignore_ascii_case(pid_str))
+            && let Some(local_path) = p.local_repo_path()
+            && local_path.is_dir()
+        {
+            extra_caps = anvil_workers::workspace_sync::detect_workspace_manifest_toolchains(&local_path);
         }
 
-        let (chosen_node_id, chosen_node_label, strategy, mut reasons) = match base_decision {
-            NodePlacementDecision::Explicit { node, warning } => {
-                let mut r = vec![format!(
-                    "Explicitly pinned by operator to `{}` ({}/{})",
-                    node.label, node.os, node.environment
-                )];
-                if let Some(w) = warning {
-                    r.push(format!("Warning: {w}"));
-                }
-                (Some(node.node_id), Some(node.label), "explicit".to_string(), r)
+        let detailed = resolve_node_placement_detailed(
+            &nodes,
+            explicit_target,
+            text_hint,
+            project_id,
+            &extra_caps,
+        );
+
+        let candidates: Vec<PlacementCandidateScoreDto> = detailed
+            .candidates
+            .iter()
+            .map(|c| PlacementCandidateScoreDto {
+                node_id: c.node.node_id.clone(),
+                node_label: c.node.label.clone(),
+                online: c.node.online,
+                eligible: c.eligible,
+                score: c.score,
+                cpu_usage_percent: c.node.telemetry.cpu_used_percent(),
+                mem_used_percent: c.node.telemetry.mem_used_percent(),
+                disk_available_gib: c.node.telemetry.disk_available_gib(),
+                disk_available_percent: c.node.telemetry.disk_available_percent(),
+                active_builders: c.node.telemetry.active_builders,
+                combined_host_active_builders: c.node.telemetry.combined_host_active_builders,
+                has_existing_repo: c.has_existing_repo,
+                has_warm_build_cache: c.has_warm_build_cache,
+                rejection_reason: c.rejection_reason.clone(),
+            })
+            .collect();
+
+        let (chosen_node_id, chosen_node_label) = match &detailed.decision {
+            NodePlacementDecision::Explicit { node, .. }
+            | NodePlacementDecision::AutoMatched { node, .. }
+            | NodePlacementDecision::AutoDefault { node } => {
+                (Some(node.node_id.clone()), Some(node.label.clone()))
             }
-            NodePlacementDecision::AutoMatched {
-                node,
-                required_capabilities,
-                reason,
-            } => (
-                Some(node.node_id),
-                Some(node.label),
-                "capability_match".to_string(),
-                vec![
-                    reason,
-                    format!("Matched required capabilities: [{}]", required_capabilities.join(", ")),
-                ],
-            ),
-            NodePlacementDecision::AutoDefault { node } => {
-                // Pick highest-scoring eligible candidate when multiple online nodes exist
-                let best = candidates
-                    .iter()
-                    .filter(|c| c.eligible)
-                    .max_by_key(|c| c.score);
-                if let Some(b) = best {
-                    let mut r = vec![format!(
-                        "Highest capacity score ({}) among {} online machine(s)",
-                        b.score,
-                        candidates.iter().filter(|c| c.online).count()
-                    )];
-                    if let (Some(cpu), Some(mem)) = (b.cpu_usage_percent, b.mem_used_percent) {
-                        r.push(format!(
-                            "Observed load: CPU {:.0}%, RAM {:.0}%, {} active builder(s)",
-                            cpu, mem, b.active_builders
-                        ));
-                    }
-                    (
-                        Some(b.node_id.clone()),
-                        Some(b.node_label.clone()),
-                        "capacity_balanced".to_string(),
-                        r,
-                    )
-                } else {
-                    (
-                        Some(node.node_id),
-                        Some(node.label),
-                        "auto_default".to_string(),
-                        vec!["Defaulted to local leader node".to_string()],
-                    )
-                }
-            }
-            NodePlacementDecision::UnsatisfiedRequirement { reason, .. } => (
-                None,
-                None,
-                "unsatisfied".to_string(),
-                vec![reason],
-            ),
+            NodePlacementDecision::UnsatisfiedRequirement { .. } => (None, None),
         };
+        let strategy = detailed.strategy;
+        let mut reasons = detailed.reasons;
 
         if let Some(ref chosen_id) = chosen_node_id
             && let Some(c) = candidates.iter().find(|x| &x.node_id == chosen_id)
-            && !reasons.iter().any(|r| r.contains("CPU"))
+            && !reasons.iter().any(|r| r.contains("Capacity on"))
         {
-            if let (Some(cpu), Some(mem)) = (c.cpu_usage_percent, c.mem_used_percent) {
-                reasons.push(format!(
-                    "Capacity on `{}`: CPU {:.0}%, RAM {:.0}%, {} active builder(s)",
-                    c.node_label, cpu, mem, c.active_builders
-                ));
-            }
+            let cpu_s = c
+                .cpu_usage_percent
+                .map(|v| format!("{v:.0}%"))
+                .unwrap_or_else(|| "n/a".into());
+            let mem_s = c
+                .mem_used_percent
+                .map(|v| format!("{v:.0}%"))
+                .unwrap_or_else(|| "n/a".into());
+            let disk_s = match (c.disk_available_gib, c.disk_available_percent) {
+                (Some(g), Some(p)) => format!("{g:.1} GiB ({p:.1}% free)"),
+                (Some(g), None) => format!("{g:.1} GiB free"),
+                _ => "n/a".into(),
+            };
+            reasons.push(format!(
+                "Capacity on `{}`: disk {disk_s}, CPU {cpu_s}, RAM {mem_s}, {} active builder(s) ({} on shared host)",
+                c.node_label, c.active_builders, c.combined_host_active_builders
+            ));
         }
 
         let decision = PlacementDecisionRecordDto {
@@ -3937,16 +4108,6 @@ impl AnvilRuntime {
             switched: switch_immediately,
             summary: desc,
         })
-    }
-}
-
-trait NodeLabelMatch {
-    fn label_matches(&self, label: &str) -> bool;
-}
-
-impl NodeLabelMatch for anvil_protocol::NodeResourceSnapshot {
-    fn label_matches(&self, label: &str) -> bool {
-        self.node_label.eq_ignore_ascii_case(label)
     }
 }
 

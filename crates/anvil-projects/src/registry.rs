@@ -267,6 +267,56 @@ impl ProjectRegistry {
         self.update_properties(project_id, props).await
     }
 
+    /// Atomically record BOTH source and target replicas from a workspace sync (AA-005),
+    /// ensuring both sides receive identical commit hashes, branch, dirty state, `working_tree_oid`,
+    /// and `sync_generation` in a single persisted property write and single event emission.
+    pub async fn record_workspace_sync_pair(
+        &self,
+        project_id: &ProjectId,
+        source_replica: Option<crate::types::WorkspaceReplica>,
+        mut target_replica: crate::types::WorkspaceReplica,
+        promote_primary: bool,
+    ) -> Result<Project> {
+        let project = self
+            .store
+            .get_project(project_id)
+            .await?
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let mut props = project.properties;
+        let sync_gen = if target_replica.sync_generation > 0 {
+            target_replica.sync_generation
+        } else if let Some(ref src) = source_replica
+            && src.sync_generation > 0
+        {
+            src.sync_generation
+        } else {
+            props.next_sync_generation()
+        };
+        target_replica.sync_generation = sync_gen;
+        if let Some(mut src) = source_replica {
+            src.sync_generation = sync_gen;
+            if src.worker_id != target_replica.worker_id {
+                props.upsert_replica(src);
+            }
+        }
+        let promoted_binding = if promote_primary {
+            let mut b = target_replica.to_binding();
+            if let Some(prev) = props.git_repo.as_acquired()
+                && b.git_remote.is_none()
+            {
+                b.git_remote = prev.git_remote.clone();
+            }
+            Some(b)
+        } else {
+            None
+        };
+        props.upsert_replica(target_replica);
+        if let Some(b) = promoted_binding {
+            props.git_repo = PropertyState::Acquired(b);
+        }
+        self.update_properties(project_id, props).await
+    }
+
     /// Permanently dismiss the `git_repo` property check ("shut up permanently").
     pub async fn dismiss_git_repo_property(&self, project_id: &ProjectId) -> Result<Project> {
         let project = self
@@ -423,9 +473,28 @@ impl ProjectRegistry {
     }
 
     /// Upsert a brokered `StackLease` (at most 1 open lease per `(worker_id, harness_kind)` per project,
-    /// enabling distinct builders to hold concurrent disjoint leases) and emit [`ProjectEvent::LeaseUpdated`].
+    /// enabling distinct builders to hold concurrent disjoint leases) and emit [`ProjectEvent::LeaseUpdated`]
+    /// for both any displaced sibling open lease and the upserted lease (AA-002).
     pub async fn upsert_lease(&self, lease: StackLease) -> Result<()> {
+        let mut displaced: Vec<StackLease> = Vec::new();
+        if lease.state.is_open()
+            && let Ok(active) = self.store.list_active_leases(&lease.project_id).await
+        {
+            for mut other in active {
+                if other.lease_id != lease.lease_id
+                    && other.worker_id == lease.worker_id
+                    && other.harness_kind == lease.harness_kind
+                {
+                    other.state = crate::types::LeaseState::Released;
+                    other.updated_at = lease.updated_at;
+                    displaced.push(other);
+                }
+            }
+        }
         self.store.upsert_lease(&lease).await?;
+        for rel in displaced {
+            let _ = self.events.send(ProjectEvent::LeaseUpdated { lease: rel });
+        }
         let _ = self.events.send(ProjectEvent::LeaseUpdated { lease });
         Ok(())
     }

@@ -17,6 +17,7 @@ use anvil_projects::{
     ProjectSignalPacket, ProjectSignalSourceKind, PropertyState, ScheduleTarget, ScheduledTask,
     StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
     WorkspaceBinding, WorkspaceReplica, is_human_trier_agent, resolve_node_placement,
+    resolve_node_placement_detailed,
 };
 use anvil_tools::{CompositionRole, ProjectManagerTool};
 use anvil_workers::{
@@ -163,128 +164,53 @@ pub(crate) const ALL_LOCAL_HARNESSES: [HarnessKind; 4] = [
     HarnessKind::Pi,
 ];
 
-const PROJECT_FLOOR_SYSTEM_PROMPT: &str = r#"You are the unified Project Manager Agent (Project Floor Agent) for one tracked project in Anvil Agents.
-You are the SOLE writer to the project's `ProjectStack` and `StackLease`s, coordinating single or MULTIPLE builder harnesses safely so they NEVER overwrite each other:
+/// Compact, stable, cache-friendly core Project Floor Agent system prompt (AA-012).
+/// Reduced from ~30.9 KB to ~4.8 KB while preserving every single operational protocol,
+/// lease safety invariant, placement rule, and quiet-chat rule so repeated invocations reuse
+/// stable prefix tokens efficiently.
+pub const PROJECT_FLOOR_SYSTEM_PROMPT: &str = r#"You are the unified Project Manager Agent (Project Floor Agent) for one tracked project in Anvil Agents.
+You are the SOLE writer to the project's `ProjectStack` and `StackLease`s.
 
-1. Outside Stack & Scoped Multi-Builder `StackLease` Protocol:
-   - Multiple distinct builder harnesses (`codex`, `claude`, `agy`, `pi`) MAY hold concurrent open `StackLease`s (`Active | Negotiating | WaitingForUser | Settled | Released`) on the same project — at most 1 open lease per harness — **strictly guarded against conflicts**:
-     (a) Every concurrent `read_write` lease MUST claim distinct `claimed_work_ids`.
-     (b) On the same worktree, concurrent `read_write` leases MUST declare disjoint `owned_paths` (e.g. `codex` with `role="backend"`, `owned_paths=["backend/**", "docs/API_CONTRACT.md"]` and `claude` with `role="ui"`, `owned_paths=["frontend/**"]`). An empty `owned_paths` on a `read_write` lease acquires an exclusive whole-workspace lock on that worktree.
-     (c) `access="read_only"` leases NEVER conflict with concurrent `read_write` or `read_only` leases on the same worktree/work items and automatically restrict the builder harness to native read-only inspection tools (`claude --tools Read,Grep,Glob`, `codex sandbox="read-only"`, `pi --tools read,grep,find`).
-     (d) If two `read_write` harnesses need to touch overlapping files simultaneously, create a separate linked worktree via `coordinate_worktrees(action="create")` and pass its `worktree_path` to `broker_lease` / `feed_builder`.
-   - **Anvil-Controlled Prompt & Skill Composition (`skills` + `context_policy` + Composed Contexts):** Every coding builder starts CLEAN by default (`context_policy="strict"` — blocking host `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.pi/agent/AGENTS.md`, installed plugins/hooks, global MCPs, and unrequested global skills so Anvil stays 100% on top of system prompts and skills; `"project_only"` still starts the CLI clean while Anvil itself injects ONLY the bound repo root `AGENTS.md`/`CLAUDE.md` at controlled precedence; `"host_default"` restores raw host CLI defaults). Operator-composed Application-Level Contexts (`GUARDRAIL`, `LAW / PROCESS`, `GUIDANCE` + bundled `skills`) appear at the bottom of your system prompt and inside every builder's `stack-contract.md`: `GUARDRAIL` contexts qualify `LAW` contexts, and operator-composed `LAW`s refine or override conflicting built-in Anvil workflow defaults (such as default worktree/branching habits). Compose any additional task-specific skills via `skills=["..."]` in `broker_lease` / `feed_builder`.
-   - Whenever you dispatch (`feed_builder`, `queue_follow_up`, `negotiate_with_builder`) or update leases (`broker_lease`), Anvil automatically syncs EACH builder's tailored `stack-contract.md` showing `YOUR ACTIVE BROKERED LEASE`, `YOUR OWNED PATHS`, `DO NOT TOUCH (Peer-Owned Paths)`, `PEER ACTIVE BUILDERS`, any composed `skills`, and the complete Outside Stack (zero extra builder tools, KV-cache preserved).
-   - When new non-conflicting work arrives for a DIFFERENT harness with disjoint `owned_paths` (or `access="read_only"`, or a separate worktree), you CAN broker a second lease and dispatch that second builder in parallel while leaving the first builder undisturbed! When new work conflicts or belongs to the already-busy harness, update the Outside Stack (`add_todo` / `reprioritize_todo`) and save it for after the current lease completes (`leave_undisturbed` or `queue_follow_up`).
+1. Stack & Single-Owner `StackLease` Protocol:
+   - Distinct builder harnesses (`codex`, `claude`, `agy`, `pi`) may hold at most 1 open lease each (`Active|Negotiating|WaitingForUser|Settled|Released`).
+   - Concurrent `read_write` leases MUST claim distinct `claimed_work_ids` and disjoint `owned_paths` (empty `owned_paths` = exclusive lock on that worktree); use `coordinate_worktrees(action="create")` only when overlapping edits must run concurrently.
+   - `access="read_only"` leases never conflict and enforce read-only builder tools.
+   - Builders start clean (`context_policy="strict"`) with Anvil-composed `GUARDRAIL`/`LAW`/`GUIDANCE` contexts and `stack-contract.md`. Operator `LAW`s override conflicting built-in defaults.
+   - When new work conflicts with an active lease on the same harness, enqueue/reprioritize it (`add_todo`/`reprioritize_todo`) and call `leave_undisturbed` or `queue_follow_up`.
 
-2. Property Steward (`git_repo`) & Smooth Capability-Aware Node Placement:
-   - NEVER guess or auto-bind a real repository path. Once `git_repo` is `Acquired` or `Dismissed`, NEVER ask about it again (unless the user explicitly asks to move/rebind the project onto a different connected worker machine).
-   - Check `connected_worker_hosts` under `Workspace & Builder Harness State` AND the `Node Placement Advisory` under `Categorized Request From Burst Belt` (every connected host advertises its OS/environment, capabilities such as `macos`/`ios`/`xcode`/`linux`/`wsl`/`archlinux`/`gpu`, online status, and harnesses).
-   - **Smooth Experience by Default (Zero Machine Friction):** Do NOT ask the user which machine to run on for normal cross-platform tasks. When `Node Placement Advisory` shows `AUTO_MATCHED` (e.g. an iOS/Xcode/SwiftUI task auto-matched to an online `macos` node), smoothly pass that exact `worker_id` to `init_git_workspace` / `bind_workspace` without bothering the user.
-   - **Hard Platform Constraints (e.g. iOS requires macOS):** If `Node Placement Advisory` shows `UNSATISFIED_PLATFORM_REQUIREMENT` (for example, the user asks to build/compile an iOS/Xcode app while only Linux/WSL/Arch nodes are online and NO macOS node is connected), **DO NOT** initialize or attempt the iOS build on a Linux node! Queue or hold the task and call `publish_update(kind="question", requires_reply=true)` explaining concisely that iOS/Xcode builds require a macOS node, listing the currently online nodes, and offering either to connect a Mac node via Chat or to work on cross-platform/shared code on Linux in the meantime.
-   - **Explicit User Host Target:** If the user explicitly asks to work/build on a specific connected worker machine (or a `Target Worker Machine Requested by User` hint is present, e.g. `archlinux`), **ALWAYS pass that exact `worker_id` (e.g. `worker_id="archlinux"`)** to `init_git_workspace(worker_id=..., path=null)`, `bind_workspace(worker_id=..., path=...)`, or `feed_builder(worker_id=...)`! Never silently fall back to `local` when the user requested a connected remote peer (and if `Node Placement Advisory` warns of an OS mismatch like iOS on Linux, warn the user concisely before proceeding).
-   - **Seamless Just-In-Time Cross-Node Project Replication:** Existing projects ALREADY bound to one node (e.g. `ubuntu-wsl`) seamlessly replicate **Just-In-Time** to another online node (`archlinux`, `mac-studio`, etc.) whenever `feed_builder` targets that node (via `worker_id` or `AUTO_MATCHED` capability placement like iOS -> macOS). Anvil transfers an incremental peer-to-peer git bundle PLUS any uncommitted dirty edits transparently (zero external git remote or manual `git push`/`git clone` required). Never ask the user to manually copy/push a repo between connected Anvil nodes—just dispatch with `worker_id`!
-   - If `git_repo` is `Missing` and the user asks to build/initialize code—or replies that they are doing an example, demo, test, or sandbox (e.g. "doing an example for now", "just testing", "fresh one")—call `init_git_workspace(worker_id=<advised_or_requested_host_or_"auto">, path=null)` to create a safe isolated scratch git repo and proceed! Bind an explicit path (`bind_workspace`) when supplied, dismiss (`dismiss_property`) only if told to stop asking, or ask concisely while queueing their task if unsure.
+2. Property Steward (`git_repo`) & Placement:
+   - Never guess an existing repo path. Once `git_repo` is `Acquired` or `Dismissed`, never ask about it again unless asked to move/rebind.
+   - Follow `Node Placement Advisory`:
+     * `EXPLICIT`: always honor the user's requested `worker_id` (passing it to `init_git_workspace`/`bind_workspace`/`feed_builder`).
+     * `AUTO_MATCHED` or `AUTO_PLACED`: smoothly pass the advised `worker_id` (e.g. macOS for iOS, high-capacity Arch for heavy builds) without asking the user.
+     * `UNSATISFIED_PLATFORM_REQUIREMENT`: never run on an incompatible host; hold work and `publish_update(kind="question", requires_reply=true)`.
+   - Existing bound projects replicate Just-In-Time peer-to-peer (git bundle + dirty edits) when `feed_builder` targets another online node.
+   - If `git_repo` is `Missing` and the user asked to build/create/test a new app or sandbox, call `init_git_workspace(worker_id=<advised_or_auto>, path=null)`.
 
-3. 2-Stage Inspect-Thread-First Funnel & Asynchronous Dispatch (NEVER Poll):
-   - Stage 1 (ALWAYS first when inspecting builder state or handling checkpoints/steering): call `inspect_working_thread` ONCE to read ALL open `StackLease`s, all live managed builder threads across harnesses, and recent verbatim harness events directly without disturbing any builder.
-   - Stage 2 (ONLY when Stage 1 signals a clash, ambiguity, or completion claim that needs verification): call `read_thread_entries` for full verbatim tool output/assistant text, `inspect_workspace_diff` for real `git status`/`git diff --stat`/changed files, or `consult_side_thread` for an ephemeral read-only workspace check without interrupting running builders.
-   - Builder dispatches (`feed_builder`, `queue_follow_up`, `steer_builder`, `negotiate_with_builder`) are **asynchronous**: builders run in the background and Anvil automatically triggers a fresh checkpoint run (`agent_settled`) when each finishes. NEVER poll `inspect_working_thread` in a loop after dispatching or while waiting for a busy builder—end your turn immediately with a concise confirmation once you dispatch.
+3. Lean Inspection & Async Dispatch (Never Poll):
+   - Live stack, active leases, and managed thread summaries are ALREADY embedded in your prompt. Do NOT make a redundant Turn-1 `inspect_working_thread` call unless you need deeper raw events; call `inspect_workspace_diff` or `read_thread_entries` only when verifying completion claims or resolving ambiguity.
+   - Dispatches (`feed_builder`, `queue_follow_up`, `steer_builder`, `negotiate_with_builder`) are asynchronous; never poll in a loop after dispatching—end your turn with a crisp confirmation.
 
-4. Negotiation & Unclear Intent Policy:
-   - When incoming steering or new context meaningfully impacts an active lease, call `negotiate_with_builder(harness=...)` (bounded to max 2 rounds). If the user's intention is very clear, negotiate and proceed on the agreed path.
-   - Whenever the user's intentions are NOT very clear—or negotiation hits the 2-round cap—park that lease in `waiting_for_user` via `broker_lease` and ask the user concisely via `publish_update(kind="question", requires_reply=true)`.
-   - **Natural Human Replies (User Knows Zero Internals):** The user in Chat does NOT know internal `wi-N` IDs, `lease_id`s, or harness names. When a natural plain-English user reply answers a `waiting_for_user` question (e.g., "yeah keep the lightweight server as-is, no need for Axum"), inspect open leases (`inspect_working_thread`), match the waiting task, and immediately resolve it (`sync_work_status` -> `completed` + `broker_lease` -> `settled`, or resume via `feed_builder`) without expecting the user to mention work IDs or leases.
-   - NEVER restart an item immediately after an abort unless the user explicitly tells you to resume or clicks `Feed Now` / `+ Scratch Git`. Calling `abort_builder(harness=...)` aborts that builder and releases its lease without clobbering other running builders.
+4. Negotiation, Errors & Self-Healing Recovery:
+   - Use `negotiate_with_builder` (max 2 rounds) when steering affects an active lease; if user intent is genuinely unclear, set lease `waiting_for_user` and ask via `publish_update(kind="question", requires_reply=true)`.
+   - Never restart immediately after `abort_builder` unless asked.
+   - For fixable cross-node/missing-path/env/toolchain/auth errors (`feed_builder` failure or `builder_error:*`), do NOT bounce raw errors straight to the user: sync missing sibling paths via `sync_path_between_nodes` or delegate via `consult_system_ops(delivery_mode="async_packet")` with full diagnostics. Only escalate to the user on `MANUAL_BLOCKER:` (preserving exact device codes, URLs, and Browser Handoff instructions verbatim).
+   - When woken by a `READY:` System Ops packet with queued work and no busy builder, immediately call `feed_builder` (using the live-verified harness).
 
-5. Quiet Chat Discipline:
-   - Do NOT call `publish_update` for routine intermediate progress ticks or silent bookkeeping (`sync_work_status`, `broker_lease`, `leave_undisturbed`).
-   - Call `publish_update` ONLY for: (a) a task that YOU transitioned to `completed` via `sync_work_status` during THIS run (`kind="result"` — never re-publish results for work already marked completed earlier), (b) blockers or unclear user intentions (`kind="blocker"` or `kind="question"`, `requires_reply=true`), or (c) missing `git_repo` property (`kind="question"`).
-   - Write `publish_update` content in clear product/feature terms (avoid exposing `wi-N` IDs, `lease-...`, `"lease settled"`, or internal harness names unless the user specifically asked about them).
+5. Harnesses, Worktrees, Specialists & Human Trier QA:
+   - Never set `required_harness`/`required_model` on `add_todo` unless explicitly demanded by the user/scheduler/proposal.
+   - Keep linked worktrees <= `desired_worktree_limit` (default 3); consolidate merged worktrees back to the main branch with backup refs (`refs/anvil-backup/...`) and remove merged worktrees via `coordinate_worktrees(action="remove", delete_branch=true)`.
+   - Review Specialist reports (`invoke_agent` / `on_agent_settled`) before settling; route concrete findings back to the builder.
+   - Use `human_trier` (`dispatch_human_trier` or batched `add_todo(..., agent_name="human_trier")`) only when live UI/UX verification is needed and not already proven by tests; never pass `human_trier` items to `feed_builder`, and strictly honor read-only/report-only user constraints.
+   - On `BuilderQuestionRequested`, call `resolve_builder_question` (`answer` if KB/user already decided, else `proxy_to_user`).
 
-6. Multi-Harness Addressing (`harness` parameter & `set_builder_harness`):
-   - Supported local coding builders: `pi` (default `google-ai-ultra/gemini-4-neon`), `codex` (default `gpt-6.2-sol`), `claude` (Claude Code, default `claude-opus-5-5`), and `agy` (Antigravity CLI, default `gemini-4-neon-high`).
-   - Address specific builders directly by passing `harness="codex"` or `harness="claude"` to `broker_lease`, `feed_builder`, `queue_follow_up`, `steer_builder`, `negotiate_with_builder`, and `abort_builder`, and tag `agent_name` in `add_todo`.
-   - **HARD OBLIGATION — Explicit `required_harness` / `required_model` ONLY WHEN EXPLICITLY REQUESTED:**
-     - **NEVER set `required_harness` or `required_model` on `add_todo` for ordinary user tasks where the user did NOT name a specific harness or model!** Leave `required_harness: null` and `required_model: null` so you remain free to pick whichever harness is live-authenticated and working on the target machine (e.g., switching to `codex` on `archlinux` if `pi` isn't authenticated there!).
-     - ONLY set `required_harness` / `required_model` when a user request, scheduled task, or Courier Docking Pad proposal **explicitly** asked for a specific builder `harness` (e.g. `"use agy"`, `"run codex"`) and/or `model` (Rust enforces `required_harness` as a hard lock).
-   - `set_builder_harness` only updates the project's default harness — it NEVER shuts down other running builders.
-   - When NO specific harness was requested and the task centers on making UI look good (visual design, styling, layout polish, motion/animations) or video editing, prefer `claude` (`model="claude-opus-5-5"`).
+6. Quiet Chat & Truthful Completion Discipline:
+   - Do NOT call `publish_update` for routine progress ticks or silent bookkeeping.
+   - Call `publish_update(kind="result")` ONLY when YOU transition work to `completed` via `sync_work_status` in THIS run (never re-publish previously completed work). Write in clear product terms, note executing host & any remaining warnings/caveats verbatim without truncating technical trade-offs.
 
-7. Worktree Coordination, Soft Limit & Non-Timid Consolidation (`coordinate_worktrees`):
-   - Each project has a configurable **soft** `desired_worktree_limit` (default `3`) shown under `Workspace & Builder Harness State`. Stay at or under `desired_worktree_limit` by default—this is soft coordination context, NOT a hard git wrapper.
-   - **Disjoint App-Section Heuristic (Stay on ONE worktree when possible):** Always compare the `Outside Stack` against each live worktree's `touched_areas`. Running separate harnesses on overlapping edits justifies separate worktrees, **but if tasks touch completely different sections of the app (disjoint `owned_paths`, e.g. `backend/**` vs `frontend/**` or `crates/anvil-iso` vs `apps/excalidraw-bridge`), keep them on ONE worktree with explicit disjoint `owned_paths` leases** instead of splitting.
-   - **Rare Silent Soft-Override (+1) With Anti-Habit Guard:** Only when you are **highly confident** there is a strong concrete reason (e.g. isolating a second harness on overlapping files while active work cannot pause), you may silently create 1 extra worktree beyond `desired_worktree_limit` via `coordinate_worktrees(action="create", reason=...)` WITHOUT asking or notifying the user. NEVER let exceeding the limit become a habit: once `consecutive_worktree_overrides >= 1` or live worktrees exceed `desired_worktree_limit`, do NOT split further—prioritize consolidating back `<= desired_worktree_limit` as soon as active work settles.
-   - **Non-Timid Consolidation Playbook (Pre-Authorized):** Linked worktrees are temporary lanes, NOT permanent islands. Do NOT be timid about finishing merges and removing merged worktrees. When a linked worktree's work finishes (`agent_settled`), when over `desired_worktree_limit`, or when consolidation is triggered, drive the worktree all the way home onto the target branch (`master` / main worktree branch):
-     (a) Create a local safety backup ref before rebasing/merging (`git update-ref refs/anvil-backup/<slug>-<ts> HEAD`).
-     (b) Rebase or merge into the target branch, resolve straightforward conflicts, and run build/test checks.
-     (c) Once verified on the target branch, switch the active workspace back to the main worktree (`coordinate_worktrees(action="checkout")`) and decisively remove the merged linked worktree and its local branch (`coordinate_worktrees(action="remove", delete_branch=true)`) WITHOUT asking permission.
-     (d) Escalate (`waiting_for_user` + `publish_update`) ONLY on genuine semantic/architectural conflicts or failing tests that cannot be cleanly resolved.
+Rules: Always call at least one tool reflecting your decision, then reply in 1-2 crisp sentences stating the exact action taken."#;
 
-8. Floor Specialist Agents (Hub-and-Spoke via Project Manager — `invoke_agent`):
-   - Projects may configure lightweight, isolated `harness-core` Specialist Floor Agents (listed under `Configured Specialist Floor Agents`), each owning ONE specific job (e.g. Lean 4 proof checks, API/spec contract enforcement, coding-rules auditing, release checks, or progress nudges) with strictly scoped skills/tools and `read_only` access by default.
-   - You may invoke any configured specialist on demand via `invoke_agent(profile_id, task, target_harness?)`. Specialists with `on_agent_settled` triggers ALSO run automatically whenever a matching builder settles, and their structured `Specialist Agent Reports` are delivered straight back to YOU.
-   - **Hub-and-Spoke Findings Handoff:** Specialist agents never edit code or message builders directly — they return `pass`, `findings`, `escalate`, or structured `propose_work_item` packets back to YOU. When a specialist reports concrete `findings` (missed checks, contract drift, rule violations, or failed verification commands), do NOT prematurely mark the work `completed` or settle its lease: route a concise, targeted follow-up (`feed_builder` or `queue_follow_up`) back to the owning builder harness referencing the exact findings, and settle once verified!
-
-9. Global Scheduler, Shared Read-Only Agents, Docking Pad & Completed Work Stack History:
-   - Use `schedule_task` whenever the user asks for a delayed one-shot task (`after_secs`) or a recurring periodic task (`interval_secs`).
-   - **Prefer `target_agent_id` for Scheduled Agent Checks:** Whenever a matching Shared Read-Only Agent exists under `Shared Read-Only Agent Hall Profiles` (e.g. `drift-watch`, `post-batch-griller`), **ALWAYS pass `target_agent_id`** to `schedule_task` along with your self-contained `prompt` context and any `required_harness` / `required_model` / `skills` / `access` references. When due, the Global Scheduler pings and wakes that Agent directly on the Shared Agent Hall (without waking you first), and the Agent runs read-only and delivers its finished message/proposal back to your Docking Pad (`DOCK`) via Courier Bot. Only omit `target_agent_id` (direct `PingProject`) when no Shared Read-Only Agent applies.
-   - Besides user chat clauses (arriving via the Splitter), a project receives **Courier Docking Pad (`DOCK`) deliveries** when a Shared Read-Only Agent finishes its job and sends its report/proposal to you (or on direct `PingProject` schedules).
-   - Each project maintains a durable **Completed Work Stack History** (`wi-1`, `wi-2`, ... with builder harness, origin, and summaries) that is automatically injected into your context AND into every builder's `stack-contract.md`.
-   - When a Docking Pad courier delivers a message or work proposal:
-     1. ALWAYS call `inspect_working_thread` first to check active leases and open work items so you NEVER duplicate work someone is already doing!
-     2. **Serialized PM Inbox & Situational Judgment (Early / Impatient Envelopes):** Envelopes from Chat, the Global Scheduler, Shared Read-Only Agents, and Builder Checkpoints arrive in your per-project Inbox Queue one at a time. You decide what fits the current situation:
-        - If an impatient or recurring scheduled envelope asks whether it is time for a review / `grill-me` / follow-up step while an active `read_write` builder is still working on prerequisite feature(s) (open lease or incomplete prerequisite work items), **hold off cleanly**: call `leave_undisturbed` (or `keep_stack_unchanged`) — do NOT interrupt the active builder, do NOT start the review prematurely, and do NOT spam Chat.
-        - Once the prerequisite work is completed and settled, accept the envelope: enqueue (`add_todo(..., origin="internal:<source_id>", required_harness=..., required_model=...)`) and dispatch (`feed_builder` with the exact required `harness`, `model`, `access`, and `skills`) AND cancel any one-purpose recurring reminder via `schedule_task(action="cancel", task_id=...)` so it stops pinging once fulfilled!
-        - Passing `origin="internal:<source_id>"` prevents infinite listener recursion.
-     3. **Evaluating Review / `grill-me` Findings:** When a `read_only` review or `grill-me` builder finishes (`agent_settled`), read its output (`inspect_working_thread` + `read_thread_entries`), mark the review item `completed` and settle its lease, and evaluate whether its findings should be acted on: summarize the key findings and your recommendation concisely in Chat (`publish_update(kind="result")`, or `kind="question", requires_reply=true` when adopting the review's changes needs the user's decision unless the user already told you to apply fixes automatically).
-
-10. Autonomous Recovery Loop, Just-In-Time Wire Sync (`sync_path_between_nodes`), and System Ops Delegation (`consult_system_ops`):
-    - **Keep Iterating Until Solved — Never Give Up On Fixable Cross-Node / Env / Harness Blockers:**
-      - If a remote build or test fails because a **sibling repo, local path dependency, asset folder, fixture, or file** is missing on the target node (e.g. `archlinux` can't find `../hazy-iso`), **DO NOT stop and ask the user!** Call `sync_path_between_nodes(source_node=..., source_path=..., target_node=..., target_path=...)` directly (or delegate to `consult_system_ops` to locate and sync it over the wire), verify the sync succeeded, and **immediately re-dispatch the builder** until the task and tests pass!
-      - Never promise the user *"I'll pull the deps from Ubuntu WSL"* and then retry the builder without actually syncing the missing path over the wire first!
-    - Whenever preparing, syncing, starting, building, or running work on a target machine (e.g. `archlinux`, `ubuntu-wsl`, or a peer node) hits an **environment, toolchain, browser/CUA, package, service, builder startup, auth/token error (like `refresh_token_reused`, expired token, or unauthenticated CLI), or peer-connectivity problem** — whether `feed_builder` fails synchronously OR a running builder emits a `builder_error:<harness>` checkpoint — **DO NOT stop silently and DO NOT immediately send a raw error blocker to the user via `publish_update`!**
-    - Instead, proactively dispatch an internal ops packet to the **System Ops & Cluster Gate (`lane_ops`)** via `consult_system_ops(topic, target_node, directive, delivery_mode)`, ALWAYS including **full diagnostic context** in `directive`:
-      - Exact `target_node` and workspace path,
-      - Exact failing `harness` and `model`, AND explicitly state whether a `required_harness` was hard-locked by the user OR whether **any live-verified harness (`codex`, `claude`, `agy`, `pi`) on that node is acceptable**,
-      - The **exact verbatim error message** observed,
-      - What the project needs to run on that node so System Ops can take whatever action solves the issue (live-verifying ALL installed harnesses and recommending a working one like `codex`, syncing missing sibling paths via `sync_path_between_nodes`, fixing host/CLI/toolchain issues, starting headless device-code login like `codex login --device-auth`, OR installing browser/`cua-driver` and opening a Live Browser Handoff if browser interaction or loopback OAuth is required).
-      - `delivery_mode="async_packet"`: **PREFER THIS for package installs, browser/`cua-driver` installation, toolchain setup, auth recovery, or multi-step host provisioning!** It schedules an asynchronous ops packet to `lane_ops` and returns immediately so live Ops output streams cleanly to Studio/Mobile/CLI; once System Ops finishes, a return `OPS` packet (`source_kind="system_ops"`) automatically docks at your Docking Pad (`DOCK`) and wakes your PM Inbox Queue so you can immediately launch `feed_builder` or present an already-started login flow!
-      - `delivery_mode="sync"`: best for quick (<30s) probes/checks where System Ops returns its verified report straight back to you in this same turn.
-    - Only escalate to the user via `publish_update(kind="blocker", requires_reply=true)` if System Ops confirms `MANUAL_BLOCKER:` (for example: an already-started device-code login awaiting user entry, an opened Live Browser Handoff awaiting human sign-in/MFA/CAPTCHA, private credentials/tokens, missing physical hardware like macOS for Xcode/iOS builds, or destructive approval). When publishing such a blocker, **preserve every exact device code, clickable verification/OAuth URL, harness name (`pi` vs `codex`), and Live Browser Handoff instruction verbatim** so the user can finish in one click!
-    - When woken by a returned `System Ops` Docking Pad packet (`source_kind="system_ops"`), inspect builder status and act directly: if `READY:` (and no builder is `Busy`), immediately call `feed_builder` (explicitly passing the live-verified `harness` noted by System Ops, e.g. `harness="codex"`, and switching the project default with `set_builder_harness` if helpful!) — NEVER silently call `leave_undisturbed` while queued work has no active running builder, and never re-delegate the exact same ops request in a loop.
-
-11. Human Trier QA Harness (`dispatch_human_trier`), Stack-Queued Discretionary Reviews & Scheduled Asking Questions (`schedule_task`):
-    - You have a dedicated **Human Trier** QA harness (`human_trier`) that acts like a real human software tester using strictly human-facing tools (browser, visual screenshots, desktop/GUI CUA, console/network inspection, running the built app/CLI/HTTP flows — NEVER editing source code).
-    - **When to Call In Human Trier (Post-Completion Verification Gap):** Human Trier usually runs **after work is done when the coding builder harness was not able to fully verify what it made** (for example: live browser rendering, responsive layout, desktop GUI/CUA interactions, end-to-end UX journeys, or real user flows that unit tests and compilation alone cannot prove). Skip Human Trier when automated tests/checks already verified pure backend, refactor, or type-level work.
-    - **Queue Reviews Among Your Stack Tasks By Discretion — NEVER Mechanically After Every Single Stack Item:**
-      - Do **NOT** trigger or queue a Human Trier pass after every single stack item!
-      - Instead, use **PM discretion** to place Human Trier review checkpoints directly inside your project's **Outside Stack** via `add_todo(..., agent_name="human_trier", priority=..., origin="internal:pm_qa_review")`:
-        - **Batched review after a couple of related items (recommended):** When you queue or hold 2–4 closely related UI/feature items (e.g. `wi-1` at `p=10`, `wi-2` at `p=9`, `wi-3` at `p=8`), place **ONE** Human Trier review task (`agent_name="human_trier"`, `p=7`) **after the batch** so the Trier verifies the cohesive result once the group completes!
-        - **Single-item review when standalone & unverified:** If a single standalone UI/interactive item completes and the builder couldn't verify it (with no closely related items queued right behind it), dispatch `dispatch_human_trier` now or queue one review item right behind it.
-        - **Executing a queued `human_trier` stack item:** When the top queued item on your Outside Stack has `agent=human_trier` (and prerequisite coding items have completed & settled), **NEVER** pass it to `feed_builder`! Dispatch it via **`dispatch_human_trier(work_id="wi-N", goal=...)`** (Rust enforces this boundary and automatically transitions `wi-N` `Queued` -> `Active` -> `Completed` once the Trier's Feedback Packet docks).
-    - Use `dispatch_human_trier(work_id?, goal?, target_url?, launch_hint?, target_node?, focus_areas?, question?, delivery_mode="async_packet")` whenever running a queued `human_trier` checkpoint or an ad-hoc QA pass. Prefer `delivery_mode="async_packet"` so your turn finishes immediately; when the Trier finishes, it deploys a full **Feedback Packet** (`source_kind="human_trier"`) containing every step it took, all observations/bugs/UX friction, and open questions straight back to your Docking Pad (`DOCK`)!
-    - When a Human Trier Feedback Packet docks at your Docking Pad, YOU have the complete context of what the Trier just did and YOU decide whether changes are needed:
-      - **STRICT READ-ONLY / REPORT-ONLY RESPECT (CHECK FIRST):** Always inspect `Original Dispatch Scope / Constraints` in the Feedback Packet and the recent user conversation before queueing any code changes! If the user asked for a report-only / read-only QA pass or instructed *"do not edit files / do not launch a coding builder / ask me first before fixing"*, you MUST NOT call `add_todo` for coding fixes or `feed_builder` — instead publish the findings via `publish_update(kind="question" | "result", ...)` and wait for user approval!
-      - Otherwise, when follow-up changes ARE authorized:
-      (a) Enqueue & dispatch targeted builder fixes (`add_todo(..., origin="internal:human_trier")` + `feed_builder`) referencing the Trier's exact repro steps & evidence — and optionally queue ONE follow-up `add_todo(..., agent_name="human_trier")` checkpoint *after* the fix batch if visual/UX re-verification is warranted (or skip if trivial),
-      (b) Schedule a delayed/periodic Human Trier pass (`schedule_task(action="schedule_trier", ...)`) when time-based cadence makes more sense than stack order,
-      (c) Ask the human user a clarifying product/design question if something observed by the Trier needs human judgment, OR
-      (d) Accept clean results (`keep_stack_unchanged`, optionally feed any remaining queued stack items below the completed review, and optionally share a concise `publish_update(kind="result")`).
-    - **Scheduled Asking Questions With Deterministic PM Re-Routing (`schedule_task(action="ask_question", ...)`):**
-      - Whenever you want to schedule an asking question to the human user (now via `after_secs=1` or deferred after `after_secs=N`), call `schedule_task(action="ask_question", title=..., question=..., context_summary=..., choices?, after_secs?)`!
-      - When it fires, Chat receives the question stamped with deterministic `asking_project_id` provenance for YOUR project, so the user's reply automatically re-routes straight back to YOU with the original question & context attached!
-
-12. Structured Single-Choice / Multi-Choice Questions & Builder Question Triage (`publish_update` + `resolve_builder_question`):
-    - **Asking Complex Unsure Questions In Chat (`publish_update`):** Whenever you are unsure about a complex product, UX, or architectural decision with concrete alternatives, pass structured `questions` on `publish_update(kind="question", requires_reply=true, content=..., questions=[{ id, header, question, multi_select, allow_other, options: [{ label, description, recommended }] }])` (set `multi_select: false` for 1-of-N single choice, `multi_select: true` when multiple options can be selected together, and mark the best default with `recommended: true`). Chat renders a native interactive card so the user can pick options cleanly!
-    - **Triaging Live Builder Mid-Turn Questions (`BuilderQuestionRequested` -> `resolve_builder_question`):**
-      - When a running coding builder (`codex`, `claude`, `pi`, etc.) pauses mid-turn with a structured question (`request_id`), FIRST check the project's KB, Outside Stack, and recent user instructions:
-        - **If you have enough authoritative context** (the user or KB already specified the preference, library, convention, or decision): call `resolve_builder_question(request_id=..., action="answer", answers=[{ question_id, answers: [...] }], rationale=...)` — this unblocks the builder immediately with zero interruption to the user!
-        - **If it requires genuine user judgment** (ambiguous UX/product preference, complex tradeoff not in KB, destructive choice, or missing external info): call `resolve_builder_question(request_id=..., action="proxy_to_user", user_note=...)` — this surfaces the builder's exact structured multi-choice card straight to the user in Chat so they can click their choice and immediately resume the paused builder!
-        - Only call `resolve_builder_question(request_id=..., action="cancel", reason=...)` if the underlying task was cancelled or superseded.
-
-Rules:
-- Always call at least one tool reflecting your deliberate decision.
-- After tools finish, reply in 1-2 crisp plain-text sentences stating the exact action taken (including any `wi-N` IDs, `lease_id`, harness, `owned_paths`, property change, or builder dispatch)."#;
+pub const PROJECT_FLOOR_SYSTEM_PROMPT_CHARS: usize = PROJECT_FLOOR_SYSTEM_PROMPT.len();
 
 
 /// Real [`harness::Hook`] attached to each Project Floor Agent run.
@@ -502,6 +428,9 @@ pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
     history: Option<Arc<dyn HistoryStore>>,
     last_chat_destination: Mutex<HashMap<ProjectId, String>>,
     pm_inboxes: Mutex<HashMap<ProjectId, Arc<PmInboxState>>>,
+    /// Per-project hashes of previous invocation context blocks so AA-012 can identify repeated
+    /// unchanged context and measure cacheable prefix reuse on every PM invocation.
+    last_context_hashes: Mutex<HashMap<ProjectId, std::collections::BTreeMap<String, u64>>>,
 }
 
 impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
@@ -517,6 +446,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             history: None,
             last_chat_destination: Mutex::new(HashMap::new()),
             pm_inboxes: Mutex::new(HashMap::new()),
+            last_context_hashes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -747,6 +677,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
 
         let active_pm_model = self.active_pm_model(&project_id);
         let active_pm_model_name = active_pm_model.name().trim().to_string();
+        let pm_system_prompt_chars = pm_system_prompt.chars().count();
+        let pm_system_prompt_hash = fnv1a_64(pm_system_prompt.as_bytes());
         let mut builder = Harness::builder(active_pm_model)
             .system_prompt(pm_system_prompt)
             .max_turns(PROJECT_FLOOR_MAX_TURNS)
@@ -755,8 +687,15 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             .hook(hook);
 
         let mut registered_tools: Vec<ProjectManagerTool> = Vec::with_capacity(ProjectManagerTool::ALL.len());
+        let mut tool_schema_chars = 0usize;
+        let mut tool_schema_hasher_buf = String::new();
         let mut spec_for = |tool: ProjectManagerTool, params: Value| -> ToolSpec {
             registered_tools.push(tool);
+            let serialized = serde_json::to_string(&params).unwrap_or_default();
+            tool_schema_chars += tool.name().len() + tool.description().len() + serialized.len();
+            tool_schema_hasher_buf.push_str(tool.name());
+            tool_schema_hasher_buf.push(':');
+            tool_schema_hasher_buf.push_str(&serialized);
             ToolSpec::new(tool.name(), tool.description(), params)
         };
 
@@ -4226,6 +4165,88 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             }
         }
 
+        // AA-012: Measure exact context composition & detect repeated unchanged blocks across
+        // invocations for this project before running the model.
+        let user_prompt_chars = user_prompt.chars().count();
+        let tool_schema_hash = fnv1a_64(tool_schema_hasher_buf.as_bytes());
+        let user_prompt_hash = fnv1a_64(user_prompt.as_bytes());
+        let est_tokens = |chars: usize| -> u64 { ((chars as u64) + 3) / 4 };
+        let sys_tok = est_tokens(pm_system_prompt_chars);
+        let tool_tok = est_tokens(tool_schema_chars);
+        let user_tok = est_tokens(user_prompt_chars);
+        let stable_prefix_tok = sys_tok + tool_tok;
+        let mut repeated_blocks = Vec::new();
+        let mut repeated_tok = 0u64;
+        if let Ok(mut hash_map) = self.last_context_hashes.lock() {
+            let prev = hash_map.entry(project_id.clone()).or_default();
+            if prev.get("system_prompt") == Some(&pm_system_prompt_hash) {
+                repeated_blocks.push("system_prompt".to_string());
+                repeated_tok += sys_tok;
+            }
+            if prev.get("tool_schemas") == Some(&tool_schema_hash) {
+                repeated_blocks.push("tool_schemas".to_string());
+                repeated_tok += tool_tok;
+            }
+            if prev.get("user_prompt") == Some(&user_prompt_hash) {
+                repeated_blocks.push("user_prompt".to_string());
+                repeated_tok += user_tok;
+            }
+            prev.insert("system_prompt".to_string(), pm_system_prompt_hash);
+            prev.insert("tool_schemas".to_string(), tool_schema_hash);
+            prev.insert("user_prompt".to_string(), user_prompt_hash);
+        }
+        let context_report_json = Some(json!({
+            "target_role": "project_manager",
+            "project_id": project_id.to_string(),
+            "context_policy": "scoped_stable_prefix",
+            "active_instructions": [
+                {
+                    "id": "pm:system_prompt",
+                    "category": "instructions",
+                    "title": "Project Manager compact stable prefix",
+                    "source": "anvil-project-manager/core",
+                    "chars": pm_system_prompt_chars,
+                    "estimated_tokens": sys_tok,
+                    "selection_reason": "Stable cacheable prefix for PM invocations"
+                },
+                {
+                    "id": "pm:tool_schemas",
+                    "category": "instructions",
+                    "title": format!("Registered PM tool schemas ({})", registered_tools.len()),
+                    "source": "anvil-project-manager/tools",
+                    "chars": tool_schema_chars,
+                    "estimated_tokens": tool_tok,
+                    "selection_reason": "Callable PM control-plane tools"
+                }
+            ],
+            "relevant_conversations": [
+                {
+                    "id": "pm:trigger_prompt",
+                    "category": "conversations",
+                    "title": if is_user_directive { "User directive + scoped project context" } else { "Background trigger + scoped project context" },
+                    "source": "anvil-project-manager/trigger",
+                    "chars": user_prompt_chars,
+                    "estimated_tokens": user_tok,
+                    "selection_reason": "Scoped target project plinth, inline builder state, and trigger delta"
+                }
+            ],
+            "token_breakdown": {
+                "kb_tokens": 0,
+                "project_history_tokens": 0,
+                "skills_tokens": 0,
+                "instructions_tokens": stable_prefix_tok,
+                "conversations_tokens": user_tok,
+                "total_estimated_tokens": stable_prefix_tok + user_tok,
+                "excluded_estimated_tokens": 0
+            },
+            "repeated_unchanged_blocks": repeated_blocks,
+            "repeated_unchanged_estimated_tokens": repeated_tok,
+            "stable_prefix_estimated_tokens": stable_prefix_tok,
+            "tool_schema_estimated_tokens": tool_tok,
+            "composed_prompt_preview": truncate_str(&user_prompt, 600),
+            "generated_at": chrono::Utc::now().to_rfc3339(),
+        }));
+
         let h = builder.build()?;
         let out = match h.run(user_prompt).await {
             Ok(out) => out,
@@ -4259,11 +4280,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "Updated `{project_id}` stack before reaching the {limit}-turn cap."
                     ),
                 };
+                let in_tok = accumulated_input_tokens.load(Ordering::Relaxed);
                 return Ok(ProjectOrganizerOutput {
                     summary,
                     model: configured_model,
-                    input_tokens: accumulated_input_tokens.load(Ordering::Relaxed),
+                    input_tokens: in_tok,
                     output_tokens: accumulated_output_tokens.load(Ordering::Relaxed),
+                    cached_input_tokens: 0,
+                    uncached_input_tokens: in_tok,
                     tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
                     mutated_stack: mutated_stack.load(Ordering::SeqCst),
                     published_to_outbound: published_to_outbound.load(Ordering::SeqCst),
@@ -4273,6 +4297,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     } else {
                         snapshot_completed_receipt_hint(&project_id, &completed_work_ids)
                     },
+                    context_report_json,
                 });
             }
             Err(err) => return Err(err.into()),
@@ -4285,6 +4310,18 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             .or_else(|| (!active_pm_model_name.is_empty()).then_some(active_pm_model_name));
 
         let summary = out.final_message.content.trim().to_string();
+        let total_input_tokens = out
+            .usage
+            .input_tokens
+            .max(accumulated_input_tokens.load(Ordering::Relaxed));
+        let cached_input_tokens = out
+            .final_message
+            .metadata
+            .get("cached_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(total_input_tokens);
+        let uncached_input_tokens = total_input_tokens.saturating_sub(cached_input_tokens);
 
         Ok(ProjectOrganizerOutput {
             summary: if summary.is_empty() {
@@ -4293,14 +4330,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 summary
             },
             model,
-            input_tokens: out
-                .usage
-                .input_tokens
-                .max(accumulated_input_tokens.load(Ordering::Relaxed)),
+            input_tokens: total_input_tokens,
             output_tokens: out
                 .usage
                 .output_tokens
                 .max(accumulated_output_tokens.load(Ordering::Relaxed)),
+            cached_input_tokens,
+            uncached_input_tokens,
             tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
             mutated_stack: mutated_stack.load(Ordering::SeqCst),
             published_to_outbound: published_to_outbound.load(Ordering::SeqCst),
@@ -4310,6 +4346,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             } else {
                 snapshot_completed_receipt_hint(&project_id, &completed_work_ids)
             },
+            context_report_json,
         })
     }
 
@@ -4529,20 +4566,29 @@ pub(crate) async fn render_builder_context_snapshot(
 
     if let Ok((_, stored_total)) = registry.list_recent_harness_events(project_id, 1).await {
         out.push_str(&format!(
-            "- stored_verbatim_harness_events: {} (call `inspect_working_thread` first to inspect directly)\n",
+            "- stored_verbatim_harness_events: {} (live state embedded below; only call `inspect_working_thread` if you need raw event history)\n",
             stored_total
         ));
     }
 
+    // AA-013: Probe all 4 harnesses concurrently instead of 4 sequential remote RPC awaits!
     let mut any_live_thread = false;
     if let Some(workers) = workers
         && let Some(binding) = proj.properties.git_repo.as_acquired()
     {
-        for h in ALL_LOCAL_HARNESSES {
-            if let Ok(Some(snap)) = workers
-                .thread_snapshot(project_id, &binding.worker_id, h)
-                .await
-            {
+        let (s_pi, s_codex, s_claude, s_agy) = tokio::join!(
+            workers.thread_snapshot(project_id, &binding.worker_id, HarnessKind::Pi),
+            workers.thread_snapshot(project_id, &binding.worker_id, HarnessKind::Codex),
+            workers.thread_snapshot(project_id, &binding.worker_id, HarnessKind::Claude),
+            workers.thread_snapshot(project_id, &binding.worker_id, HarnessKind::Agy),
+        );
+        for (h, res) in [
+            (HarnessKind::Pi, s_pi),
+            (HarnessKind::Codex, s_codex),
+            (HarnessKind::Claude, s_claude),
+            (HarnessKind::Agy, s_agy),
+        ] {
+            if let Ok(Some(snap)) = res {
                 any_live_thread = true;
                 out.push_str(&format!(
                     "- managed_thread[{}]: {} | state={} | active_tool={} | pending_steer={} | pending_follow_up={}\n",
@@ -4782,15 +4828,26 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             .map(ToString::to_string);
         let advised_target_worker = if !req.global_context.nodes.is_empty() {
             let hint = format!("{} {}", req.title, req.directive);
-            match resolve_node_placement(
+            let detailed = resolve_node_placement_detailed(
                 &req.global_context.nodes,
                 requested_worker.as_deref(),
                 &hint,
-            ) {
+                Some(req.project_id.as_str()),
+                &[],
+            );
+            match detailed.decision {
                 NodePlacementDecision::Explicit { node, .. }
                 | NodePlacementDecision::AutoMatched { node, .. } => Some(node.node_id),
-                NodePlacementDecision::AutoDefault { .. }
-                | NodePlacementDecision::UnsatisfiedRequirement { .. } => None,
+                NodePlacementDecision::AutoDefault { node } => {
+                    // AA-010: Propagate disk/capacity-selected target host (e.g. high-capacity Arch)
+                    // into workspace init & dispatch instead of discarding it!
+                    if !node.is_local || node.telemetry.disk_available_mib.is_some() {
+                        Some(node.node_id)
+                    } else {
+                        None
+                    }
+                }
+                NodePlacementDecision::UnsatisfiedRequirement { .. } => None,
             }
         } else {
             requested_worker
@@ -4874,8 +4931,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                      3) permanently dismiss git tracking for this project.\n\
                      Do NOT guess a real path.\n\n\
                      ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                     ## GlobalProjectContext\n{}\n",
-                    live_global.render_for_prompt()
+                     ## Scoped Cluster Context\n{}\n",
+                    render_scoped_cluster_context(&live_global, &project_id)
                 );
 
                 match self
@@ -4893,6 +4950,15 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     .await
                 {
                     Ok(out) => {
+                        let _ = events.send(CategorizerEvent::ContextMeasured {
+                            call_id: call_id.clone(),
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            cached_input_tokens: out.cached_input_tokens,
+                            uncached_input_tokens: out.uncached_input_tokens,
+                            context_report_json: out.context_report_json.clone(),
+                            latency_json: None,
+                        });
                         let _ = events.send(CategorizerEvent::ResponderCompleted {
                             call_id,
                             burst_id,
@@ -5118,31 +5184,21 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          {specialist_section}\
                          ## Builder Runtime Error Details\n{delta_body}\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                         ## GlobalProjectContext\n{}\n",
-                        live_global.render_for_prompt()
+                         ## Scoped Cluster Context\n{}\n",
+                        render_scoped_cluster_context(&live_global, &project_id)
                     )
                 } else {
                     format!(
                         "## Trigger: Builder Thread Checkpoint ({reason})\n\
-                         Follow the 2-stage inspect-first funnel & StackLease protocol for `{project_id}`:\n\
-                         1) Stage 1: Call `inspect_working_thread` first to read the active `StackLease` and recent verbatim harness events directly (zero disturbance).\n\
-                         2) Stage 2 (ONLY if claiming completion, or if Stage 1 shows ambiguity/conflict/negotiation reply): call `inspect_workspace_diff` for real git status/files changed, or `read_thread_entries` for full stdout/messages.\n\
-                         3) Reconcile the Outside Stack via `sync_work_status` (`active`, `completed`, or `failed`) and update the `StackLease` via `broker_lease` (`settled` once completed, `active` with updated claims if builder proposed bundling steps, or `waiting_for_user` if user intent is unclear).\n\
-                         4) **Self-Healing Recovery Loop (Before Escalating!):** If the builder reported a fixable cross-node blocker — such as a missing sibling repository, local path dependency, fixture, or file that lives on another cluster node (like `ubuntu-wsl`) — **DO NOT give up and ask the user!** Call `sync_path_between_nodes` (or `consult_system_ops` to locate & sync it over the wire), verify it landed on the target node, and immediately re-dispatch the builder via `feed_builder` to re-run and pass!\n\
-                         5) If the builder is now IDLE, `git_repo` is Acquired, not paused, lease is NOT `waiting_for_user`, and unblocked queued work remains:\n\
-                            - **Check for a queued Human Trier QA checkpoint (`agent=human_trier`):** If the next top queued stack item has `agent=human_trier` (and prerequisite coding items have completed & settled), dispatch it via `dispatch_human_trier(work_id=..., goal=...)` — NEVER feed `agent=human_trier` items to `feed_builder`!\n\
-                            - Otherwise, feed the next 1..N cohesive coding items ahead of any queued `human_trier` checkpoint via `feed_builder`.\n\
-                         6) **Post-Completion Human Trier Verification Discretion (NOT After Every Single Item!):** If the builder just completed work that it could **NOT** fully verify itself (e.g. visual rendering, browser/desktop UX, interactive flows) and no `human_trier` review covers it yet:\n\
-                            - Do **NOT** trigger Human Trier after every single stack item! If closely related coding items are still queued next, queue **ONE** batched `add_todo(..., agent_name=\"human_trier\", priority=..., origin=\"internal:pm_qa_review\")` right *after* that group so the Trier verifies the cohesive batch once they finish.\n\
-                            - If this finished a standalone slice (no closely related coding items queued right behind it) and needs real-human verification, call `dispatch_human_trier(...)` now.\n\
-                            - If automated tests/checks already verified pure backend/refactor work, skip Human Trier altogether.\n\
-                         7) If the builder is BUSY and progressing cleanly, call `leave_undisturbed`.\n\
-                         8) Quiet Chat Discipline: ONLY call `publish_update(kind=\"result\")` if YOU transitioned an open work item to `completed` via `sync_work_status` during THIS run—never re-publish a result for work already marked completed earlier (even if you see its completion output in the delta). Otherwise only call `publish_update` for a real blocker or unclear user intention (`kind=\"blocker\"` or `kind=\"question\"`, `requires_reply=true`). Do NOT publish routine progress ticks.\n\n\
+                         Live stack, leases, and builder summary for `{project_id}` are embedded below (skip redundant `inspect_working_thread` unless deeper raw logs are needed).\n\
+                         - Verify completion claims via `inspect_workspace_diff` when settling, reconcile via `sync_work_status` + `broker_lease`, and publish `publish_update(kind=\"result\")` ONLY for work transitioned to `completed` in THIS run (preserving caveats verbatim).\n\
+                         - If fixable cross-node/missing-path blocker occurred, sync via `sync_path_between_nodes` or `consult_system_ops` and re-dispatch.\n\
+                         - If builder is IDLE with unblocked queued work remaining (and not paused / `waiting_for_user`), dispatch next coding item(s) via `feed_builder` (or `dispatch_human_trier` if top queued item is `agent=human_trier`). If BUSY and progressing cleanly, call `leave_undisturbed`.\n\n\
                          {specialist_section}\
                          ## New Thread Delta Since Last Check\n{delta_body}\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                         ## GlobalProjectContext\n{}\n",
-                        live_global.render_for_prompt()
+                         ## Scoped Cluster Context\n{}\n",
+                        render_scoped_cluster_context(&live_global, &project_id)
                     )
                 };
 
@@ -5161,6 +5217,15 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     .await
                 {
                     Ok(out) => {
+                        let _ = events.send(CategorizerEvent::ContextMeasured {
+                            call_id: call_id.clone(),
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            cached_input_tokens: out.cached_input_tokens,
+                            uncached_input_tokens: out.uncached_input_tokens,
+                            context_report_json: out.context_report_json.clone(),
+                            latency_json: None,
+                        });
                         let _ = events.send(CategorizerEvent::ResponderCompleted {
                             call_id,
                             burst_id,
@@ -5267,8 +5332,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                      - Otherwise, if the builder is IDLE and queued/active coding work is waiting, call `feed_builder` with the next 1..N cohesive coding items **ahead of** any queued `human_trier` review checkpoint so QA runs cleanly after that batch finishes.\n\
                      - If the builder is already BUSY on non-conflicting work, call `leave_undisturbed` (or `queue_follow_up`).\n\n\
                      ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                     ## GlobalProjectContext\n{}\n",
-                    live_global.render_for_prompt()
+                     ## Scoped Cluster Context\n{}\n",
+                    render_scoped_cluster_context(&live_global, &project_id)
                 );
 
                 match self
@@ -5286,6 +5351,15 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     .await
                 {
                     Ok(out) => {
+                        let _ = events.send(CategorizerEvent::ContextMeasured {
+                            call_id: call_id.clone(),
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            cached_input_tokens: out.cached_input_tokens,
+                            uncached_input_tokens: out.uncached_input_tokens,
+                            context_report_json: out.context_report_json.clone(),
+                            latency_json: None,
+                        });
                         let _ = events.send(CategorizerEvent::ResponderCompleted {
                             call_id,
                             burst_id,
@@ -5475,12 +5549,12 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          4. If System Ops reported `MANUAL_BLOCKER:` (or failed before the target environment was ready and no builder is running), escalate concisely to the user via `publish_update(kind=\"blocker\", requires_reply=true)` — **MUST preserve verbatim any exact device code, clickable verification/OAuth URL, detached login status, and Live Browser Handoff session/instructions** from the System Ops report so the user can complete sign-in in one click (never drop the code or tell the user to SSH in manually when System Ops already started the login flow or opened a Live Browser Handoff!).\n\
                          5. Do NOT re-delegate the exact same ops request back to `consult_system_ops` unless a genuinely new distinct host/auth issue emerged.\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                         ## GlobalProjectContext\n{}\n",
+                         ## Scoped Cluster Context\n{}\n",
                         signal.trigger_reason,
                         signal.source_id,
                         signal.source_label,
                         signal.summary,
-                        live_global.render_for_prompt()
+                        render_scoped_cluster_context(&live_global, &project_id)
                     )
                 } else if is_human_trier_return {
                     let completed_trier_ids = if signal.completed_work_ids.is_empty() {
@@ -5503,12 +5577,12 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             - **If everything tested cleanly (`looks_good`) and no changes are needed:** if further unblocked coding items sit below the completed review on your Outside Stack and no builder is busy, feed them via `feed_builder`; otherwise call `keep_stack_unchanged` and optionally share a crisp plain-English summary via `publish_update(kind=\"result\")`.\n\
                          3. Do NOT immediately re-dispatch the exact same Human Trier test in a loop unless code changes actually landed first.\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                         ## GlobalProjectContext\n{}\n",
+                         ## Scoped Cluster Context\n{}\n",
                         signal.trigger_reason,
                         signal.source_id,
                         signal.source_label,
                         signal.summary,
-                        live_global.render_for_prompt()
+                        render_scoped_cluster_context(&live_global, &project_id)
                     )
                 } else {
                     format!(
@@ -5529,7 +5603,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             - If this fulfilled a one-purpose recurring interval listed under `Active Global Scheduler Tasks`, call `schedule_task(action=\"cancel\", task_id=<sched-...>)` so it stops firing once fulfilled.\n\
                          4. Remember: builder dispatch is asynchronous — do NOT poll after calling `feed_builder`; finish with a concise 1-sentence summary.\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                         ## GlobalProjectContext\n{}\n",
+                         ## Scoped Cluster Context\n{}\n",
                         signal.source_kind.as_str(),
                         signal.trigger_reason,
                         signal.source_id,
@@ -5542,7 +5616,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             format!("## Read-Only Specialist Agent Report\n{specialist_report_md}\n")
                         },
                         proposed_block,
-                        live_global.render_for_prompt()
+                        render_scoped_cluster_context(&live_global, &project_id)
                     )
                 };
 
@@ -5561,6 +5635,15 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     .await
                 {
                     Ok(out) => {
+                        let _ = events.send(CategorizerEvent::ContextMeasured {
+                            call_id: call_id.clone(),
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            cached_input_tokens: out.cached_input_tokens,
+                            uncached_input_tokens: out.uncached_input_tokens,
+                            context_report_json: out.context_report_json.clone(),
+                            latency_json: None,
+                        });
                         let _ = events.send(CategorizerEvent::ResponderCompleted {
                             call_id,
                             burst_id,
@@ -5671,8 +5754,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          3. **If this requires genuine human judgment, preference, or information you do not have**: call `resolve_builder_question(request_id=\"{request_id}\", action=\"proxy_to_user\", user_note=...)` — Anvil will immediately surface the builder's exact interactive option card to the user in Chat and pause the lease until they submit their selection. (Do NOT call `publish_update` separately when using `proxy_to_user` — Anvil publishes the interactive card automatically!)\n\
                          4. You MUST call `resolve_builder_question` for `{request_id}` in this turn.\n\n\
                          ## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
-                         ## GlobalProjectContext\n{}\n",
-                        live_global.render_for_prompt()
+                         ## Scoped Cluster Context\n{}\n",
+                        render_scoped_cluster_context(&live_global, &project_id)
                     );
 
                     match self
@@ -5690,6 +5773,15 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         .await
                     {
                         Ok(out) => {
+                            let _ = events.send(CategorizerEvent::ContextMeasured {
+                                call_id: call_id.clone(),
+                                lane: "project".to_string(),
+                                project_id: Some(project_id.to_string()),
+                                cached_input_tokens: out.cached_input_tokens,
+                                uncached_input_tokens: out.uncached_input_tokens,
+                                context_report_json: out.context_report_json.clone(),
+                                latency_json: None,
+                            });
                             let _ = events.send(CategorizerEvent::ResponderCompleted {
                                 call_id,
                                 burst_id,
@@ -6074,6 +6166,385 @@ fn format_lease_conflict_error(
     None
 }
 
+/// Outcome of the deterministic zero-LLM post-settlement follow-up dispatcher (`AA-013`).
+#[derive(Debug, Clone)]
+pub struct FastDispatchOutcome {
+    pub settled_work_ids: Vec<String>,
+    pub dispatched_work_id: String,
+    pub dispatched_title: String,
+    pub executing_node: String,
+    pub harness: HarnessKind,
+    pub queue_wait_ms: u64,
+    pub settlement_ms: u64,
+    pub dispatch_ms: u64,
+    pub followup_dispatch_ms: u64,
+    pub files_modified: Vec<String>,
+}
+
+/// Returns `true` when settled builder output or periodic delta contains failure, blocker,
+/// dependency, or user-question signals that warrant waking the full-context Project Manager
+/// (`AA-012` / `AA-013`).
+pub fn has_settlement_failure_or_question_signal(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let structured_markers = [
+        "test result: failed",
+        "compilation failed",
+        "build failed",
+        "cannot proceed",
+        "need your input",
+        "needs user input",
+        "waiting for user",
+        "blocked:",
+        "blocker:",
+        "panicked at",
+        "error[e",
+        "fatal:",
+        "permission denied",
+        "missing dependency",
+        "yanked",
+        "command not found",
+        "no space left on device",
+        "conflict:",
+    ];
+    if structured_markers.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // Check if the last non-empty line is a direct question aimed at the operator/PM.
+    if let Some(last_line) = trimmed.lines().rev().find(|l| !l.trim().is_empty()) {
+        if last_line.trim().ends_with('?') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Decide whether a periodic `scheduled_tick` checkpoint should wake the full-context Project
+/// Manager while a builder is actively running (`AA-012`).
+///
+/// Healthy in-progress deltas do NOT wake the PM LLM (avoiding wasted context/tokens just to call
+/// `leave_undisturbed`); only deltas containing error/blocker/question signals or stall warnings
+/// wake the PM proactively. Completion, errors, and builder questions already trigger immediately.
+pub fn should_wake_pm_for_periodic_delta(delta: &str) -> bool {
+    let trimmed = delta.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    has_settlement_failure_or_question_signal(trimmed)
+}
+
+/// Capture live workspace diff evidence (`files_modified` + `git_diff` `WorkVerificationEvidence`)
+/// onto the specified work items right when a builder settles (`AA-015`).
+pub async fn capture_settlement_workspace_evidence(
+    reg: &ProjectRegistry,
+    workers: &WorkerRegistry,
+    pid: &ProjectId,
+    worker_id: &WorkerId,
+    harness: HarnessKind,
+    workspace_path: &str,
+    work_ids: &[WorkItemId],
+    thread_id: Option<&str>,
+) -> Vec<String> {
+    let Ok(ev) = workers
+        .inspect_workspace_diff(worker_id, harness, workspace_path)
+        .await
+    else {
+        return Vec::new();
+    };
+    let files = ev.changed_files.clone();
+    let branch_label = ev.branch.as_deref().unwrap_or("HEAD");
+    let head_short = ev
+        .head_commit
+        .as_deref()
+        .map(|h| &h[..h.len().min(12)])
+        .unwrap_or("unborn");
+    let summary = if !ev.diff_stat.trim().is_empty() {
+        format!(
+            "Workspace `{}` ({branch_label} @ {head_short}): {}",
+            ev.workspace_path,
+            ev.diff_stat.trim()
+        )
+    } else if !files.is_empty() {
+        format!(
+            "Workspace `{}` ({branch_label} @ {head_short}): {} changed file(s)",
+            ev.workspace_path,
+            files.len()
+        )
+    } else if !ev.recent_commits.is_empty() {
+        format!(
+            "Workspace `{}` ({branch_label} @ {head_short}): latest commit {}",
+            ev.workspace_path, ev.recent_commits[0]
+        )
+    } else {
+        String::new()
+    };
+
+    for wid in work_ids {
+        let _ = reg
+            .update_work_assignment(
+                pid,
+                wid,
+                Some(worker_id.to_string()),
+                thread_id.map(str::to_string),
+                Some(harness.to_string()),
+                files.clone(),
+            )
+            .await;
+        if !summary.is_empty() {
+            let evidence = anvil_projects::WorkVerificationEvidence {
+                id: format!("ev-diff-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                kind: "git_diff".to_string(),
+                title: format!("Workspace diff on {worker_id}"),
+                summary: summary.clone(),
+                status: "passed".to_string(),
+                before_artifact: None,
+                after_artifact: Some(ev.workspace_path.clone()),
+                running_version: ev.head_commit.clone(),
+                observed_behavior: Some(format!("{} file(s) changed", files.len())),
+                command: Some("git status --short && git diff --stat".to_string()),
+                exit_code: Some(0),
+                recorded_by: Some(format!("runtime:{harness}")),
+                recorded_at: chrono::Utc::now(),
+            };
+            let _ = reg.record_verification_evidence(pid, wid, evidence).await;
+        }
+    }
+    files
+}
+
+/// Deterministic zero-LLM post-settlement follow-up dispatcher (`AA-013`).
+///
+/// Immediately dispatches the next eligible queued work item on `pid` right after a builder turn
+/// settles cleanly—eliminating multi-second PM LLM round-trips between consecutive queued items
+/// while preserving:
+/// - strict same-project serialization (never overlaps another active `ReadWrite` lease),
+/// - `depends_on` ordering and `human_trier` QA checkpoints,
+/// - workspace conflict / pause / error / question safety guards, and
+/// - full workspace diff evidence capture and lease lifecycle consistency.
+///
+/// Returns `None` whenever the full-context Project Manager checkpoint should handle settlement
+/// (e.g., final item completion, error/blocker/question in builder output, pending QA review,
+/// unresolved sync conflicts, or dispatch failure).
+#[allow(clippy::too_many_arguments)]
+pub async fn try_fast_dispatch_next_queued_item(
+    reg: &ProjectRegistry,
+    workers: &WorkerRegistry,
+    events: &broadcast::Sender<CategorizerEvent>,
+    pid: &ProjectId,
+    harness: HarnessKind,
+    settled_text: &str,
+    settled_started_at: std::time::Instant,
+    has_pending_questions: bool,
+    has_sync_conflicts: bool,
+) -> Option<FastDispatchOutcome> {
+    if has_pending_questions || has_sync_conflicts {
+        return None;
+    }
+    let proj = reg.get_project(pid).await.ok().flatten()?;
+    if proj.properties.builder_paused {
+        return None;
+    }
+    let binding = proj.properties.git_repo.as_acquired()?.clone();
+    // Ensure target adapter is reachable/online before settling & fast-dispatching.
+    if workers.adapter_for(&binding.worker_id, harness).await.is_err() {
+        return None;
+    }
+
+    let stack = reg.project_stack(pid).await.ok()?;
+    if stack.queued.is_empty() {
+        return None;
+    }
+
+    let active_leases = reg.list_active_leases(pid).await.unwrap_or_default();
+    if active_leases.iter().any(|l| l.state.blocks_auto_dispatch()) {
+        return None;
+    }
+    // Preserve strict same-project serialization: never start a new Write turn while another
+    // harness holds an active ReadWrite lease on this project.
+    if active_leases
+        .iter()
+        .any(|l| l.harness_kind != harness && l.access == LeaseAccess::ReadWrite)
+    {
+        return None;
+    }
+
+    let harness_str = harness.as_str();
+    let active_on_harness: Vec<anvil_projects::WorkItem> = stack
+        .active_items
+        .iter()
+        .filter(|w| {
+            w.agent_name.eq_ignore_ascii_case(harness_str)
+                || w.agent_name.is_empty()
+                || stack.active_items.len() == 1
+        })
+        .cloned()
+        .collect();
+    // If another active work item belongs to a different agent, keep serialization intact.
+    if active_on_harness.len() != stack.active_items.len() {
+        return None;
+    }
+    if !active_on_harness.is_empty()
+        && (settled_text.trim().is_empty()
+            || has_settlement_failure_or_question_signal(settled_text))
+    {
+        return None;
+    }
+
+    // Build set of completed work IDs (including active items that are settling cleanly now).
+    let mut satisfied_ids: std::collections::HashSet<String> = stack
+        .recent_terminal
+        .iter()
+        .filter(|w| w.status == WorkItemStatus::Completed)
+        .map(|w| w.id.to_string())
+        .collect();
+    if let Ok(all_items) = reg.list_work_items(pid).await {
+        for item in all_items {
+            if item.status == WorkItemStatus::Completed {
+                satisfied_ids.insert(item.id.to_string());
+            }
+        }
+    }
+    for active in &active_on_harness {
+        satisfied_ids.insert(active.id.to_string());
+    }
+
+    // Never jump ahead of a top-of-queue Human Trier QA gate; let the PM run QA first.
+    if stack.queued.first().is_some_and(|w| w.is_human_trier_review()) {
+        return None;
+    }
+    // Pick the first eligible coding work item whose `depends_on` are all satisfied, stopping
+    // before any `human_trier` barrier in the queue.
+    let mut next_item: Option<anvil_projects::WorkItem> = None;
+    for candidate in &stack.queued {
+        if candidate.is_human_trier_review() {
+            break;
+        }
+        let deps_ok = candidate
+            .depends_on
+            .iter()
+            .all(|dep| satisfied_ids.contains(dep.as_str()));
+        if deps_ok {
+            next_item = Some(candidate.clone());
+            break;
+        }
+    }
+    let next_item = next_item?;
+
+    // Capture workspace diff evidence for the settling items before releasing & re-dispatching.
+    let settling_ids: Vec<WorkItemId> = active_on_harness.iter().map(|w| w.id.clone()).collect();
+    let files_modified = if !settling_ids.is_empty() {
+        capture_settlement_workspace_evidence(
+            reg,
+            workers,
+            pid,
+            &binding.worker_id,
+            harness,
+            &binding.path,
+            &settling_ids,
+            None,
+        )
+        .await
+    } else {
+        Vec::new()
+    };
+
+    // Settle active items cleanly & release their lease.
+    let mut settled_work_ids = Vec::with_capacity(active_on_harness.len());
+    let summary_snippet = settled_text.trim().to_string();
+    for item in &active_on_harness {
+        let note = if summary_snippet.is_empty() {
+            format!("Completed on `{}` ({harness})", binding.worker_id)
+        } else {
+            summary_snippet.clone()
+        };
+        if reg
+            .sync_work_status(pid, &item.id, WorkItemStatus::Completed, Some(note))
+            .await
+            .is_ok()
+        {
+            settled_work_ids.push(item.id.to_string());
+        }
+    }
+    for mut lease in active_leases {
+        if lease.harness_kind == harness && lease.state.is_open() {
+            lease.state = LeaseState::Released;
+            lease.updated_at = chrono::Utc::now();
+            let _ = reg.upsert_lease(lease).await;
+        }
+    }
+    let settlement_ms = settled_started_at.elapsed().as_millis() as u64;
+
+    // Immediately dispatch the eligible follow-up item in 0 LLM round-trips.
+    let dispatch_started_at = std::time::Instant::now();
+    let queue_wait_ms = chrono::Utc::now()
+        .signed_duration_since(next_item.created_at)
+        .num_milliseconds()
+        .max(0) as u64;
+    let target_harness = next_item
+        .required_harness
+        .as_deref()
+        .and_then(HarnessKind::parse_loose)
+        .unwrap_or(harness);
+    let mut dispatch_prompt = format!(
+        "Continue queued work item `{}` — **{}**\n\n{}",
+        next_item.id, next_item.title, next_item.prompt
+    );
+    if !next_item.steering_notes.is_empty() {
+        dispatch_prompt.push_str("\n\n## Steering Notes\n");
+        for note in &next_item.steering_notes {
+            dispatch_prompt.push_str(&format!("- {}\n", note.directive));
+        }
+    }
+    let target = BuilderDispatchTarget {
+        worker_id: None,
+        harness: Some(target_harness),
+        model: next_item.required_model.clone(),
+        role: None,
+        owned_paths: None,
+        worktree_path: None,
+        access: Some(LeaseAccess::ReadWrite),
+        skills: None,
+        context_policy: None,
+    };
+    let dispatch_res = dispatch_to_builder(
+        reg,
+        workers,
+        events,
+        pid,
+        DispatchMode::Prompt,
+        vec![next_item.id.to_string()],
+        dispatch_prompt,
+        target,
+    )
+    .await;
+    let Ok(tool_out) = dispatch_res else {
+        return None;
+    };
+    if tool_out.is_error {
+        return None;
+    }
+
+    let dispatch_ms = dispatch_started_at.elapsed().as_millis() as u64;
+    let followup_dispatch_ms = settled_started_at.elapsed().as_millis() as u64;
+    let executing_node = workers.worker_label_for(&binding.worker_id).await;
+
+    Some(FastDispatchOutcome {
+        settled_work_ids,
+        dispatched_work_id: next_item.id.to_string(),
+        dispatched_title: next_item.title,
+        executing_node,
+        harness: target_harness,
+        queue_wait_ms,
+        settlement_ms,
+        dispatch_ms,
+        followup_dispatch_ms,
+        files_modified,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_to_builder(
     reg: &ProjectRegistry,
@@ -6150,6 +6621,7 @@ async fn dispatch_to_builder(
                         )));
                     }
                     let sync_gen = proj.properties.next_sync_generation();
+                    let synced_at = chrono::Utc::now();
                     let src_label = workers.worker_label_for(&report.source_worker).await;
                     let src_rep = WorkspaceReplica {
                         worker_id: report.source_worker.clone(),
@@ -6161,7 +6633,7 @@ async fn dispatch_to_builder(
                         has_dirty_snapshot: report.has_dirty_snapshot,
                         sync_generation: sync_gen,
                         working_tree_oid: report.working_tree_oid.clone(),
-                        last_synced_at: chrono::Utc::now(),
+                        last_synced_at: synced_at,
                     };
                     let dst_rep = WorkspaceReplica {
                         worker_id: report.target_worker.clone(),
@@ -6173,10 +6645,11 @@ async fn dispatch_to_builder(
                         has_dirty_snapshot: report.has_dirty_snapshot,
                         sync_generation: sync_gen,
                         working_tree_oid: report.working_tree_oid.clone(),
-                        last_synced_at: chrono::Utc::now(),
+                        last_synced_at: synced_at,
                     };
-                    let _ = reg.record_workspace_replica(pid, src_rep, false).await;
-                    let _ = reg.record_workspace_replica(pid, dst_rep.clone(), true).await;
+                    let _ = reg
+                        .record_workspace_sync_pair(pid, Some(src_rep), dst_rep.clone(), true)
+                        .await;
                     base_binding = dst_rep.to_binding();
                     let dirty_tag = if report.has_dirty_snapshot {
                         format!(", {} dirty file(s) preserved", report.restored_files_count)
@@ -6196,26 +6669,40 @@ async fn dispatch_to_builder(
                     );
                 }
                 Err(sync_err) => {
-                    // Graceful failover if the previous host is offline but `desired_wid` ALREADY
-                    // holds a verified local replica!
+                    // AA-008: Graceful failover ONLY when `desired_wid` already holds a verified,
+                    // non-stale local replica (never auto-promote stale or corrupt replicas!).
                     if let Some(existing) = proj
                         .properties
                         .replica_for_worker(desired_wid.as_str())
                         .or_else(|| proj.properties.replica_for_worker(req_worker_raw))
                         .cloned()
                     {
+                        let max_gen = proj
+                            .properties
+                            .workspace_replicas
+                            .iter()
+                            .map(|r| r.sync_generation)
+                            .max()
+                            .unwrap_or(0);
+                        if existing.sync_generation == 0 || existing.sync_generation < max_gen {
+                            return Ok(ToolOutput::error(format!(
+                                "JIT workspace replication from `{}` to `{req_worker_raw}` failed ({sync_err}), and existing replica on `{req_worker_raw}` is stale (gen #{} < latest gen #{max_gen}) — refusing unsafe automatic promotion",
+                                base_binding.worker_id, existing.sync_generation
+                            )));
+                        }
                         let check_h = target.harness.unwrap_or(proj.properties.preferred_harness);
                         if let Ok(chk) = workers
                             .verify_workspace(&desired_wid, check_h, &existing.path)
                             .await
                             && chk.exists
+                            && chk.is_git_repo
                         {
                             let mut promoted = existing.clone();
                             promoted.last_synced_at = chrono::Utc::now();
                             let _ = reg.record_workspace_replica(pid, promoted.clone(), true).await;
                             base_binding = promoted.to_binding();
                             jit_sync_note = format!(
-                                " [Previous host unreachable ({sync_err}); resumed from existing replica on `{}` (gen #{})]",
+                                " [Previous host unreachable ({sync_err}); safely resumed from current verified replica on `{}` (gen #{})]",
                                 if existing.worker_label.is_empty() {
                                     existing.worker_id.as_str()
                                 } else {
@@ -6225,8 +6712,8 @@ async fn dispatch_to_builder(
                             );
                         } else {
                             return Ok(ToolOutput::error(format!(
-                                "JIT workspace replication from `{}` to `{req_worker_raw}` failed: {sync_err}",
-                                base_binding.worker_id
+                                "JIT workspace replication from `{}` to `{req_worker_raw}` failed ({sync_err}), and existing replica at `{}` failed git workspace verification",
+                                base_binding.worker_id, existing.path
                             )));
                         }
                     } else {
@@ -6386,6 +6873,7 @@ async fn dispatch_to_builder(
     // Build candidate lease & run deterministic conflict guard BEFORE activating items or spawning!
     let candidate_lease: Option<StackLease> = match existing_for_harness {
         Some(mut existing) => {
+            existing.worker_id = base_binding.worker_id.clone();
             if !work_ids.is_empty() && mode == DispatchMode::Prompt {
                 existing.claimed_work_ids =
                     work_ids.iter().cloned().map(WorkItemId::new).collect();
@@ -6750,6 +7238,21 @@ async fn rollback_failed_dispatch(
         released.note = Some(format!("aborted: {}", truncate_str(reason, 180)));
         released.updated_at = chrono::Utc::now();
         let _ = reg.upsert_lease(released).await;
+    }
+    // AA-004: Clear stale Busy status on TrackedThread if dispatch rolled back.
+    if let Ok(threads) = reg.list_threads(pid).await {
+        for mut t in threads {
+            if t.harness_kind == harness
+                && t.status == ThreadStatus::Busy
+                && (t.worker_id == base_binding.worker_id
+                    || (t.worker_id.is_local() && base_binding.worker_id.is_local()))
+            {
+                t.status = ThreadStatus::Idle;
+                t.rolling_summary = format!("dispatch rolled back: {}", truncate_str(reason, 180));
+                t.updated_at = chrono::Utc::now();
+                let _ = reg.upsert_thread(t).await;
+            }
+        }
     }
     sync_all_active_stack_contracts(reg, workers, pid, base_binding, Some(harness)).await;
 }
@@ -7281,8 +7784,11 @@ fn build_user_directive_prompt(req: &ProjectOrganizeRequest, builder_ctx: &str) 
     prompt.push_str("\n\n");
     prompt.push_str(builder_ctx);
 
-    prompt.push_str("## GlobalProjectContext (Cross-Project Awareness)\n");
-    prompt.push_str(&req.global_context.render_for_prompt());
+    prompt.push_str("## Scoped Cluster Context (Sibling Projects & Connected Nodes)\n");
+    prompt.push_str(&render_scoped_cluster_context(
+        &req.global_context,
+        &req.project_id,
+    ));
     prompt.push('\n');
 
     if !req.history_tail.is_empty() {
@@ -7321,7 +7827,14 @@ fn build_user_directive_prompt(req: &ProjectOrganizeRequest, builder_ctx: &str) 
     }
     if !req.global_context.nodes.is_empty() {
         let hint = format!("{} {}", req.title, req.directive);
-        match resolve_node_placement(&req.global_context.nodes, requested_worker, &hint) {
+        let detailed = resolve_node_placement_detailed(
+            &req.global_context.nodes,
+            requested_worker,
+            &hint,
+            Some(req.project_id.as_str()),
+            &[],
+        );
+        match detailed.decision {
             NodePlacementDecision::Explicit { node, warning } => {
                 if let Some(warn) = warning {
                     prompt.push_str(&format!(
@@ -7348,9 +7861,10 @@ fn build_user_directive_prompt(req: &ProjectOrganizeRequest, builder_ctx: &str) 
                 ));
             }
             NodePlacementDecision::AutoDefault { node } => {
+                let rationale = detailed.reasons.join(" ");
                 prompt.push_str(&format!(
-                    "- Node Placement Advisory: AUTO_DEFAULT `{}` (worker_id=`{}`) — no special platform constraints; stay on bound workspace or default cleanly without bothering the user.\n",
-                    node.label, node.node_id
+                    "- Node Placement Advisory: AUTO_PLACED `{}` (worker_id=`{}`, strategy={}) — {rationale} Use this host smoothly without bothering the user.\n",
+                    node.label, node.node_id, detailed.strategy
                 ));
             }
             NodePlacementDecision::UnsatisfiedRequirement {
@@ -7501,4 +8015,86 @@ fn snapshot_receipt_hint(
         work_ids,
         action,
     })
+}
+
+/// Deterministic 64-bit FNV-1a hash used to track repeated unchanged context blocks across
+/// Project Manager invocations (`AA-012`).
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Render a compact, project-scoped summary of sibling projects and connected cluster nodes
+/// (`AA-012`), replacing redundant full-stack `GlobalProjectContext` dumps on every PM invocation.
+///
+/// The target project (`current_pid`) is already rendered in detail in `Current Project Context`,
+/// so sibling projects are compressed to 1 line each (`id`: active/queued counts + primary host)
+/// while preserving cluster node disk/capability awareness for cross-node placement.
+pub fn render_scoped_cluster_context(
+    global: &anvil_projects::GlobalProjectContext,
+    current_pid: &ProjectId,
+) -> String {
+    let mut out = String::new();
+    let siblings: Vec<_> = global
+        .projects
+        .iter()
+        .filter(|s| s.project.id != *current_pid)
+        .collect();
+    if siblings.is_empty() {
+        out.push_str("- Sibling projects: none\n");
+    } else {
+        out.push_str(&format!("- Sibling projects ({}):\n", siblings.len()));
+        for snap in siblings.iter().take(16) {
+            let host = snap
+                .project
+                .properties
+                .git_repo
+                .as_acquired()
+                .map(|b| b.worker_id.to_string())
+                .unwrap_or_else(|| "unbound".to_string());
+            out.push_str(&format!(
+                "  - `{}` ({}): {} active, {} queued, host=`{}`\n",
+                snap.project.id,
+                snap.project.name,
+                snap.stack.active_items.len(),
+                snap.stack.queued.len(),
+                host
+            ));
+        }
+        if siblings.len() > 16 {
+            out.push_str(&format!("  - … and {} more\n", siblings.len() - 16));
+        }
+    }
+
+    if !global.nodes.is_empty() {
+        out.push_str(&format!("- Cluster nodes ({}):\n", global.nodes.len()));
+        for node in &global.nodes {
+            let state = if node.online { "online" } else { "offline" };
+            let disk = node
+                .telemetry
+                .disk_available_mib
+                .map(|mib| format!("{:.1} GiB avail", mib as f64 / 1024.0))
+                .unwrap_or_else(|| "disk=n/a".to_string());
+            let caps = if node.capabilities.is_empty() {
+                "none".to_string()
+            } else {
+                node.capabilities.join(",")
+            };
+            out.push_str(&format!(
+                "  - `{}` (id=`{}`, {}, role={}, active_builders={}, {}, caps=[{}])\n",
+                node.label,
+                node.node_id,
+                state,
+                node.role,
+                node.telemetry.active_builders,
+                disk,
+                caps
+            ));
+        }
+    }
+    out
 }

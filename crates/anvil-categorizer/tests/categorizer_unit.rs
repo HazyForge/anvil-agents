@@ -740,6 +740,7 @@ async fn system_ops_clause_routes_to_system_ops_gate_with_hydrated_cluster_nodes
                     arch: "x86_64".into(),
                     capabilities: vec!["linux".into(), "wsl".into(), "rust".into()],
                     harnesses: vec!["codex".into(), "pi".into()],
+                    telemetry: Default::default(),
                 },
                 ClusterNodeSummary {
                     node_id: "node-arch".into(),
@@ -753,6 +754,7 @@ async fn system_ops_clause_routes_to_system_ops_gate_with_hydrated_cluster_nodes
                     arch: "x86_64".into(),
                     capabilities: vec!["linux".into(), "archlinux".into(), "rust".into()],
                     harnesses: vec!["codex".into()],
+                    telemetry: Default::default(),
                 },
                 ClusterNodeSummary {
                     node_id: "node-mac".into(),
@@ -766,6 +768,7 @@ async fn system_ops_clause_routes_to_system_ops_gate_with_hydrated_cluster_nodes
                     arch: "aarch64".into(),
                     capabilities: vec!["macos".into(), "xcode".into(), "ios".into()],
                     harnesses: vec!["claude".into(), "codex".into()],
+                    telemetry: Default::default(),
                 },
             ]
         }
@@ -932,6 +935,7 @@ async fn new_project_explicit_node_initializes_scratch_and_auto_stays_cluster_un
                     capabilities: vec!["linux".into(), "wsl".into()],
                     harnesses: vec!["codex".into()],
                     advertise_addr: Some("http://10.0.0.83:4180".into()),
+                    telemetry: Default::default(),
                 },
                 ClusterNodeSummary {
                     node_id: "node-arch".into(),
@@ -945,6 +949,7 @@ async fn new_project_explicit_node_initializes_scratch_and_auto_stays_cluster_un
                     capabilities: vec!["archlinux".into(), "linux".into()],
                     harnesses: vec!["codex".into()],
                     advertise_addr: Some("http://10.0.0.83:4181".into()),
+                    telemetry: Default::default(),
                 },
             ]
         }
@@ -1149,6 +1154,9 @@ async fn deterministic_pm_question_reply_routes_directly_and_falls_back_to_llm_w
                 model: Some("stub-pm".into()),
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                context_report_json: None,
                 published_to_outbound: false,
                 accepted_receipt_hint: None,
             })
@@ -1483,4 +1491,400 @@ async fn human_trier_clause_routes_to_trier_agent_with_resolved_project() {
     assert_eq!(reqs[0].project_id.as_deref(), Some("hazy-chat"));
     assert_eq!(reqs[0].target_url.as_deref(), Some("http://127.0.0.1:5173"));
     assert!(reqs[0].auto_deploy_feedback_packet);
+}
+
+#[tokio::test]
+async fn aa013_parallel_cross_project_delegation_preserves_same_project_serialization() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use anvil_categorizer::{
+        CategorizerEvent, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
+    };
+    use tokio::sync::{Mutex, broadcast};
+
+    struct TimedParallelOrganizer {
+        in_flight: Arc<AtomicUsize>,
+        max_concurrent: Arc<AtomicUsize>,
+        same_project_order: Arc<Mutex<Vec<String>>>,
+        stockroom_active: Arc<AtomicUsize>,
+        stockroom_overlap_detected: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProjectStackOrganizer for TimedParallelOrganizer {
+        async fn organize(
+            &self,
+            req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+
+            if req.project_id.as_str() == "stockroom" {
+                let prev = self.stockroom_active.fetch_add(1, Ordering::SeqCst);
+                if prev > 0 {
+                    self.stockroom_overlap_detected.fetch_add(1, Ordering::SeqCst);
+                }
+                self.same_project_order
+                    .lock()
+                    .await
+                    .push(format!("start:{}", req.title));
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                self.same_project_order
+                    .lock()
+                    .await
+                    .push(format!("end:{}", req.title));
+                self.stockroom_active.fetch_sub(1, Ordering::SeqCst);
+            } else {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            Ok(ProjectOrganizerOutput {
+                summary: format!("Processed {} on {}", req.title, req.project_id),
+                mutated_stack: true,
+                tool_calls_executed: 1,
+                model: Some("stub-pm".into()),
+                input_tokens: 150,
+                output_tokens: 40,
+                cached_input_tokens: 90,
+                uncached_input_tokens: 60,
+                context_report_json: None,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+    }
+
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    for (id, name) in [
+        ("forgeplan", "Forgeplan"),
+        ("stockroom", "Stockroom"),
+        ("minutejar", "Minutejar"),
+    ] {
+        registry
+            .register_project(Project::new(id, name).with_summary("Benchmark app"))
+            .await
+            .unwrap();
+    }
+
+    let stored = history
+        .append(anvil_messages::InboundMessage::user(
+            "Build forgeplan, stockroom phase 1, stockroom phase 2, and minutejar.",
+        ))
+        .await
+        .unwrap();
+    let burst = anvil_messages::MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![stored.clone()],
+        flush_reason: anvil_messages::FlushReason::QuietWindow,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+    let cut = serde_json::json!({
+        "clauses": [
+            {
+                "subject_kind": "project",
+                "project_ref": "forgeplan",
+                "intent": "new_work",
+                "confidence": "clear",
+                "title": "Build Forgeplan CLI",
+                "directive": "Implement Forgeplan offline Rust CLI.",
+                "priority": 10,
+                "source_message_ids": [stored.id.to_string()],
+                "reasoning": "Forgeplan work"
+            },
+            {
+                "subject_kind": "project",
+                "project_ref": "stockroom",
+                "intent": "new_work",
+                "confidence": "clear",
+                "title": "Stockroom Phase 1",
+                "directive": "Implement SQLite WAL reservations.",
+                "priority": 10,
+                "source_message_ids": [stored.id.to_string()],
+                "reasoning": "Stockroom phase 1"
+            },
+            {
+                "subject_kind": "project",
+                "project_ref": "stockroom",
+                "intent": "new_work",
+                "confidence": "clear",
+                "title": "Stockroom Phase 2",
+                "directive": "Add 64-request concurrency verification.",
+                "priority": 5,
+                "source_message_ids": [stored.id.to_string()],
+                "reasoning": "Stockroom phase 2"
+            },
+            {
+                "subject_kind": "project",
+                "project_ref": "minutejar",
+                "intent": "new_work",
+                "confidence": "clear",
+                "title": "Build Minutejar",
+                "directive": "Implement interval library and 78 tests.",
+                "priority": 10,
+                "source_message_ids": [stored.id.to_string()],
+                "reasoning": "Minutejar work"
+            }
+        ]
+    });
+
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    let same_project_order = Arc::new(Mutex::new(Vec::new()));
+    let stockroom_overlap = Arc::new(AtomicUsize::new(0));
+    let pipe = BurstPipeline::new(
+        Arc::new(HarnessCategorizer::new(MockModel::new().with_text(cut.to_string()))),
+        Arc::clone(&history),
+        registry,
+    )
+    .with_project_organizer(Arc::new(TimedParallelOrganizer {
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        max_concurrent: Arc::clone(&max_concurrent),
+        same_project_order: Arc::clone(&same_project_order),
+        stockroom_active: Arc::new(AtomicUsize::new(0)),
+        stockroom_overlap_detected: Arc::clone(&stockroom_overlap),
+    }));
+
+    let started = Instant::now();
+    let _out = pipe.process_burst(&burst).await.unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        max_concurrent.load(Ordering::SeqCst) >= 3,
+        "AA-013: 3 distinct projects must delegate in parallel, observed max_concurrent={}",
+        max_concurrent.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        stockroom_overlap.load(Ordering::SeqCst),
+        0,
+        "AA-013: same-project directives MUST remain strictly serialized"
+    );
+    assert_eq!(
+        *same_project_order.lock().await,
+        vec![
+            "start:Stockroom Phase 1",
+            "end:Stockroom Phase 1",
+            "start:Stockroom Phase 2",
+            "end:Stockroom Phase 2",
+        ],
+        "AA-013: same-project FIFO ordering must be strictly preserved"
+    );
+    assert!(
+        elapsed < Duration::from_millis(340),
+        "AA-013: parallel 3-project dispatch took {elapsed:?}, expected <340ms (vs 400ms sequential)"
+    );
+}
+
+#[tokio::test]
+async fn aa015_completion_receipt_reports_node_cluster_scope_untruncated_caveats_and_evidence() {
+    use anvil_categorizer::{
+        OutboundBatchConfig, OutboundChatBus, OutboundItem, ReceiptActionKind, StackReceiptHint,
+    };
+    use anvil_projects::{
+        NewWorkItem, ProjectId, WorkItemStatus, WorkVerificationEvidence, WorkerId,
+        WorkspaceBinding,
+    };
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    let pid_stockroom = ProjectId::new("stockroom");
+    let pid_forgeplan = ProjectId::new("forgeplan");
+    registry
+        .register_project(Project::new(pid_stockroom.clone(), "Stockroom"))
+        .await
+        .unwrap();
+    registry
+        .register_project(Project::new(pid_forgeplan.clone(), "Forgeplan"))
+        .await
+        .unwrap();
+    registry
+        .bind_workspace(
+            &pid_stockroom,
+            WorkspaceBinding::on_worker(WorkerId::new("archlinux"), "/srv/work/stockroom"),
+        )
+        .await
+        .unwrap();
+    registry
+        .bind_workspace(
+            &pid_forgeplan,
+            WorkspaceBinding::on_worker(WorkerId::new("archlinux"), "/srv/work/forgeplan"),
+        )
+        .await
+        .unwrap();
+
+    // Sibling project `forgeplan` still has 1 active + 1 queued work item!
+    let fp1 = registry
+        .enqueue(&pid_forgeplan, NewWorkItem::new("Build Forgeplan core", "Compile CLI"))
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(&pid_forgeplan, &fp1.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    let _fp2 = registry
+        .enqueue(&pid_forgeplan, NewWorkItem::new("Run Forgeplan tests", "Offline verify"))
+        .await
+        .unwrap();
+
+    // Target project `stockroom` completes its item with files, evidence, and an untruncated caveat!
+    let sr1 = registry
+        .enqueue(
+            &pid_stockroom,
+            NewWorkItem::new("SQLite WAL reservation engine", "Add WAL + retries"),
+        )
+        .await
+        .unwrap();
+    registry
+        .update_work_assignment(
+            &pid_stockroom,
+            &sr1.id,
+            Some("archlinux".into()),
+            Some("thr-arch-1".into()),
+            Some("codex".into()),
+            vec!["src/db.rs".into(), "tests/reservations.rs".into()],
+        )
+        .await
+        .unwrap();
+    registry
+        .record_verification_evidence(
+            &pid_stockroom,
+            &sr1.id,
+            WorkVerificationEvidence {
+                id: "ev-1".into(),
+                kind: "test_output".into(),
+                title: "64-request concurrent reservation test".into(),
+                summary: "12 succeeded, 52 expected conflicts across 64 concurrent requests".into(),
+                status: "passed".into(),
+                before_artifact: None,
+                after_artifact: Some("/srv/work/stockroom/target/reservation-report.json".into()),
+                running_version: Some("abc1234".into()),
+                observed_behavior: Some("Zero SQLITE_BUSY errors under WAL".into()),
+                command: Some("cargo test --offline".into()),
+                exit_code: Some(0),
+                recorded_by: Some("codex".into()),
+                recorded_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(
+            &pid_stockroom,
+            &sr1.id,
+            WorkItemStatus::Completed,
+            Some("Completed SQLite WAL reservation engine with 12/52 concurrency pass.".into()),
+        )
+        .await
+        .unwrap();
+
+    let long_caveat = "Caveat: SQLite WAL mode uses synchronous=NORMAL for low-latency concurrent reservations; abrupt host power loss before a WAL checkpoint can roll back the most recent committed transactions unless synchronous=FULL is explicitly enabled for crash-strict deployments.";
+    let item = OutboundItem::result(
+        "project:stockroom",
+        format!(
+            "Completed Stockroom on archlinux.\n\nWarning: Ubuntu sibling disk headroom is low.\n{long_caveat}"
+        ),
+    )
+    .with_project("stockroom")
+    .with_receipt_hint(StackReceiptHint {
+        project_id: "stockroom".into(),
+        work_ids: vec![sr1.id.to_string()],
+        action: ReceiptActionKind::Completed,
+    });
+
+    let bus = OutboundChatBus::spawn_with_verifier(
+        Arc::new(InMemoryHistoryStore::new()),
+        None,
+        Some(Arc::new(registry)),
+        OutboundBatchConfig {
+            quiet_window_ms: 20,
+            max_window_ms: 60,
+            max_items: 4,
+            compose_timeout_ms: 500,
+        },
+    )
+    .expect("spawn outbound bus");
+    let mut rx = bus.subscribe();
+    bus.publish(item).await.expect("publish item");
+    bus.flush_now().await;
+
+    let mut delivery = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && delivery.is_none() {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Ok(anvil_categorizer::OutboundBusEvent::BatchDelivered(d))) =
+            tokio::time::timeout(rem, rx.recv()).await
+        {
+            delivery = Some(d);
+        }
+    }
+    let delivery = delivery.expect("timed out waiting for outbound delivery");
+
+    let receipt = delivery
+        .widgets
+        .iter()
+        .find_map(|w| match w {
+            anvil_categorizer::ChatWidget::ProjectQueueReceipt(r) => Some(r),
+            _ => None,
+        })
+        .expect("AA-015: expected ProjectQueueReceipt widget on delivery");
+
+    assert_eq!(receipt.executing_node.as_deref(), Some("archlinux"));
+    assert_eq!(receipt.project_remaining_active, 0);
+    assert_eq!(receipt.project_remaining_queued, 0);
+    assert_eq!(
+        receipt.cluster_remaining_active, 1,
+        "AA-015: must report sibling project active work"
+    );
+    assert_eq!(
+        receipt.cluster_remaining_queued, 1,
+        "AA-015: must report sibling project queued work"
+    );
+    assert!(
+        receipt.cluster_active_projects.iter().any(|p| p.contains("Forgeplan")),
+        "AA-015: must name active sibling projects: {:?}",
+        receipt.cluster_active_projects
+    );
+    assert!(
+        !receipt.next_step.to_ascii_lowercase().contains("all caught up"),
+        "AA-015: must NOT claim cluster is all caught up while Forgeplan is still active: {}",
+        receipt.next_step
+    );
+    assert!(
+        receipt.technical_caveats.iter().any(|c| c.contains(long_caveat)),
+        "AA-015: technical caveat must be preserved verbatim without truncation: {:?}",
+        receipt.technical_caveats
+    );
+    assert!(
+        receipt.warnings.iter().any(|w| w.contains("Ubuntu sibling disk headroom")),
+        "AA-015: warnings must be surfaced: {:?}",
+        receipt.warnings
+    );
+    assert_eq!(receipt.files_modified, vec!["src/db.rs", "tests/reservations.rs"]);
+    assert!(
+        receipt
+            .verification_evidence
+            .iter()
+            .any(|e| e.contains("12 succeeded, 52 expected conflicts")),
+        "AA-015: verification evidence must be surfaced: {:?}",
+        receipt.verification_evidence
+    );
+    assert!(
+        receipt
+            .artifact_paths
+            .iter()
+            .any(|p| p == "/srv/work/stockroom/target/reservation-report.json"),
+        "AA-015: direct artifact paths must be exposed: {:?}",
+        receipt.artifact_paths
+    );
 }

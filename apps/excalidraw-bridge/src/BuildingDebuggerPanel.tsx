@@ -107,6 +107,16 @@ export const ContextBreakdownCard: React.FC<{ report: ContextCompositionReportDt
         <span>Role: <strong>{report.target_role}</strong></span>
         <span>Policy: <strong>{report.context_policy}</strong></span>
         <span>Est: <strong>{fmtTokens(tb.total_estimated_tokens)} tok</strong></span>
+        {(report.stable_prefix_estimated_tokens ?? 0) > 0 && (
+          <span className="wb-muted">
+            Stable prefix: {fmtTokens(report.stable_prefix_estimated_tokens ?? 0)} tok
+          </span>
+        )}
+        {(report.repeated_unchanged_estimated_tokens ?? 0) > 0 && (
+          <span className="wb-muted" title={`Repeated unchanged blocks: ${(report.repeated_unchanged_blocks ?? []).join(", ")}`}>
+            Repeated: {fmtTokens(report.repeated_unchanged_estimated_tokens ?? 0)} tok
+          </span>
+        )}
         {tb.excluded_estimated_tokens > 0 && (
           <span className="wb-muted">
             Excluded: {fmtTokens(tb.excluded_estimated_tokens)} tok
@@ -395,10 +405,13 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
             )}
           </div>
           <div className="wb-mono-xs">
-            Σ In {fmtTokens(snapshot.total_input_tokens)} · Out{" "}
+            Σ In {fmtTokens(snapshot.total_input_tokens)} (Uncached{" "}
+            {fmtTokens(
+              snapshot.total_uncached_input_tokens ??
+                Math.max(0, snapshot.total_input_tokens - snapshot.total_cached_input_tokens)
+            )}{" "}
+            · Cached {fmtTokens(snapshot.total_cached_input_tokens)}) · Out{" "}
             {fmtTokens(snapshot.total_output_tokens)}
-            {snapshot.total_cached_input_tokens > 0 &&
-              ` · Cached ${fmtTokens(snapshot.total_cached_input_tokens)}`}
           </div>
         </div>
       )}
@@ -436,14 +449,22 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
                   <strong>{activeSpan.model || "—"}</strong>
                 </div>
                 <div className="wb-metric-card">
-                  <span>Tokens</span>
+                  <span>Tokens (Uncached / Cached / Out)</span>
                   <strong>
-                    {fmtTokens(activeSpan.input_tokens)} / {fmtTokens(activeSpan.output_tokens)}
+                    {fmtTokens(
+                      activeSpan.uncached_input_tokens ??
+                        Math.max(0, activeSpan.input_tokens - activeSpan.cached_input_tokens)
+                    )}{" "}
+                    / {fmtTokens(activeSpan.cached_input_tokens)} /{" "}
+                    {fmtTokens(activeSpan.output_tokens)}
                   </strong>
                 </div>
                 <div className="wb-metric-card">
                   <span>Duration</span>
-                  <strong>{fmtDuration(activeSpan.duration_ms)}</strong>
+                  <strong>
+                    {fmtDuration(activeSpan.duration_ms)}
+                    {activeSpan.latency?.deterministic_fast_path ? " (fast-path)" : ""}
+                  </strong>
                 </div>
               </div>
 

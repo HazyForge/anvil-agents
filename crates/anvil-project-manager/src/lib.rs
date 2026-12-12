@@ -12,11 +12,14 @@ pub use anvil_categorizer::{
     ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
 };
 pub use manager::{
-    HarnessProjectOrganizer, ProjectBuilderQuestionAction, ProjectBuilderQuestionAnswer,
-    ProjectBuilderQuestionPort, ProjectHumanTrierPort, ProjectHumanTrierReport,
-    ProjectHumanTrierRequest, ProjectSystemOpsPort, ProjectSystemOpsReport,
-    ProjectSystemOpsRequest, build_stack_contract_markdown,
-    build_stack_contract_markdown_for_harness, sync_all_projects_stack_contracts,
+    FastDispatchOutcome, HarnessProjectOrganizer, PROJECT_FLOOR_SYSTEM_PROMPT_CHARS,
+    ProjectBuilderQuestionAction, ProjectBuilderQuestionAnswer, ProjectBuilderQuestionPort,
+    ProjectHumanTrierPort, ProjectHumanTrierReport, ProjectHumanTrierRequest,
+    ProjectSystemOpsPort, ProjectSystemOpsReport, ProjectSystemOpsRequest,
+    build_stack_contract_markdown, build_stack_contract_markdown_for_harness,
+    capture_settlement_workspace_evidence, has_settlement_failure_or_question_signal,
+    render_scoped_cluster_context, should_wake_pm_for_periodic_delta,
+    sync_all_projects_stack_contracts, try_fast_dispatch_next_queued_item,
 };
 pub use process_context::{
     ReadOnlyPmConsultOutput, RenderedProcessContexts, compose_project_contexts,

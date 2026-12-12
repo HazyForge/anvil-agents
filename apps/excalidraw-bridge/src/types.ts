@@ -980,6 +980,20 @@ export interface ProjectQueueReceiptWidget {
   next_step: string;
   stack_revision: number;
   items?: QueueReceiptItem[];
+  work_item_ids?: string[];
+  active_work_item_id?: string | null;
+  executing_node?: string | null;
+  project_remaining_active?: number;
+  project_remaining_queued?: number;
+  cluster_remaining_active?: number;
+  cluster_remaining_queued?: number;
+  cluster_active_projects?: string[];
+  warnings?: string[];
+  dependency_issues?: string[];
+  technical_caveats?: string[];
+  files_modified?: string[];
+  verification_evidence?: string[];
+  artifact_paths?: string[];
 }
 
 export interface GoalDispatchNoticeWidget {
@@ -1710,6 +1724,26 @@ export interface SubscriptionQuotasSnapshot {
   subscriptions: SubscriptionQuotaDto[];
 }
 
+export interface ToolchainInfo {
+  name: string;
+  version?: string | null;
+  path?: string | null;
+}
+
+export interface SharedHostPoolDto {
+  physical_host_id: string;
+  physical_host_label: string;
+  member_node_ids: string[];
+  member_node_labels: string[];
+  logical_cpus: number;
+  cpu_usage_percent?: number | null;
+  mem_total_mib: number;
+  mem_used_mib: number;
+  mem_used_percent?: number | null;
+  combined_active_builders: number;
+  independent_disks_count: number;
+}
+
 export interface NodeResourceSnapshot {
   node_id: string;
   node_label: string;
@@ -1731,8 +1765,13 @@ export interface NodeResourceSnapshot {
   disk_used_gib: number;
   disk_available_gib: number;
   disk_used_percent: number;
+  disk_available_percent?: number;
+  disk_reserved_bytes?: number;
   active_builders: number;
   active_harnesses: string[];
+  physical_host_id?: string | null;
+  physical_host_label?: string | null;
+  shared_hardware_peers?: string[];
   sampled_at: string;
   error?: string | null;
 }
@@ -1740,6 +1779,7 @@ export interface NodeResourceSnapshot {
 export interface ClusterResourcesSnapshot {
   sampled_at: string;
   nodes: NodeResourceSnapshot[];
+  shared_host_pools?: SharedHostPoolDto[];
 }
 
 export type GlobalGoalKind = "milestone" | "evergreen";
@@ -1978,6 +2018,17 @@ export interface ContextTokenBreakdownDto {
   excluded_estimated_tokens: number;
 }
 
+export interface WorkLatencyMetricsDto {
+  queue_wait_ms: number;
+  planning_ms: number;
+  dispatch_ms: number;
+  harness_startup_ms: number;
+  settlement_ms: number;
+  followup_dispatch_ms?: number | null;
+  total_ms: number;
+  deterministic_fast_path?: boolean;
+}
+
 export interface ContextCompositionReportDto {
   target_role: string;
   project_id?: string | null;
@@ -1990,6 +2041,10 @@ export interface ContextCompositionReportDto {
   relevant_conversations: ContextSelectionItemDto[];
   excluded_context: ContextExclusionItemDto[];
   token_breakdown: ContextTokenBreakdownDto;
+  repeated_unchanged_blocks?: string[];
+  repeated_unchanged_estimated_tokens?: number;
+  stable_prefix_estimated_tokens?: number;
+  tool_schema_estimated_tokens?: number;
   composed_prompt_preview: string;
   generated_at: string;
 }
@@ -2015,6 +2070,8 @@ export interface ExecutionSpanDto {
   input_tokens: number;
   output_tokens: number;
   cached_input_tokens: number;
+  uncached_input_tokens?: number;
+  latency?: WorkLatencyMetricsDto | null;
   reasoning_summary?: string | null;
   tool_calls: ExecutionToolCallDto[];
   started_at: string;
@@ -2037,6 +2094,7 @@ export interface BuildingDebugSnapshotDto {
   total_input_tokens: number;
   total_output_tokens: number;
   total_cached_input_tokens: number;
+  total_uncached_input_tokens?: number;
   generated_at: string;
 }
 
@@ -2429,6 +2487,13 @@ export interface MachineCapacityDto {
   disk_used_gib: number;
   disk_available_gib: number;
   disk_used_percent?: number | null;
+  disk_available_percent?: number | null;
+  disk_reserved_gib?: number;
+  physical_host_id?: string | null;
+  physical_host_label?: string | null;
+  shared_hardware_peers?: string[];
+  combined_host_active_builders?: number;
+  toolchains?: ToolchainInfo[];
   pressure_level: MachinePressureLevel;
   active_agents: MachineActiveAgentDto[];
   waiting_agents_count: number;
@@ -2446,7 +2511,12 @@ export interface PlacementCandidateScoreDto {
   score: number;
   cpu_usage_percent?: number | null;
   mem_used_percent?: number | null;
+  disk_available_gib?: number | null;
+  disk_available_percent?: number | null;
   active_builders: number;
+  combined_host_active_builders?: number;
+  has_existing_repo?: boolean;
+  has_warm_build_cache?: boolean;
   rejection_reason?: string | null;
 }
 
@@ -2467,6 +2537,7 @@ export interface PlacementDecisionRecordDto {
 export interface ClusterCapacityReportDto {
   sampled_at: string;
   machines: MachineCapacityDto[];
+  shared_host_pools?: SharedHostPoolDto[];
   provider_quotas: SubscriptionQuotaDto[];
   recent_placements: PlacementDecisionRecordDto[];
 }

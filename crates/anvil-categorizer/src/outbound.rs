@@ -375,6 +375,45 @@ pub struct ProjectQueueReceiptWidget {
     pub stack_revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<QueueReceiptItem>,
+    /// Verified work item IDs covered by this receipt (AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_item_ids: Vec<String>,
+    /// Currently active work item ID on this project, if any (AA-015).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_work_item_id: Option<String>,
+    /// Executing node/host label (e.g. `"archlinux"`, `"ubuntu-wsl"`; AA-015).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executing_node: Option<String>,
+    /// Remaining open work on THIS project (AA-015).
+    #[serde(default)]
+    pub project_remaining_active: usize,
+    #[serde(default)]
+    pub project_remaining_queued: usize,
+    /// Remaining open work across OTHER projects in the cluster (AA-015).
+    #[serde(default)]
+    pub cluster_remaining_active: usize,
+    #[serde(default)]
+    pub cluster_remaining_queued: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_active_projects: Vec<String>,
+    /// Unresolved warnings surfaced without truncation (AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Unresolved dependency issues surfaced without truncation (AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_issues: Vec<String>,
+    /// Technical caveats preserved verbatim without truncation (AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub technical_caveats: Vec<String>,
+    /// Workspace files modified during execution (AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_modified: Vec<String>,
+    /// Verification evidence summaries (AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_evidence: Vec<String>,
+    /// Direct paths to verification artifacts / generated files (AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_paths: Vec<String>,
 }
 
 /// Inline interactive pre-flight notice widget emitted when the Goal Director stages a
@@ -526,7 +565,20 @@ pub struct VerifiedReceiptAnchor {
     pub next_step: String,
     pub stack_revision: u64,
     pub verified_work_ids: Vec<String>,
+    pub active_work_item_id: Option<String>,
     pub verified_items: Vec<QueueReceiptItem>,
+    pub executing_node: Option<String>,
+    pub project_remaining_active: usize,
+    pub project_remaining_queued: usize,
+    pub cluster_remaining_active: usize,
+    pub cluster_remaining_queued: usize,
+    pub cluster_active_projects: Vec<String>,
+    pub warnings: Vec<String>,
+    pub dependency_issues: Vec<String>,
+    pub technical_caveats: Vec<String>,
+    pub files_modified: Vec<String>,
+    pub verification_evidence: Vec<String>,
+    pub artifact_paths: Vec<String>,
 }
 
 /// Scoped context for a single Output Bus Composer call—strictly bounded to the same destination
@@ -558,10 +610,23 @@ pub struct VerifiedProjectStackInfo {
     pub project_name: String,
     pub stack_revision: u64,
     pub verified_open_work_ids: Vec<String>,
+    pub active_work_item_id: Option<String>,
     pub verified_items: Vec<QueueReceiptItem>,
     pub status: QueueReceiptStatus,
     pub next_step: String,
     pub active_goal_hint: Option<String>,
+    pub executing_node: Option<String>,
+    pub project_remaining_active: usize,
+    pub project_remaining_queued: usize,
+    pub cluster_remaining_active: usize,
+    pub cluster_remaining_queued: usize,
+    pub cluster_active_projects: Vec<String>,
+    pub warnings: Vec<String>,
+    pub dependency_issues: Vec<String>,
+    pub technical_caveats: Vec<String>,
+    pub files_modified: Vec<String>,
+    pub verification_evidence: Vec<String>,
+    pub artifact_paths: Vec<String>,
 }
 
 /// Read-only verification port used by [`OutboundChatBus`] to confirm that hinted work items
@@ -585,8 +650,46 @@ impl StackReceiptVerifier for ProjectRegistry {
         let pid = ProjectId::new(hint.project_id.trim());
         let snap = self.project_snapshot(&pid).await.ok().flatten()?;
         let leases = self.list_active_leases(&pid).await.unwrap_or_default();
+        let recent_leases = self.list_leases(&pid, 20).await.unwrap_or_default();
+
+        // AA-015: Compute cluster-wide remaining open work across ALL OTHER projects so
+        // completing one project NEVER falsely reports cluster-wide "All caught up".
+        let mut cluster_remaining_active = 0usize;
+        let mut cluster_remaining_queued = 0usize;
+        let mut cluster_active_projects = Vec::new();
+        if let Ok(gctx) = self.global_context().await {
+            for other in gctx.projects {
+                if other.project.id == pid {
+                    continue;
+                }
+                let oa = other.stack.all_active().len();
+                let oq = other.stack.queued.len();
+                if oa > 0 || oq > 0 {
+                    cluster_remaining_active += oa;
+                    cluster_remaining_queued += oq;
+                    cluster_active_projects.push(format!(
+                        "{} ({oa} active, {oq} queued)",
+                        other.project.name
+                    ));
+                }
+            }
+        }
+
+        // AA-015: Resolve human-friendly executing node label from leases, work item, or workspace binding.
+        let resolve_node_label = |raw: &str| -> String {
+            let trimmed = raw.trim();
+            if let Some(rep) = snap.project.properties.workspace_replicas.iter().find(|r| {
+                r.worker_id.as_str().eq_ignore_ascii_case(trimmed)
+                    || r.worker_label.eq_ignore_ascii_case(trimmed)
+            }) && !rep.worker_label.trim().is_empty()
+            {
+                return rep.worker_label.clone();
+            }
+            trimmed.to_string()
+        };
 
         let active_items = snap.stack.all_active();
+        let active_work_item_id = active_items.first().map(|w| w.id.to_string());
 
         if hint.action == ReceiptActionKind::Completed {
             let mut seen_ids: BTreeSet<String> = BTreeSet::new();
@@ -677,56 +780,190 @@ impl StackReceiptVerifier for ProjectRegistry {
                 });
             }
 
+            let executing_node = completed_items
+                .iter()
+                .find_map(|w| {
+                    recent_leases
+                        .iter()
+                        .find(|l| l.claimed_work_ids.contains(&w.id))
+                        .map(|l| resolve_node_label(l.worker_id.as_str()))
+                })
+                .or_else(|| {
+                    completed_items
+                        .iter()
+                        .find_map(|w| w.assigned_machine.as_deref().map(&resolve_node_label))
+                })
+                .or_else(|| {
+                    snap.project
+                        .properties
+                        .git_repo
+                        .as_acquired()
+                        .map(|b| resolve_node_label(b.worker_id.as_str()))
+                });
+
+            let mut warnings = Vec::new();
+            let mut dependency_issues = Vec::new();
+            let mut technical_caveats = Vec::new();
+            let mut files_modified = Vec::new();
+            let mut verification_evidence = Vec::new();
+            let mut artifact_paths = Vec::new();
+
+            if paused {
+                warnings.push(format!("Project '{}' execution is currently paused.", snap.project.name));
+            }
+            // Surface unsatisfied `depends_on` on remaining queued items
+            let all_items_map: BTreeMap<String, WorkItemStatus> = self
+                .store()
+                .list_work_items(&pid)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|w| (w.id.to_string(), w.status))
+                .collect();
+            for q in &snap.stack.queued {
+                for dep in &q.depends_on {
+                    let st = all_items_map.get(dep.as_str()).copied();
+                    if st != Some(WorkItemStatus::Completed) {
+                        dependency_issues.push(format!(
+                            "Queued item '{}' is waiting on dependency {} (status: {})",
+                            q.title,
+                            dep,
+                            st.map(|s| s.as_str()).unwrap_or("missing")
+                        ));
+                    }
+                }
+            }
+
+            // Collect untruncated technical caveats, warnings, files_modified, and verification
+            // evidence / artifacts from all completed items (AA-015).
+            for done in &completed_items {
+                for f in &done.files_modified {
+                    if !f.trim().is_empty() && !files_modified.contains(f) {
+                        files_modified.push(f.clone());
+                    }
+                }
+                for ev in &done.verification_evidence {
+                    let line = format!("[{}:{}] {} — {}", ev.kind, ev.status, ev.title, ev.summary);
+                    if !verification_evidence.contains(&line) {
+                        verification_evidence.push(line);
+                    }
+                    if ev.status.eq_ignore_ascii_case("failed")
+                        || ev.status.eq_ignore_ascii_case("warn")
+                    {
+                        warnings.push(format!("{}: {}", ev.title, ev.summary));
+                    }
+                    if ev.kind.eq_ignore_ascii_case("caveat")
+                        || ev.title.to_ascii_lowercase().contains("caveat")
+                        || ev.title.to_ascii_lowercase().contains("durability")
+                        || ev.title.to_ascii_lowercase().contains("limitation")
+                    {
+                        technical_caveats.push(ev.summary.clone());
+                    }
+                    for art in [ev.before_artifact.as_ref(), ev.after_artifact.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if !art.trim().is_empty() && !artifact_paths.contains(art) {
+                            artifact_paths.push(art.clone());
+                        }
+                    }
+                }
+                if let Some(ref summary) = done.result_summary {
+                    for line in summary.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        let low = line.to_ascii_lowercase();
+                        if low.contains("caveat")
+                            || low.contains("trade-off")
+                            || low.contains("tradeoff")
+                            || low.contains("durability")
+                            || low.contains("limitation")
+                            || low.contains("note:")
+                        {
+                            // Preserve technical caveats verbatim WITHOUT truncation!
+                            if !technical_caveats.iter().any(|c| c == line) {
+                                technical_caveats.push(line.to_string());
+                            }
+                        } else if low.contains("warning:") || low.contains("yanked") {
+                            if !warnings.iter().any(|w| w == line) {
+                                warnings.push(line.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let node_tag = executing_node
+                .as_deref()
+                .map(|n| format!(" on {n}"))
+                .unwrap_or_default();
             let next_step = if total_active >= 2 {
                 if total_queued > 0 {
                     format!(
-                        "Continuing with {total_active} active tasks ({total_queued} more queued)"
+                        "Project '{}' continuing{node_tag} with {total_active} active tasks ({total_queued} more queued)",
+                        snap.project.name
                     )
                 } else {
-                    format!("Continuing with {total_active} active tasks")
+                    format!(
+                        "Project '{}' continuing{node_tag} with {total_active} active tasks",
+                        snap.project.name
+                    )
                 }
             } else if total_active == 1 {
                 let active_title = active_items
                     .first()
-                    .map(|w| sanitize_plain_text(&w.title, 64))
+                    .map(|w| sanitize_plain_text(&w.title, 96))
                     .unwrap_or_default();
                 if !active_title.is_empty() {
                     if total_queued > 0 {
-                        format!("Continuing: {active_title} ({total_queued} more queued)")
+                        format!(
+                            "Continuing{node_tag}: {active_title} ({total_queued} more queued on '{}')",
+                            snap.project.name
+                        )
                     } else {
-                        format!("Continuing: {active_title}")
+                        format!("Continuing{node_tag}: {active_title}")
                     }
                 } else if total_queued > 0 {
-                    format!("Continuing with active work ({total_queued} more queued)")
+                    format!("Continuing{node_tag} with active work ({total_queued} more queued)")
                 } else {
-                    "Continuing with active work".to_string()
+                    format!("Continuing{node_tag} with active work")
                 }
             } else if total_queued > 0 {
                 let next_title = snap
                     .stack
                     .queued
                     .first()
-                    .map(|w| sanitize_plain_text(&w.title, 64))
+                    .map(|w| sanitize_plain_text(&w.title, 96))
                     .unwrap_or_default();
                 if paused {
-                    format!("Project paused ({total_queued} queued)")
+                    format!("Project '{}' paused ({total_queued} queued)", snap.project.name)
                 } else if !next_title.is_empty() {
                     if total_queued > 1 {
-                        format!("Up next: {next_title} (+{} more)", total_queued - 1)
+                        format!("Up next on '{}': {next_title} (+{} more)", snap.project.name, total_queued - 1)
                     } else {
-                        format!("Up next: {next_title}")
+                        format!("Up next on '{}': {next_title}", snap.project.name)
                     }
                 } else {
-                    format!("{total_queued} queued task(s) up next")
+                    format!("{total_queued} queued task(s) up next on '{}'", snap.project.name)
                 }
+            } else if cluster_remaining_active > 0 || cluster_remaining_queued > 0 {
+                // AA-015: Distinguish project completion from cluster-wide completion!
+                format!(
+                    "Project '{}' complete{node_tag} — cluster still has {} active, {} queued ({})",
+                    snap.project.name,
+                    cluster_remaining_active,
+                    cluster_remaining_queued,
+                    cluster_active_projects.join("; ")
+                )
             } else {
-                "All caught up — no remaining queued tasks".to_string()
+                format!(
+                    "All caught up — project '{}' complete{node_tag} and no remaining work across the cluster",
+                    snap.project.name
+                )
             };
 
             let active_goal_hint = Some(
                 completed_items
                     .iter()
-                    .map(|w| sanitize_plain_text(&w.title, 64))
+                    .map(|w| sanitize_plain_text(&w.title, 96))
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join(" + "),
@@ -738,10 +975,23 @@ impl StackReceiptVerifier for ProjectRegistry {
                 project_name: snap.project.name,
                 stack_revision: snap.project.stack_revision,
                 verified_open_work_ids: verified_ids,
+                active_work_item_id,
                 verified_items,
                 status: QueueReceiptStatus::Completed,
                 next_step,
                 active_goal_hint,
+                executing_node,
+                project_remaining_active: total_active,
+                project_remaining_queued: total_queued,
+                cluster_remaining_active,
+                cluster_remaining_queued,
+                cluster_active_projects,
+                warnings,
+                dependency_issues,
+                technical_caveats,
+                files_modified,
+                verification_evidence,
+                artifact_paths,
             });
         }
 
@@ -922,15 +1172,44 @@ impl StackReceiptVerifier for ProjectRegistry {
                 .map(|w| sanitize_plain_text(&w.title, 96))
         };
 
+        let executing_node = leases
+            .first()
+            .map(|l| resolve_node_label(l.worker_id.as_str()))
+            .or_else(|| {
+                active_items
+                    .first()
+                    .and_then(|w| w.assigned_machine.as_deref().map(&resolve_node_label))
+            })
+            .or_else(|| {
+                snap.project
+                    .properties
+                    .git_repo
+                    .as_acquired()
+                    .map(|b| resolve_node_label(b.worker_id.as_str()))
+            });
+
         Some(VerifiedProjectStackInfo {
             project_id: snap.project.id.to_string(),
             project_name: snap.project.name,
             stack_revision: snap.project.stack_revision,
             verified_open_work_ids: verified_open,
+            active_work_item_id,
             verified_items,
             status,
             next_step,
             active_goal_hint,
+            executing_node,
+            project_remaining_active: total_active,
+            project_remaining_queued: total_queued,
+            cluster_remaining_active,
+            cluster_remaining_queued,
+            cluster_active_projects,
+            warnings: Vec::new(),
+            dependency_issues: Vec::new(),
+            technical_caveats: Vec::new(),
+            files_modified: Vec::new(),
+            verification_evidence: Vec::new(),
+            artifact_paths: Vec::new(),
         })
     }
 
@@ -2053,8 +2332,25 @@ async fn deliver_pending(
         let prior_ledger = extract_receipt_ledger(&same_dest_history);
 
         // 2. Fold stack receipt hints per project and verify live against `ProjectRegistry`.
-        let verified_anchors =
-            build_verified_anchors(&group, &destination, verifier, &prior_ledger).await;
+        let (verified_anchors, skipped_exact_dup_completions) =
+            build_verified_anchors_with_dup_info(&group, &destination, verifier, &prior_ledger)
+                .await;
+        // AA-007: If EVERY item in this batch is an already-delivered completion result (matched
+        // exactly in this destination's receipt ledger, e.g. after reconnect/failover replay) and
+        // no non-duplicate questions/blockers/results remain, suppress duplicate prose too!
+        let all_items_are_dup_completions = skipped_exact_dup_completions > 0
+            && verified_anchors.is_empty()
+            && group.iter().all(|item| {
+                item.kind == OutboundKind::Result
+                    && !item.requires_reply
+                    && item
+                        .receipt_hint
+                        .as_ref()
+                        .is_some_and(|h| h.action == ReceiptActionKind::Completed)
+            });
+        if all_items_are_dup_completions {
+            continue;
+        }
         let scoped_project_goals =
             build_scoped_project_goals(&group, verifier, &prior_ledger, &verified_anchors).await;
         let verify_ms = verify_started.elapsed().as_millis() as u64;
@@ -2568,14 +2864,14 @@ fn build_verified_fallback_text(
     sections.join("\n\n")
 }
 
-async fn build_verified_anchors(
+async fn build_verified_anchors_with_dup_info(
     group: &[OutboundItem],
     destination: &OutboundDestination,
     verifier: Option<&dyn StackReceiptVerifier>,
     prior_ledger: &[ReceiptLedgerEntry],
-) -> Vec<VerifiedReceiptAnchor> {
+) -> (Vec<VerifiedReceiptAnchor>, usize) {
     let Some(verifier) = verifier else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
 
     // Fold all StackReceiptHints in this batch by `(project_id, is_completed)` so multi-clause /
@@ -2604,6 +2900,7 @@ async fn build_verified_anchors(
     }
 
     let mut anchors = Vec::new();
+    let mut skipped_exact_dup_completions = 0usize;
     for (idx, ((project_id, is_completed), (work_ids, action, burst_id))) in
         folded.into_iter().enumerate()
     {
@@ -2624,6 +2921,9 @@ async fn build_verified_anchors(
                 && prev.status.is_none_or(|st| st == verified.status)
         });
         if exact_dup {
+            if is_completed {
+                skipped_exact_dup_completions += 1;
+            }
             continue;
         }
 
@@ -2661,6 +2961,55 @@ async fn build_verified_anchors(
             status_suffix
         );
 
+        // AA-015: Also harvest verbatim, untruncated `Warning:`, `Caveat:`, `Limitation:`, and
+        // `Dependency:` advisories from the originating OutboundItem prose for this project so
+        // important technical caveats emitted by the PM/builder are never lost or truncated.
+        let mut merged_warnings = verified.warnings;
+        let mut merged_dep_issues = verified.dependency_issues;
+        let mut merged_caveats = verified.technical_caveats;
+        for item in group {
+            let matches_project = item
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|p| p == verified.project_id)
+                || item
+                    .receipt_hint
+                    .as_ref()
+                    .is_some_and(|h| h.project_id.trim() == verified.project_id);
+            if !matches_project {
+                continue;
+            }
+            for raw_line in item.content.lines() {
+                let line = raw_line.trim().trim_start_matches(['-', '*', '•', ' ']).trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with("caveat:")
+                    || lower.starts_with("limitation:")
+                    || lower.starts_with("trade-off:")
+                    || lower.starts_with("tradeoff:")
+                    || lower.starts_with("durability:")
+                {
+                    if !merged_caveats.iter().any(|c| c == line) {
+                        merged_caveats.push(line.to_string());
+                    }
+                } else if lower.starts_with("warning:") || lower.starts_with("warn:") {
+                    if !merged_warnings.iter().any(|w| w == line) {
+                        merged_warnings.push(line.to_string());
+                    }
+                } else if lower.starts_with("dependency:")
+                    || lower.starts_with("missing dependency:")
+                    || lower.contains("yanked")
+                {
+                    if !merged_dep_issues.iter().any(|d| d == line) {
+                        merged_dep_issues.push(line.to_string());
+                    }
+                }
+            }
+        }
+
         anchors.push(VerifiedReceiptAnchor {
             anchor_id: format!("rcpt_{idx}"),
             destination: destination.clone(),
@@ -2673,11 +3022,24 @@ async fn build_verified_anchors(
             next_step: verified.next_step,
             stack_revision: verified.stack_revision,
             verified_work_ids: verified.verified_open_work_ids,
+            active_work_item_id: verified.active_work_item_id,
             verified_items: verified.verified_items,
+            executing_node: verified.executing_node,
+            project_remaining_active: verified.project_remaining_active,
+            project_remaining_queued: verified.project_remaining_queued,
+            cluster_remaining_active: verified.cluster_remaining_active,
+            cluster_remaining_queued: verified.cluster_remaining_queued,
+            cluster_active_projects: verified.cluster_active_projects,
+            warnings: merged_warnings,
+            dependency_issues: merged_dep_issues,
+            technical_caveats: merged_caveats,
+            files_modified: verified.files_modified,
+            verification_evidence: verified.verification_evidence,
+            artifact_paths: verified.artifact_paths,
         });
     }
 
-    anchors
+    (anchors, skipped_exact_dup_completions)
 }
 
 async fn build_scoped_project_goals(
@@ -2752,8 +3114,8 @@ fn validate_and_assemble_widgets(
             continue;
         }
 
-        let goal = sanitize_plain_text(&draft.goal, 84);
-        let understood = sanitize_plain_text(&draft.understood, 180);
+        let goal = sanitize_plain_text(&draft.goal, 120);
+        let understood = sanitize_plain_text(&draft.understood, 480);
         if goal.is_empty() || understood.is_empty() {
             rejected += 1;
             continue;
@@ -2780,6 +3142,20 @@ fn validate_and_assemble_widgets(
             next_step: anchor.next_step.clone(),
             stack_revision: anchor.stack_revision,
             items: anchor.verified_items.clone(),
+            work_item_ids: anchor.verified_work_ids.clone(),
+            active_work_item_id: anchor.active_work_item_id.clone(),
+            executing_node: anchor.executing_node.clone(),
+            project_remaining_active: anchor.project_remaining_active,
+            project_remaining_queued: anchor.project_remaining_queued,
+            cluster_remaining_active: anchor.cluster_remaining_active,
+            cluster_remaining_queued: anchor.cluster_remaining_queued,
+            cluster_active_projects: anchor.cluster_active_projects.clone(),
+            warnings: anchor.warnings.clone(),
+            dependency_issues: anchor.dependency_issues.clone(),
+            technical_caveats: anchor.technical_caveats.clone(),
+            files_modified: anchor.files_modified.clone(),
+            verification_evidence: anchor.verification_evidence.clone(),
+            artifact_paths: anchor.artifact_paths.clone(),
         }));
     }
 
@@ -2838,19 +3214,24 @@ fn build_verified_completion_widget(
             }
         })
         .unwrap_or_else(|| format!("Completed work on {}", anchor.project_name));
-    let goal = sanitize_plain_text(&raw_goal, 84);
+    let goal = sanitize_plain_text(&raw_goal, 120);
+    let node_suffix = anchor
+        .executing_node
+        .as_deref()
+        .map(|n| format!(" on {n}"))
+        .unwrap_or_default();
     let raw_understood = if completed_titles.len() == 1 {
-        format!("Finished {}.", completed_titles[0])
+        format!("Finished {}{node_suffix}.", completed_titles[0])
     } else if completed_titles.len() > 1 {
         format!(
-            "Finished {} verified tasks on {}.",
+            "Finished {} verified tasks on {}{node_suffix}.",
             completed_titles.len(),
             anchor.project_name
         )
     } else {
-        format!("Finished requested work on {}.", anchor.project_name)
+        format!("Finished requested work on {}{node_suffix}.", anchor.project_name)
     };
-    let understood = sanitize_plain_text(&raw_understood, 180);
+    let understood = sanitize_plain_text(&raw_understood, 480);
 
     let entry = ReceiptLedgerEntry {
         receipt_key: anchor.receipt_key.clone(),
@@ -2872,6 +3253,20 @@ fn build_verified_completion_widget(
         next_step: anchor.next_step.clone(),
         stack_revision: anchor.stack_revision,
         items: anchor.verified_items.clone(),
+        work_item_ids: anchor.verified_work_ids.clone(),
+        active_work_item_id: anchor.active_work_item_id.clone(),
+        executing_node: anchor.executing_node.clone(),
+        project_remaining_active: anchor.project_remaining_active,
+        project_remaining_queued: anchor.project_remaining_queued,
+        cluster_remaining_active: anchor.cluster_remaining_active,
+        cluster_remaining_queued: anchor.cluster_remaining_queued,
+        cluster_active_projects: anchor.cluster_active_projects.clone(),
+        warnings: anchor.warnings.clone(),
+        dependency_issues: anchor.dependency_issues.clone(),
+        technical_caveats: anchor.technical_caveats.clone(),
+        files_modified: anchor.files_modified.clone(),
+        verification_evidence: anchor.verification_evidence.clone(),
+        artifact_paths: anchor.artifact_paths.clone(),
     });
     (widget, entry)
 }

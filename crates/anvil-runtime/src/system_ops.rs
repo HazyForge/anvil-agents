@@ -263,6 +263,27 @@ pub trait PeerOpsPort: Send + Sync {
         }
     }
 
+    /// Enumerate all live running managed worker snapshots on a remote peer (`ListRunningProcesses`)
+    /// so leadership takeover and telemetry reconcile active processes accurately (AA-003 / AA-004).
+    async fn list_peer_running_processes(
+        &self,
+        _target_node_id: &str,
+    ) -> std::result::Result<Vec<anvil_workers::ThreadSnapshot>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Probe a peer's local git repository state (`POST /v1/peer/repo/state`) for reconnect conflict
+    /// detection (AA-007) and pre-promotion replica integrity validation (AA-008).
+    async fn fetch_peer_repo_state(
+        &self,
+        _target_node_id: &str,
+        _project_id: &str,
+        _path: Option<&str>,
+    ) -> std::result::Result<anvil_protocol::PeerRepoStateResponse, String> {
+        Err("PeerOpsPort::fetch_peer_repo_state is not attached on this standalone runtime"
+            .to_string())
+    }
+
     /// Inspect read-only node resources (CPU, RAM, disk, active builders) and/or signed-in
     /// subscription quotas on a remote cluster peer (`POST /v1/peer/telemetry`).
     async fn inspect_peer_telemetry(
@@ -277,6 +298,7 @@ pub trait PeerOpsPort: Send + Sync {
             state_epoch: None,
             resources: None,
             subscriptions: Vec::new(),
+            operational_state: None,
             error: Some(format!(
                 "PeerOpsPort::inspect_peer_telemetry is not attached on this standalone runtime (target '{target_node_label}')"
             )),

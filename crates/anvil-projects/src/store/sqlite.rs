@@ -520,7 +520,66 @@ impl ProjectStore for SqliteProjectStore {
                 return Err(ProjectError::ProjectNotFound(lease.project_id.to_string()));
             }
             if lease.state.is_open() {
-                let now_str = format_ts(&Utc::now());
+                // AA-003: Transactionally enforce single execution owner per work item across
+                // distinct open ReadWrite leases on the same project.
+                if lease.access == crate::types::LeaseAccess::ReadWrite
+                    && !lease.claimed_work_ids.is_empty()
+                {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT lease_id, worker_id, harness_kind, claimed_work_ids_json, access
+                             FROM project_leases
+                             WHERE project_id = ?1
+                               AND lease_id != ?2
+                               AND state IN ('active', 'negotiating', 'waiting_for_user')",
+                        )
+                        .map_err(sqlite_err)?;
+                    let rows = stmt
+                        .query_map(
+                            params![lease.project_id.as_str(), &lease.lease_id],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, String>(3)?,
+                                    r.get::<_, String>(4)?,
+                                ))
+                            },
+                        )
+                        .map_err(sqlite_err)?;
+                    for row in rows {
+                        let (other_id, other_wid, other_hk, other_claimed_json, other_access) =
+                            row.map_err(sqlite_err)?;
+                        if other_wid == lease.worker_id.as_str()
+                            && other_hk == lease.harness_kind.as_str()
+                        {
+                            continue;
+                        }
+                        if other_access != "read_write" {
+                            continue;
+                        }
+                        let other_claimed: Vec<WorkItemId> =
+                            serde_json::from_str(&other_claimed_json).unwrap_or_default();
+                        let overlap: Vec<String> = lease
+                            .claimed_work_ids
+                            .iter()
+                            .filter(|w| other_claimed.contains(w))
+                            .map(|w| w.to_string())
+                            .collect();
+                        if !overlap.is_empty() {
+                            return Err(ProjectError::InvalidTransition(format!(
+                                "work item(s) [{}] already claimed by active ReadWrite lease '{}' ({}@{})",
+                                overlap.join(", "),
+                                other_id,
+                                other_hk,
+                                other_wid
+                            )));
+                        }
+                    }
+                }
+
+                let updated_str = format_ts(&lease.updated_at);
                 tx.execute(
                     "UPDATE project_leases
                      SET state = 'released', updated_at = ?5
@@ -534,7 +593,7 @@ impl ProjectStore for SqliteProjectStore {
                         &lease.lease_id,
                         lease.worker_id.as_str(),
                         lease.harness_kind.as_str(),
-                        &now_str
+                        &updated_str
                     ],
                 )
                 .map_err(sqlite_err)?;
@@ -565,6 +624,102 @@ impl ProjectStore for SqliteProjectStore {
                    access = excluded.access,
                    skills_json = excluded.skills_json,
                    context_policy = excluded.context_policy,
+                   updated_at = excluded.updated_at",
+                params![
+                    lease.project_id.as_str(),
+                    &lease.lease_id,
+                    &lease.thread_id,
+                    lease.worker_id.as_str(),
+                    lease.harness_kind.as_str(),
+                    lease.stack_revision as i64,
+                    claimed_json,
+                    lease.state.as_str(),
+                    lease.negotiation_round as i64,
+                    &lease.baseline_git_head,
+                    &lease.note,
+                    &lease.role,
+                    owned_paths_json,
+                    &lease.worktree_path,
+                    lease.access.as_str(),
+                    skills_json,
+                    lease.context_policy.as_str(),
+                    format_ts(&lease.created_at),
+                    format_ts(&lease.updated_at),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn upsert_lease_replicated(&self, lease: &StackLease) -> Result<()> {
+        let lease = lease.clone();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM projects WHERE id = ?1",
+                    params![lease.project_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if exists.is_none() {
+                return Err(ProjectError::ProjectNotFound(lease.project_id.to_string()));
+            }
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT state, updated_at FROM project_leases
+                     WHERE project_id = ?1 AND lease_id = ?2",
+                    params![lease.project_id.as_str(), &lease.lease_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if let Some((ex_state_str, ex_updated_str)) = existing
+                && let Ok(ex_updated) = chrono::DateTime::parse_from_rfc3339(&ex_updated_str)
+                    .map(|d| d.with_timezone(&Utc))
+            {
+                if ex_updated > lease.updated_at {
+                    tx.commit().map_err(sqlite_err)?;
+                    return Ok(());
+                }
+                let ex_closed = matches!(ex_state_str.as_str(), "settled" | "released");
+                if ex_closed && lease.state.is_open() && ex_updated >= lease.updated_at {
+                    tx.commit().map_err(sqlite_err)?;
+                    return Ok(());
+                }
+            }
+
+            let claimed_json = serde_json::to_string(&lease.claimed_work_ids)?;
+            let owned_paths_json = serde_json::to_string(&lease.owned_paths)?;
+            let skills_json = serde_json::to_string(&lease.skills)?;
+            tx.execute(
+                "INSERT INTO project_leases (
+                    project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
+                    claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                    role, owned_paths_json, worktree_path, access, skills_json, context_policy,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 ON CONFLICT(project_id, lease_id) DO UPDATE SET
+                   thread_id = excluded.thread_id,
+                   worker_id = excluded.worker_id,
+                   harness_kind = excluded.harness_kind,
+                   stack_revision = excluded.stack_revision,
+                   claimed_work_ids_json = excluded.claimed_work_ids_json,
+                   state = excluded.state,
+                   negotiation_round = excluded.negotiation_round,
+                   baseline_git_head = excluded.baseline_git_head,
+                   note = excluded.note,
+                   role = excluded.role,
+                   owned_paths_json = excluded.owned_paths_json,
+                   worktree_path = excluded.worktree_path,
+                   access = excluded.access,
+                   skills_json = excluded.skills_json,
+                   context_policy = excluded.context_policy,
+                   created_at = excluded.created_at,
                    updated_at = excluded.updated_at",
                 params![
                     lease.project_id.as_str(),

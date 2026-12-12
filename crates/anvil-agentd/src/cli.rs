@@ -45,6 +45,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "schedule" | "schedules" => cmd_schedules(rest).await,
         "goal" | "goals" => cmd_goals(rest).await,
         "sync" => cmd_sync(rest).await,
+        "recover" => cmd_recover(rest).await,
         "ops" => cmd_ops(rest).await,
         "doctor" => cmd_doctor(rest).await,
         "quotas" | "quota" => cmd_quotas(rest).await,
@@ -92,6 +93,7 @@ MESSAGE & CLIENT COMMANDS:
   goals <list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|config> [options]
                             Manage cross-project Global Goals, daily quota usage & Goal Director autopilot
   sync <proj> --to <node>   Replicate a project's git repo + dirty edits Just-In-Time to another node
+  recover <proj> [--check]  Inspect or safely promote an eligible replica when primary host is offline
   ops <run|watch|cancel|policy> [options]
                             Run & stream scripts across local/peer/all cluster nodes from one location
   cluster [conn-opts]       Inspect elected leader, peers, and NetBird/Tailscale mesh status
@@ -950,7 +952,78 @@ async fn cmd_projects(args: Vec<String>) -> Result<(), String> {
             p.workspace_path.as_deref().unwrap_or("-"),
             replicas_tag
         );
+        if let Some(ref rec) = p.recovery_assessment {
+            println!("    recovery: {}", rec.summary);
+        }
     }
+    Ok(())
+}
+
+async fn cmd_recover(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let mut project_id: Option<String> = None;
+    let mut target_worker: Option<String> = None;
+    let mut check_only = false;
+    let mut force = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--check" | "--dry-run" => check_only = true,
+            "--force" => force = true,
+            "--target" | "--node" | "--to" => {
+                i += 1;
+                target_worker = rest.get(i).cloned();
+            }
+            other if !other.starts_with('-') && project_id.is_none() => {
+                project_id = Some(other.to_string());
+            }
+            other => {
+                return Err(format!(
+                    "unknown recover flag '{other}'. Usage: anvil-agentd recover <project-id> [--check] [--target <node>] [--force]"
+                ));
+            }
+        }
+        i += 1;
+    }
+    let pid = project_id.ok_or(
+        "usage: anvil-agentd recover <project-id> [--check] [--target <node>] [--force]",
+    )?;
+    if check_only {
+        let assessment = client.inspect_replica_recovery(&pid).await?;
+        println!("Project:     {}", assessment.project_id);
+        println!("Primary:     {} (offline={})", assessment.primary_worker_id.as_deref().unwrap_or("none"), assessment.primary_offline);
+        println!("Recoverable: {}", assessment.recoverable);
+        println!("Summary:     {}", assessment.summary);
+        for c in &assessment.candidates {
+            println!(
+                "  - {} ({}) path={} gen={}/{} eligible={} online={}",
+                c.worker_label,
+                c.worker_id,
+                c.path,
+                c.sync_generation,
+                c.primary_sync_generation,
+                c.eligible,
+                c.online
+            );
+            if !c.required_toolchains.is_empty() {
+                println!("      required toolchains: {}", c.required_toolchains.join(", "));
+            }
+            if !c.blockers.is_empty() {
+                println!("      blockers: {}", c.blockers.join("; "));
+            }
+        }
+        return Ok(());
+    }
+    let res = client
+        .promote_replica_for_recovery(&pid, target_worker, force)
+        .await?;
+    println!(
+        "Promoted replica '{}' (gen #{}) at {} to primary for project '{}'",
+        res["promoted_worker_label"].as_str().unwrap_or("?"),
+        res["sync_generation"].as_u64().unwrap_or(0),
+        res["promoted_path"].as_str().unwrap_or("?"),
+        pid
+    );
     Ok(())
 }
 
@@ -1357,7 +1430,44 @@ async fn cmd_ops(args: Vec<String>) -> Result<(), String> {
 }
 
 async fn cmd_cluster(args: Vec<String>) -> Result<(), String> {
-    let (client, _) = build_client_from_args(&args)?;
+    let (client, rest) = build_client_from_args(&args)?;
+    if matches!(rest.first().map(String::as_str), Some("reconcile")) {
+        let mut strategy = anvil_protocol::ReconciliationStrategy::BackupAndAdoptLeader;
+        let mut i = 1usize;
+        while i < rest.len() {
+            match rest[i].as_str() {
+                "--strategy" | "-s" => {
+                    i += 1;
+                    let val = rest.get(i).ok_or("--strategy requires backup|adopt|ack")?;
+                    strategy = match val.to_ascii_lowercase().as_str() {
+                        "backup" | "backup-and-adopt" | "backup_and_adopt_leader" => {
+                            anvil_protocol::ReconciliationStrategy::BackupAndAdoptLeader
+                        }
+                        "adopt" | "adopt-leader" | "adopt_leader" => {
+                            anvil_protocol::ReconciliationStrategy::AdoptLeader
+                        }
+                        "ack" | "acknowledge" => {
+                            anvil_protocol::ReconciliationStrategy::Acknowledge
+                        }
+                        other => {
+                            return Err(format!(
+                                "unknown reconciliation strategy '{other}' (expected backup|adopt|ack)"
+                            ));
+                        }
+                    };
+                }
+                other => {
+                    return Err(format!(
+                        "unexpected `cluster reconcile` argument '{other}' (usage: anvil-agentd cluster reconcile [--strategy backup|adopt|ack])"
+                    ));
+                }
+            }
+            i += 1;
+        }
+        let msg = client.reconcile_cluster(strategy).await?;
+        println!("{msg}");
+        return Ok(());
+    }
     let st = client.cluster_status().await?;
     println!(
         "self:     {} ({})  role={}  term={}  policy={:?}  os={}/{}  caps=[{}]",
@@ -2572,8 +2682,20 @@ async fn cmd_resources(args: Vec<String>) -> Result<(), String> {
         } else {
             format!("{} ({})", n.active_builders, n.active_harnesses.join(","))
         };
+        let disk_avail_pct = n.canonical_disk_available_percent().unwrap_or(0.0);
+        let reserved_gib = n.canonical_disk_reserved_gib();
+        let reserved_note = if reserved_gib >= 0.5 {
+            format!(", {:.1} GiB reserved", reserved_gib)
+        } else {
+            String::new()
+        };
+        let shared_note = if n.shared_hardware_peers.is_empty() {
+            String::new()
+        } else {
+            format!("  [shared CPU/RAM with: {}]", n.shared_hardware_peers.join(", "))
+        };
         println!(
-            "  {} [{}] ({} vCPU)  CPU={}  load={}  RAM={:.1}/{:.1} GiB ({:.1}%)  Disk={:.1}/{:.1} GiB ({:.1}% on {})  builders={}",
+            "  {} [{}] ({} vCPU)  CPU={}  load={}  RAM={:.1}/{:.1} GiB ({:.1}%)  Disk={:.1}/{:.1} GiB avail ({:.1}% free{} on {})  builders={}{}",
             n.node_label,
             n.role,
             n.logical_cpus,
@@ -2582,12 +2704,39 @@ async fn cmd_resources(args: Vec<String>) -> Result<(), String> {
             n.mem_used_mib as f64 / 1024.0,
             n.mem_total_mib as f64 / 1024.0,
             n.mem_used_percent,
-            n.disk_used_gib,
+            n.disk_available_gib,
             n.disk_total_gib,
-            n.disk_used_percent,
+            disk_avail_pct,
+            reserved_note,
             n.disk_path,
-            builders
+            builders,
+            shared_note
         );
+    }
+    let multi_pools: Vec<_> = snap
+        .shared_host_pools
+        .iter()
+        .filter(|p| p.member_node_ids.len() > 1)
+        .collect();
+    if !multi_pools.is_empty() {
+        println!("Shared Physical Hardware Pools (deduplicated CPU/RAM, independent disks):");
+        for pool in multi_pools {
+            let cpu = pool
+                .cpu_usage_percent
+                .map(|c| format!("{c:.1}%"))
+                .unwrap_or_else(|| "n/a".into());
+            println!(
+                "  {} [{}] — {} vCPU (CPU={}), RAM {:.1}/{:.1} GiB, combined builders={}, {} independent filesystems",
+                pool.physical_host_label,
+                pool.member_node_labels.join(" + "),
+                pool.logical_cpus,
+                cpu,
+                pool.mem_used_mib as f64 / 1024.0,
+                pool.mem_total_mib as f64 / 1024.0,
+                pool.combined_active_builders,
+                pool.independent_disks_count
+            );
+        }
     }
     Ok(())
 }

@@ -836,7 +836,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             proc_handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1
         );
         proc_handle.aborted_flag.store(true, Ordering::SeqCst);
-        let thread_id = {
+        let (thread_id, last_text) = {
             let mut st = proc_handle.state.write().await;
             st.queued_follow_ups.clear();
             st.pending_follow_up = 0;
@@ -844,7 +844,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             st.is_busy = false;
             st.active_tool = None;
             st.push_note("aborted by operator/feeder".to_string());
-            st.thread_id.clone()
+            (st.thread_id.clone(), st.last_assistant_text.clone())
         };
 
         let _ = proc_handle
@@ -857,12 +857,18 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
 
         let _ = self.raw_events_tx.send(RawHarnessEmit {
             project_id: project_id.clone(),
-            thread_id,
+            thread_id: thread_id.clone(),
             worker_id: self.worker_id.clone(),
             harness_kind: HarnessKind::Claude,
             event_type: "anvil_abort".to_string(),
             summary: "aborted active claude turn".to_string(),
             raw_json: json!({"type": "anvil_abort", "harness": "claude"}).to_string(),
+        });
+        let _ = self.events_tx.send(CanonicalThreadEvent::AgentSettled {
+            project_id: project_id.clone(),
+            thread_id,
+            aborted: true,
+            last_assistant_text: last_text,
         });
         Ok(())
     }
@@ -886,8 +892,35 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         let Some(proc_handle) = self.processes.read().await.get(project_id).cloned() else {
             return Ok(None);
         };
+        if !proc_handle.is_alive().await {
+            let mut st = proc_handle.state.write().await;
+            st.is_busy = false;
+            st.active_tool = None;
+        }
         let st = proc_handle.state.read().await;
         Ok(Some(st.snapshot(project_id, &self.worker_id)))
+    }
+
+    async fn list_active_snapshots(&self) -> Vec<ThreadSnapshot> {
+        let entries: Vec<(ProjectId, Arc<ManagedClaudeProcess>)> = self
+            .processes
+            .read()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let mut out = Vec::with_capacity(entries.len());
+        for (pid, proc_handle) in entries {
+            if !proc_handle.is_alive().await {
+                let mut st = proc_handle.state.write().await;
+                st.is_busy = false;
+                st.active_tool = None;
+                continue;
+            }
+            let st = proc_handle.state.read().await;
+            out.push(st.snapshot(&pid, &self.worker_id));
+        }
+        out
     }
 
     async fn take_delta_since_last_check(
@@ -905,7 +938,22 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
 
     async fn shutdown_project(&self, project_id: &ProjectId) -> Result<()> {
         if let Some(proc_handle) = self.processes.write().await.remove(project_id) {
+            let (was_busy, thread_id, last_text) = {
+                let mut st = proc_handle.state.write().await;
+                let b = st.is_busy;
+                st.is_busy = false;
+                st.active_tool = None;
+                (b, st.thread_id.clone(), st.last_assistant_text.clone())
+            };
             proc_handle.shutdown().await;
+            if was_busy {
+                let _ = self.events_tx.send(CanonicalThreadEvent::AgentSettled {
+                    project_id: project_id.clone(),
+                    thread_id,
+                    aborted: true,
+                    last_assistant_text: last_text,
+                });
+            }
         }
         Ok(())
     }
@@ -1537,12 +1585,21 @@ fn spawn_claude_stdout_reader(
                 let st = ctx.state.read().await;
                 (st.thread_id.clone(), st.last_assistant_text.clone())
             };
-            let _ = ctx.events_tx.send(CanonicalThreadEvent::AgentSettled {
-                project_id: ctx.project_id,
-                thread_id: tid,
-                aborted: ctx.aborted_flag.load(Ordering::SeqCst),
-                last_assistant_text: last_text,
-            });
+            if ctx.aborted_flag.load(Ordering::SeqCst) {
+                let _ = ctx.events_tx.send(CanonicalThreadEvent::AgentSettled {
+                    project_id: ctx.project_id,
+                    thread_id: tid,
+                    aborted: true,
+                    last_assistant_text: last_text,
+                });
+            } else {
+                let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {
+                    project_id: ctx.project_id,
+                    thread_id: tid,
+                    message: "claude builder subprocess terminated unexpectedly mid-turn"
+                        .to_string(),
+                });
+            }
         }
     })
 }

@@ -64,6 +64,21 @@ pub enum CategorizerEvent {
         output_tokens: u64,
         output_preview: String,
     },
+    /// Per-invocation context composition & cached/uncached token telemetry (AA-012 / AA-013).
+    ContextMeasured {
+        call_id: String,
+        lane: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default)]
+        cached_input_tokens: u64,
+        #[serde(default)]
+        uncached_input_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_report_json: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latency_json: Option<serde_json::Value>,
+    },
     /// Outbound AI responder's actual LLM call failed (surfaced explicitly — never faked).
     ResponderFailed {
         call_id: String,

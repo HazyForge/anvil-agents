@@ -33,6 +33,39 @@ pub struct ChatReceiptDto {
     pub stack_revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<ChatReceiptItemDto>,
+    /// Node/host label that executed the work (e.g. `"archlinux"`, `"ubuntu-wsl"`; AA-015).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executing_node: Option<String>,
+    /// Remaining open work on THIS project (active + queued; AA-015).
+    #[serde(default)]
+    pub project_remaining_active: usize,
+    #[serde(default)]
+    pub project_remaining_queued: usize,
+    /// Remaining open work across OTHER projects in the cluster (distinguishes project vs cluster completion; AA-015).
+    #[serde(default)]
+    pub cluster_remaining_active: usize,
+    #[serde(default)]
+    pub cluster_remaining_queued: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_active_projects: Vec<String>,
+    /// Unresolved warnings (low disk, paused project, sync conflicts; AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Unresolved dependency issues (unsatisfied `depends_on`, missing/yanked offline crates; AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_issues: Vec<String>,
+    /// Important technical caveats preserved verbatim without truncation (AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub technical_caveats: Vec<String>,
+    /// Files modified during execution (AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_modified: Vec<String>,
+    /// Concise verification evidence summaries (AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_evidence: Vec<String>,
+    /// Direct paths to generated artifacts or verification logs (AA-015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_paths: Vec<String>,
 }
 
 /// One selectable option inside a structured single-choice or multi-choice question.

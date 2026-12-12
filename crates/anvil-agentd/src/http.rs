@@ -1440,6 +1440,64 @@ async fn handle_ws(
 
 // --- Symmetric Peer Mesh Routes (`/v1/peer/*`) ---
 
+/// Reject stale-term or obsolete-leader mutating peer execution RPCs (AA-003).
+fn authorize_leader_fencing(state: &HttpState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    let leadership = state.mesh.runtime().leadership();
+    let local_term = leadership.current_term();
+    let caller_term = headers
+        .get(crate::peer_mesh::LEADER_TERM_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let caller_id = headers
+        .get(crate::peer_mesh::LEADER_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(ct) = caller_term
+        && ct < local_term
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("fenced obsolete leader: caller term {ct} < local term {local_term}"),
+        ));
+    }
+
+    match leadership.role() {
+        anvil_protocol::NodeRole::Follower {
+            term, leader_id, ..
+        } => {
+            if let (Some(ct), Some(cid)) = (caller_term, caller_id)
+                && ct == term
+                && cid != leader_id.as_str()
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "fenced obsolete leader: caller '{cid}' is not current leader '{leader_id}' for term {term}"
+                    ),
+                ));
+            }
+        }
+        anvil_protocol::NodeRole::Leader { term, .. } => {
+            let self_id = state.mesh.runtime().identity().node_id.as_str();
+            if let Some(cid) = caller_id
+                && cid != self_id
+                && caller_term.is_none_or(|ct| ct <= term)
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "fenced obsolete leader: this node '{self_id}' holds leadership at term {term}"
+                    ),
+                ));
+            }
+        }
+        anvil_protocol::NodeRole::Electing { .. } => {}
+    }
+    Ok(())
+}
+
 async fn peer_vote(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
@@ -1456,11 +1514,15 @@ async fn peer_vote(
             .merge_discovered_peer_addrs(vec![req.candidate_addr.clone()]);
     }
     let my_cursor = state.mesh.runtime().head_cursor();
-    let resp = state
+    let (resp, stepped_down) = state
         .mesh
         .runtime()
         .leadership()
-        .handle_vote_request(req, my_cursor);
+        .handle_vote_request_with_stepdown(req, my_cursor);
+    if stepped_down {
+        state.mesh.runtime().suspend_conflicting_execution().await;
+        state.mesh.runtime().notify_leadership_changed().await;
+    }
     (
         StatusCode::OK,
         Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
@@ -1475,6 +1537,7 @@ async fn peer_heartbeat(
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
+    let was_leader = state.mesh.runtime().leadership().is_leader();
     let leader_id = req.leader_id.to_string();
     let leader_label = req.leader_label.clone();
     let leader_addr = req.leader_addr.clone();
@@ -1489,6 +1552,10 @@ async fn peer_heartbeat(
         .runtime()
         .leadership()
         .handle_heartbeat(req, my_cursor, my_mesh);
+    let is_now_leader = state.mesh.runtime().leadership().is_leader();
+    if was_leader && !is_now_leader {
+        state.mesh.runtime().suspend_conflicting_execution().await;
+    }
     if resp.accepted && leader_state_epoch != my_epoch {
         state.mesh.invalidate_snapshot_sync();
     }
@@ -1552,6 +1619,8 @@ async fn peer_events(
     let chat_activities = rt.active_chat_activities();
     match rt.store().all_events_after(q.after_seq, q.limit) {
         Ok(events) => {
+            let last_seq = events.last().map(|e| e.cursor.seq).unwrap_or(q.after_seq);
+            let has_more = !events.is_empty() && last_seq < head_cursor.seq;
             let body = PeerEventsResponse {
                 term: rt.leadership().current_term(),
                 leader_id: rt.identity().node_id.clone(),
@@ -1562,6 +1631,7 @@ async fn peer_events(
                 chat_activities,
                 term_at_after_seq,
                 term_diverged,
+                has_more,
             };
             (
                 StatusCode::OK,
@@ -1630,6 +1700,11 @@ async fn peer_worker_rpc(
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
+    if req.is_mutating_exec()
+        && let Err((code, msg)) = authorize_leader_fencing(&state, &headers)
+    {
+        return (code, Json(json!({ "ok": false, "error": msg })));
+    }
     let resp = execute_peer_worker_rpc(state.mesh.runtime(), req).await;
     (
         StatusCode::OK,
@@ -1657,6 +1732,9 @@ async fn peer_ops_ws(
     if let Err(code) = authorize_peer(&state, &headers) {
         return code.into_response();
     }
+    if let Err((code, _)) = authorize_leader_fencing(&state, &headers) {
+        return code.into_response();
+    }
     let rt = state.mesh.runtime().clone();
     let has_token = state.mesh.cluster_token().is_some();
     ws.on_upgrade(move |socket| serve_peer_ops_exec_ws(rt, has_token, socket))
@@ -1681,6 +1759,9 @@ async fn peer_browser_rpc(
 ) -> impl IntoResponse {
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    if let Err((code, msg)) = authorize_leader_fencing(&state, &headers) {
+        return (code, Json(json!({ "error": msg })));
     }
     let resp = state.mesh.runtime().browser().handle_local_rpc(req).await;
     (
@@ -1909,6 +1990,9 @@ async fn peer_repo_state(
                 changed_files_count: st.changed_files_count,
                 dirty_files: st.dirty_files,
                 known_oids: st.known_oids,
+                has_staged_changes: st.has_staged_changes,
+                integrity_issues: st.integrity_issues,
+                detected_toolchains: st.detected_toolchains,
             };
             (
                 StatusCode::OK,
@@ -2003,6 +2087,9 @@ async fn peer_repo_apply(
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
+    if let Err((code, msg)) = authorize_leader_fencing(&state, &headers) {
+        return (code, Json(json!({ "ok": false, "error": msg })));
+    }
     let resolved = resolve_peer_repo_path(&state, &req.project_id, req.target_path.as_deref());
     let bundle_bytes = match anvil_workers::decode_bundle_base64(&req.bundle_base64) {
         Ok(b) => b,
@@ -2031,12 +2118,12 @@ async fn peer_repo_apply(
     let apply_opts = anvil_workers::ApplyRepoBundleOptions {
         project_id: Some(req.project_id.clone()),
         source_worker: Some(req.source_node_id.clone()),
-        source_label: None,
-        source_path: None,
+        source_label: req.source_label.clone(),
+        source_path: req.source_path.clone(),
         target_worker: Some(state.mesh.runtime().identity().node_id.to_string()),
         target_label: Some(state.mesh.runtime().identity().label.clone()),
         source_tree_oid: req.source_tree_oid.clone().or(req.working_tree_oid.clone()),
-        source_changed_files: Vec::new(),
+        source_changed_files: req.source_changed_files.clone(),
         baseline_head: req.baseline_head.clone(),
         baseline_tree_oid: req.baseline_tree_oid.clone(),
         force_overwrite: req.force_overwrite,
@@ -2118,6 +2205,7 @@ async fn peer_fs_export(
         Ok(exp) => {
             let archive_base64 = exp.archive_base64();
             let archive_bytes_len = exp.archive_bytes.len();
+            let sha256 = Some(anvil_runtime::sha256_hex(&exp.archive_bytes));
             let body = PeerFsExportResponse {
                 ok: true,
                 resolved_path: exp.resolved_path,
@@ -2126,6 +2214,7 @@ async fn peer_fs_export(
                 uncompressed_bytes: exp.uncompressed_bytes,
                 archive_bytes_len,
                 archive_base64,
+                sha256,
                 error: None,
             };
             (
@@ -2142,6 +2231,7 @@ async fn peer_fs_export(
                 uncompressed_bytes: 0,
                 archive_bytes_len: 0,
                 archive_base64: String::new(),
+                sha256: None,
                 error: Some(err.to_string()),
             };
             (
@@ -2160,6 +2250,9 @@ async fn peer_fs_apply(
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
+    if let Err((code, msg)) = authorize_leader_fencing(&state, &headers) {
+        return (code, Json(json!({ "ok": false, "error": msg })));
+    }
     let archive_bytes = match anvil_workers::decode_bundle_base64(&req.archive_base64) {
         Ok(b) => b,
         Err(err) => {
@@ -2177,6 +2270,27 @@ async fn peer_fs_apply(
             );
         }
     };
+    // AA-014: Enforce SHA-256 checksum integrity when provided on peer archive transfers.
+    if let Some(ref expected) = req.expected_sha256 {
+        let actual = anvil_runtime::sha256_hex(&archive_bytes);
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            let body = PeerFsApplyResponse {
+                ok: false,
+                resolved_path: req.target_path,
+                entry_kind: req.entry_kind,
+                files_extracted: 0,
+                bytes_extracted: 0,
+                error: Some(format!(
+                    "archive SHA-256 checksum mismatch: expected {}, got {actual}",
+                    expected.trim()
+                )),
+            };
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            );
+        }
+    }
     match anvil_workers::apply_local_path_archive(&req.target_path, &req.entry_kind, &archive_bytes)
         .await
     {

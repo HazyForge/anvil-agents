@@ -464,6 +464,10 @@ impl LeadershipController {
             capabilities: guard.self_platform.capabilities.clone(),
             harnesses: guard.self_harnesses.clone(),
             advertise_addr: self.self_advertise_addr.clone(),
+            telemetry: anvil_projects::NodePlacementTelemetry {
+                physical_host_id: guard.self_platform.physical_host_id.clone(),
+                ..Default::default()
+            },
         });
         let mut peers: Vec<&PeerInfo> = guard.peers_by_id.values().collect();
         peers.sort_by(|a, b| {
@@ -488,6 +492,10 @@ impl LeadershipController {
                 capabilities: p.platform.capabilities.clone(),
                 harnesses: p.harnesses.clone(),
                 advertise_addr: (!p.advertise_addr.is_empty()).then(|| p.advertise_addr.clone()),
+                telemetry: anvil_projects::NodePlacementTelemetry {
+                    physical_host_id: p.platform.physical_host_id.clone(),
+                    ..Default::default()
+                },
             });
         }
         out
@@ -637,7 +645,17 @@ impl LeadershipController {
         req: PeerVoteRequest,
         my_cursor: EventCursor,
     ) -> PeerVoteResponse {
+        self.handle_vote_request_with_stepdown(req, my_cursor).0
+    }
+
+    /// Handle an incoming `PeerVoteRequest`, also reporting whether this node just stepped down from Leader.
+    pub fn handle_vote_request_with_stepdown(
+        &self,
+        req: PeerVoteRequest,
+        my_cursor: EventCursor,
+    ) -> (PeerVoteResponse, bool) {
         let mut guard = self.state.write().expect("leadership lock");
+        let was_leader = guard.role.is_leader();
 
         if req.term < guard.term {
             let (cur_id, cur_addr) = match &guard.role {
@@ -652,20 +670,27 @@ impl LeadershipController {
                 } => (Some(leader_id.clone()), leader_addr.clone()),
                 NodeRole::Electing { .. } => (None, None),
             };
-            return PeerVoteResponse {
-                term: guard.term,
-                vote_granted: false,
-                voter_id: self.self_node.node_id.clone(),
-                voter_label: self.self_node.label.clone(),
-                current_leader_id: cur_id,
-                current_leader_addr: cur_addr,
-            };
+            return (
+                PeerVoteResponse {
+                    term: guard.term,
+                    vote_granted: false,
+                    voter_id: self.self_node.node_id.clone(),
+                    voter_label: self.self_node.label.clone(),
+                    current_leader_id: cur_id,
+                    current_leader_addr: cur_addr,
+                },
+                false,
+            );
         }
 
+        let mut stepped_down = false;
         if req.term > guard.term {
             guard.term = req.term;
             guard.voted_for = None;
             guard.role = NodeRole::Electing { term: req.term };
+            guard.lease_valid_until = None;
+            guard.lease_valid_until_utc = None;
+            stepped_down = was_leader;
         }
 
         let can_vote = !guard.role.is_leader()
@@ -720,14 +745,17 @@ impl LeadershipController {
                 });
         }
 
-        PeerVoteResponse {
-            term: guard.term,
-            vote_granted,
-            voter_id: self.self_node.node_id.clone(),
-            voter_label: self.self_node.label.clone(),
-            current_leader_id: None,
-            current_leader_addr: None,
-        }
+        (
+            PeerVoteResponse {
+                term: guard.term,
+                vote_granted,
+                voter_id: self.self_node.node_id.clone(),
+                voter_label: self.self_node.label.clone(),
+                current_leader_id: None,
+                current_leader_addr: None,
+            },
+            stepped_down,
+        )
     }
 
     /// Handle an incoming Leader heartbeat. Returns `(response, leadership_changed)`.
@@ -737,11 +765,35 @@ impl LeadershipController {
         my_applied_cursor: EventCursor,
         my_mesh_provider: Option<MeshProviderKind>,
     ) -> (PeerHeartbeatResponse, bool) {
+        let requires_quorum = self.requires_quorum();
         let mut guard = self.state.write().expect("leadership lock");
-        let accepted = req.term >= guard.term;
+
+        // AA-003 / AA-007: In 2-node Availability/Auto mode, prevent a partitioned node with a
+        // strictly stale log that self-promoted at `term + 1` from deposing the surviving leader
+        // that actually completed work. Bump our term above the stale caller so it steps down
+        // and reconciles from us!
+        let stale_two_node_takeover = !requires_quorum
+            && guard.role.is_leader()
+            && req.leader_id != self.self_node.node_id
+            && req.term >= guard.term
+            && my_applied_cursor.seq > req.head_cursor.seq;
+
+        let accepted = req.term >= guard.term && !stale_two_node_takeover;
         let mut role_changed = false;
 
-        if accepted {
+        if stale_two_node_takeover {
+            let new_term = req.term.saturating_add(1);
+            guard.term = new_term;
+            guard.voted_for = Some(self.self_node.node_id.clone());
+            guard.role = NodeRole::Leader {
+                term: new_term,
+                elected_at: Utc::now(),
+            };
+            let _ = self
+                .store
+                .save_election_state(guard.term, guard.voted_for.as_ref());
+            role_changed = true;
+        } else if accepted {
             let prev_leader = match &guard.role {
                 NodeRole::Follower { leader_id, .. } => Some(leader_id.clone()),
                 NodeRole::Leader { .. } => Some(self.self_node.node_id.clone()),
@@ -880,19 +932,47 @@ impl LeadershipController {
         peer_addr: &str,
         ack: PeerHeartbeatResponse,
     ) -> (Option<PeerInfo>, bool) {
+        self.record_peer_heartbeat_ack_with_head(peer_addr, ack, 0)
+    }
+
+    /// Record a heartbeat acknowledgment, protecting a 2-node Availability leader with a strictly
+    /// fresher log from stepping down to a stale higher-term partitioned peer (AA-003 / AA-007).
+    pub fn record_peer_heartbeat_ack_with_head(
+        &self,
+        peer_addr: &str,
+        ack: PeerHeartbeatResponse,
+        my_head_seq: u64,
+    ) -> (Option<PeerInfo>, bool) {
+        let requires_quorum = self.requires_quorum();
         let mut guard = self.state.write().expect("leadership lock");
         let addr = normalize_addr(peer_addr);
         let mut stepped_down = false;
 
         if ack.term > guard.term {
-            guard.term = ack.term;
-            guard.voted_for = None;
-            guard.role = NodeRole::Electing { term: ack.term };
-            guard.last_leader_contact = Instant::now();
-            guard.lease_valid_until = None;
-            guard.lease_valid_until_utc = None;
-            let _ = self.store.save_election_state(guard.term, None);
-            stepped_down = true;
+            let stale_two_node_peer = !requires_quorum
+                && guard.role.is_leader()
+                && my_head_seq > ack.last_applied_cursor.seq;
+            if stale_two_node_peer {
+                let new_term = ack.term.saturating_add(1);
+                guard.term = new_term;
+                guard.voted_for = Some(self.self_node.node_id.clone());
+                guard.role = NodeRole::Leader {
+                    term: new_term,
+                    elected_at: Utc::now(),
+                };
+                let _ = self
+                    .store
+                    .save_election_state(guard.term, guard.voted_for.as_ref());
+            } else {
+                guard.term = ack.term;
+                guard.voted_for = None;
+                guard.role = NodeRole::Electing { term: ack.term };
+                guard.last_leader_contact = Instant::now();
+                guard.lease_valid_until = None;
+                guard.lease_valid_until_utc = None;
+                let _ = self.store.save_election_state(guard.term, None);
+                stepped_down = true;
+            }
         }
 
         let was_online = guard

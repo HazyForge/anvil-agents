@@ -46,13 +46,15 @@ pub use node::{
     ClusterHealthState, ClusterStatus, DiscoveredMeshPeer, FailoverPolicy, LOCAL_NODE_ALIAS,
     MeshLocalEndpoint, MeshPeerTrust, MeshProviderKind, NodeId, NodeIdentity, NodePlatform,
     NodeRole, PROTOCOL_VERSION, PeerInfo, ReconciliationStrategy, ReconciliationSummaryDto,
+    ToolchainInfo,
 };
 pub use ops::{
     OpsCallerPrincipal, OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeLanguage, OpsCodeMode,
     OpsCodeNodeResult, OpsPolicySummary, OpsStreamKind, PeerOpsWsClientFrame, PeerOpsWsServerFrame,
 };
 pub use peer::{
-    ClusterResourcesSnapshot, NodeResourceSnapshot, PeerChatActivity, PeerEventsResponse,
+    ClusterResourcesSnapshot, DiskSpaceStats, NodeResourceSnapshot, OperationalProjectDigest,
+    OperationalStateSummaryDto, PeerChatActivity, PeerEventsResponse,
     PeerFileVisualDiff, PeerForwardRequest, PeerForwardResponse, PeerFsApplyRequest,
     PeerFsApplyResponse, PeerFsDiffRequest, PeerFsDiffResponse, PeerFsExportRequest,
     PeerFsExportResponse, PeerFsTreeEntry, PeerFsTreeRequest, PeerFsTreeResponse,
@@ -60,9 +62,10 @@ pub use peer::{
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
     PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerTelemetryRequest,
     PeerTelemetryResponse, PeerVoteRequest, PeerVoteResponse, PeerWorktreeInfo, QuotaWindowDto,
-    ReplicatedKbDoc, SubscriptionQuotaDto, SubscriptionQuotasSnapshot, TelemetryThresholdBreach,
+    ReplicatedKbDoc, SharedHostPoolDto, SubscriptionQuotaDto, SubscriptionQuotasSnapshot,
+    TelemetryThresholdBreach,
     TelemetryWatchConfig, WorkspaceDirtyFile, WorkspaceSyncConflictDto,
-    WorkspaceSyncConflictFileDto, WorkspaceSyncResolution,
+    WorkspaceSyncConflictFileDto, WorkspaceSyncResolution, compute_disk_space_stats,
 };
 pub use profiles::{
     BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, ProfileCatalogDto,
@@ -70,7 +73,8 @@ pub use profiles::{
 };
 pub use wire::{
     ClientRequest, ClientRequestFrame, ClientResponsePayload, DaemonHealthDto, DaemonWireFrame,
-    ProjectOverviewDto, WireError, WireErrorCode, WorkspaceReplicaDto,
+    ProjectOverviewDto, ReplicaRecoveryAssessmentDto, ReplicaRecoveryCandidateDto, WireError,
+    WireErrorCode, WorkspaceReplicaDto,
 };
 pub use workbench::{
     BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto, CheckpointResumeResultDto,
@@ -83,5 +87,6 @@ pub use workbench::{
     PlacementCandidateScoreDto, PlacementDecisionRecordDto, TraceAgentDispatchDto, TraceBurstDto,
     TraceClauseDto, TraceFileChangeDto, TraceMessageDto, TraceProjectDto, TraceResponseDto,
     TraceRouteDto, TraceVerificationDto, TraceWorkItemDto, WorkDependencyStatusDto,
-    WorkItemDetailDto, WorkLifecycleEntryDto, WorkSteeringEntryDto, WorkVerificationEvidenceDto,
+    WorkItemDetailDto, WorkLatencyMetricsDto, WorkLifecycleEntryDto, WorkSteeringEntryDto,
+    WorkVerificationEvidenceDto,
 };

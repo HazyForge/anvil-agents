@@ -14,8 +14,10 @@ pub use agent_profile::{
     SpecialistAgentReport, SpecialistCommandOutcome, sanitize_profile_id,
 };
 pub use context::{
-    ClusterNodeSummary, GlobalProjectContext, NodePlacementDecision, ProjectSnapshot,
-    infer_required_capabilities, resolve_node_placement,
+    ClusterNodeSummary, DetailedNodePlacement, GlobalProjectContext, NodePlacementDecision,
+    NodePlacementTelemetry, ProjectSnapshot, ScoredNodeCandidate, WorkloadSizeClass,
+    classify_workload_size, infer_required_capabilities, resolve_node_placement,
+    resolve_node_placement_detailed,
 };
 pub use event::ProjectEvent;
 pub use id::{ProjectId, WorkItemId};

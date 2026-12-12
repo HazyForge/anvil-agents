@@ -147,6 +147,36 @@ impl ProjectStore for InMemoryProjectStore {
         }
         let list = guard.leases.entry(lease.project_id.clone()).or_default();
         if lease.state.is_open() {
+            // AA-003: Atomically enforce single execution owner per work item across distinct
+            // open ReadWrite leases on the same project.
+            if lease.access == crate::types::LeaseAccess::ReadWrite
+                && !lease.claimed_work_ids.is_empty()
+            {
+                for other in list.iter() {
+                    if other.lease_id != lease.lease_id
+                        && other.state.is_open()
+                        && other.access == crate::types::LeaseAccess::ReadWrite
+                        && (other.worker_id != lease.worker_id
+                            || other.harness_kind != lease.harness_kind)
+                    {
+                        let overlap: Vec<String> = lease
+                            .claimed_work_ids
+                            .iter()
+                            .filter(|w| other.claimed_work_ids.contains(w))
+                            .map(|w| w.to_string())
+                            .collect();
+                        if !overlap.is_empty() {
+                            return Err(ProjectError::InvalidTransition(format!(
+                                "work item(s) [{}] already claimed by active ReadWrite lease '{}' ({}@{})",
+                                overlap.join(", "),
+                                other.lease_id,
+                                other.harness_kind,
+                                other.worker_id
+                            )));
+                        }
+                    }
+                }
+            }
             // At most one open lease per `(worker_id, harness_kind)` on a project, allowing
             // distinct builders (e.g. codex + claude) to hold concurrent scoped leases!
             for other in list.iter_mut() {
@@ -156,11 +186,34 @@ impl ProjectStore for InMemoryProjectStore {
                     && other.harness_kind == lease.harness_kind
                 {
                     other.state = crate::types::LeaseState::Released;
-                    other.updated_at = Utc::now();
+                    other.updated_at = lease.updated_at;
                 }
             }
         }
         if let Some(existing) = list.iter_mut().find(|l| l.lease_id == lease.lease_id) {
+            *existing = lease.clone();
+        } else {
+            list.push(lease.clone());
+        }
+        Ok(())
+    }
+
+    async fn upsert_lease_replicated(&self, lease: &StackLease) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        if !guard.projects.contains_key(&lease.project_id) {
+            return Err(ProjectError::ProjectNotFound(lease.project_id.to_string()));
+        }
+        let list = guard.leases.entry(lease.project_id.clone()).or_default();
+        if let Some(existing) = list.iter_mut().find(|l| l.lease_id == lease.lease_id) {
+            if existing.updated_at > lease.updated_at {
+                return Ok(());
+            }
+            if !existing.state.is_open()
+                && lease.state.is_open()
+                && existing.updated_at >= lease.updated_at
+            {
+                return Ok(());
+            }
             *existing = lease.clone();
         } else {
             list.push(lease.clone());

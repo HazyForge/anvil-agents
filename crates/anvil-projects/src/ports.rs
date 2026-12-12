@@ -42,8 +42,16 @@ pub trait ProjectStore: Send + Sync {
     async fn list_threads(&self, project_id: &ProjectId) -> Result<Vec<TrackedThread>>;
 
     /// Upsert a `StackLease` record (at most one open lease per `(worker_id, harness_kind)` per project,
-    /// allowing distinct builders to hold concurrent scoped leases without clobbering each other).
+    /// allowing distinct builders to hold concurrent scoped leases without clobbering each other, while
+    /// transactionally rejecting overlapping `claimed_work_ids` across distinct open ReadWrite owners).
     async fn upsert_lease(&self, lease: &StackLease) -> Result<()>;
+
+    /// Idempotent, side-effect-free lease replication upsert (AA-002): preserves exact timestamps,
+    /// does not mutate sibling leases, and ignores stale updates with older `updated_at` or attempts
+    /// to re-open an already closed lease at `<= updated_at`.
+    async fn upsert_lease_replicated(&self, lease: &StackLease) -> Result<()> {
+        self.upsert_lease(lease).await
+    }
 
     /// Fetch the most recent open `StackLease` (`Active`, `Negotiating`, or `WaitingForUser`), if any.
     async fn get_active_lease(&self, project_id: &ProjectId) -> Result<Option<StackLease>>;

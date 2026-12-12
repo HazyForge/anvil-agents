@@ -129,6 +129,8 @@ pub enum DaemonEvent {
         input_tokens: u64,
         #[serde(default)]
         output_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata_json: Option<serde_json::Value>,
     },
     ChatActivityChanged {
         destination: String,
@@ -185,6 +187,8 @@ pub enum DaemonEvent {
         preferred_model: String,
         builder_paused: bool,
         stack_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        properties_json: Option<serde_json::Value>,
     },
     WorkItemChanged {
         project_id: String,
@@ -200,6 +204,8 @@ pub enum DaemonEvent {
         agent_name: String,
         #[serde(default)]
         origin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_json: Option<serde_json::Value>,
     },
     LeaseChanged {
         project_id: String,
@@ -230,6 +236,8 @@ pub enum DaemonEvent {
         skills: Vec<String>,
         #[serde(default)]
         context_policy: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_json: Option<serde_json::Value>,
     },
     SpecialistAgentUpdated {
         project_id: String,
@@ -376,6 +384,10 @@ pub enum DaemonEvent {
     WorkspaceReplicated {
         project_id: String,
         source_worker: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        source_label: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        source_path: String,
         target_worker: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         target_label: String,
@@ -386,6 +398,12 @@ pub enum DaemonEvent {
         head_commit: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sync_commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_tree_oid: Option<String>,
+        #[serde(default)]
+        sync_generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_synced_at: Option<DateTime<Utc>>,
         #[serde(default)]
         has_dirty_snapshot: bool,
         #[serde(default)]
@@ -429,6 +447,8 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_tool: Option<String>,
         rolling_summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_json: Option<serde_json::Value>,
     },
     BuilderToolActivity {
         project_id: String,
@@ -707,6 +727,68 @@ impl DaemonEvent {
             | Self::MessageProcessingFailed { destination, .. }
             | Self::MessageProcessingRetrying { destination, .. } => Some(destination.as_str()),
             _ => None,
+        }
+    }
+
+    /// Returns `true` for durable user/domain state mutations (chat messages, projects, work items,
+    /// leases, KB docs, workspaces, schedules, goals, profiles) and `false` for ephemeral cluster
+    /// lifecycle / telemetry / progress status events whose loss during a leader failover never
+    /// represents a split-brain user data conflict (`AA-007` / `ANV-07`).
+    pub fn is_durable_state_mutation(&self) -> bool {
+        match self {
+            Self::UserMessageAccepted { .. }
+            | Self::OutboundDelivered { .. }
+            | Self::PendingReplyResolved { .. }
+            | Self::QuestionPromptUpdated { .. }
+            | Self::RuntimeReset
+            | Self::RuntimeStateLoaded { .. }
+            | Self::ProjectUpserted { .. }
+            | Self::WorkItemChanged { .. }
+            | Self::LeaseChanged { .. }
+            | Self::AgentProfileChanged { .. }
+            | Self::ComposableContextChanged { .. }
+            | Self::ScheduledTaskChanged { .. }
+            | Self::WorkspaceReplicated { .. }
+            | Self::WorkspaceSyncConflictDetected { .. }
+            | Self::WorkspaceSyncConflictResolved { .. }
+            | Self::KbDocWritten { .. }
+            | Self::GlobalGoalUpdated { .. }
+            | Self::GlobalGoalDeleted { .. }
+            | Self::GoalDirectorConfigUpdated { .. }
+            | Self::GoalDispatchUpdated { .. }
+            | Self::ExecutionCheckpointUpdated { .. }
+            | Self::InterventionUpdated { .. }
+            | Self::ProfilesCatalogChanged
+            | Self::BurstConfigUpdated { .. }
+            | Self::BuildingModelsUpdated { .. } => true,
+
+            Self::BurstFlushed { .. }
+            | Self::ChatActivityChanged { .. }
+            | Self::MessageProcessingFailed { .. }
+            | Self::MessageProcessingRetrying { .. }
+            | Self::SpecialistAgentUpdated { .. }
+            | Self::ProjectSignalEmitted { .. }
+            | Self::SchedulerPingedAgent { .. }
+            | Self::PmInboxUpdated { .. }
+            | Self::ReadOnlyPmConsultUpdated { .. }
+            | Self::WorkspaceHostStatusChanged { .. }
+            | Self::GoalDirectorRunStatus { .. }
+            | Self::BuilderThreadChanged { .. }
+            | Self::BuilderToolActivity { .. }
+            | Self::BuilderPlanUpdated { .. }
+            | Self::BuilderTokenUsage { .. }
+            | Self::BuilderReasoningUpdated { .. }
+            | Self::LlmUsageRecorded { .. }
+            | Self::LeadershipChanged { .. }
+            | Self::PeerStatusChanged { .. }
+            | Self::ClusterQuorumChanged { .. }
+            | Self::OpsCodeStarted { .. }
+            | Self::OpsCodeChunk { .. }
+            | Self::OpsCodeFinished { .. }
+            | Self::BrowserHandoffUpdated { .. }
+            | Self::PlacementDecisionRecorded { .. }
+            | Self::VizTelemetry { .. }
+            | Self::ExecutionSpanRecorded { .. } => false,
         }
     }
 

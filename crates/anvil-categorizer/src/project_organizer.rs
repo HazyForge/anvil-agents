@@ -147,12 +147,16 @@ pub struct ProjectOrganizerOutput {
     pub model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub uncached_input_tokens: u64,
     pub tool_calls_executed: usize,
     pub mutated_stack: bool,
     pub published_to_outbound: bool,
     /// Committed work-item receipt hint (populated ONLY after verified `ProjectRegistry` mutations
     /// during a `UserDirective` run, never on background checkpoints).
     pub accepted_receipt_hint: Option<StackReceiptHint>,
+    /// Per-invocation measured context composition & repeated-block report (AA-012).
+    pub context_report_json: Option<serde_json::Value>,
 }
 
 /// Pluggable Project Floor Agent port that organizes the Outside Stack, checks properties, and

@@ -2,7 +2,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::peer::SubscriptionQuotaDto;
+use crate::node::ToolchainInfo;
+use crate::peer::{SharedHostPoolDto, SubscriptionQuotaDto};
 
 // ============================================================================
 // ANV-14 — Iso Interactive Execution Debugger & ANV-20 — Transparent Context
@@ -98,7 +99,41 @@ pub struct ContextCompositionReportDto {
     pub token_breakdown: ContextTokenBreakdownDto,
     #[serde(default)]
     pub composed_prompt_preview: String,
+    /// Context blocks whose content hash was identical to the previous invocation (AA-012).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repeated_unchanged_blocks: Vec<String>,
+    /// Estimated tokens in repeated unchanged context blocks (AA-012).
+    #[serde(default)]
+    pub repeated_unchanged_estimated_tokens: u64,
+    /// Estimated tokens in the stable cacheable prefix (system prompt + tool schemas; AA-012).
+    #[serde(default)]
+    pub stable_prefix_estimated_tokens: u64,
+    /// Estimated tokens in serialized tool schemas supplied to this invocation (AA-012).
+    #[serde(default)]
+    pub tool_schema_estimated_tokens: u64,
     pub generated_at: DateTime<Utc>,
+}
+
+/// Phase-level latency breakdown for queue, planning, dispatch, startup, and settlement (AA-013).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkLatencyMetricsDto {
+    #[serde(default)]
+    pub queue_wait_ms: u64,
+    #[serde(default)]
+    pub planning_ms: u64,
+    #[serde(default)]
+    pub dispatch_ms: u64,
+    #[serde(default)]
+    pub harness_startup_ms: u64,
+    #[serde(default)]
+    pub settlement_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followup_dispatch_ms: Option<u64>,
+    #[serde(default)]
+    pub total_ms: u64,
+    /// True when the follow-up item was dispatched via the 0-LLM deterministic post-settlement fast path.
+    #[serde(default)]
+    pub deterministic_fast_path: bool,
 }
 
 /// One recorded execution span for any Iso building (`ANV-14`).
@@ -143,6 +178,12 @@ pub struct ExecutionSpanDto {
     pub output_tokens: u64,
     #[serde(default)]
     pub cached_input_tokens: u64,
+    /// Uncached input tokens (`input_tokens - cached_input_tokens`) reported separately (AA-012).
+    #[serde(default)]
+    pub uncached_input_tokens: u64,
+    /// Phase-level queue/planning/dispatch/startup/settlement latency breakdown (AA-013).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<WorkLatencyMetricsDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -180,6 +221,8 @@ pub struct BuildingDebugSnapshotDto {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cached_input_tokens: u64,
+    #[serde(default)]
+    pub total_uncached_input_tokens: u64,
     pub generated_at: DateTime<Utc>,
 }
 
@@ -761,6 +804,23 @@ pub struct MachineCapacityDto {
     pub disk_available_gib: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_available_percent: Option<f64>,
+    #[serde(default)]
+    pub disk_reserved_gib: f64,
+    /// Physical-host fingerprint shared by sibling nodes (e.g. WSL2 Ubuntu + Arch; AA-011).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_host_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_hardware_peers: Vec<String>,
+    /// Combined active builders across all sibling nodes sharing this physical host (AA-011).
+    #[serde(default)]
+    pub combined_host_active_builders: usize,
+    /// Discovered toolchains and versions installed on this machine (AA-014).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolchains: Vec<ToolchainInfo>,
     pub pressure_level: MachinePressureLevel,
     #[serde(default)]
     pub active_agents: Vec<MachineActiveAgentDto>,
@@ -784,7 +844,17 @@ pub struct PlacementCandidateScoreDto {
     pub cpu_usage_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_available_gib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_available_percent: Option<f64>,
     pub active_builders: usize,
+    #[serde(default)]
+    pub combined_host_active_builders: usize,
+    #[serde(default)]
+    pub has_existing_repo: bool,
+    #[serde(default)]
+    pub has_warm_build_cache: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejection_reason: Option<String>,
 }
@@ -815,6 +885,9 @@ pub struct PlacementDecisionRecordDto {
 pub struct ClusterCapacityReportDto {
     pub sampled_at: DateTime<Utc>,
     pub machines: Vec<MachineCapacityDto>,
+    /// Deduplicated physical-host CPU/RAM pools (AA-011).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_host_pools: Vec<SharedHostPoolDto>,
     pub provider_quotas: Vec<SubscriptionQuotaDto>,
     pub recent_placements: Vec<PlacementDecisionRecordDto>,
 }

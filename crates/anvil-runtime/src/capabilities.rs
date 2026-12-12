@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anvil_protocol::NodePlatform;
+use anvil_protocol::{NodePlatform, ToolchainInfo};
 
 /// Detected local BrowserOS neo MCP connection endpoint (HTTP or WSL stdio bridge).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +63,7 @@ pub fn probe_local_platform(extra_capabilities: &[String]) -> NodePlatform {
     }
 
     // Cross-platform build/runtime toolchains
-    if binary_on_path("cargo") {
+    if binary_on_path("cargo") || binary_on_path("rustc") {
         caps.insert("rust".to_string());
     }
     if binary_on_path("node") {
@@ -71,6 +71,9 @@ pub fn probe_local_platform(extra_capabilities: &[String]) -> NodePlatform {
     }
     if binary_on_path("python3") || binary_on_path("python") {
         caps.insert("python".to_string());
+    }
+    if binary_on_path("go") {
+        caps.insert("go".to_string());
     }
     if binary_on_path("docker") {
         caps.insert("docker".to_string());
@@ -120,12 +123,142 @@ pub fn probe_local_platform(extra_capabilities: &[String]) -> NodePlatform {
         }
     }
 
+    let (physical_host_id, physical_host_label) = detect_physical_host_fingerprint(&os, &environment);
+    let toolchains = probe_local_toolchains();
+
     NodePlatform {
         os,
         arch,
         environment,
         capabilities: caps.into_iter().collect(),
+        physical_host_id,
+        physical_host_label,
+        toolchains,
     }
+}
+
+/// Detect a deterministic fingerprint identifying the underlying physical/VM host (AA-011).
+///
+/// Multiple WSL2 distros on the same Windows machine share the identical Linux kernel
+/// `/proc/sys/kernel/random/boot_id` and WSL2 VM hardware, so they automatically resolve to the
+/// exact same `physical_host_id` (preventing CPU/RAM double-counting while retaining independent
+/// per-distro disk measurements).
+pub fn detect_physical_host_fingerprint(
+    os: &str,
+    environment: &str,
+) -> (Option<String>, Option<String>) {
+    if let Ok(explicit) = std::env::var("ANVIL_PHYSICAL_HOST_ID") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let label = std::env::var("ANVIL_PHYSICAL_HOST_LABEL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| trimmed.to_string());
+            return (Some(trimmed.to_string()), Some(label));
+        }
+    }
+
+    let hostname = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "host".to_string());
+
+    if os == "linux" && environment.eq_ignore_ascii_case("wsl") {
+        if let Ok(boot_id) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+            let clean = boot_id.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                let short = clean.chars().take(12).collect::<String>();
+                return (
+                    Some(format!("wsl2-{short}")),
+                    Some(format!("WSL2 Shared VM ({hostname})")),
+                );
+            }
+        }
+        return (
+            Some(format!("wsl2-{}", hostname.to_ascii_lowercase())),
+            Some(format!("WSL2 Shared VM ({hostname})")),
+        );
+    }
+
+    if os == "linux" {
+        for path in [
+            "/sys/class/dmi/id/product_uuid",
+            "/etc/machine-id",
+            "/var/lib/dbus/machine-id",
+        ] {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let clean = raw.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    let short = clean.chars().take(12).collect::<String>();
+                    return (
+                        Some(format!("linux-{short}")),
+                        Some(format!("Linux Host ({hostname})")),
+                    );
+                }
+            }
+        }
+    }
+
+    if os == "macos" {
+        return (
+            Some(format!("macos-{}", hostname.to_ascii_lowercase())),
+            Some(format!("macOS ({hostname})")),
+        );
+    }
+
+    (
+        Some(format!("{os}-{}", hostname.to_ascii_lowercase())),
+        Some(format!("{os} ({hostname})")),
+    )
+}
+
+/// Discover installed build/runtime toolchains, versions, and resolved binary paths (AA-014).
+pub fn probe_local_toolchains() -> Vec<ToolchainInfo> {
+    let specs: &[(&str, &[&str], &[&str])] = &[
+        ("rust", &["rustc", "cargo"], &["--version"]),
+        ("cargo", &["cargo"], &["--version"]),
+        ("python", &["python3", "python"], &["--version"]),
+        ("node", &["node"], &["--version"]),
+        ("npm", &["npm"], &["--version"]),
+        ("go", &["go"], &["version"]),
+        ("git", &["git"], &["--version"]),
+        ("sqlite3", &["sqlite3"], &["--version"]),
+        ("docker", &["docker"], &["--version"]),
+        ("swift", &["swift"], &["--version"]),
+    ];
+
+    let mut out = Vec::new();
+    for (name, candidates, args) in specs {
+        let found = candidates.iter().find_map(|bin| find_binary_on_path(bin));
+        if let Some(path) = found {
+            let version = probe_binary_version(&path, args);
+            out.push(ToolchainInfo {
+                name: (*name).to_string(),
+                version,
+                path: Some(path),
+            });
+        }
+    }
+    out
+}
+
+fn probe_binary_version(binary_path: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(binary_path)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let first = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(first.chars().take(120).collect())
 }
 
 /// Detect a usable local Chromium/Chrome-compatible browser executable (skipping broken Ubuntu snap stubs).
@@ -368,8 +501,26 @@ fn binary_on_path(name: &str) -> bool {
 }
 
 fn find_binary_on_path(name: &str) -> Option<String> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    // AA-014: Also inspect standard user/system toolchain directories so systemd services
+    // with minimal default PATH still discover rustup/cargo, pyenv, nvm, or homebrew tools.
+    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(&home);
+        fallback_dirs.push(h.join(".cargo/bin"));
+        fallback_dirs.push(h.join(".local/bin"));
+    }
+    fallback_dirs.push(PathBuf::from("/usr/local/bin"));
+    fallback_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    fallback_dirs.push(PathBuf::from("/usr/bin"));
+    for dir in fallback_dirs {
         let candidate = dir.join(name);
         if is_executable_file(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
@@ -458,6 +609,9 @@ mod tests {
             arch: "x86_64".into(),
             environment: "archlinux".into(),
             capabilities: vec!["linux".into(), "archlinux".into()],
+            physical_host_id: None,
+            physical_host_label: None,
+            toolchains: Vec::new(),
         };
         let updated = apply_capability_updates(
             base,

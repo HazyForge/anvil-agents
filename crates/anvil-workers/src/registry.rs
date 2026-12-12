@@ -68,6 +68,7 @@ impl WorkerHostEntry {
                 .map(|h| h.as_str().to_string())
                 .collect(),
             advertise_addr: None,
+            telemetry: anvil_projects::NodePlacementTelemetry::default(),
         }
     }
 }
@@ -98,6 +99,8 @@ pub struct WorkerRegistry {
     local_raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     scratch_workspaces_root: PathBuf,
     replicator: Arc<RwLock<Option<Arc<dyn WorkspaceReplicationPort>>>>,
+    /// AA-013: Deduplicate unchanged `configure_launch_scope` RPCs across dispatches.
+    launch_scope_cache: Arc<RwLock<HashMap<(ProjectId, WorkerId, HarnessKind), BuilderLaunchScope>>>,
 }
 
 impl WorkerRegistry {
@@ -118,6 +121,7 @@ impl WorkerRegistry {
             local_raw_events_tx,
             scratch_workspaces_root,
             replicator: Arc::new(RwLock::new(None)),
+            launch_scope_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -252,6 +256,12 @@ impl WorkerRegistry {
         if let Some(entry) = self.worker_hosts.write().await.get_mut(worker_id) {
             entry.online = online;
         }
+        // Invalidate cached launch scopes for this worker on connectivity state transitions
+        // so reconnecting or restarted peers always receive fresh launch-scope configuration.
+        self.launch_scope_cache
+            .write()
+            .await
+            .retain(|(_, cached_wid, _), _| cached_wid != worker_id);
     }
 
     /// True if `worker_id` resolves to this local daemon host (`"local"`, local `NodeId`, or local label).
@@ -621,6 +631,11 @@ impl WorkerRegistry {
                 let _ = raw_tx.send(ev);
             }
         });
+        let (ref wid, harness) = key;
+        self.launch_scope_cache
+            .write()
+            .await
+            .retain(|(_, cached_wid, cached_harness), _| !(cached_wid == wid && *cached_harness == harness));
         self.adapters.write().await.insert(key, adapter);
     }
 
@@ -715,10 +730,16 @@ impl WorkerRegistry {
         harness: HarnessKind,
         scope: BuilderLaunchScope,
     ) -> Result<()> {
+        let key = (project_id.clone(), worker_id.clone(), harness);
+        if self.launch_scope_cache.read().await.get(&key) == Some(&scope) {
+            return Ok(());
+        }
         self.adapter_for(worker_id, harness)
             .await?
-            .configure_launch_scope(project_id, scope)
-            .await
+            .configure_launch_scope(project_id, scope.clone())
+            .await?;
+        self.launch_scope_cache.write().await.insert(key, scope);
+        Ok(())
     }
 
     pub async fn consult_side_thread(
@@ -829,6 +850,46 @@ impl WorkerRegistry {
             self.adapters.read().await.values().cloned().collect();
         for adapter in list {
             let _ = adapter.shutdown_project(project_id).await;
+        }
+    }
+
+    /// Enumerate live snapshots across all local harness adapters on this node (AA-003 / AA-004).
+    pub async fn list_local_active_snapshots(&self) -> Vec<ThreadSnapshot> {
+        let local_adapters: Vec<Arc<dyn WorkerHarnessAdapter>> = self
+            .adapters
+            .read()
+            .await
+            .iter()
+            .filter(|((wid, _), _)| wid.is_local())
+            .map(|(_, adapter)| Arc::clone(adapter))
+            .collect();
+        let mut out = Vec::new();
+        for adapter in local_adapters {
+            out.extend(adapter.list_active_snapshots().await);
+        }
+        out
+    }
+
+    /// Gracefully shut down all currently running local managed builder processes on this node (AA-003).
+    pub async fn shutdown_all_local_projects(&self) {
+        let snapshots = self.list_local_active_snapshots().await;
+        let local_adapters: Vec<Arc<dyn WorkerHarnessAdapter>> = self
+            .adapters
+            .read()
+            .await
+            .iter()
+            .filter(|((wid, _), _)| wid.is_local())
+            .map(|(_, adapter)| Arc::clone(adapter))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for snap in snapshots {
+            if seen.insert((snap.project_id.clone(), snap.harness_kind)) {
+                for adapter in &local_adapters {
+                    if adapter.harness_kind() == snap.harness_kind {
+                        let _ = adapter.shutdown_project(&snap.project_id).await;
+                    }
+                }
+            }
         }
     }
 }

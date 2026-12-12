@@ -272,6 +272,34 @@ pub struct ProjectQueueReceiptViz {
     pub stack_revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<QueueReceiptItemViz>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_item_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_work_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executing_node: Option<String>,
+    #[serde(default)]
+    pub project_remaining_active: usize,
+    #[serde(default)]
+    pub project_remaining_queued: usize,
+    #[serde(default)]
+    pub cluster_remaining_active: usize,
+    #[serde(default)]
+    pub cluster_remaining_queued: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_active_projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_issues: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub technical_caveats: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_modified: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_paths: Vec<String>,
 }
 
 /// Inline interactive Goal Director pre-flight notice card carried on `VizEvent::OutboundDelivered`.

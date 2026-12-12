@@ -777,6 +777,9 @@ async fn global_scheduler_skips_unchanged_recurring_intervals_until_project_stat
                 model: Some("counting-mock".into()),
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                context_report_json: None,
                 tool_calls_executed: 0,
                 mutated_stack: false,
                 published_to_outbound: false,
@@ -981,6 +984,9 @@ async fn builder_runtime_error_updates_tracked_thread_and_wakes_pm_once_for_dupl
                 model: Some("recording-mock".into()),
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                context_report_json: None,
                 tool_calls_executed: 0,
                 mutated_stack: false,
                 published_to_outbound: false,
@@ -1741,6 +1747,9 @@ async fn telemetry_watch_config_persists_and_wakes_system_ops_in_advisory_mode()
                 model: None,
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                context_report_json: None,
                 tool_calls_executed: 0,
                 mutated_stack: false,
                 published_to_outbound: false,
@@ -2002,6 +2011,9 @@ async fn global_goals_preflight_veto_and_execute_now_pin_required_harness() {
                 model: Some("fake-pm".into()),
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                context_report_json: None,
                 tool_calls_executed: 0,
                 mutated_stack: false,
                 published_to_outbound: false,
@@ -2237,6 +2249,9 @@ async fn scheduled_pm_asking_question_re_routes_reply_deterministically_and_sche
                 model: Some("stub-pm".into()),
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                context_report_json: None,
                 published_to_outbound: false,
                 accepted_receipt_hint: None,
             })
@@ -2679,6 +2694,9 @@ async fn structured_question_prompts_pm_auto_answer_builder_proxy_and_anvil_nati
                 model: Some("stub-pm".into()),
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                context_report_json: None,
                 published_to_outbound: false,
                 accepted_receipt_hint: None,
             })
@@ -3804,6 +3822,487 @@ async fn anv13_unavailable_provider_stops_buffering_emits_failed_stage_and_retri
         1u64,
         "ANV-13: retrying a failed message MUST NOT duplicate the stored user message"
     );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn aa012_and_aa013_compact_pm_context_token_separation_and_zero_llm_fast_followup_dispatch() {
+    use anvil_categorizer::{
+        CategorizerEvent, ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput,
+        ProjectStackOrganizer,
+    };
+    use anvil_project_manager::{
+        PROJECT_FLOOR_SYSTEM_PROMPT_CHARS, render_scoped_cluster_context,
+        should_wake_pm_for_periodic_delta,
+    };
+    use anvil_projects::{
+        HarnessKind, LeaseAccess, LeaseState, NewWorkItem, Project, ProjectId, ProjectRegistry,
+        StackLease, WorkItemStatus, WorkerId, WorkspaceBinding,
+    };
+    use anvil_runtime::AnvilRuntimeOverrides;
+    use anvil_workers::{
+        CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
+        RawHarnessEmit, ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult,
+        WorkspaceEvidence,
+    };
+    use async_trait::async_trait;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::broadcast;
+
+    // 1. AA-012: Compact PM system prompt (>80% smaller than legacy 30,918-char prompt)
+    assert!(
+        PROJECT_FLOOR_SYSTEM_PROMPT_CHARS < 7_000,
+        "AA-012: expected compact PM system prompt < 7000 chars, got {}",
+        PROJECT_FLOOR_SYSTEM_PROMPT_CHARS
+    );
+
+    // 2. AA-012: Periodic checkpoint filter suppresses noisy healthy progress while waking on errors/questions.
+    assert!(
+        !should_wake_pm_for_periodic_delta("Running cargo build... compiling 12/40 crates"),
+        "AA-012: healthy in-progress delta must NOT wake full-context PM"
+    );
+    assert!(
+        should_wake_pm_for_periodic_delta("error[E0433]: compilation failed on serde"),
+        "AA-012: compilation error delta must wake PM"
+    );
+    assert!(
+        should_wake_pm_for_periodic_delta("Should I enable synchronous=FULL or keep NORMAL?"),
+        "AA-012: direct question delta must wake PM"
+    );
+
+    struct FastPathMockAdapter {
+        worker_id: WorkerId,
+        ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+        dispatched_prompts: Arc<Mutex<Vec<String>>>,
+        configure_scope_calls: Arc<AtomicUsize>,
+    }
+
+    impl FastPathMockAdapter {
+        fn new() -> Self {
+            let (ev_tx, _) = broadcast::channel(64);
+            let (raw_tx, _) = broadcast::channel(64);
+            Self {
+                worker_id: WorkerId::local(),
+                ev_tx,
+                raw_tx,
+                dispatched_prompts: Arc::new(Mutex::new(Vec::new())),
+                configure_scope_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for FastPathMockAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            &self.worker_id
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            HarnessKind::Codex
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: HarnessKind::Codex,
+                transport: "mock".into(),
+                contract_injection: "mock".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "mock".into(),
+                default_model: "gpt-5.3-codex".into(),
+                persist_external_sessions: None,
+            }
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.ev_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+        async fn verify_workspace(&self, _path: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult {
+                exists: true,
+                is_git_repo: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::on_worker(self.worker_id.clone(), path).with_git_verified(true))
+        }
+        async fn sync_stack_contract(
+            &self,
+            _project_id: &ProjectId,
+            _contract_markdown: &str,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(
+            &self,
+            _project_id: &ProjectId,
+            _scope: anvil_workers::BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            self.configure_scope_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn inspect_workspace_diff(
+            &self,
+            workspace_path: &str,
+        ) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: workspace_path.to_string(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: Some("deadbeef1234".into()),
+                status_short: " M src/db.rs".into(),
+                diff_stat: " src/db.rs | 42 ++++++++".into(),
+                changed_files: vec!["src/db.rs".into()],
+                recent_commits: vec!["deadbeef1234 Add WAL engine".into()],
+                worktrees: Vec::new(),
+            })
+        }
+        async fn consult_side_thread(
+            &self,
+            _binding: &WorkspaceBinding,
+            _model: &str,
+            _question: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok(String::new())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _project_id: &ProjectId,
+            _binding: &WorkspaceBinding,
+            _max_sessions: usize,
+        ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            project_id: &ProjectId,
+            binding: &WorkspaceBinding,
+            model: &str,
+        ) -> anvil_workers::Result<anvil_projects::TrackedThread> {
+            let mut t = anvil_projects::TrackedThread::new_managed(
+                format!("thr-fast-{project_id}"),
+                project_id.clone(),
+                self.worker_id.clone(),
+                HarnessKind::Codex,
+                &binding.path,
+                model,
+            );
+            t.effective_permissions = Some(anvil_projects::EffectiveLaunchPermissions {
+                requested_access: LeaseAccess::ReadWrite,
+                effective_access: LeaseAccess::ReadWrite,
+                sandbox_mode: "workspace-write".into(),
+                permission_mode: "workspace-write".into(),
+                enforced_allowed_tools: Vec::new(),
+                enforced_disallowed_tools: Vec::new(),
+                enforced_context_policy: anvil_projects::ContextPolicy::Strict,
+                enforced_owned_paths: Vec::new(),
+                enforced_by_worker_id: self.worker_id.to_string(),
+                acknowledged_at: chrono::Utc::now(),
+            });
+            Ok(t)
+        }
+        async fn dispatch(
+            &self,
+            _project_id: &ProjectId,
+            _mode: DispatchMode,
+            prompt: &str,
+        ) -> anvil_workers::Result<String> {
+            self.dispatched_prompts
+                .lock()
+                .unwrap()
+                .push(prompt.to_string());
+            Ok("dispatched_now".into())
+        }
+        async fn abort(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn shutdown_project(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+    }
+
+    struct ZeroWakeOrganizer {
+        pm_triggers: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl ProjectStackOrganizer for ZeroWakeOrganizer {
+        async fn organize(
+            &self,
+            _req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            Ok(ProjectOrganizerOutput {
+                summary: "ok".into(),
+                model: Some("mock-pm".into()),
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                context_report_json: None,
+                tool_calls_executed: 0,
+                mutated_stack: false,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+        async fn handle_trigger(
+            &self,
+            _trigger: ProjectFloorTrigger,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            self.pm_triggers.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    let dir = temp_dir("aa012_aa013_fast_dispatch");
+    let pm_triggers = Arc::new(AtomicUsize::new(0));
+    let rt = AnvilRuntime::start_with_overrides(
+        test_config(Some(dir.clone()), "node-fast"),
+        AnvilRuntimeOverrides {
+            organizer: Some(Arc::new(ZeroWakeOrganizer {
+                pm_triggers: Arc::clone(&pm_triggers),
+            })),
+            ..AnvilRuntimeOverrides::default()
+        },
+    )
+    .await
+    .expect("start runtime");
+
+    let adapter = Arc::new(FastPathMockAdapter::new());
+    let ev_tx = adapter.ev_tx.clone();
+    let dispatched_prompts = Arc::clone(&adapter.dispatched_prompts);
+    let configure_scope_calls = Arc::clone(&adapter.configure_scope_calls);
+    rt.workers().register(adapter).await;
+
+    // Seed 3 projects so we can also test `render_scoped_cluster_context` size vs full dump.
+    let pid = ProjectId::new("stockroom");
+    for (id, name) in [
+        ("stockroom", "Stockroom"),
+        ("forgeplan", "Forgeplan"),
+        ("minutejar", "Minutejar"),
+    ] {
+        rt.registry()
+            .register_project(Project::new(id, name).with_summary("Benchmark application"))
+            .await
+            .unwrap();
+    }
+    let ws_path = dir.join("stockroom_ws");
+    std::fs::create_dir_all(&ws_path).unwrap();
+    rt.registry()
+        .bind_workspace(
+            &pid,
+            WorkspaceBinding::local(ws_path.to_string_lossy().to_string()).with_git_verified(true),
+        )
+        .await
+        .unwrap();
+
+    // Enqueue 3 items on stockroom: W1 (Active), W2 (Queued, depends_on W1), W3 (Queued, depends_on W2).
+    let w1 = rt
+        .registry()
+        .enqueue(&pid, NewWorkItem::new("WAL Engine", "Implement SQLite WAL"))
+        .await
+        .unwrap();
+    let w2 = rt
+        .registry()
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Concurrency Suite", "Test 64 concurrent reservations")
+                .with_depends_on(vec![w1.id.clone()]),
+        )
+        .await
+        .unwrap();
+    let w3 = rt
+        .registry()
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Durability Docs", "Document synchronous=NORMAL trade-off")
+                .with_depends_on(vec![w2.id.clone()]),
+        )
+        .await
+        .unwrap();
+    // Seed sibling work items to verify scoped cluster context compression.
+    let _ = rt
+        .registry()
+        .enqueue(
+            &ProjectId::new("forgeplan"),
+            NewWorkItem::new("Offline Cargo Build", "A".repeat(400)),
+        )
+        .await
+        .unwrap();
+    let global = rt.registry().global_context().await.unwrap();
+    let full_dump = global.render_for_prompt();
+    let scoped = render_scoped_cluster_context(&global, &pid);
+    assert!(
+        scoped.len() < full_dump.len(),
+        "AA-012: scoped cluster context ({} chars) must be smaller than full dump ({} chars)",
+        scoped.len(),
+        full_dump.len()
+    );
+    assert!(
+        !scoped.contains("`stockroom`"),
+        "AA-012: scoped cluster context must exclude the already-rendered current project"
+    );
+    assert!(
+        scoped.contains("`forgeplan`"),
+        "AA-012: scoped cluster context must retain 1-line sibling summary"
+    );
+
+    // Activate W1 with a ReadWrite lease on Codex.
+    rt.registry()
+        .sync_work_status(&pid, &w1.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    let lease = StackLease::new(
+        "lease-fast-w1",
+        pid.clone(),
+        "thr-fast-stockroom",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        1,
+        vec![w1.id.clone()],
+    );
+    rt.registry().upsert_lease(lease).await.unwrap();
+
+    // Emit clean AgentSettled for W1 -> MUST trigger deterministic 0-LLM fast-path dispatch of W2!
+    let settled_at = std::time::Instant::now();
+    let _ = ev_tx.send(CanonicalThreadEvent::AgentSettled {
+        project_id: pid.clone(),
+        thread_id: "thr-fast-stockroom".into(),
+        aborted: false,
+        last_assistant_text: Some(
+            "Implemented SQLite WAL mode with bounded retries; cargo test passed.".into(),
+        ),
+    });
+
+    // Wait briefly for W2 to be dispatched directly (target < 500ms, vs 13.82s baseline!).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if !dispatched_prompts.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let elapsed_ms = settled_at.elapsed().as_millis();
+    assert_eq!(
+        dispatched_prompts.lock().unwrap().len(),
+        1,
+        "AA-013: W2 must be immediately fast-dispatched after W1 settles"
+    );
+    assert!(
+        dispatched_prompts.lock().unwrap()[0].contains("Concurrency Suite"),
+        "AA-013: must dispatch W2 (whose depends_on W1 is now satisfied), NOT W3"
+    );
+    assert!(
+        elapsed_ms < 500,
+        "AA-013: post-settlement follow-up dispatch took {elapsed_ms}ms (expected <500ms, baseline 13820ms)"
+    );
+    assert_eq!(
+        pm_triggers.load(Ordering::SeqCst),
+        0,
+        "AA-012/AA-013: deterministic fast-path must consume ZERO PM LLM triggers"
+    );
+
+    // Verify W1 is Completed with captured workspace diff evidence, W2 is Active, W3 is still Queued!
+    let w1_after = rt.registry().get_work_item(&pid, &w1.id).await.unwrap().unwrap();
+    let w2_after = rt.registry().get_work_item(&pid, &w2.id).await.unwrap().unwrap();
+    let w3_after = rt.registry().get_work_item(&pid, &w3.id).await.unwrap().unwrap();
+    assert_eq!(w1_after.status, WorkItemStatus::Completed);
+    assert_eq!(w1_after.files_modified, vec!["src/db.rs"]);
+    assert!(
+        !w1_after.verification_evidence.is_empty(),
+        "AA-015: workspace diff evidence must be captured automatically on settlement"
+    );
+    assert_eq!(w2_after.status, WorkItemStatus::Active);
+    assert_eq!(w3_after.status, WorkItemStatus::Queued);
+
+    // Emit clean AgentSettled for W2 -> W3 dispatches immediately AND configure_launch_scope is cached!
+    let _ = ev_tx.send(CanonicalThreadEvent::AgentSettled {
+        project_id: pid.clone(),
+        thread_id: "thr-fast-stockroom".into(),
+        aborted: false,
+        last_assistant_text: Some("64 concurrent reservation test passed (12 ok, 52 conflicts).".into()),
+    });
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline2 {
+        if dispatched_prompts.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(dispatched_prompts.lock().unwrap().len(), 2);
+    assert!(dispatched_prompts.lock().unwrap()[1].contains("Durability Docs"));
+    assert_eq!(
+        configure_scope_calls.load(Ordering::SeqCst),
+        1,
+        "AA-013: unchanged launch scope must be deduplicated across repeated dispatches"
+    );
+
+    // Inspect BuildingDebugSnapshotDto to confirm separate uncached/cached tokens & fast-path latency span!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let dbg = rt
+        .inspect_building_execution("project:stockroom", 20)
+        .await
+        .expect("inspect building execution");
+    let fast_spans: Vec<_> = dbg
+        .recent_spans
+        .iter()
+        .filter(|s| s.kind == "fast_dispatch")
+        .collect();
+    assert!(
+        !fast_spans.is_empty(),
+        "AA-013: fast_dispatch latency span must be persisted on building debugger"
+    );
+    let lat = fast_spans[0]
+        .latency
+        .as_ref()
+        .expect("WorkLatencyMetricsDto must be attached");
+    assert!(lat.deterministic_fast_path);
+    assert_eq!(lat.planning_ms, 0);
+    assert_eq!(
+        dbg.total_cached_input_tokens + dbg.total_uncached_input_tokens,
+        dbg.total_input_tokens,
+        "AA-012: cached + uncached input tokens must reconcile to total input tokens"
+    );
+
+    // Verify all open leases on W1 & W2 were cleanly released (only W3 holds an active lease).
+    let open_leases: Vec<_> = rt
+        .registry()
+        .list_active_leases(&pid)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.state == LeaseState::Active)
+        .collect();
+    assert_eq!(open_leases.len(), 1);
+    assert_eq!(open_leases[0].claimed_work_ids, vec![w3.id.clone()]);
 
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

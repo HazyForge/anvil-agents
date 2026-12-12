@@ -1130,6 +1130,18 @@ mod tests {
                             status: "queued".into(),
                         },
                     ],
+                    executing_node: Some("archlinux".into()),
+                    project_remaining_active: 1,
+                    project_remaining_queued: 1,
+                    cluster_remaining_active: 0,
+                    cluster_remaining_queued: 0,
+                    cluster_active_projects: Vec::new(),
+                    warnings: Vec::new(),
+                    dependency_issues: Vec::new(),
+                    technical_caveats: Vec::new(),
+                    files_modified: Vec::new(),
+                    verification_evidence: Vec::new(),
+                    artifact_paths: Vec::new(),
                 })],
                 items: vec![ChatDeliveryItemDto {
                     id: "it-1".into(),
@@ -1148,6 +1160,7 @@ mod tests {
                 model: Some("gpt-5".into()),
                 input_tokens: 100,
                 output_tokens: 50,
+                metadata_json: None,
             },
         };
 

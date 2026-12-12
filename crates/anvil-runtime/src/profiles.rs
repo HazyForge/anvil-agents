@@ -96,6 +96,10 @@ pub struct IncrementalSnapshotDelta {
     pub expected_message_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_event_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_sync_conflicts: Vec<anvil_protocol::WorkspaceSyncConflictDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_checkpoints_json: Vec<serde_json::Value>,
 }
 
 /// On-disk record for an immutable snapshot (full or incremental delta, backward-compatible with legacy full files).
@@ -885,6 +889,8 @@ pub fn build_empty_snapshot(
         idempotency_keys_json: Vec::new(),
         expected_message_count: Some(0),
         expected_event_count: Some(0),
+        workspace_sync_conflicts: Vec::new(),
+        execution_checkpoints_json: Vec::new(),
     }
 }
 
@@ -975,6 +981,8 @@ fn build_incremental_delta(
         idempotency_keys_json: next.idempotency_keys_json.clone(),
         expected_message_count: next.expected_message_count,
         expected_event_count: next.expected_event_count,
+        workspace_sync_conflicts: next.workspace_sync_conflicts.clone(),
+        execution_checkpoints_json: next.execution_checkpoints_json.clone(),
     })
 }
 
@@ -1027,6 +1035,8 @@ fn apply_incremental_delta(
         idempotency_keys_json: delta.idempotency_keys_json,
         expected_message_count: delta.expected_message_count,
         expected_event_count: delta.expected_event_count,
+        workspace_sync_conflicts: delta.workspace_sync_conflicts,
+        execution_checkpoints_json: delta.execution_checkpoints_json,
     })
 }
 
@@ -1079,6 +1089,7 @@ pub fn build_seeded_fixtures_snapshot(
                 preferred_model: p.properties.preferred_model.clone(),
                 builder_paused: p.properties.builder_paused,
                 stack_revision: p.stack_revision,
+                properties_json: serde_json::to_value(&p.properties).ok(),
             },
         });
         if let Ok(v) = serde_json::to_value(&p) {

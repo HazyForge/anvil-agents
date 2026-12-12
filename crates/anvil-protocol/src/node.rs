@@ -235,10 +235,22 @@ pub enum MeshPeerTrust {
     Unknown,
 }
 
-/// Host OS, environment, architecture, and probed/operator capability tags advertised across peers.
+/// Discovered build/runtime toolchain installed on a node (AA-014).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolchainInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Host OS, environment, architecture, physical-host fingerprint, discovered toolchains, and
+/// probed/operator capability tags advertised across peers.
 ///
 /// Enables smooth, zero-friction machine placement (e.g. automatically routing iOS/Xcode/SwiftUI
-/// builds to a connected `macos` node, or surfacing clear diagnostics when no matching node exists).
+/// builds to a connected `macos` node, recognizing shared WSL2 physical hardware, or surfacing
+/// clear diagnostics when no matching node exists).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodePlatform {
     #[serde(default)]
@@ -249,6 +261,16 @@ pub struct NodePlatform {
     pub environment: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// Deterministic fingerprint of the underlying physical/VM host (shared by WSL2 distros
+    /// running on the same Windows host so CPU/RAM are not double-counted; AA-011).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_host_id: Option<String>,
+    /// Human-readable label for the shared physical host (e.g. `"WSL2 Shared VM (DESKTOP)"`; AA-011).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_host_label: Option<String>,
+    /// Discovered toolchains and their exact versions/paths on this node (AA-014).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolchains: Vec<ToolchainInfo>,
 }
 
 impl NodePlatform {

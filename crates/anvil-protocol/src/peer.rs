@@ -111,6 +111,9 @@ pub struct PeerEventsResponse {
     /// True when the follower's reported term at `after_seq` did not match the leader's log.
     #[serde(default)]
     pub term_diverged: bool,
+    /// True when more events remain after this page and the follower should continue pulling immediately.
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 /// Markdown KB document carried in full state replication snapshots.
@@ -184,6 +187,12 @@ pub struct PeerRuntimeSnapshot {
     pub expected_message_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_event_count: Option<u64>,
+    /// Persisted unresolved workspace synchronization conflicts (AA-001 / AA-007).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_sync_conflicts: Vec<WorkspaceSyncConflictDto>,
+    /// Persisted execution checkpoints so surviving nodes can recover interrupted work after failover (AA-003).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_checkpoints_json: Vec<Value>,
 }
 
 /// Request sent to `POST /v1/peer/repo/state` to inspect a peer's local git state and
@@ -290,6 +299,15 @@ pub struct PeerRepoStateResponse {
     /// Commit OIDs already present in this peer's repo (used as `^<oid>` exclusions for delta bundles).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known_oids: Vec<String>,
+    /// True when `.git/index` currently contains staged changes relative to `HEAD`.
+    #[serde(default)]
+    pub has_staged_changes: bool,
+    /// Non-empty when workspace integrity checks found blocking issues (corrupt git state, lockfile, merge/rebase, unmerged paths).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integrity_issues: Vec<String>,
+    /// Build toolchains inferred from workspace manifests on disk (e.g. `rust`, `node`, `python`, `go`, `swift`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_toolchains: Vec<String>,
 }
 
 /// Request sent to `POST /v1/peer/repo/export` to package a project's git repository (plus an
@@ -388,6 +406,15 @@ pub struct PeerRepoBundleApplyRequest {
     /// True when the export produced a 0-byte no-op delta (source refs already exist on target).
     #[serde(default)]
     pub skipped_up_to_date: bool,
+    /// Optional human-readable label for the source node (for conflict diagnostics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    /// Optional resolved workspace path on the source node (for conflict diagnostics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    /// Changed file paths on the source side (enables exact `both_modified` classification on remote peers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_changed_files: Vec<String>,
 }
 
 /// Response from `POST /v1/peer/repo/apply`.
@@ -440,6 +467,9 @@ pub struct PeerFsExportResponse {
     pub archive_bytes_len: usize,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub archive_base64: String,
+    /// Hex-encoded SHA-256 checksum of the raw tar.gz archive bytes for transfer integrity (AA-014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -450,6 +480,9 @@ pub struct PeerFsApplyRequest {
     pub target_path: String,
     pub entry_kind: String,
     pub archive_base64: String,
+    /// Optional expected hex-encoded SHA-256 checksum of the decoded archive bytes (AA-014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
 }
 
 /// Response from `POST /v1/peer/fs/apply`.
@@ -643,6 +676,61 @@ pub struct SubscriptionQuotasSnapshot {
     pub subscriptions: Vec<SubscriptionQuotaDto>,
 }
 
+/// Canonical disk-space breakdown accounting for filesystem-reserved blocks (AA-009).
+///
+/// Single shared calculation used across telemetry advisories, Cluster Doctor, CLI, Studio,
+/// and placement scheduling:
+/// - `available_percent = available_bytes / total_bytes * 100.0`
+/// - `reserved_bytes = total_bytes.saturating_sub(used_bytes.saturating_add(available_bytes))`
+/// - `effective_used_percent = (total_bytes - available_bytes) / total_bytes * 100.0 = 100.0 - available_percent`
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DiskSpaceStats {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub reserved_bytes: u64,
+    pub total_gib: f64,
+    pub used_gib: f64,
+    pub available_gib: f64,
+    pub reserved_gib: f64,
+    /// `available_bytes / total_bytes * 100.0`, accounting for filesystem-reserved blocks.
+    pub available_percent: f64,
+    /// `(total_bytes - available_bytes) / total_bytes * 100.0` (100 - available_percent).
+    pub effective_used_percent: f64,
+}
+
+/// Compute canonical disk-space metrics from exact byte counts (AA-009).
+pub fn compute_disk_space_stats(
+    total_bytes: u64,
+    used_bytes: u64,
+    available_bytes: u64,
+) -> DiskSpaceStats {
+    const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let round1 = |v: f64| (v * 10.0).round() / 10.0;
+    let clamped_avail = available_bytes.min(total_bytes);
+    let reserved_bytes = total_bytes.saturating_sub(used_bytes.saturating_add(clamped_avail));
+    let (available_percent, effective_used_percent) = if total_bytes > 0 {
+        let avail_pct = ((clamped_avail as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0);
+        let avail_r = round1(avail_pct);
+        let used_r = round1((100.0 - avail_pct).clamp(0.0, 100.0));
+        (avail_r, used_r)
+    } else {
+        (0.0, 0.0)
+    };
+    DiskSpaceStats {
+        total_bytes,
+        used_bytes,
+        available_bytes: clamped_avail,
+        reserved_bytes,
+        total_gib: round1(total_bytes as f64 / BYTES_PER_GIB),
+        used_gib: round1(used_bytes as f64 / BYTES_PER_GIB),
+        available_gib: round1(clamped_avail as f64 / BYTES_PER_GIB),
+        reserved_gib: round1(reserved_bytes as f64 / BYTES_PER_GIB),
+        available_percent,
+        effective_used_percent,
+    }
+}
+
 /// Live read-only CPU, memory, disk, and active builder telemetry for one cluster node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeResourceSnapshot {
@@ -680,15 +768,149 @@ pub struct NodeResourceSnapshot {
     pub disk_used_gib: f64,
     #[serde(default)]
     pub disk_available_gib: f64,
+    /// Effective unavailable disk percentage `(total - available) / total * 100` (accounts for reserved space).
     #[serde(default)]
     pub disk_used_percent: f64,
+    /// Exact filesystem capacity in bytes (AA-009).
+    #[serde(default)]
+    pub disk_total_bytes: u64,
+    /// Exact used bytes reported by filesystem (AA-009).
+    #[serde(default)]
+    pub disk_used_bytes: u64,
+    /// Exact non-root available bytes reported by filesystem (AA-009).
+    #[serde(default)]
+    pub disk_available_bytes: u64,
+    /// Filesystem-reserved bytes (`total - used - available`, e.g. ext4 5% root reserve; AA-009).
+    #[serde(default)]
+    pub disk_reserved_bytes: u64,
+    /// Canonical available percentage `available_bytes / total_bytes * 100.0` (AA-009).
+    #[serde(default)]
+    pub disk_available_percent: f64,
     #[serde(default)]
     pub active_builders: usize,
     #[serde(default)]
     pub active_harnesses: Vec<String>,
+    /// Deterministic fingerprint of the underlying physical/VM host (AA-011).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_host_id: Option<String>,
+    /// Human-readable label for the shared physical host (AA-011).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_host_label: Option<String>,
+    /// Sibling node labels sharing the same physical CPU/RAM pool (e.g. WSL2 Ubuntu + Arch; AA-011).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_hardware_peers: Vec<String>,
     pub sampled_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl NodeResourceSnapshot {
+    /// Canonical available disk percentage shared across alerts, Cluster Doctor, CLI, Studio,
+    /// and scheduling (`available_bytes / total_bytes * 100.0`, accounting for reserved space; AA-009).
+    pub fn canonical_disk_available_percent(&self) -> Option<f64> {
+        if self.disk_total_bytes > 0 {
+            return Some(
+                compute_disk_space_stats(
+                    self.disk_total_bytes,
+                    self.disk_used_bytes,
+                    self.disk_available_bytes,
+                )
+                .available_percent,
+            );
+        }
+        if self.disk_total_gib > 0.0 {
+            let pct = ((self.disk_available_gib / self.disk_total_gib) * 100.0).clamp(0.0, 100.0);
+            return Some((pct * 10.0).round() / 10.0);
+        }
+        None
+    }
+
+    /// Canonical effective unavailable disk percentage (`100.0 - canonical_disk_available_percent`).
+    pub fn canonical_disk_unavailable_percent(&self) -> Option<f64> {
+        self.canonical_disk_available_percent()
+            .map(|avail| ((100.0 - avail).clamp(0.0, 100.0) * 10.0).round() / 10.0)
+    }
+
+    /// Reserved filesystem space in GiB (`disk_reserved_bytes`, or derived from `total - used - avail`).
+    pub fn canonical_disk_reserved_gib(&self) -> f64 {
+        const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        if self.disk_total_bytes > 0 {
+            let res = self.disk_reserved_bytes.max(
+                self.disk_total_bytes
+                    .saturating_sub(self.disk_used_bytes.saturating_add(self.disk_available_bytes)),
+            );
+            return ((res as f64 / BYTES_PER_GIB) * 10.0).round() / 10.0;
+        }
+        let derived = (self.disk_total_gib - self.disk_used_gib - self.disk_available_gib).max(0.0);
+        (derived * 10.0).round() / 10.0
+    }
+}
+
+/// Canonical per-project operational state digest exchanged between nodes for Cluster Doctor
+/// operational consistency checks even when event replication lag is zero (AA-006).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationalProjectDigest {
+    pub project_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_path: Option<String>,
+    #[serde(default)]
+    pub stack_revision: u64,
+    #[serde(default)]
+    pub builder_paused: bool,
+    #[serde(default)]
+    pub preferred_harness: String,
+    /// `work_item_id -> canonical fingerprint (status, priority, assigned_machine)`
+    #[serde(default)]
+    pub work_items: BTreeMap<String, String>,
+    /// `"{worker_id}:{harness}" -> canonical fingerprint (status, thread_id)`
+    #[serde(default)]
+    pub threads: BTreeMap<String, String>,
+    /// `lease_id -> canonical fingerprint (state, worker_id, harness, thread_id, claimed_work_ids)`
+    #[serde(default)]
+    pub leases: BTreeMap<String, String>,
+    /// `worker_id -> canonical fingerprint (path, branch, head, sync, tree, dirty, sync_generation)`
+    #[serde(default)]
+    pub replicas: BTreeMap<String, String>,
+}
+
+/// Snapshot of a node's materialized operational tables paired with its exact `(term, seq)` cursor (AA-006).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationalStateSummaryDto {
+    pub node_id: String,
+    pub node_label: String,
+    pub head_cursor: EventCursor,
+    pub active_profile_id: String,
+    pub state_epoch: u64,
+    #[serde(default)]
+    pub projects: BTreeMap<String, OperationalProjectDigest>,
+}
+
+/// Deduplicated physical-host CPU/RAM resource pool aggregating sibling nodes (e.g. WSL2
+/// Ubuntu + Arch) without double-counting shared CPU/RAM while retaining independent disks (AA-011).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SharedHostPoolDto {
+    pub physical_host_id: String,
+    pub physical_host_label: String,
+    #[serde(default)]
+    pub member_node_ids: Vec<String>,
+    #[serde(default)]
+    pub member_node_labels: Vec<String>,
+    /// Deduplicated logical CPU count on the shared physical/VM host (NOT summed across siblings).
+    pub logical_cpus: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_usage_percent: Option<f64>,
+    /// Deduplicated RAM capacity in MiB on the shared physical/VM host (NOT summed across siblings).
+    pub mem_total_mib: u64,
+    pub mem_used_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_used_percent: Option<f64>,
+    /// Combined active builders running across all sibling nodes sharing this physical host.
+    pub combined_active_builders: usize,
+    /// Number of independent filesystems measured separately across pool members.
+    pub independent_disks_count: usize,
 }
 
 /// Cluster-wide read-only resource snapshot across local and online peer nodes.
@@ -697,6 +919,9 @@ pub struct ClusterResourcesSnapshot {
     pub sampled_at: String,
     #[serde(default)]
     pub nodes: Vec<NodeResourceSnapshot>,
+    /// Deduplicated physical-host pools (avoiding CPU/RAM double-counting across WSL2 siblings; AA-011).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_host_pools: Vec<SharedHostPoolDto>,
 }
 
 /// Read-only request sent to `POST /v1/peer/telemetry` to inspect a peer's local resources
@@ -709,6 +934,10 @@ pub struct PeerTelemetryRequest {
     pub include_quotas: bool,
     #[serde(default)]
     pub refresh_quotas: bool,
+    /// When true, include canonical operational table digests (projects, queues, threads, leases,
+    /// replicas) paired with the peer's live `head_cursor` for Cluster Doctor consistency checks (AA-006).
+    #[serde(default)]
+    pub include_operational_state: bool,
 }
 
 /// Response from `POST /v1/peer/telemetry`.
@@ -723,6 +952,8 @@ pub struct PeerTelemetryResponse {
     pub resources: Option<NodeResourceSnapshot>,
     #[serde(default)]
     pub subscriptions: Vec<SubscriptionQuotaDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_state: Option<OperationalStateSummaryDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
