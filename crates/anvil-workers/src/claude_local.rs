@@ -1414,6 +1414,11 @@ fn spawn_claude_stdout_reader(
                         st.push_note(format!("plan updated ({} steps)", items.len()));
                         let _ = ctx.events_tx.send(ev);
                     }
+                    CanonicalThreadEvent::ReasoningUpdated { summary, .. } => {
+                        let mut st = ctx.state.write().await;
+                        st.last_reasoning_summary = Some(truncate_line(summary, 320));
+                        let _ = ctx.events_tx.send(ev);
+                    }
                     CanonicalThreadEvent::AssistantMessage { text, .. } => {
                         let mut st = ctx.state.write().await;
                         st.last_assistant_text = Some(text.clone());
@@ -1630,6 +1635,23 @@ pub fn parse_claude_stream_events(
             for block in blocks {
                 let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match btype {
+                    "thinking" => {
+                        if let Some(t) = block
+                            .get("thinking")
+                            .or_else(|| block.get("text"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let clean = t.trim();
+                            if !clean.is_empty() {
+                                out.push(CanonicalThreadEvent::ReasoningUpdated {
+                                    project_id: project_id.clone(),
+                                    thread_id: thread_id.to_string(),
+                                    summary: truncate_line(clean, 320),
+                                    is_final: true,
+                                });
+                            }
+                        }
+                    }
                     "text" => {
                         if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
                             let clean = t.trim();

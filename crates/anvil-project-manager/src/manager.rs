@@ -6661,6 +6661,18 @@ async fn dispatch_to_builder(
             tracked.active_work_ids = work_ids.iter().cloned().map(WorkItemId::new).collect();
             tracked.updated_at = chrono::Utc::now();
             let _ = reg.upsert_thread(tracked.clone()).await;
+            for wid_str in &work_ids {
+                let _ = reg
+                    .update_work_assignment(
+                        pid,
+                        &WorkItemId::new(wid_str),
+                        Some(binding.worker_id.to_string()),
+                        Some(tracked.thread_id.clone()),
+                        Some(harness.to_string()),
+                        Vec::new(),
+                    )
+                    .await;
+            }
 
             let _ = events.send(CategorizerEvent::FeederDispatched {
                 project_id: pid.to_string(),

@@ -304,6 +304,41 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/doctor", get(get_cluster_doctor))
         .route("/api/quotas", get(inspect_quotas))
         .route("/api/resources", get(inspect_resources))
+        // ANV-14..ANV-24 Workbench, Debugger, Trace, Inbox, Checkpoints, Interventions, Capacity & Branching
+        .route("/api/debug/building/{building_id}", get(inspect_building_execution_api))
+        .route("/api/context/composition", get(inspect_context_composition_api))
+        .route("/api/traces/messages", get(list_message_traces_api))
+        .route("/api/traces/messages/{message_id}", get(get_message_trace_api))
+        .route("/api/inbox", get(get_execution_inbox_api))
+        .route("/api/work-items", get(list_all_work_items_api))
+        .route(
+            "/api/work-items/{project_id}/{work_item_id}",
+            get(get_work_item_detail_api),
+        )
+        .route(
+            "/api/work-items/{project_id}/{work_item_id}/evidence",
+            post(record_work_evidence_api),
+        )
+        .route(
+            "/api/work-items/{project_id}/{work_item_id}/reopen",
+            post(reopen_work_api),
+        )
+        .route(
+            "/api/work-items/{project_id}/{work_item_id}/review",
+            post(acknowledge_work_review_api),
+        )
+        .route(
+            "/api/work-items/{project_id}/{work_item_id}/scope",
+            post(update_work_scope_api),
+        )
+        .route("/api/checkpoints", get(list_execution_checkpoints_api))
+        .route("/api/checkpoints/capture", post(capture_execution_checkpoint_api))
+        .route("/api/checkpoints/{id}/assess", get(assess_checkpoint_recovery_api))
+        .route("/api/checkpoints/{id}/resume", post(resume_from_checkpoint_api))
+        .route("/api/interventions", get(list_interventions_api))
+        .route("/api/interventions/execute", post(execute_intervention_api))
+        .route("/api/capacity", get(get_cluster_capacity_api))
+        .route("/api/history/branch", post(branch_from_history_api))
         .route("/api/reset", post(reset_all))
         .route("/ws", get(ws_upgrade))
         .layer(middleware::from_fn(studio_remote_auth_guard))
@@ -2880,6 +2915,427 @@ async fn handle_ws(mut socket: WebSocket, bridge: LiveBridge) {
     }
 }
 
+
+#[derive(Debug, Deserialize)]
+struct BuildingDebugQuery {
+    #[serde(default = "default_debug_limit")]
+    limit: usize,
+}
+fn default_debug_limit() -> usize {
+    25
+}
+
+#[derive(Debug, Deserialize)]
+struct ContextCompositionQuery {
+    project_id: Option<String>,
+    #[serde(default = "default_target_role")]
+    target_role: String,
+    harness: Option<String>,
+}
+fn default_target_role() -> String {
+    "project_manager".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct TraceListQuery {
+    #[serde(default = "default_trace_limit")]
+    limit: usize,
+}
+fn default_trace_limit() -> usize {
+    30
+}
+
+#[derive(Debug, Deserialize)]
+struct OptionalProjectQuery {
+    project_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InterventionsQuery {
+    project_id: Option<String>,
+    #[serde(default = "default_debug_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct CapacityQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReopenWorkBody {
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReviewWorkBody {
+    accepted: bool,
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateWorkScopeBody {
+    title: Option<String>,
+    prompt: Option<String>,
+    priority: Option<i32>,
+    depends_on: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CaptureCheckpointBody {
+    project_id: String,
+    thread_id: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResumeCheckpointBody {
+    target_worker_id: Option<String>,
+    target_harness: Option<String>,
+    target_model: Option<String>,
+    extra_instructions: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BranchFromHistoryBody {
+    name: String,
+    source_snapshot_id: Option<String>,
+    up_to_seq: Option<u64>,
+    description: Option<String>,
+    #[serde(default)]
+    switch_immediately: bool,
+}
+
+fn require_daemon(bridge: &LiveBridge) -> Result<&anvil_agentd::DaemonClient, (StatusCode, Json<Value>)> {
+    bridge.daemon_client().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "This workbench endpoint requires an attached anvil-agentd daemon" })),
+        )
+    })
+}
+
+async fn inspect_building_execution_api(
+    State(bridge): State<LiveBridge>,
+    Path(building_id): Path<String>,
+    Query(q): Query<BuildingDebugQuery>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.inspect_building_execution(&building_id, q.limit).await {
+        Ok(snap) => (StatusCode::OK, Json(json!({ "ok": true, "snapshot": snap }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn inspect_context_composition_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<ContextCompositionQuery>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .inspect_context_composition(q.project_id, &q.target_role, q.harness)
+        .await
+    {
+        Ok(report) => (StatusCode::OK, Json(json!({ "ok": true, "report": report }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn list_message_traces_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<TraceListQuery>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.list_recent_message_traces(q.limit).await {
+        Ok(traces) => (StatusCode::OK, Json(json!({ "ok": true, "traces": traces }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn get_message_trace_api(
+    State(bridge): State<LiveBridge>,
+    Path(message_id): Path<String>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.get_message_trace(&message_id).await {
+        Ok(trace) => (StatusCode::OK, Json(json!({ "ok": true, "trace": trace }))),
+        Err(err) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn get_execution_inbox_api(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.get_execution_inbox().await {
+        Ok(inbox) => (StatusCode::OK, Json(json!({ "ok": true, "inbox": inbox }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn list_all_work_items_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<OptionalProjectQuery>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.list_all_work_items(q.project_id).await {
+        Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "items": val["items"] }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn get_work_item_detail_api(
+    State(bridge): State<LiveBridge>,
+    Path((project_id, work_item_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.get_work_item_detail(&project_id, &work_item_id).await {
+        Ok(detail) => (StatusCode::OK, Json(json!({ "ok": true, "detail": detail }))),
+        Err(err) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn record_work_evidence_api(
+    State(bridge): State<LiveBridge>,
+    Path((project_id, work_item_id)): Path<(String, String)>,
+    Json(evidence): Json<anvil_protocol::WorkVerificationEvidenceDto>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.record_work_evidence(&project_id, &work_item_id, evidence).await {
+        Ok(detail) => (StatusCode::OK, Json(json!({ "ok": true, "detail": detail }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn reopen_work_api(
+    State(bridge): State<LiveBridge>,
+    Path((project_id, work_item_id)): Path<(String, String)>,
+    Json(body): Json<ReopenWorkBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.reopen_work(&project_id, &work_item_id, body.reason).await {
+        Ok(detail) => (StatusCode::OK, Json(json!({ "ok": true, "detail": detail }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn acknowledge_work_review_api(
+    State(bridge): State<LiveBridge>,
+    Path((project_id, work_item_id)): Path<(String, String)>,
+    Json(body): Json<ReviewWorkBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .acknowledge_work_review(&project_id, &work_item_id, body.accepted, body.note)
+        .await
+    {
+        Ok(detail) => (StatusCode::OK, Json(json!({ "ok": true, "detail": detail }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn update_work_scope_api(
+    State(bridge): State<LiveBridge>,
+    Path((project_id, work_item_id)): Path<(String, String)>,
+    Json(body): Json<UpdateWorkScopeBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .update_work_scope(
+            &project_id,
+            &work_item_id,
+            body.title,
+            body.prompt,
+            body.priority,
+            body.depends_on,
+        )
+        .await
+    {
+        Ok(detail) => (StatusCode::OK, Json(json!({ "ok": true, "detail": detail }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn list_execution_checkpoints_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<OptionalProjectQuery>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.list_execution_checkpoints(q.project_id).await {
+        Ok(checkpoints) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "checkpoints": checkpoints })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn capture_execution_checkpoint_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<CaptureCheckpointBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .capture_execution_checkpoint(&body.project_id, body.thread_id, body.reason)
+        .await
+    {
+        Ok(checkpoint) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "checkpoint": checkpoint })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn assess_checkpoint_recovery_api(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.assess_checkpoint_recovery(&id).await {
+        Ok(assessment) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "assessment": assessment })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn resume_from_checkpoint_api(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+    Json(body): Json<ResumeCheckpointBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .resume_from_checkpoint(
+            &id,
+            body.target_worker_id,
+            body.target_harness,
+            body.target_model,
+            body.extra_instructions,
+        )
+        .await
+    {
+        Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn list_interventions_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<InterventionsQuery>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.list_interventions(q.project_id, q.limit).await {
+        Ok(interventions) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "interventions": interventions })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn execute_intervention_api(
+    State(bridge): State<LiveBridge>,
+    Json(action): Json<anvil_protocol::InterventionActionDto>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.execute_intervention(action).await {
+        Ok(intervention) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "intervention": intervention })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn get_cluster_capacity_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<CapacityQuery>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.get_cluster_capacity_report(q.refresh).await {
+        Ok(report) => (StatusCode::OK, Json(json!({ "ok": true, "report": report }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn branch_from_history_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<BranchFromHistoryBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .branch_from_history(
+            body.name,
+            body.source_snapshot_id,
+            body.up_to_seq,
+            body.description,
+            body.switch_immediately,
+        )
+        .await
+    {
+        Ok(branch) => (StatusCode::OK, Json(json!({ "ok": true, "branch": branch }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
 
 #[cfg(test)]
 mod anv04_studio_auth_tests {

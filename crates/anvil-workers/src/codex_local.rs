@@ -1237,6 +1237,31 @@ pub fn parse_codex_notification(
                 .unwrap_or("item")
                 .to_string();
             match item_type {
+                "reasoning" => {
+                    let summary = item
+                        .get("summary")
+                        .and_then(|s| s.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|part| {
+                                    part.as_str().or_else(|| part.get("text").and_then(|v| v.as_str()))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .or_else(|| item.get("text").and_then(|v| v.as_str()).map(str::to_string))
+                        .unwrap_or_default();
+                    let clean = summary.trim();
+                    if clean.is_empty() {
+                        return None;
+                    }
+                    Some(CanonicalThreadEvent::ReasoningUpdated {
+                        project_id: project_id.clone(),
+                        thread_id: thread_id.to_string(),
+                        summary: truncate_line(clean, 320),
+                        is_final: true,
+                    })
+                }
                 "agentMessage" => {
                     let text = item.get("text").and_then(|v| v.as_str())?.trim();
                     if text.is_empty() {
@@ -2040,6 +2065,9 @@ fn spawn_codex_stdout_reader(
                         if !items.is_empty() {
                             st.push_note(format!("plan: {}", truncate_line(&items.join("; "), 180)));
                         }
+                    }
+                    CanonicalThreadEvent::ReasoningUpdated { summary, .. } => {
+                        st.last_reasoning_summary = Some(truncate_line(summary, 320));
                     }
                     CanonicalThreadEvent::AssistantMessage { text, .. } => {
                         st.last_assistant_text = Some(text.clone());

@@ -1046,6 +1046,11 @@ fn spawn_agy_stdout_reader(
                         st.push_note(format!("plan updated ({} steps)", items.len()));
                         let _ = ctx.events_tx.send(ev);
                     }
+                    CanonicalThreadEvent::ReasoningUpdated { summary, .. } => {
+                        let mut st = ctx.state.write().await;
+                        st.last_reasoning_summary = Some(truncate_line(summary, 320));
+                        let _ = ctx.events_tx.send(ev);
+                    }
                     CanonicalThreadEvent::AssistantMessage { text, .. } => {
                         let mut st = ctx.state.write().await;
                         st.last_assistant_text = Some(text.clone());
@@ -1347,6 +1352,24 @@ pub fn parse_agy_stream_events(
                             is_error,
                             result_summary,
                         });
+                    }
+                }
+                "thinking" | "reasoning" | "thought" => {
+                    if let Some(txt) = step
+                        .get("text")
+                        .or_else(|| step.get("text_delta"))
+                        .or_else(|| step.get("summary"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let clean = txt.trim();
+                        if !clean.is_empty() {
+                            out.push(CanonicalThreadEvent::ReasoningUpdated {
+                                project_id: project_id.clone(),
+                                thread_id: thread_id.to_string(),
+                                summary: truncate_line(clean, 320),
+                                is_final: state == "DONE",
+                            });
+                        }
                     }
                 }
                 "agent_response" => {

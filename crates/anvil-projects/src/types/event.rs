@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use super::agent_profile::ScheduledTask;
 use super::id::{ProjectId, WorkItemId};
 use super::project::Project;
-use super::work_item::{SteeringNote, WorkItem};
+use super::work_item::{SteeringNote, WorkItem, WorkReviewStatus, WorkVerificationEvidence};
 use super::worker::{ProjectProperties, StackLease, TrackedThread};
 
 /// Observable events emitted whenever global project metadata, stacks, properties, leases, threads, or KB docs change.
@@ -63,6 +63,22 @@ pub enum ProjectEvent {
         project_id: ProjectId,
         work_item: WorkItem,
         error: String,
+    },
+    WorkReopened {
+        project_id: ProjectId,
+        work_item: WorkItem,
+        reason: String,
+    },
+    WorkEvidenceRecorded {
+        project_id: ProjectId,
+        work_item_id: WorkItemId,
+        evidence: WorkVerificationEvidence,
+    },
+    WorkReviewUpdated {
+        project_id: ProjectId,
+        work_item_id: WorkItemId,
+        review_status: WorkReviewStatus,
+        note: Option<String>,
     },
     KbUpdated {
         project_id: ProjectId,

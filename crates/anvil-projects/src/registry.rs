@@ -8,11 +8,10 @@ use crate::error::{ProjectError, Result};
 use crate::ports::{GitLogReader, KnowledgeBase, ProjectStore};
 use crate::types::{
     AgentProfile, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE, GitRepoSnapshot, GlobalProjectContext,
-    HarnessEventRecord,
-    HarnessKind, KbDoc, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId,
-    ProjectPlinthContext, ProjectProperties, ProjectSnapshot, ProjectStack, PropertyState,
-    ScheduledTask, StackLease, SteeringNote, TrackedThread, WorkItem, WorkItemId, WorkItemStatus,
-    WorkspaceBinding,
+    HarnessEventRecord, HarnessKind, KbDoc, NewHarnessEvent, NewWorkItem, Project, ProjectEvent,
+    ProjectId, ProjectPlinthContext, ProjectProperties, ProjectSnapshot, ProjectStack,
+    PropertyState, ScheduledTask, StackLease, SteeringNote, TrackedThread, WorkItem, WorkItemId,
+    WorkItemStatus, WorkReviewStatus, WorkVerificationEvidence, WorkspaceBinding,
 };
 
 /// Globally accessible project & job-stack registry.
@@ -750,6 +749,18 @@ impl ProjectRegistry {
                 {
                     item.progress_note = Some(p.clone());
                 }
+                if prev != WorkItemStatus::Active {
+                    item.push_lifecycle(
+                        "activated",
+                        "project_manager",
+                        format!("Status synced {} -> active", prev.as_str()),
+                        note.clone(),
+                    );
+                } else if let Some(ref p) = note
+                    && !p.trim().is_empty()
+                {
+                    item.push_lifecycle("progress", "project_manager", p.clone(), None);
+                }
                 self.store.update_work_item(&item).await?;
                 let _ = self.store.touch_project(project_id).await;
                 if prev != WorkItemStatus::Active {
@@ -772,7 +783,9 @@ impl ProjectRegistry {
                 let summary = note
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "Completed by builder thread".to_string());
-                item.result_summary = Some(summary);
+                item.result_summary = Some(summary.clone());
+                item.review_status = WorkReviewStatus::PendingReview;
+                item.push_lifecycle("completed", "project_manager", summary, None);
                 self.store.update_work_item(&item).await?;
                 let _ = self.store.touch_project(project_id).await;
                 let _ = self.events.send(ProjectEvent::WorkCompleted {
@@ -785,6 +798,7 @@ impl ProjectRegistry {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "Builder reported failure/blocker".to_string());
                 item.result_summary = Some(err.clone());
+                item.push_lifecycle("failed", "project_manager", err.clone(), None);
                 self.store.update_work_item(&item).await?;
                 let _ = self.store.touch_project(project_id).await;
                 let _ = self.events.send(ProjectEvent::WorkFailed {
@@ -798,6 +812,7 @@ impl ProjectRegistry {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "Cancelled during stack sync".to_string());
                 item.result_summary = Some(reason.clone());
+                item.push_lifecycle("cancelled", "project_manager", reason.clone(), None);
                 self.store.update_work_item(&item).await?;
                 let _ = self.store.touch_project(project_id).await;
                 let _ = self.events.send(ProjectEvent::WorkCancelled {
@@ -812,6 +827,12 @@ impl ProjectRegistry {
                 {
                     item.progress_note = Some(p.clone());
                 }
+                item.push_lifecycle(
+                    "amended",
+                    "project_manager",
+                    format!("Returned to queued from {}", prev.as_str()),
+                    note.clone(),
+                );
                 self.store.update_work_item(&item).await?;
                 let _ = self.store.touch_project(project_id).await;
                 let _ = self.events.send(ProjectEvent::WorkAmended {
@@ -872,6 +893,7 @@ impl ProjectRegistry {
         let progress = progress.into();
         item.progress_note = Some(progress.clone());
         item.updated_at = Utc::now();
+        item.push_lifecycle("progress", "builder", progress.clone(), None);
         self.store.update_work_item(&item).await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkProgressUpdated {
@@ -920,6 +942,7 @@ impl ProjectRegistry {
         let note = SteeringNote::new(directive, source_message_ids);
         item.steering_notes.push(note.clone());
         item.updated_at = Utc::now();
+        item.push_lifecycle("steered", "operator", note.directive.clone(), None);
         self.store.update_work_item(&item).await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkSteered {
@@ -1022,9 +1045,12 @@ impl ProjectRegistry {
                 item.status.as_str()
             )));
         }
+        let summary_str = result_summary.into();
         item.status = WorkItemStatus::Completed;
-        item.result_summary = Some(result_summary.into());
+        item.result_summary = Some(summary_str.clone());
+        item.review_status = WorkReviewStatus::PendingReview;
         item.updated_at = Utc::now();
+        item.push_lifecycle("completed", "builder", summary_str, None);
         self.store.update_work_item(&item).await?;
 
         if let Some(summary) = updated_project_summary {
@@ -1070,6 +1096,7 @@ impl ProjectRegistry {
         item.status = WorkItemStatus::Cancelled;
         item.result_summary = Some(format!("Cancelled: {reason}"));
         item.updated_at = Utc::now();
+        item.push_lifecycle("cancelled", "operator", reason.clone(), None);
         self.store.update_work_item(&item).await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkCancelled {
@@ -1099,6 +1126,7 @@ impl ProjectRegistry {
         item.status = WorkItemStatus::Failed;
         item.result_summary = Some(error.clone());
         item.updated_at = Utc::now();
+        item.push_lifecycle("failed", "builder", error.clone(), None);
         self.store.update_work_item(&item).await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkFailed {
@@ -1106,6 +1134,229 @@ impl ProjectRegistry {
             work_item: item.clone(),
             error,
         });
+        Ok(item)
+    }
+
+    /// Fetch a single work item by project & ID (`ANV-18`).
+    pub async fn get_work_item(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+    ) -> Result<Option<WorkItem>> {
+        self.store.get_work_item(project_id, id).await
+    }
+
+    /// List all work items (active, queued, and full terminal history) for a project (`ANV-18`).
+    pub async fn list_work_items(&self, project_id: &ProjectId) -> Result<Vec<WorkItem>> {
+        self.store.list_work_items(project_id).await
+    }
+
+    /// Reopen a completed, failed, or cancelled work item back to `Queued` with explicit rationale (`ANV-23`).
+    pub async fn reopen(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        reason: impl Into<String>,
+        actor: impl Into<String>,
+    ) -> Result<WorkItem> {
+        let reason = reason.into();
+        if reason.trim().is_empty() {
+            return Err(ProjectError::InvalidInput(
+                "reopen reason must not be empty".to_string(),
+            ));
+        }
+        let mut item = self.require_item(project_id, id).await?;
+        let prev = item.status;
+        if prev.is_open() {
+            return Err(ProjectError::InvalidTransition(format!(
+                "work item {} is already open ('{}')",
+                item.id,
+                prev.as_str()
+            )));
+        }
+        let actor_str = actor.into();
+        item.status = WorkItemStatus::Queued;
+        item.review_status = WorkReviewStatus::Reopened;
+        item.reopen_count = item.reopen_count.saturating_add(1);
+        item.last_reopen_reason = Some(reason.clone());
+        let note = SteeringNote::new(format!("[REOPENED] {reason}"), Vec::new());
+        item.steering_notes.push(note);
+        item.updated_at = Utc::now();
+        item.push_lifecycle(
+            "reopened",
+            actor_str,
+            format!("Reopened from {} (#{}): {}", prev.as_str(), item.reopen_count, reason),
+            None,
+        );
+        self.store.update_work_item(&item).await?;
+        let _ = self.store.touch_project(project_id).await;
+        let _ = self.events.send(ProjectEvent::WorkReopened {
+            project_id: project_id.clone(),
+            work_item: item.clone(),
+            reason,
+        });
+        Ok(item)
+    }
+
+    /// Attach structured verification evidence to a work item (`ANV-18` / `ANV-23`).
+    pub async fn record_verification_evidence(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        evidence: WorkVerificationEvidence,
+    ) -> Result<WorkItem> {
+        let mut item = self.require_item(project_id, id).await?;
+        let summary = format!("[{}] {}: {}", evidence.status, evidence.title, evidence.summary);
+        let actor = evidence
+            .recorded_by
+            .clone()
+            .unwrap_or_else(|| "verifier".to_string());
+        item.verification_evidence.push(evidence.clone());
+        item.updated_at = Utc::now();
+        item.push_lifecycle("evidence_recorded", actor, summary, None);
+        self.store.update_work_item(&item).await?;
+        let _ = self.store.touch_project(project_id).await;
+        let _ = self.events.send(ProjectEvent::WorkEvidenceRecorded {
+            project_id: project_id.clone(),
+            work_item_id: item.id.clone(),
+            evidence,
+        });
+        Ok(item)
+    }
+
+    /// Record operator review disposition on a completed work item (`ANV-16` / `ANV-23`).
+    pub async fn set_work_review_status(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        review_status: WorkReviewStatus,
+        note: Option<String>,
+        actor: impl Into<String>,
+    ) -> Result<WorkItem> {
+        let mut item = self.require_item(project_id, id).await?;
+        item.review_status = review_status;
+        item.updated_at = Utc::now();
+        let kind = match review_status {
+            WorkReviewStatus::Approved => "review_approved",
+            WorkReviewStatus::Reopened => "reopened",
+            _ => "review_updated",
+        };
+        let summary = note
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Review status set to {}", review_status.as_str()));
+        item.push_lifecycle(kind, actor, summary, None);
+        self.store.update_work_item(&item).await?;
+        let _ = self.store.touch_project(project_id).await;
+        let _ = self.events.send(ProjectEvent::WorkReviewUpdated {
+            project_id: project_id.clone(),
+            work_item_id: item.id.clone(),
+            review_status,
+            note,
+        });
+        Ok(item)
+    }
+
+    /// Update a work item's scope (title, prompt, priority, or dependencies) in place (`ANV-18` / `ANV-21`).
+    pub async fn update_work_scope(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        title: Option<String>,
+        prompt: Option<String>,
+        priority: Option<i32>,
+        depends_on: Option<Vec<WorkItemId>>,
+        actor: impl Into<String>,
+    ) -> Result<WorkItem> {
+        let mut item = self.require_item(project_id, id).await?;
+        let mut changes = Vec::new();
+        if let Some(t) = title
+            && !t.trim().is_empty()
+        {
+            item.title = t;
+            changes.push("title".to_string());
+        }
+        if let Some(p) = prompt
+            && !p.trim().is_empty()
+        {
+            item.prompt = p;
+            changes.push("prompt".to_string());
+        }
+        if let Some(pr) = priority {
+            item.priority = pr;
+            changes.push(format!("priority={pr}"));
+        }
+        if let Some(deps) = depends_on {
+            item.depends_on = deps;
+            changes.push(format!("deps={}", item.depends_on.len()));
+        }
+        if changes.is_empty() {
+            return Ok(item);
+        }
+        item.updated_at = Utc::now();
+        item.push_lifecycle(
+            "scope_updated",
+            actor,
+            format!("Updated scope: {}", changes.join(", ")),
+            None,
+        );
+        self.store.update_work_item(&item).await?;
+        let _ = self.store.touch_project(project_id).await;
+        let _ = self.events.send(ProjectEvent::WorkAmended {
+            project_id: project_id.clone(),
+            work_item: item.clone(),
+        });
+        Ok(item)
+    }
+
+    /// Record runtime machine/thread assignment and touched files onto a work item (`ANV-18`).
+    pub async fn update_work_assignment(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        assigned_machine: Option<String>,
+        assigned_thread_id: Option<String>,
+        agent_name: Option<String>,
+        files_modified: Vec<String>,
+    ) -> Result<WorkItem> {
+        let mut item = self.require_item(project_id, id).await?;
+        let mut changed = false;
+        if let Some(machine) = assigned_machine
+            && !machine.trim().is_empty()
+            && item.assigned_machine.as_deref() != Some(machine.as_str())
+        {
+            item.assigned_machine = Some(machine.clone());
+            item.push_lifecycle(
+                "assigned",
+                "scheduler",
+                format!("Assigned to machine `{machine}`"),
+                None,
+            );
+            changed = true;
+        }
+        if let Some(tid) = assigned_thread_id
+            && !tid.trim().is_empty()
+            && item.assigned_thread_id.as_deref() != Some(tid.as_str())
+        {
+            item.assigned_thread_id = Some(tid);
+            changed = true;
+        }
+        if let Some(agent) = agent_name
+            && !agent.trim().is_empty()
+            && item.agent_name != agent
+        {
+            item.agent_name = agent;
+            changed = true;
+        }
+        let before_files = item.files_modified.len();
+        item.merge_files_modified(files_modified);
+        if item.files_modified.len() != before_files {
+            changed = true;
+        }
+        if changed {
+            item.updated_at = Utc::now();
+            self.store.update_work_item(&item).await?;
+        }
         Ok(item)
     }
 

@@ -35,6 +35,102 @@ impl WorkItemStatus {
     }
 }
 
+/// Review status of a completed work item for evidence-based inspection (`ANV-16` / `ANV-23`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkReviewStatus {
+    #[default]
+    NotReady,
+    PendingReview,
+    Approved,
+    Reopened,
+}
+
+impl WorkReviewStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotReady => "not_ready",
+            Self::PendingReview => "pending_review",
+            Self::Approved => "approved",
+            Self::Reopened => "reopened",
+        }
+    }
+}
+
+/// Structured verification evidence attached to a work item (`ANV-18` / `ANV-23`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkVerificationEvidence {
+    pub id: String,
+    /// Kind: `"screenshot_pair"`, `"test_output"`, `"command_check"`, `"git_diff"`,
+    /// `"deployment_check"`, `"specialist_report"`, `"human_trier"`, or `"note"`.
+    pub kind: String,
+    pub title: String,
+    pub summary: String,
+    /// `"passed"`, `"failed"`, or `"info"`.
+    #[serde(default = "default_evidence_status")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_behavior: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_by: Option<String>,
+    pub recorded_at: DateTime<Utc>,
+}
+
+fn default_evidence_status() -> String {
+    "info".to_string()
+}
+
+impl WorkVerificationEvidence {
+    pub fn new(
+        kind: impl Into<String>,
+        title: impl Into<String>,
+        summary: impl Into<String>,
+        status: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            kind: kind.into(),
+            title: title.into(),
+            summary: summary.into(),
+            status: status.into(),
+            before_artifact: None,
+            after_artifact: None,
+            running_version: None,
+            observed_behavior: None,
+            command: None,
+            exit_code: None,
+            recorded_by: None,
+            recorded_at: Utc::now(),
+        }
+    }
+}
+
+/// Durable navigable history record on a work item (`ANV-18`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkLifecycleEntry {
+    pub seq: u64,
+    pub timestamp: DateTime<Utc>,
+    /// Event kind: `"created"`, `"activated"`, `"progress"`, `"steered"`, `"amended"`,
+    /// `"reprioritized"`, `"scope_updated"`, `"assigned"`, `"paused"`, `"resumed"`,
+    /// `"checkpointed"`, `"evidence_recorded"`, `"completed"`, `"failed"`, `"cancelled"`,
+    /// `"reopened"`, `"review_approved"`.
+    pub kind: String,
+    pub actor: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// Steering directive appended to an active or queued work item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SteeringNote {
@@ -91,6 +187,15 @@ pub struct NewWorkItem {
     /// Hard model constraint explicitly requested by the user/scheduler/proposal (PM MUST oblige).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_model: Option<String>,
+    /// Original user request verbatim text that motivated this work item (`ANV-18`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_request: Option<String>,
+    /// Why this work item was created (`ANV-18`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_reason: Option<String>,
+    /// Upstream work items that this work item depends on (`ANV-18`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<WorkItemId>,
 }
 
 impl NewWorkItem {
@@ -104,6 +209,9 @@ impl NewWorkItem {
             origin: None,
             required_harness: None,
             required_model: None,
+            original_request: None,
+            creation_reason: None,
+            depends_on: Vec::new(),
         }
     }
 
@@ -148,6 +256,29 @@ impl NewWorkItem {
         self
     }
 
+    pub fn with_original_request(mut self, request: impl Into<String>) -> Self {
+        let s = request.into();
+        let trimmed = s.trim();
+        self.original_request = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    pub fn with_creation_reason(mut self, reason: impl Into<String>) -> Self {
+        let s = reason.into();
+        let trimmed = s.trim();
+        self.creation_reason = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    pub fn with_depends_on<I, W>(mut self, deps: I) -> Self
+    where
+        I: IntoIterator<Item = W>,
+        W: Into<WorkItemId>,
+    {
+        self.depends_on = deps.into_iter().map(Into::into).collect();
+        self
+    }
+
     pub fn with_source_messages<I, S>(mut self, ids: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -185,6 +316,38 @@ pub struct WorkItem {
     pub progress_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_summary: Option<String>,
+    /// Original user request that initiated this work item (`ANV-18`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_request: Option<String>,
+    /// Explanation of why this work item was created (`ANV-18`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_reason: Option<String>,
+    /// Upstream work items this item depends on (`ANV-18`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<WorkItemId>,
+    /// Machine/node that last claimed or executed this item (`ANV-18` / `ANV-22`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_machine: Option<String>,
+    /// Builder thread ID executing or that executed this item (`ANV-18`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_thread_id: Option<String>,
+    /// Workspace file paths modified while working on this item (`ANV-18`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_modified: Vec<String>,
+    /// Structured verification evidence supporting completion (`ANV-18` / `ANV-23`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_evidence: Vec<WorkVerificationEvidence>,
+    /// Complete navigable lifecycle history of this work item (`ANV-18`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifecycle_history: Vec<WorkLifecycleEntry>,
+    /// Evidence review status for completed work inspection (`ANV-16` / `ANV-23`).
+    #[serde(default)]
+    pub review_status: WorkReviewStatus,
+    /// Number of times this work item was reopened after completion/failure (`ANV-23`).
+    #[serde(default)]
+    pub reopen_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reopen_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -202,5 +365,42 @@ impl WorkItem {
                 .required_harness
                 .as_deref()
                 .is_some_and(is_human_trier_agent)
+    }
+
+    /// Append a structured lifecycle event to this work item's permanent history.
+    pub fn push_lifecycle(
+        &mut self,
+        kind: impl Into<String>,
+        actor: impl Into<String>,
+        summary: impl Into<String>,
+        detail: Option<String>,
+    ) {
+        let next_seq = self
+            .lifecycle_history
+            .last()
+            .map(|e| e.seq + 1)
+            .unwrap_or(1);
+        self.lifecycle_history.push(WorkLifecycleEntry {
+            seq: next_seq,
+            timestamp: Utc::now(),
+            kind: kind.into(),
+            actor: actor.into(),
+            summary: summary.into(),
+            detail: detail.filter(|s| !s.trim().is_empty()),
+        });
+    }
+
+    /// Record modified file paths (deduplicated, preserving order).
+    pub fn merge_files_modified<I, S>(&mut self, paths: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for p in paths {
+            let trimmed = p.into().trim().to_string();
+            if !trimmed.is_empty() && !self.files_modified.iter().any(|e| e == &trimmed) {
+                self.files_modified.push(trimmed);
+            }
+        }
     }
 }

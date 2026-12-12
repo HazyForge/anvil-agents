@@ -158,6 +158,8 @@ pub struct BuilderSlotViz {
     pub output_tokens: u64,
     #[serde(default)]
     pub cached_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reasoning_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,6 +396,8 @@ pub struct ProjectVizState {
     pub queued: Vec<WorkItemViz>,
     pub recent_terminal: Vec<WorkItemViz>,
     pub kb_docs: Vec<String>,
+    #[serde(default)]
+    pub kb_contents: BTreeMap<String, (String, String)>,
     pub last_event_note: Option<String>,
     pub last_touched_tick: u64,
     // Property Steward + Worker-addressed Builder Station state
@@ -1074,6 +1078,20 @@ pub struct DaemonPeerViz {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub harnesses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_pct: Option<u32>,
+    #[serde(default)]
+    pub active_builders: usize,
+    #[serde(default)]
+    pub waiting_agents: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_label: Option<String>,
 }
 
 /// Live daemon role & mesh peer context injected from `/api/daemon/status` + `/api/daemon/cluster`.
@@ -1099,8 +1117,132 @@ pub struct DaemonTopologyViz {
     pub self_capabilities: Vec<String>,
     #[serde(default)]
     pub self_harnesses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_cpu_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_mem_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_disk_pct: Option<u32>,
+    #[serde(default)]
+    pub self_active_builders: usize,
+    #[serde(default)]
+    pub self_waiting_agents: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_pressure_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_availability_label: Option<String>,
     #[serde(default)]
     pub peers: Vec<DaemonPeerViz>,
+}
+
+/// Recorded placement decision inside Iso state for capacity & time-travel visibility (`ANV-22`/`ANV-24`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlacementDecisionViz {
+    pub project_id: Option<String>,
+    pub chosen_node_id: Option<String>,
+    pub chosen_node_label: Option<String>,
+    pub strategy: String,
+    pub reasons: Vec<String>,
+    pub tick: u64,
+}
+
+/// Recorded AI model response captured in Iso state for time-travel inspection (`ANV-24`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelResponseViz {
+    pub tick: u64,
+    pub lane: String,
+    pub project_id: Option<String>,
+    pub model: String,
+    pub preview: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// Complete historical state snapshot exported at any scrubbed cursor (`ANV-24`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeTravelStateSnapshot {
+    pub cursor: usize,
+    pub total_events: usize,
+    pub projects: Vec<TimeTravelProjectState>,
+    pub agents: Vec<TimeTravelAgentState>,
+    pub kb_documents: Vec<TimeTravelKbDoc>,
+    pub workspace_changes: Vec<TimeTravelFileChange>,
+    pub outstanding_tasks: Vec<TimeTravelTaskState>,
+    pub active_instructions: Vec<TimeTravelInstructionState>,
+    pub model_responses: Vec<ModelResponseViz>,
+    pub placement_decisions: Vec<PlacementDecisionViz>,
+    pub building_models: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeTravelProjectState {
+    pub project_id: String,
+    pub name: String,
+    pub summary: String,
+    pub workspace_path: Option<String>,
+    pub worker_id: String,
+    pub stack_revision: u64,
+    pub builder_paused: bool,
+    pub active_count: usize,
+    pub queued_count: usize,
+    pub completed_count: usize,
+    pub worktrees_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeTravelAgentState {
+    pub project_id: String,
+    pub harness: String,
+    pub model: String,
+    pub worker_id: String,
+    pub status: String,
+    pub active_tool: Option<String>,
+    pub reasoning_summary: Option<String>,
+    pub rolling_summary: String,
+    pub lease_state: Option<String>,
+    pub claimed_work_ids: Vec<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeTravelKbDoc {
+    pub project_id: String,
+    pub slug: String,
+    pub title: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeTravelFileChange {
+    pub project_id: String,
+    pub worker_id: String,
+    pub path: String,
+    pub status: String,
+    pub added_lines: u32,
+    pub removed_lines: u32,
+    pub unified_diff: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeTravelTaskState {
+    pub project_id: String,
+    pub work_id: String,
+    pub title: String,
+    pub status: String,
+    pub priority: i32,
+    pub agent_name: String,
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeTravelInstructionState {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub scope: String,
+    pub enabled: bool,
+    pub directive_preview: String,
 }
 
 /// Core Rust isometric scene mutator (runs identically on native Rust and in browser WASM).
@@ -1170,6 +1312,8 @@ pub struct IsoSceneEngine {
     pub(crate) building_models: BTreeMap<String, String>,
     pub(crate) default_llm_model: Option<String>,
     pub(crate) recent_replications: Vec<WorkspaceReplicationViz>,
+    pub(crate) placement_decisions: Vec<PlacementDecisionViz>,
+    pub(crate) model_responses: Vec<ModelResponseViz>,
     pub(crate) run_tokens: RunTokenTracker,
 }
 
@@ -1243,6 +1387,8 @@ impl IsoSceneEngine {
             building_models: BTreeMap::new(),
             default_llm_model: None,
             recent_replications: Vec::new(),
+            placement_decisions: Vec::new(),
+            model_responses: Vec::new(),
             run_tokens: RunTokenTracker::default(),
         })
     }
@@ -2254,6 +2400,8 @@ impl IsoSceneEngine {
         self.agent_wake_pings.clear();
         self.bin_entries.clear();
         self.recent_replications.clear();
+        self.placement_decisions.clear();
+        self.model_responses.clear();
         self.run_tokens.reset();
         self.last_event_kind = None;
         self.fs_folded_by_project.clear();
@@ -3145,6 +3293,7 @@ impl IsoSceneEngine {
                         queued: Vec::new(),
                         recent_terminal: Vec::new(),
                         kb_docs: vec!["overview".to_string()],
+                        kb_contents: BTreeMap::new(),
                         last_event_note: None,
                         last_touched_tick: tick,
                         git_repo_state: default_missing_state(),
@@ -3444,12 +3593,20 @@ impl IsoSceneEngine {
             VizEvent::KbUpdated {
                 project_id,
                 slug,
-                title: _,
+                title,
+                content,
             } => {
                 let proj = self.ensure_project(&project_id, tick);
                 if !proj.kb_docs.iter().any(|s| s == &slug) {
                     proj.kb_docs.push(slug.clone());
                 }
+                let doc_title = if title.trim().is_empty() {
+                    slug.clone()
+                } else {
+                    title
+                };
+                proj.kb_contents
+                    .insert(slug.clone(), (doc_title, content));
                 proj.last_event_note = Some(format!("KB: {slug}.md"));
                 proj.last_touched_tick = tick;
             }
@@ -4942,7 +5099,207 @@ impl IsoSceneEngine {
                     _ => {}
                 }
             }
+            VizEvent::BuilderReasoningUpdated {
+                project_id,
+                worker_id,
+                harness,
+                summary,
+                ..
+            } => {
+                let canonical_wid = self.canonical_worker_key(&worker_id);
+                let proj = self.ensure_project(&project_id, tick);
+                let slot = ensure_builder_slot(proj, &harness, tick);
+                slot.worker_id = canonical_wid;
+                slot.last_reasoning_summary = Some(summary.clone());
+                slot.last_active_tick = tick;
+                proj.last_touched_tick = tick;
+            }
+            VizEvent::PlacementDecisionRecorded {
+                project_id,
+                chosen_node_id,
+                chosen_node_label,
+                strategy,
+                reasons,
+            } => {
+                self.placement_decisions.push(PlacementDecisionViz {
+                    project_id,
+                    chosen_node_id,
+                    chosen_node_label,
+                    strategy,
+                    reasons,
+                    tick,
+                });
+                if self.placement_decisions.len() > 60 {
+                    let excess = self.placement_decisions.len() - 60;
+                    self.placement_decisions.drain(0..excess);
+                }
+            }
             VizEvent::QuestionPromptUpdated { .. } => {}
+        }
+    }
+
+    /// Reconstruct the complete historical state at the scrubbed timeline cursor (`ANV-24`).
+    pub fn inspect_state_at_cursor(
+        &self,
+        cursor: usize,
+        total_events: usize,
+    ) -> TimeTravelStateSnapshot {
+        let mut projects = Vec::new();
+        let mut agents = Vec::new();
+        let mut kb_documents = Vec::new();
+        let mut workspace_changes = Vec::new();
+        let mut outstanding_tasks = Vec::new();
+
+        for p in &self.projects {
+            let completed_count = p
+                .recent_terminal
+                .iter()
+                .filter(|w| w.status == "completed")
+                .count();
+            projects.push(TimeTravelProjectState {
+                project_id: p.id.clone(),
+                name: p.name.clone(),
+                summary: p.summary.clone(),
+                workspace_path: p.workspace_path.clone(),
+                worker_id: p.worker_id.clone(),
+                stack_revision: p.stack_revision,
+                builder_paused: p.builder_paused,
+                active_count: p.active_items.len().max(usize::from(p.active.is_some())),
+                queued_count: p.queued.len(),
+                completed_count,
+                worktrees_count: p.worktrees.len(),
+            });
+
+            for slot in effective_builder_slots(p) {
+                agents.push(TimeTravelAgentState {
+                    project_id: p.id.clone(),
+                    harness: slot.harness,
+                    model: slot.model,
+                    worker_id: slot.worker_id,
+                    status: slot.status,
+                    active_tool: slot.active_tool,
+                    reasoning_summary: slot.last_reasoning_summary,
+                    rolling_summary: slot.rolling_summary,
+                    lease_state: slot.lease_state,
+                    claimed_work_ids: slot.claimed_work_ids,
+                    input_tokens: slot.input_tokens,
+                    output_tokens: slot.output_tokens,
+                });
+            }
+
+            for slug in &p.kb_docs {
+                let (title, content) = p
+                    .kb_contents
+                    .get(slug)
+                    .cloned()
+                    .unwrap_or_else(|| (slug.clone(), String::new()));
+                kb_documents.push(TimeTravelKbDoc {
+                    project_id: p.id.clone(),
+                    slug: slug.clone(),
+                    title,
+                    content,
+                });
+            }
+
+            // Collect workspace file changes across all node replicas
+            for (wid, nws) in &p.node_workspaces {
+                for (path, diff) in &nws.fs_diff_previews {
+                    workspace_changes.push(TimeTravelFileChange {
+                        project_id: p.id.clone(),
+                        worker_id: wid.clone(),
+                        path: path.clone(),
+                        status: diff.status.clone(),
+                        added_lines: diff.added_lines,
+                        removed_lines: diff.removed_lines,
+                        unified_diff: diff.unified_diff.clone(),
+                    });
+                }
+            }
+            if p.node_workspaces.is_empty() {
+                for (path, diff) in &p.fs_diff_previews {
+                    workspace_changes.push(TimeTravelFileChange {
+                        project_id: p.id.clone(),
+                        worker_id: p.worker_id.clone(),
+                        path: path.clone(),
+                        status: diff.status.clone(),
+                        added_lines: diff.added_lines,
+                        removed_lines: diff.removed_lines,
+                        unified_diff: diff.unified_diff.clone(),
+                    });
+                }
+            }
+
+            for wi in p
+                .active_items
+                .iter()
+                .chain(p.queued.iter())
+                .chain(p.recent_terminal.iter())
+            {
+                outstanding_tasks.push(TimeTravelTaskState {
+                    project_id: p.id.clone(),
+                    work_id: wi.id.clone(),
+                    title: wi.title.clone(),
+                    status: wi.status.clone(),
+                    priority: wi.priority,
+                    agent_name: wi.agent_name.clone(),
+                    summary: wi
+                        .result_summary
+                        .clone()
+                        .or_else(|| wi.progress_note.clone()),
+                });
+            }
+        }
+
+        let active_instructions = self
+            .composable_contexts
+            .iter()
+            .map(|c| TimeTravelInstructionState {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                kind: format!("{:?}", c.kind),
+                scope: format!("{:?}", c.scope),
+                enabled: c.enabled,
+                directive_preview: truncate(&c.directive, 220),
+            })
+            .collect();
+
+        // Also synthesize model responses from outbound deliveries + last categorizer + responder calls
+        let mut responses = self.model_responses.clone();
+        for d in &self.outbound_deliveries {
+            responses.push(ModelResponseViz {
+                tick: d.seq,
+                lane: d.lane.clone(),
+                project_id: d.project_id.clone(),
+                model: d.model.clone().unwrap_or_else(|| "outbound_composer".to_string()),
+                preview: truncate(&d.content, 240),
+                input_tokens: d.input_tokens,
+                output_tokens: d.output_tokens,
+            });
+        }
+        if let Some(ref cat) = self.last_categorizer {
+            responses.push(ModelResponseViz {
+                tick: self.event_count,
+                lane: "categorizer".to_string(),
+                project_id: None,
+                model: cat.model.clone(),
+                preview: format!("Cut {} clause(s)", cat.clause_count),
+                input_tokens: cat.input_tokens,
+                output_tokens: cat.output_tokens,
+            });
+        }
+
+        TimeTravelStateSnapshot {
+            cursor,
+            total_events,
+            projects,
+            agents,
+            kb_documents,
+            workspace_changes,
+            outstanding_tasks,
+            active_instructions,
+            model_responses: responses,
+            placement_decisions: self.placement_decisions.clone(),
+            building_models: self.building_models.clone(),
         }
     }
 
@@ -6332,6 +6689,7 @@ impl IsoSceneEngine {
                 queued: Vec::new(),
                 recent_terminal: Vec::new(),
                 kb_docs: vec!["overview".to_string()],
+                kb_contents: BTreeMap::new(),
                 last_event_note: None,
                 last_touched_tick: tick,
                 git_repo_state: default_missing_state(),
@@ -6445,6 +6803,7 @@ fn ensure_builder_slot<'a>(
             input_tokens: 0,
             output_tokens: 0,
             cached_input_tokens: 0,
+            last_reasoning_summary: None,
         })
 }
 
@@ -6501,6 +6860,7 @@ pub(crate) fn effective_builder_slots(proj: &ProjectVizState) -> Vec<BuilderSlot
             input_tokens: 0,
             output_tokens: 0,
             cached_input_tokens: 0,
+            last_reasoning_summary: None,
         }];
     }
     let mut slots: Vec<BuilderSlotViz> = proj.builder_slots.values().cloned().collect();

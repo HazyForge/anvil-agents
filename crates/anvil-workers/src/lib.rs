@@ -81,10 +81,11 @@ pub use types::{
     RemovedWorktreeResult, ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence, WorktreeInfo,
 };
 pub use workspace::{
-    create_local_git_worktree, init_local_git_workspace, inspect_local_workspace_diff,
-    inspect_local_worktrees, parse_git_status_changed_files, remove_local_git_worktree,
-    resolve_cli_binary, sanitize_worktree_slug, summarize_touched_areas, validate_git_branch_name,
-    verify_local_workspace,
+    WorkspaceCheckpointSnapshot, capture_local_workspace_checkpoint,
+    compute_workspace_fingerprint, create_local_git_worktree, init_local_git_workspace,
+    inspect_local_workspace_diff, inspect_local_worktrees, parse_git_status_changed_files,
+    remove_local_git_worktree, resolve_cli_binary, sanitize_worktree_slug,
+    summarize_touched_areas, validate_git_branch_name, verify_local_workspace,
 };
 pub use workspace_sync::{
     AppliedPathArchive, AppliedRepoBundle, ApplyRepoBundleOptions, DEFAULT_MAX_PATH_ARCHIVE_BYTES,

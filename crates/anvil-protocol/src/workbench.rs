@@ -1,0 +1,836 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::peer::SubscriptionQuotaDto;
+
+// ============================================================================
+// ANV-14 — Iso Interactive Execution Debugger & ANV-20 — Transparent Context
+// ============================================================================
+
+/// One tool call executed inside a building span (builder or control-plane AI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionToolCallDto {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub input_summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_summary: String,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default)]
+    pub duration_ms: u64,
+    pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// A database or state mutation causally attributed to an execution span.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbChangeRecordDto {
+    pub table: String,
+    pub operation: String,
+    pub entity_id: String,
+    pub summary: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// One piece of included context in a pre-execution composition report (`ANV-20`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSelectionItemDto {
+    pub id: String,
+    pub category: String,
+    pub title: String,
+    pub source: String,
+    pub chars: usize,
+    pub estimated_tokens: u64,
+    pub selection_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// One piece of candidate context that was excluded and why (`ANV-20`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextExclusionItemDto {
+    pub id: String,
+    pub category: String,
+    pub title: String,
+    pub source: String,
+    pub chars: usize,
+    pub estimated_tokens: u64,
+    pub exclusion_reason: String,
+}
+
+/// Token estimation breakdown across context composition buckets (`ANV-20`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextTokenBreakdownDto {
+    pub kb_tokens: u64,
+    pub project_history_tokens: u64,
+    pub skills_tokens: u64,
+    pub instructions_tokens: u64,
+    pub conversations_tokens: u64,
+    pub total_estimated_tokens: u64,
+    pub excluded_estimated_tokens: u64,
+}
+
+/// Full transparent pre-execution context report for an AI component (`ANV-20`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCompositionReportDto {
+    pub target_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    pub context_policy: String,
+    #[serde(default)]
+    pub included_kb_docs: Vec<ContextSelectionItemDto>,
+    #[serde(default)]
+    pub project_history: Vec<ContextSelectionItemDto>,
+    #[serde(default)]
+    pub selected_skills: Vec<ContextSelectionItemDto>,
+    #[serde(default)]
+    pub active_instructions: Vec<ContextSelectionItemDto>,
+    #[serde(default)]
+    pub relevant_conversations: Vec<ContextSelectionItemDto>,
+    #[serde(default)]
+    pub excluded_context: Vec<ContextExclusionItemDto>,
+    pub token_breakdown: ContextTokenBreakdownDto,
+    #[serde(default)]
+    pub composed_prompt_preview: String,
+    pub generated_at: DateTime<Utc>,
+}
+
+/// One recorded execution span for any Iso building (`ANV-14`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionSpanDto {
+    pub span_id: String,
+    /// Canonical Iso building/node identifier (e.g. `"belt"`, `"outbound_bus"`, `"lane_q"`,
+    /// `"lane_unsure"`, `"lane_ops"`, `"goal_director"`, `"human_trier"`, `"project:<pid>"`,
+    /// `"builder:<pid>:<harness>"`).
+    pub building_id: String,
+    pub building_label: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_message_ids: Vec<String>,
+    /// `"running"`, `"completed"`, `"failed"`, `"paused"`, or `"aborted"`.
+    pub status: String,
+    #[serde(default)]
+    pub input_text: String,
+    #[serde(default)]
+    pub output_text: String,
+    #[serde(default)]
+    pub actual_prompt: String,
+    #[serde(default)]
+    pub supplied_context: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_report: Option<ContextCompositionReportDto>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ExecutionToolCallDto>,
+    pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub db_changes: Vec<DbChangeRecordDto>,
+}
+
+/// Complete live & recent execution debugger snapshot for a clicked Iso building (`ANV-14`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildingDebugSnapshotDto {
+    pub building_id: String,
+    pub building_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_span: Option<ExecutionSpanDto>,
+    #[serde(default)]
+    pub recent_spans: Vec<ExecutionSpanDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_context: Option<ContextCompositionReportDto>,
+    #[serde(default)]
+    pub recent_db_changes: Vec<DbChangeRecordDto>,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cached_input_tokens: u64,
+    pub generated_at: DateTime<Utc>,
+}
+
+// ============================================================================
+// ANV-15 — Follow a Message Through the Entire Factory
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceMessageDto {
+    pub message_id: String,
+    pub history_seq: u64,
+    pub destination: String,
+    pub sender: String,
+    pub content: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceBurstDto {
+    pub burst_id: String,
+    pub message_ids: Vec<String>,
+    pub flush_reason: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceClauseDto {
+    pub clause_index: usize,
+    pub text: String,
+    pub intent: String,
+    pub subject: String,
+    pub confidence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceRouteDto {
+    pub route_id: String,
+    pub clause_index: usize,
+    pub lane: String,
+    pub action: String,
+    pub target_node_id: String,
+    pub target_label: String,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceProjectDto {
+    pub project_id: String,
+    pub project_name: String,
+    pub iso_node_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceWorkItemDto {
+    pub project_id: String,
+    pub work_item_id: String,
+    pub title: String,
+    pub status: String,
+    pub priority: i32,
+    pub agent_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_machine: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceAgentDispatchDto {
+    pub project_id: String,
+    pub worker_id: String,
+    pub harness: String,
+    pub model: String,
+    pub thread_id: String,
+    pub iso_node_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub work_item_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceFileChangeDto {
+    pub project_id: String,
+    pub worker_id: String,
+    pub path: String,
+    pub status: String,
+    #[serde(default)]
+    pub added_lines: u32,
+    #[serde(default)]
+    pub removed_lines: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceVerificationDto {
+    pub kind: String,
+    pub title: String,
+    pub status: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceResponseDto {
+    pub message_id: String,
+    pub text_preview: String,
+    pub timestamp: DateTime<Utc>,
+    #[serde(default)]
+    pub widgets_count: usize,
+}
+
+/// Complete causal trace of a user message through every stage of the Anvil factory (`ANV-15`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageTraceDto {
+    pub original_message: TraceMessageDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<TraceBurstDto>,
+    #[serde(default)]
+    pub clauses: Vec<TraceClauseDto>,
+    #[serde(default)]
+    pub routing_decisions: Vec<TraceRouteDto>,
+    #[serde(default)]
+    pub projects_affected: Vec<TraceProjectDto>,
+    #[serde(default)]
+    pub work_items_created: Vec<TraceWorkItemDto>,
+    #[serde(default)]
+    pub agents_dispatched: Vec<TraceAgentDispatchDto>,
+    #[serde(default)]
+    pub files_changed: Vec<TraceFileChangeDto>,
+    #[serde(default)]
+    pub verification: Vec<TraceVerificationDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_response: Option<TraceResponseDto>,
+    /// Iso visual node IDs to highlight while dimming unrelated activity.
+    #[serde(default)]
+    pub highlighted_node_ids: Vec<String>,
+    /// Iso route IDs traversed by this message.
+    #[serde(default)]
+    pub highlighted_route_ids: Vec<String>,
+    /// Iso belt route keys traversed by this message.
+    #[serde(default)]
+    pub highlighted_belt_keys: Vec<String>,
+    /// Project IDs touched by this message.
+    #[serde(default)]
+    pub highlighted_project_ids: Vec<String>,
+    /// File paths modified by this message.
+    #[serde(default)]
+    pub highlighted_file_paths: Vec<String>,
+    /// Whether any work associated with this message is still open/running.
+    #[serde(default)]
+    pub has_active_work: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageTraceSummaryDto {
+    pub message_id: String,
+    pub history_seq: u64,
+    pub destination: String,
+    pub content_preview: String,
+    pub timestamp: DateTime<Utc>,
+    pub projects_count: usize,
+    pub work_items_count: usize,
+    pub has_response: bool,
+    pub has_active_work: bool,
+}
+
+// ============================================================================
+// ANV-16 — Real Execution Inbox
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxCategory {
+    QuestionAwaitingAnswer,
+    BlockedAgent,
+    FailedTask,
+    ConflictingChange,
+    CompletedAwaitingInspection,
+    DecisionAwaitingApproval,
+    AgentWaitingResources,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxSeverity {
+    Critical,
+    High,
+    Normal,
+    Low,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InboxActionDto {
+    /// Action discriminator handled directly by Studio UI (`"answer_question"`, `"dismiss_question"`,
+    /// `"resolve_pending_reply"`, `"open_browser_handoff"`, `"retry_message"`, `"reopen_work"`,
+    /// `"approve_work"`, `"inspect_work"`, `"resume_checkpoint"`, `"resolve_conflict"`,
+    /// `"reconcile_cluster"`, `"approve_goal_dispatch"`, `"veto_goal_dispatch"`,
+    /// `"unpause_builder"`, `"trigger_feeder"`, `"reassign_machine"`, `"focus_iso_node"`).
+    pub kind: String,
+    pub label: String,
+    /// `"primary"`, `"danger"`, `"secondary"`.
+    #[serde(default = "default_action_style")]
+    pub style: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+fn default_action_style() -> String {
+    "secondary".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InboxEntryDto {
+    pub id: String,
+    pub category: InboxCategory,
+    pub severity: InboxSeverity,
+    pub title: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iso_node_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub metadata: Value,
+    #[serde(default)]
+    pub actions: Vec<InboxActionDto>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionInboxDto {
+    pub total_count: usize,
+    pub critical_count: usize,
+    pub counts_by_category: std::collections::BTreeMap<String, usize>,
+    pub entries: Vec<InboxEntryDto>,
+    pub generated_at: DateTime<Utc>,
+}
+
+// ============================================================================
+// ANV-18 & ANV-23 — Inspectable Work Item & Evidence-Based Completion
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkVerificationEvidenceDto {
+    #[serde(default)]
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub summary: String,
+    #[serde(default = "default_info_status")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_behavior: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_by: Option<String>,
+    #[serde(default = "Utc::now")]
+    pub recorded_at: DateTime<Utc>,
+}
+
+fn default_info_status() -> String {
+    "info".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkLifecycleEntryDto {
+    pub seq: u64,
+    pub timestamp: DateTime<Utc>,
+    pub kind: String,
+    pub actor: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkDependencyStatusDto {
+    pub work_item_id: String,
+    pub title: String,
+    pub status: String,
+    pub satisfied: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkSteeringEntryDto {
+    pub id: String,
+    pub directive: String,
+    #[serde(default)]
+    pub source_message_ids: Vec<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Complete inspectable work item object with permanent identity and navigable history (`ANV-18`, `ANV-23`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkItemDetailDto {
+    pub project_id: String,
+    pub project_name: String,
+    pub work_item_id: String,
+    pub permanent_uri: String,
+    pub title: String,
+    pub prompt: String,
+    pub status: String,
+    pub priority: i32,
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_reason: Option<String>,
+    #[serde(default)]
+    pub source_messages: Vec<TraceMessageDto>,
+    #[serde(default)]
+    pub dependencies: Vec<WorkDependencyStatusDto>,
+    pub assigned_agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_summary: Option<String>,
+    #[serde(default)]
+    pub files_modified: Vec<String>,
+    #[serde(default)]
+    pub steering_history: Vec<WorkSteeringEntryDto>,
+    #[serde(default)]
+    pub lifecycle_history: Vec<WorkLifecycleEntryDto>,
+    #[serde(default)]
+    pub execution_spans: Vec<ExecutionSpanDto>,
+    #[serde(default)]
+    pub verification_evidence: Vec<WorkVerificationEvidenceDto>,
+    #[serde(default)]
+    pub checkpoints: Vec<ExecutionCheckpointDto>,
+    pub review_status: String,
+    pub reopen_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reopen_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+// ============================================================================
+// ANV-19 — Agent Execution Checkpoints & Recovery
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionCheckpointDto {
+    pub checkpoint_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub work_item_ids: Vec<String>,
+    pub worker_id: String,
+    pub harness_kind: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<String>,
+    pub objective: String,
+    pub progress_summary: String,
+    #[serde(default)]
+    pub completed_actions: Vec<String>,
+    #[serde(default)]
+    pub outstanding_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_checkpoint_ref: Option<String>,
+    #[serde(default)]
+    pub dirty_files: Vec<String>,
+    #[serde(default)]
+    pub workspace_fingerprint: String,
+    /// `"manual"`, `"periodic"`, `"pre_intervention"`, `"worker_error"`, `"host_offline"`, `"quota_exhausted"`.
+    pub trigger_reason: String,
+    /// `"active"`, `"resumed"`, `"superseded"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_by_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_by_worker_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRecoveryAssessmentDto {
+    pub checkpoint_id: String,
+    pub workspace_drifted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_git_head: Option<String>,
+    #[serde(default)]
+    pub current_dirty_files: Vec<String>,
+    #[serde(default)]
+    pub already_succeeded_actions: Vec<String>,
+    #[serde(default)]
+    pub still_outstanding_actions: Vec<String>,
+    pub recommended_resume_prompt: String,
+    pub assessed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointResumeResultDto {
+    pub checkpoint: ExecutionCheckpointDto,
+    pub assessment: CheckpointRecoveryAssessmentDto,
+    pub dispatched_worker_id: String,
+    pub dispatched_harness: String,
+    pub dispatched_model: String,
+    pub message: String,
+}
+
+// ============================================================================
+// ANV-21 — Live Intervention Mode
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum InterventionActionDto {
+    PauseAgent {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+    },
+    ResumeAgent {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+    },
+    UpdateInstructions {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        directive: String,
+    },
+    ModifyScope {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owned_paths: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_override: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<i32>,
+    },
+    ReassignMachine {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_id: Option<String>,
+        target_worker_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+    },
+    ChangeModel {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        new_model: String,
+    },
+    AskUnderstanding {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<String>,
+    },
+    StopMessageWork {
+        message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterventionAckStatus {
+    Pending,
+    Delivered,
+    Acknowledged,
+    Failed,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterventionRecordDto {
+    pub intervention_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_worker_id: Option<String>,
+    pub action: InterventionActionDto,
+    pub ack_status: InterventionAckStatus,
+    pub ack_detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_at: Option<DateTime<Utc>>,
+}
+
+// ============================================================================
+// ANV-22 — Make Resource Allocation Visible
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachinePressureLevel {
+    Healthy,
+    Elevated,
+    High,
+    Critical,
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineActiveAgentDto {
+    pub project_id: String,
+    pub harness: String,
+    pub model: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineCapacityDto {
+    pub node_id: String,
+    pub node_label: String,
+    pub role: String,
+    pub os: String,
+    pub arch: String,
+    pub environment: String,
+    pub online: bool,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub available_harnesses: Vec<String>,
+    pub logical_cpus: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_usage_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_avg_1m: Option<f64>,
+    pub mem_total_mib: u64,
+    pub mem_used_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_used_percent: Option<f64>,
+    pub disk_total_gib: f64,
+    pub disk_used_gib: f64,
+    pub disk_available_gib: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_used_percent: Option<f64>,
+    pub pressure_level: MachinePressureLevel,
+    #[serde(default)]
+    pub active_agents: Vec<MachineActiveAgentDto>,
+    pub waiting_agents_count: usize,
+    #[serde(default)]
+    pub provider_quotas: Vec<SubscriptionQuotaDto>,
+    pub estimated_availability: String,
+    pub availability_score: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlacementCandidateScoreDto {
+    pub node_id: String,
+    pub node_label: String,
+    pub online: bool,
+    pub eligible: bool,
+    pub score: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_usage_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_used_percent: Option<f64>,
+    pub active_builders: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlacementDecisionRecordDto {
+    pub decision_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub task_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_node_label: Option<String>,
+    pub strategy: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub candidates: Vec<PlacementCandidateScoreDto>,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClusterCapacityReportDto {
+    pub sampled_at: DateTime<Utc>,
+    pub machines: Vec<MachineCapacityDto>,
+    pub provider_quotas: Vec<SubscriptionQuotaDto>,
+    pub recent_placements: Vec<PlacementDecisionRecordDto>,
+}
+
+// ============================================================================
+// ANV-24 — Time-Travel Historical Branching
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoricalBranchResultDto {
+    pub profile_id: String,
+    pub profile_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branched_at_seq: Option<u64>,
+    pub switched: bool,
+    pub summary: String,
+}

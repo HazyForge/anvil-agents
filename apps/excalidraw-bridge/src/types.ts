@@ -1560,6 +1560,9 @@ export type ServerWireMsg =
       kind: "goals_updated";
     }
   | {
+      kind: "workbench_updated";
+    }
+  | {
       kind: "profiles_updated";
       catalog: ProfileCatalogDto;
     }
@@ -1584,6 +1587,13 @@ export interface DaemonPeerViz {
   environment?: string;
   capabilities?: string[];
   harnesses?: string[];
+  cpu_pct?: number | null;
+  mem_pct?: number | null;
+  disk_pct?: number | null;
+  active_builders?: number;
+  waiting_agents?: number;
+  pressure_level?: string | null;
+  availability_label?: string | null;
 }
 
 export interface DaemonTopologyViz {
@@ -1597,6 +1607,13 @@ export interface DaemonTopologyViz {
   self_environment?: string;
   self_capabilities?: string[];
   self_harnesses?: string[];
+  self_cpu_pct?: number | null;
+  self_mem_pct?: number | null;
+  self_disk_pct?: number | null;
+  self_active_builders?: number;
+  self_waiting_agents?: number;
+  self_pressure_level?: string | null;
+  self_availability_label?: string | null;
   peers: DaemonPeerViz[];
 }
 
@@ -1905,4 +1922,642 @@ export interface ClusterDoctorReport {
   warn_count?: number;
   fail_count?: number;
   checks: DoctorCheckDto[];
+}
+
+// ============================================================================
+// ANV-14..ANV-24 Workbench Types
+// ============================================================================
+
+export interface ExecutionToolCallDto {
+  tool_call_id: string;
+  tool_name: string;
+  input_summary: string;
+  output_summary: string;
+  is_error: boolean;
+  duration_ms: number;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface DbChangeRecordDto {
+  table: string;
+  operation: string;
+  entity_id: string;
+  summary: string;
+  timestamp: string;
+}
+
+export interface ContextSelectionItemDto {
+  id: string;
+  category: string;
+  title: string;
+  source: string;
+  chars: number;
+  estimated_tokens: number;
+  selection_reason: string;
+  preview?: string | null;
+}
+
+export interface ContextExclusionItemDto {
+  id: string;
+  category: string;
+  title: string;
+  source: string;
+  chars: number;
+  estimated_tokens: number;
+  exclusion_reason: string;
+}
+
+export interface ContextTokenBreakdownDto {
+  kb_tokens: number;
+  project_history_tokens: number;
+  skills_tokens: number;
+  instructions_tokens: number;
+  conversations_tokens: number;
+  total_estimated_tokens: number;
+  excluded_estimated_tokens: number;
+}
+
+export interface ContextCompositionReportDto {
+  target_role: string;
+  project_id?: string | null;
+  harness?: string | null;
+  context_policy: string;
+  included_kb_docs: ContextSelectionItemDto[];
+  project_history: ContextSelectionItemDto[];
+  selected_skills: ContextSelectionItemDto[];
+  active_instructions: ContextSelectionItemDto[];
+  relevant_conversations: ContextSelectionItemDto[];
+  excluded_context: ContextExclusionItemDto[];
+  token_breakdown: ContextTokenBreakdownDto;
+  composed_prompt_preview: string;
+  generated_at: string;
+}
+
+export interface ExecutionSpanDto {
+  span_id: string;
+  building_id: string;
+  building_label: string;
+  kind: string;
+  project_id?: string | null;
+  work_item_id?: string | null;
+  burst_id?: string | null;
+  source_message_ids: string[];
+  status: string;
+  input_text: string;
+  output_text: string;
+  actual_prompt: string;
+  supplied_context: string;
+  context_report?: ContextCompositionReportDto | null;
+  model: string;
+  requested_model?: string | null;
+  harness?: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  reasoning_summary?: string | null;
+  tool_calls: ExecutionToolCallDto[];
+  started_at: string;
+  finished_at?: string | null;
+  duration_ms: number;
+  failure_detail?: string | null;
+  db_changes: DbChangeRecordDto[];
+}
+
+export interface BuildingDebugSnapshotDto {
+  building_id: string;
+  building_label: string;
+  project_id?: string | null;
+  harness?: string | null;
+  current_model?: string | null;
+  active_span?: ExecutionSpanDto | null;
+  recent_spans: ExecutionSpanDto[];
+  live_context?: ContextCompositionReportDto | null;
+  recent_db_changes: DbChangeRecordDto[];
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cached_input_tokens: number;
+  generated_at: string;
+}
+
+export interface TraceMessageDto {
+  message_id: string;
+  history_seq: number;
+  destination: string;
+  sender: string;
+  content: string;
+  timestamp: string;
+}
+
+export interface TraceBurstDto {
+  burst_id: string;
+  message_ids: string[];
+  flush_reason: string;
+  timestamp: string;
+}
+
+export interface TraceClauseDto {
+  clause_index: number;
+  text: string;
+  intent: string;
+  subject: string;
+  confidence: string;
+  target_label?: string | null;
+}
+
+export interface TraceRouteDto {
+  route_id: string;
+  clause_index: number;
+  lane: string;
+  action: string;
+  target_node_id: string;
+  target_label: string;
+  rationale: string;
+}
+
+export interface TraceProjectDto {
+  project_id: string;
+  project_name: string;
+  iso_node_id: string;
+}
+
+export interface TraceWorkItemDto {
+  project_id: string;
+  work_item_id: string;
+  title: string;
+  status: string;
+  priority: number;
+  agent_name: string;
+  assigned_machine?: string | null;
+}
+
+export interface TraceAgentDispatchDto {
+  project_id: string;
+  worker_id: string;
+  harness: string;
+  model: string;
+  thread_id: string;
+  iso_node_id: string;
+  status: string;
+  work_item_ids: string[];
+}
+
+export interface TraceFileChangeDto {
+  project_id: string;
+  worker_id: string;
+  path: string;
+  status: string;
+  added_lines: number;
+  removed_lines: number;
+}
+
+export interface TraceVerificationDto {
+  kind: string;
+  title: string;
+  status: string;
+  summary: string;
+  work_item_id?: string | null;
+}
+
+export interface TraceResponseDto {
+  message_id: string;
+  text_preview: string;
+  timestamp: string;
+  widgets_count: number;
+}
+
+export interface MessageTraceDto {
+  original_message: TraceMessageDto;
+  burst?: TraceBurstDto | null;
+  clauses: TraceClauseDto[];
+  routing_decisions: TraceRouteDto[];
+  projects_affected: TraceProjectDto[];
+  work_items_created: TraceWorkItemDto[];
+  agents_dispatched: TraceAgentDispatchDto[];
+  files_changed: TraceFileChangeDto[];
+  verification: TraceVerificationDto[];
+  final_response?: TraceResponseDto | null;
+  highlighted_node_ids: string[];
+  highlighted_route_ids: string[];
+  highlighted_belt_keys: string[];
+  highlighted_project_ids: string[];
+  highlighted_file_paths: string[];
+  has_active_work: boolean;
+}
+
+export interface MessageTraceSummaryDto {
+  message_id: string;
+  history_seq: number;
+  destination: string;
+  content_preview: string;
+  timestamp: string;
+  projects_count: number;
+  work_items_count: number;
+  has_response: boolean;
+  has_active_work: boolean;
+}
+
+export interface IsoTraceHighlight {
+  messageId?: string;
+  label?: string;
+  nodeIds: string[];
+  routeIds: string[];
+  beltKeys: string[];
+  projectIds: string[];
+  filePaths: string[];
+}
+
+export type InboxCategory =
+  | "question_awaiting_answer"
+  | "blocked_agent"
+  | "failed_task"
+  | "conflicting_change"
+  | "completed_awaiting_inspection"
+  | "decision_awaiting_approval"
+  | "agent_waiting_resources";
+
+export type InboxSeverity = "critical" | "high" | "normal" | "low";
+
+export interface InboxActionDto {
+  kind: string;
+  label: string;
+  style: "primary" | "danger" | "secondary" | string;
+  payload: Record<string, unknown>;
+}
+
+export interface InboxEntryDto {
+  id: string;
+  category: InboxCategory;
+  severity: InboxSeverity;
+  title: string;
+  summary: string;
+  detail?: string | null;
+  project_id?: string | null;
+  work_item_id?: string | null;
+  iso_node_id?: string | null;
+  created_at: string;
+  metadata: Record<string, unknown>;
+  actions: InboxActionDto[];
+}
+
+export interface ExecutionInboxDto {
+  total_count: number;
+  critical_count: number;
+  counts_by_category: Record<string, number>;
+  entries: InboxEntryDto[];
+  generated_at: string;
+}
+
+export interface WorkVerificationEvidenceDto {
+  id?: string;
+  kind: string;
+  title: string;
+  summary: string;
+  status: string;
+  before_artifact?: string | null;
+  after_artifact?: string | null;
+  running_version?: string | null;
+  observed_behavior?: string | null;
+  command?: string | null;
+  exit_code?: number | null;
+  recorded_by?: string | null;
+  recorded_at?: string;
+}
+
+export interface WorkLifecycleEntryDto {
+  seq: number;
+  timestamp: string;
+  kind: string;
+  actor: string;
+  summary: string;
+  detail?: string | null;
+}
+
+export interface WorkDependencyStatusDto {
+  work_item_id: string;
+  title: string;
+  status: string;
+  satisfied: boolean;
+}
+
+export interface WorkSteeringEntryDto {
+  id: string;
+  directive: string;
+  source_message_ids: string[];
+  created_at: string;
+}
+
+export interface WorkItemSummaryRow {
+  project_id: string;
+  project_name: string;
+  work_item_id: string;
+  permanent_uri: string;
+  title: string;
+  status: string;
+  priority: number;
+  agent_name: string;
+  assigned_machine?: string | null;
+  review_status: string;
+  evidence_count: number;
+  files_modified_count: number;
+  dependencies_count: number;
+  reopen_count: number;
+  completion_summary?: string | null;
+  progress_note?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExecutionCheckpointDto {
+  checkpoint_id: string;
+  project_id: string;
+  work_item_ids: string[];
+  worker_id: string;
+  harness_kind: string;
+  model: string;
+  thread_id?: string | null;
+  session_ref?: string | null;
+  objective: string;
+  progress_summary: string;
+  completed_actions: string[];
+  outstanding_actions: string[];
+  workspace_path?: string | null;
+  git_head?: string | null;
+  git_checkpoint_ref?: string | null;
+  dirty_files: string[];
+  workspace_fingerprint: string;
+  trigger_reason: string;
+  status: string;
+  resumed_by_harness?: string | null;
+  resumed_by_worker_id?: string | null;
+  created_at: string;
+}
+
+export interface CheckpointRecoveryAssessmentDto {
+  checkpoint_id: string;
+  workspace_drifted: boolean;
+  current_git_head?: string | null;
+  current_dirty_files: string[];
+  already_succeeded_actions: string[];
+  still_outstanding_actions: string[];
+  recommended_resume_prompt: string;
+  assessed_at: string;
+}
+
+export interface CheckpointResumeResultDto {
+  checkpoint: ExecutionCheckpointDto;
+  assessment: CheckpointRecoveryAssessmentDto;
+  dispatched_worker_id: string;
+  dispatched_harness: string;
+  dispatched_model: string;
+  message: string;
+}
+
+export interface WorkItemDetailDto {
+  project_id: string;
+  project_name: string;
+  work_item_id: string;
+  permanent_uri: string;
+  title: string;
+  prompt: string;
+  status: string;
+  priority: number;
+  origin: string;
+  original_request?: string | null;
+  creation_reason?: string | null;
+  source_messages: TraceMessageDto[];
+  dependencies: WorkDependencyStatusDto[];
+  assigned_agent: string;
+  required_harness?: string | null;
+  required_model?: string | null;
+  assigned_machine?: string | null;
+  assigned_thread_id?: string | null;
+  progress_note?: string | null;
+  completion_summary?: string | null;
+  files_modified: string[];
+  steering_history: WorkSteeringEntryDto[];
+  lifecycle_history: WorkLifecycleEntryDto[];
+  execution_spans: ExecutionSpanDto[];
+  verification_evidence: WorkVerificationEvidenceDto[];
+  checkpoints: ExecutionCheckpointDto[];
+  review_status: string;
+  reopen_count: number;
+  last_reopen_reason?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type InterventionActionDto =
+  | { action: "pause_agent"; project_id: string; harness?: string | null; thread_id?: string | null }
+  | { action: "resume_agent"; project_id: string; harness?: string | null; thread_id?: string | null }
+  | {
+      action: "update_instructions";
+      project_id: string;
+      work_item_id?: string | null;
+      harness?: string | null;
+      directive: string;
+    }
+  | {
+      action: "modify_scope";
+      project_id: string;
+      work_item_id?: string | null;
+      owned_paths?: string[] | null;
+      access?: string | null;
+      prompt_override?: string | null;
+      priority?: number | null;
+    }
+  | {
+      action: "reassign_machine";
+      project_id: string;
+      work_item_id?: string | null;
+      target_worker_id: string;
+      harness?: string | null;
+    }
+  | { action: "change_model"; project_id: string; harness?: string | null; new_model: string }
+  | { action: "ask_understanding"; project_id: string; harness?: string | null; question?: string | null }
+  | { action: "stop_message_work"; message_id: string; reason?: string | null };
+
+export type InterventionAckStatus =
+  | "pending"
+  | "delivered"
+  | "acknowledged"
+  | "failed"
+  | "unsupported";
+
+export interface InterventionRecordDto {
+  intervention_id: string;
+  project_id?: string | null;
+  target_harness?: string | null;
+  target_worker_id?: string | null;
+  action: InterventionActionDto;
+  ack_status: InterventionAckStatus;
+  ack_detail: string;
+  response_text?: string | null;
+  checkpoint_id?: string | null;
+  created_at: string;
+  acknowledged_at?: string | null;
+}
+
+export type MachinePressureLevel = "healthy" | "elevated" | "high" | "critical" | "offline";
+
+export interface MachineActiveAgentDto {
+  project_id: string;
+  harness: string;
+  model: string;
+  status: string;
+  work_item_id?: string | null;
+  work_title?: string | null;
+}
+
+export interface MachineCapacityDto {
+  node_id: string;
+  node_label: string;
+  role: string;
+  os: string;
+  arch: string;
+  environment: string;
+  online: boolean;
+  capabilities: string[];
+  available_harnesses: string[];
+  logical_cpus: number;
+  cpu_usage_percent?: number | null;
+  load_avg_1m?: number | null;
+  mem_total_mib: number;
+  mem_used_mib: number;
+  mem_used_percent?: number | null;
+  disk_total_gib: number;
+  disk_used_gib: number;
+  disk_available_gib: number;
+  disk_used_percent?: number | null;
+  pressure_level: MachinePressureLevel;
+  active_agents: MachineActiveAgentDto[];
+  waiting_agents_count: number;
+  provider_quotas: SubscriptionQuotaDto[];
+  estimated_availability: string;
+  availability_score: number;
+  error?: string | null;
+}
+
+export interface PlacementCandidateScoreDto {
+  node_id: string;
+  node_label: string;
+  online: boolean;
+  eligible: boolean;
+  score: number;
+  cpu_usage_percent?: number | null;
+  mem_used_percent?: number | null;
+  active_builders: number;
+  rejection_reason?: string | null;
+}
+
+export interface PlacementDecisionRecordDto {
+  decision_id: string;
+  project_id?: string | null;
+  work_item_id?: string | null;
+  message_id?: string | null;
+  task_summary: string;
+  chosen_node_id?: string | null;
+  chosen_node_label?: string | null;
+  strategy: string;
+  reasons: string[];
+  candidates: PlacementCandidateScoreDto[];
+  timestamp: string;
+}
+
+export interface ClusterCapacityReportDto {
+  sampled_at: string;
+  machines: MachineCapacityDto[];
+  provider_quotas: SubscriptionQuotaDto[];
+  recent_placements: PlacementDecisionRecordDto[];
+}
+
+export interface HistoricalBranchResultDto {
+  profile_id: string;
+  profile_name: string;
+  source_snapshot_id?: string | null;
+  branched_at_seq?: number | null;
+  switched: boolean;
+  summary: string;
+}
+
+export interface TimeTravelStateSnapshot {
+  cursor: number;
+  total_events: number;
+  projects: Array<{
+    project_id: string;
+    name: string;
+    summary: string;
+    workspace_path?: string | null;
+    worker_id: string;
+    stack_revision: number;
+    builder_paused: boolean;
+    active_count: number;
+    queued_count: number;
+    completed_count: number;
+    worktrees_count: number;
+  }>;
+  agents: Array<{
+    project_id: string;
+    harness: string;
+    model: string;
+    worker_id: string;
+    status: string;
+    active_tool?: string | null;
+    reasoning_summary?: string | null;
+    rolling_summary: string;
+    lease_state?: string | null;
+    claimed_work_ids: string[];
+    input_tokens: number;
+    output_tokens: number;
+  }>;
+  kb_documents: Array<{
+    project_id: string;
+    slug: string;
+    title: string;
+    content: string;
+  }>;
+  workspace_changes: Array<{
+    project_id: string;
+    worker_id: string;
+    path: string;
+    status: string;
+    added_lines: number;
+    removed_lines: number;
+    unified_diff: string;
+  }>;
+  outstanding_tasks: Array<{
+    project_id: string;
+    work_id: string;
+    title: string;
+    status: string;
+    priority: number;
+    agent_name: string;
+    summary?: string | null;
+  }>;
+  active_instructions: Array<{
+    id: string;
+    name: string;
+    kind: string;
+    scope: string;
+    enabled: boolean;
+    directive_preview: string;
+  }>;
+  model_responses: Array<{
+    tick: number;
+    lane: string;
+    project_id?: string | null;
+    model: string;
+    preview: string;
+    input_tokens: number;
+    output_tokens: number;
+  }>;
+  placement_decisions: Array<{
+    project_id?: string | null;
+    chosen_node_id?: string | null;
+    chosen_node_label?: string | null;
+    strategy: string;
+    reasons: string[];
+    tick: number;
+  }>;
+  building_models: Record<string, string>;
 }

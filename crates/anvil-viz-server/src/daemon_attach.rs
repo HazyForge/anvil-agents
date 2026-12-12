@@ -621,12 +621,37 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             project_id,
             slug,
             title,
-            ..
+            content,
         } => vec![VizEvent::KbUpdated {
             project_id: project_id.clone(),
             slug: slug.clone(),
             title: title.clone(),
+            content: content.clone(),
         }],
+        DaemonEvent::BuilderReasoningUpdated {
+            project_id,
+            thread_id,
+            worker_id,
+            harness,
+            summary,
+            is_final,
+        } => vec![VizEvent::BuilderReasoningUpdated {
+            project_id: project_id.clone(),
+            thread_id: thread_id.clone(),
+            worker_id: resolve_wid(worker_id),
+            harness: harness.clone(),
+            summary: summary.clone(),
+            is_final: *is_final,
+        }],
+        DaemonEvent::PlacementDecisionRecorded { decision } => {
+            vec![VizEvent::PlacementDecisionRecorded {
+                project_id: decision.project_id.clone(),
+                chosen_node_id: decision.chosen_node_id.clone(),
+                chosen_node_label: decision.chosen_node_label.clone(),
+                strategy: decision.strategy.clone(),
+                reasons: decision.reasons.clone(),
+            }]
+        }
         DaemonEvent::BuilderThreadChanged {
             project_id,
             thread_id,
@@ -920,6 +945,7 @@ pub enum DaemonPumpUpdate {
     ClusterChanged,
     ContextsChanged,
     GoalsChanged,
+    WorkbenchChanged,
     WorkspaceSyncConflictsChanged,
     MessageProcessingFailed {
         message_ids: Vec<String>,
@@ -1205,6 +1231,18 @@ where
                                         on_update(DaemonPumpUpdate::Viz(viz)).await;
                                     }
                                     on_update(DaemonPumpUpdate::GoalsChanged).await;
+                                }
+                                DaemonEvent::ExecutionSpanRecorded { .. }
+                                | DaemonEvent::ExecutionCheckpointUpdated { .. }
+                                | DaemonEvent::InterventionUpdated { .. }
+                                | DaemonEvent::PlacementDecisionRecorded { .. } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                    }
+                                    for viz in map_daemon_event_to_viz(&envelope) {
+                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                    }
+                                    on_update(DaemonPumpUpdate::WorkbenchChanged).await;
                                 }
                                 DaemonEvent::BuildingModelsUpdated { models } => {
                                     on_update(DaemonPumpUpdate::BuildingModelsChanged {

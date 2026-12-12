@@ -8548,6 +8548,13 @@ impl IsoSceneEngine {
             environment: &'a str,
             capabilities: &'a [String],
             harnesses: &'a [String],
+            cpu_pct: Option<u32>,
+            mem_pct: Option<u32>,
+            disk_pct: Option<u32>,
+            active_builders: usize,
+            waiting_agents: usize,
+            pressure_level: Option<&'a str>,
+            availability_label: Option<&'a str>,
         }
 
         let mut bays: Vec<ClusterBayEntry<'_>> = Vec::with_capacity(1 + topo.peers.len());
@@ -8567,6 +8574,13 @@ impl IsoSceneEngine {
             environment: topo.self_environment.as_str(),
             capabilities: &topo.self_capabilities,
             harnesses: &topo.self_harnesses,
+            cpu_pct: topo.self_cpu_pct,
+            mem_pct: topo.self_mem_pct,
+            disk_pct: topo.self_disk_pct,
+            active_builders: topo.self_active_builders,
+            waiting_agents: topo.self_waiting_agents,
+            pressure_level: topo.self_pressure_level.as_deref(),
+            availability_label: topo.self_availability_label.as_deref(),
         });
 
         let mut sorted_peers: Vec<&crate::scene::DaemonPeerViz> = topo.peers.iter().collect();
@@ -8592,6 +8606,13 @@ impl IsoSceneEngine {
                 environment: p.environment.as_str(),
                 capabilities: &p.capabilities,
                 harnesses: &p.harnesses,
+                cpu_pct: p.cpu_pct,
+                mem_pct: p.mem_pct,
+                disk_pct: p.disk_pct,
+                active_builders: p.active_builders,
+                waiting_agents: p.waiting_agents,
+                pressure_level: p.pressure_level.as_deref(),
+                availability_label: p.availability_label.as_deref(),
             });
         }
 
@@ -8830,6 +8851,35 @@ impl IsoSceneEngine {
             if !hosted_projects.is_empty() {
                 bay_fields.push(("Projects / Replicas".into(), hosted_projects.join(", ")));
             }
+            if let (Some(cpu), Some(mem)) = (bay.cpu_pct, bay.mem_pct) {
+                let disk_str = bay
+                    .disk_pct
+                    .map(|d| format!(" · Disk {d}%"))
+                    .unwrap_or_default();
+                bay_fields.push((
+                    "Capacity".into(),
+                    format!("CPU {cpu}% · RAM {mem}%{disk_str}"),
+                ));
+            }
+            bay_fields.push((
+                "Agents".into(),
+                format!("{} active · {} waiting", bay.active_builders, bay.waiting_agents),
+            ));
+            if let Some(avail) = bay.availability_label {
+                bay_fields.push(("Availability".into(), avail.to_string()));
+            }
+            if let Some(last_place) = self
+                .placement_decisions
+                .iter()
+                .rev()
+                .find(|d| d.chosen_node_id.as_deref() == Some(bay.node_id))
+                && !last_place.reasons.is_empty()
+            {
+                bay_fields.push((
+                    "Last Placement Reason".into(),
+                    last_place.reasons.join("; "),
+                ));
+            }
 
             let bay_inspect = InspectInfo {
                 title: format!(
@@ -8962,17 +9012,46 @@ impl IsoSceneEngine {
             } else {
                 "completed"
             };
+            let cap_suffix = match (bay.cpu_pct, bay.mem_pct) {
+                (Some(c), Some(m)) => format!(" · CPU {c}% RAM {m}%"),
+                (Some(c), None) => format!(" · CPU {c}%"),
+                (None, Some(m)) => format!(" · RAM {m}%"),
+                (None, None) => String::new(),
+            };
             let tag_detail = if !bay.online {
                 format!("OFFLINE · {plat_badge}")
             } else if active_builder_here {
-                format!("BUILDING · {plat_badge}")
+                format!("BUILDING · {plat_badge}{cap_suffix}")
             } else if sync_touches_here {
-                format!("JIT SYNC · {plat_badge}")
+                format!("JIT SYNC · {plat_badge}{cap_suffix}")
             } else if bay.is_leader {
-                format!("LEADER · {plat_badge}")
+                format!("LEADER · {plat_badge}{cap_suffix}")
             } else {
-                format!("PEER · {plat_badge}")
+                format!("PEER · {plat_badge}{cap_suffix}")
             };
+            if bay.online && (bay.cpu_pct.is_some() || bay.active_builders > 0 || bay.waiting_agents > 0) {
+                let (bg, fg) = match bay.pressure_level {
+                    Some("critical") => ("#fee2e2", "#991b1b"),
+                    Some("high") => ("#ffedd5", "#9a3412"),
+                    Some("elevated") => ("#fef3c7", "#92400e"),
+                    _ => ("#dcfce7", "#166534"),
+                };
+                let badge_text = if let Some(avail) = bay.availability_label {
+                    format!("{} act · {} wait · {}", bay.active_builders, bay.waiting_agents, avail)
+                } else {
+                    format!("{} act · {} wait", bay.active_builders, bay.waiting_agents)
+                };
+                primitives.push(RenderPrimitive::IsoBadge {
+                    id: format!("cluster_node_cap_badge_{idx}"),
+                    node_id: "cluster_mesh".into(),
+                    at: IsoCoord::new(bx + CLUSTER_NODE_BAY_W * 0.5, by + 7.4, 1.35),
+                    text: badge_text,
+                    bg: bg.into(),
+                    fg: fg.into(),
+                    pulse: matches!(bay.pressure_level, Some("critical" | "high")),
+                    inspect: Some(bay_inspect.clone()),
+                });
+            }
             primitives.push(RenderPrimitive::ModelTag {
                 id: format!("cluster_node_tag_{idx}"),
                 node_id: "cluster_mesh".into(),

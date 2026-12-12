@@ -15,6 +15,9 @@ use crate::node::{
 };
 use crate::ops::{OpsCodeLanguage, OpsStreamKind};
 use crate::peer::{WorkspaceSyncConflictDto, WorkspaceSyncResolution};
+use crate::workbench::{
+    ExecutionCheckpointDto, ExecutionSpanDto, InterventionRecordDto, PlacementDecisionRecordDto,
+};
 
 /// Availability status of the host that owns a project's bound git workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,6 +457,32 @@ pub enum DaemonEvent {
         #[serde(default)]
         cached_input_tokens: u64,
     },
+    /// Builder reasoning/thinking summary update (`ANV-14`).
+    BuilderReasoningUpdated {
+        project_id: String,
+        thread_id: String,
+        worker_id: String,
+        harness: String,
+        summary: String,
+        #[serde(default)]
+        is_final: bool,
+    },
+    /// Durable recorded execution span for an Iso building (`ANV-14`, `ANV-20`).
+    ExecutionSpanRecorded {
+        span: ExecutionSpanDto,
+    },
+    /// Durable execution checkpoint snapshot / recovery update (`ANV-19`).
+    ExecutionCheckpointUpdated {
+        checkpoint: ExecutionCheckpointDto,
+    },
+    /// Durable live intervention delivery / worker acknowledgment record (`ANV-21`).
+    InterventionUpdated {
+        intervention: InterventionRecordDto,
+    },
+    /// Durable machine placement rationale record (`ANV-22`).
+    PlacementDecisionRecorded {
+        decision: PlacementDecisionRecordDto,
+    },
     /// Durable token usage audit record for control-plane LLM calls (Categorizer, PM, RO-PM, Q, ?, System Ops, Specialists, Outbound Composer).
     LlmUsageRecorded {
         call_id: String,
@@ -633,12 +662,15 @@ impl DaemonEvent {
             | Self::GlobalGoalDeleted { .. }
             | Self::GoalDirectorConfigUpdated { .. }
             | Self::GoalDispatchUpdated { .. }
-            | Self::GoalDirectorRunStatus { .. } => SubscriptionTopic::Projects,
+            | Self::GoalDirectorRunStatus { .. }
+            | Self::ExecutionCheckpointUpdated { .. }
+            | Self::InterventionUpdated { .. } => SubscriptionTopic::Projects,
 
             Self::BuilderThreadChanged { .. }
             | Self::BuilderToolActivity { .. }
             | Self::BuilderPlanUpdated { .. }
-            | Self::BuilderTokenUsage { .. } => SubscriptionTopic::Builder,
+            | Self::BuilderTokenUsage { .. }
+            | Self::BuilderReasoningUpdated { .. } => SubscriptionTopic::Builder,
 
             Self::LlmUsageRecorded { project_id, .. } => {
                 if project_id.is_some() {
@@ -654,9 +686,11 @@ impl DaemonEvent {
             | Self::OpsCodeStarted { .. }
             | Self::OpsCodeChunk { .. }
             | Self::OpsCodeFinished { .. }
-            | Self::BrowserHandoffUpdated { .. } => SubscriptionTopic::Cluster,
+            | Self::BrowserHandoffUpdated { .. }
+            | Self::PlacementDecisionRecorded { .. } => SubscriptionTopic::Cluster,
 
             Self::VizTelemetry { .. }
+            | Self::ExecutionSpanRecorded { .. }
             | Self::ProfilesCatalogChanged
             | Self::BurstConfigUpdated { .. }
             | Self::BuildingModelsUpdated { .. } => SubscriptionTopic::Viz,
@@ -693,6 +727,7 @@ impl DaemonEvent {
                 | Self::ClusterQuorumChanged { .. }
                 | Self::OpsCodeChunk { .. }
                 | Self::WorkspaceHostStatusChanged { .. }
+                | Self::BuilderReasoningUpdated { is_final: false, .. }
         )
     }
 }

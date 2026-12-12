@@ -1,0 +1,4058 @@
+//! Workbench execution intelligence engine for `anvil-runtime` (ANV-14..ANV-24):
+//! - ANV-14: Iso interactive execution debugger (spans, prompts, tokens, reasoning, tools, DB changes)
+//! - ANV-15: End-to-end causal message trace across the entire factory
+//! - ANV-16: Real Execution Inbox with direct actionable entries across all 7 attention categories
+//! - ANV-18 & ANV-23: Inspectable Work Item lifecycle, dependencies, evidence-based completion & reopen
+//! - ANV-19: Agent execution checkpoints, idempotency assessment & cross-agent recovery
+//! - ANV-20: Transparent pre-execution context composition (included/excluded + selection reasons + tokens)
+//! - ANV-21: Live intervention mode with explicit worker acknowledgment tracking
+//! - ANV-22: Operational cluster capacity, quotas, availability & placement rationale
+//! - ANV-24: Time-travel historical checkpoint branching into isolated profiles
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anvil_categorizer::CategorizerEvent;
+use anvil_project_manager::{
+    ProjectFloorTrigger, build_stack_contract_markdown_for_harness, compose_project_contexts,
+};
+use anvil_projects::{
+    ContextPolicy, HarnessKind, LeaseAccess, LeaseState, NodePlacementDecision, ProjectId,
+    ThreadStatus, WorkItem, WorkItemId, WorkItemStatus, WorkReviewStatus,
+    WorkVerificationEvidence, WorkerId, infer_required_capabilities, resolve_node_placement,
+};
+use anvil_protocol::{
+    BrowserHandoffStatus, BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto,
+    CheckpointResumeResultDto, ClusterCapacityReportDto, ContextCompositionReportDto,
+    ContextExclusionItemDto, ContextSelectionItemDto, ContextTokenBreakdownDto, DaemonEvent,
+    DbChangeRecordDto, ExecutionCheckpointDto, ExecutionInboxDto, ExecutionSpanDto,
+    ExecutionToolCallDto, GoalDispatchStatus, HistoricalBranchResultDto, InboxActionDto,
+    InboxCategory, InboxEntryDto, InboxSeverity, InterventionAckStatus, InterventionActionDto,
+    InterventionRecordDto, MachineActiveAgentDto, MachineCapacityDto, MachinePressureLevel,
+    MessageTraceDto, MessageTraceSummaryDto, PlacementCandidateScoreDto,
+    PlacementDecisionRecordDto, QuestionPromptStatus, TraceAgentDispatchDto, TraceBurstDto,
+    TraceClauseDto, TraceFileChangeDto, TraceMessageDto, TraceProjectDto, TraceResponseDto,
+    TraceRouteDto, TraceVerificationDto, TraceWorkItemDto, WorkDependencyStatusDto,
+    WorkItemDetailDto, WorkLifecycleEntryDto, WorkSteeringEntryDto, WorkVerificationEvidenceDto,
+    WorkspaceHostStatus,
+};
+use anvil_tools::CompositionRole;
+use anvil_workers::{
+    DispatchMode, WorkspaceReplicationOptions, capture_local_workspace_checkpoint,
+    compute_workspace_fingerprint, discover_available_skills, read_project_root_instructions,
+};
+use chrono::Utc;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::error::{Result, RuntimeError};
+use super::AnvilRuntime;
+
+const KB_BUDGET_CHARS: usize = 2400;
+const HISTORY_TAIL_WINDOW: usize = 6;
+const COMPLETED_WORK_HISTORY_WINDOW: usize = 10;
+
+fn estimate_tokens(chars: usize) -> u64 {
+    ((chars as u64) + 3) / 4
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn lane_to_building_id(lane: &str, project_id: Option<&str>) -> (String, String) {
+    match lane {
+        "categorizer" | "belt" => ("belt".to_string(), "Cutter & Categorizer AI".to_string()),
+        "outbound_composer" | "outbound" | "outbound_bus" => {
+            ("outbound_bus".to_string(), "Outbound Composer AI".to_string())
+        }
+        "general" | "lane_q" | "q" => ("lane_q".to_string(), "General Q AI".to_string()),
+        "unsure" | "lane_unsure" | "lookback" => {
+            ("lane_unsure".to_string(), "? Lookback AI".to_string())
+        }
+        "system_ops" | "lane_ops" | "ops" => {
+            ("lane_ops".to_string(), "System Ops & Cluster AI".to_string())
+        }
+        "goal_director" => ("goal_director".to_string(), "Goal Director AI".to_string()),
+        "human_trier" => ("human_trier".to_string(), "Human Trier QA".to_string()),
+        "project" | "project_manager" => {
+            if let Some(pid) = project_id {
+                (format!("project:{pid}"), format!("Project Manager ({pid})"))
+            } else {
+                ("global".to_string(), "Global Project Context".to_string())
+            }
+        }
+        other => {
+            if let Some(pid) = project_id {
+                (format!("project:{pid}"), format!("{other} ({pid})"))
+            } else {
+                (other.to_string(), other.to_string())
+            }
+        }
+    }
+}
+
+fn map_evidence_to_dto(ev: &WorkVerificationEvidence) -> WorkVerificationEvidenceDto {
+    WorkVerificationEvidenceDto {
+        id: ev.id.clone(),
+        kind: ev.kind.clone(),
+        title: ev.title.clone(),
+        summary: ev.summary.clone(),
+        status: ev.status.clone(),
+        before_artifact: ev.before_artifact.clone(),
+        after_artifact: ev.after_artifact.clone(),
+        running_version: ev.running_version.clone(),
+        observed_behavior: ev.observed_behavior.clone(),
+        command: ev.command.clone(),
+        exit_code: ev.exit_code,
+        recorded_by: ev.recorded_by.clone(),
+        recorded_at: ev.recorded_at,
+    }
+}
+
+fn map_dto_to_evidence(dto: WorkVerificationEvidenceDto) -> WorkVerificationEvidence {
+    let id = if dto.id.trim().is_empty() {
+        format!("ev-{}", &Uuid::new_v4().simple().to_string()[..8])
+    } else {
+        dto.id
+    };
+    WorkVerificationEvidence {
+        id,
+        kind: dto.kind,
+        title: dto.title,
+        summary: dto.summary,
+        status: if dto.status.trim().is_empty() {
+            "info".to_string()
+        } else {
+            dto.status
+        },
+        before_artifact: dto.before_artifact,
+        after_artifact: dto.after_artifact,
+        running_version: dto.running_version,
+        observed_behavior: dto.observed_behavior,
+        command: dto.command,
+        exit_code: dto.exit_code,
+        recorded_by: dto.recorded_by,
+        recorded_at: dto.recorded_at,
+    }
+}
+
+impl AnvilRuntime {
+    // ========================================================================
+    // ANV-14 — Execution Span Capture & Building Debugger
+    // ========================================================================
+
+    /// Capture execution spans directly from `CategorizerEvent` telemetry so clicking any AI
+    /// building in Iso exposes real inputs, prompts, context, tool calls, tokens, and failures.
+    pub(crate) fn record_categorizer_span(&self, ev: &CategorizerEvent) {
+        let now = Utc::now();
+        match ev {
+            CategorizerEvent::CategorizationStarted {
+                burst_id,
+                preview,
+                message_ids,
+                ..
+            } => {
+                let span_id = format!("cat-{burst_id}");
+                let span = ExecutionSpanDto {
+                    span_id: span_id.clone(),
+                    building_id: "belt".to_string(),
+                    building_label: "Cutter & Categorizer AI".to_string(),
+                    kind: "categorizer".to_string(),
+                    project_id: None,
+                    work_item_id: None,
+                    burst_id: Some(burst_id.to_string()),
+                    source_message_ids: message_ids.clone(),
+                    status: "running".to_string(),
+                    input_text: preview.clone(),
+                    output_text: String::new(),
+                    actual_prompt: preview.clone(),
+                    supplied_context: "GlobalProjectContext + ClusterNodeSummary + recent chat tail"
+                        .to_string(),
+                    context_report: None,
+                    model: self
+                        .building_models_snapshot()
+                        .get("categorizer")
+                        .cloned()
+                        .unwrap_or_else(|| self.llm_status.model.clone()),
+                    requested_model: None,
+                    harness: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    reasoning_summary: None,
+                    tool_calls: Vec::new(),
+                    started_at: now,
+                    finished_at: None,
+                    duration_ms: 0,
+                    failure_detail: None,
+                    db_changes: Vec::new(),
+                };
+                self.upsert_in_flight_span(span_id, span);
+            }
+            CategorizerEvent::BurstCategorized { cut_burst } => {
+                let cut = cut_burst;
+                let span_id = format!("cat-{}", cut.burst_id);
+                let clauses_summary = cut
+                    .clauses
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{}. [{:?} -> {:?}] {} — {}", i + 1, c.intent, c.subject, c.title, c.directive))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut span = self.take_in_flight_span(&span_id).unwrap_or_else(|| {
+                    ExecutionSpanDto {
+                        span_id: span_id.clone(),
+                        building_id: "belt".to_string(),
+                        building_label: "Cutter & Categorizer AI".to_string(),
+                        kind: "categorizer".to_string(),
+                        project_id: None,
+                        work_item_id: None,
+                        burst_id: Some(cut.burst_id.to_string()),
+                        source_message_ids: Vec::new(),
+                        status: "completed".to_string(),
+                        input_text: String::new(),
+                        output_text: String::new(),
+                        actual_prompt: String::new(),
+                        supplied_context: String::new(),
+                        context_report: None,
+                        model: cut.model.clone(),
+                        requested_model: None,
+                        harness: None,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                        reasoning_summary: None,
+                        tool_calls: Vec::new(),
+                        started_at: now,
+                        finished_at: None,
+                        duration_ms: 0,
+                        failure_detail: None,
+                        db_changes: Vec::new(),
+                    }
+                });
+                span.status = "completed".to_string();
+                span.model = cut.model.clone();
+                span.input_tokens = cut.input_tokens;
+                span.output_tokens = cut.output_tokens;
+                span.output_text = clauses_summary;
+                span.reasoning_summary = Some(format!(
+                    "Segmented burst into {} clause(s) using {}",
+                    cut.clauses.len(),
+                    cut.model
+                ));
+                span.finished_at = Some(now);
+                span.duration_ms = now
+                    .signed_duration_since(span.started_at)
+                    .num_milliseconds()
+                    .max(0) as u64;
+                self.persist_span(span);
+            }
+            CategorizerEvent::CategorizationFailed {
+                burst_id,
+                error,
+                message_ids,
+                ..
+            } => {
+                let span_id = format!("cat-{burst_id}");
+                let mut span = self.take_in_flight_span(&span_id).unwrap_or_else(|| {
+                    ExecutionSpanDto {
+                        span_id: span_id.clone(),
+                        building_id: "belt".to_string(),
+                        building_label: "Cutter & Categorizer AI".to_string(),
+                        kind: "categorizer".to_string(),
+                        project_id: None,
+                        work_item_id: None,
+                        burst_id: Some(burst_id.to_string()),
+                        source_message_ids: message_ids.clone(),
+                        status: "failed".to_string(),
+                        input_text: String::new(),
+                        output_text: String::new(),
+                        actual_prompt: String::new(),
+                        supplied_context: String::new(),
+                        context_report: None,
+                        model: self.llm_status.model.clone(),
+                        requested_model: None,
+                        harness: None,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                        reasoning_summary: None,
+                        tool_calls: Vec::new(),
+                        started_at: now,
+                        finished_at: None,
+                        duration_ms: 0,
+                        failure_detail: None,
+                        db_changes: Vec::new(),
+                    }
+                });
+                span.status = "failed".to_string();
+                span.failure_detail = Some(error.clone());
+                span.finished_at = Some(now);
+                span.duration_ms = now
+                    .signed_duration_since(span.started_at)
+                    .num_milliseconds()
+                    .max(0) as u64;
+                self.persist_span(span);
+            }
+            CategorizerEvent::ResponderStarted {
+                call_id,
+                burst_id,
+                lane,
+                project_id,
+                model,
+                input_preview,
+                context_preview,
+                ..
+            } => {
+                let (building_id, building_label) =
+                    lane_to_building_id(lane, project_id.as_deref());
+                let src_ids = self
+                    .lookup_burst_context(&burst_id.to_string())
+                    .map(|(_, ids)| ids)
+                    .unwrap_or_default();
+                let span = ExecutionSpanDto {
+                    span_id: format!("resp-{call_id}"),
+                    building_id,
+                    building_label,
+                    kind: lane.clone(),
+                    project_id: project_id.clone(),
+                    work_item_id: None,
+                    burst_id: Some(burst_id.to_string()),
+                    source_message_ids: src_ids,
+                    status: "running".to_string(),
+                    input_text: input_preview.clone(),
+                    output_text: String::new(),
+                    actual_prompt: input_preview.clone(),
+                    supplied_context: context_preview.clone(),
+                    context_report: None,
+                    model: model
+                        .clone()
+                        .unwrap_or_else(|| self.llm_status.model.clone()),
+                    requested_model: None,
+                    harness: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    reasoning_summary: None,
+                    tool_calls: Vec::new(),
+                    started_at: now,
+                    finished_at: None,
+                    duration_ms: 0,
+                    failure_detail: None,
+                    db_changes: Vec::new(),
+                };
+                self.upsert_in_flight_span(format!("resp-{call_id}"), span);
+            }
+            CategorizerEvent::ProjectToolCallStarted {
+                call_id,
+                tool_call_id,
+                tool_name,
+                arguments_summary,
+                ..
+            } => {
+                let span_key = format!("resp-{call_id}");
+                self.mutate_in_flight_span(&span_key, |span| {
+                    span.tool_calls.push(ExecutionToolCallDto {
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        input_summary: arguments_summary.clone(),
+                        output_summary: String::new(),
+                        is_error: false,
+                        duration_ms: 0,
+                        started_at: now,
+                        finished_at: None,
+                    });
+                });
+            }
+            CategorizerEvent::ProjectToolCallCompleted {
+                call_id,
+                tool_call_id,
+                tool_name,
+                result_summary,
+                success,
+                ..
+            } => {
+                let span_key = format!("resp-{call_id}");
+                self.mutate_in_flight_span(&span_key, |span| {
+                    if let Some(tc) = span
+                        .tool_calls
+                        .iter_mut()
+                        .rev()
+                        .find(|t| t.tool_call_id == *tool_call_id || (t.tool_name == *tool_name && t.finished_at.is_none()))
+                    {
+                        tc.output_summary = result_summary.clone();
+                        tc.is_error = !*success;
+                        tc.finished_at = Some(now);
+                        tc.duration_ms = now
+                            .signed_duration_since(tc.started_at)
+                            .num_milliseconds()
+                            .max(0) as u64;
+                    }
+                });
+            }
+            CategorizerEvent::ResponderCompleted {
+                call_id,
+                burst_id,
+                lane,
+                project_id,
+                model,
+                output_preview,
+                input_tokens,
+                output_tokens,
+                ..
+            } => {
+                let span_key = format!("resp-{call_id}");
+                let (building_id, building_label) =
+                    lane_to_building_id(lane, project_id.as_deref());
+                let resolved_model = model
+                    .clone()
+                    .unwrap_or_else(|| self.llm_status.model.clone());
+                let mut span = self.take_in_flight_span(&span_key).unwrap_or_else(|| {
+                    ExecutionSpanDto {
+                        span_id: span_key.clone(),
+                        building_id,
+                        building_label,
+                        kind: lane.clone(),
+                        project_id: project_id.clone(),
+                        work_item_id: None,
+                        burst_id: Some(burst_id.to_string()),
+                        source_message_ids: Vec::new(),
+                        status: "completed".to_string(),
+                        input_text: String::new(),
+                        output_text: String::new(),
+                        actual_prompt: String::new(),
+                        supplied_context: String::new(),
+                        context_report: None,
+                        model: resolved_model.clone(),
+                        requested_model: None,
+                        harness: None,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                        reasoning_summary: None,
+                        tool_calls: Vec::new(),
+                        started_at: now,
+                        finished_at: None,
+                        duration_ms: 0,
+                        failure_detail: None,
+                        db_changes: Vec::new(),
+                    }
+                });
+                span.status = "completed".to_string();
+                span.model = resolved_model;
+                span.output_text = output_preview.clone();
+                span.input_tokens = *input_tokens;
+                span.output_tokens = *output_tokens;
+                span.finished_at = Some(now);
+                span.duration_ms = now
+                    .signed_duration_since(span.started_at)
+                    .num_milliseconds()
+                    .max(0) as u64;
+                self.persist_span(span);
+            }
+            CategorizerEvent::ResponderFailed {
+                call_id,
+                burst_id,
+                lane,
+                project_id,
+                error,
+                ..
+            } => {
+                let span_key = format!("resp-{call_id}");
+                let (building_id, building_label) =
+                    lane_to_building_id(lane, project_id.as_deref());
+                let mut span = self.take_in_flight_span(&span_key).unwrap_or_else(|| {
+                    ExecutionSpanDto {
+                        span_id: span_key.clone(),
+                        building_id,
+                        building_label,
+                        kind: lane.clone(),
+                        project_id: project_id.clone(),
+                        work_item_id: None,
+                        burst_id: Some(burst_id.to_string()),
+                        source_message_ids: Vec::new(),
+                        status: "failed".to_string(),
+                        input_text: String::new(),
+                        output_text: String::new(),
+                        actual_prompt: String::new(),
+                        supplied_context: String::new(),
+                        context_report: None,
+                        model: self.llm_status.model.clone(),
+                        requested_model: None,
+                        harness: None,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                        reasoning_summary: None,
+                        tool_calls: Vec::new(),
+                        started_at: now,
+                        finished_at: None,
+                        duration_ms: 0,
+                        failure_detail: None,
+                        db_changes: Vec::new(),
+                    }
+                });
+                span.status = "failed".to_string();
+                span.failure_detail = Some(error.clone());
+                span.finished_at = Some(now);
+                span.duration_ms = now
+                    .signed_duration_since(span.started_at)
+                    .num_milliseconds()
+                    .max(0) as u64;
+                self.persist_span(span);
+            }
+            CategorizerEvent::FeederDispatched {
+                project_id,
+                harness,
+                model,
+                requested_model,
+                work_ids,
+                prompt_preview,
+                ..
+            } => {
+                let building_id = format!("builder:{project_id}:{harness}");
+                let span_id = format!(
+                    "builder-{project_id}-{harness}-{}",
+                    &Uuid::new_v4().simple().to_string()[..6]
+                );
+                let span = ExecutionSpanDto {
+                    span_id: span_id.clone(),
+                    building_id: building_id.clone(),
+                    building_label: format!("Builder {harness} ({project_id})"),
+                    kind: "builder".to_string(),
+                    project_id: Some(project_id.clone()),
+                    work_item_id: work_ids.first().cloned(),
+                    burst_id: None,
+                    source_message_ids: Vec::new(),
+                    status: "running".to_string(),
+                    input_text: prompt_preview.clone(),
+                    output_text: String::new(),
+                    actual_prompt: prompt_preview.clone(),
+                    supplied_context: format!("stack-contract.md for {project_id} ({harness})"),
+                    context_report: None,
+                    model: model.clone(),
+                    requested_model: requested_model.clone(),
+                    harness: Some(harness.clone()),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    reasoning_summary: None,
+                    tool_calls: Vec::new(),
+                    started_at: now,
+                    finished_at: None,
+                    duration_ms: 0,
+                    failure_detail: None,
+                    db_changes: Vec::new(),
+                };
+                self.upsert_in_flight_span(building_id, span);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn record_builder_span_tool(
+        &self,
+        project_id: &str,
+        harness: &str,
+        tool_call_id: &str,
+        tool_name: &str,
+        phase: &str,
+        is_error: bool,
+        summary: &str,
+    ) {
+        let key = format!("builder:{project_id}:{harness}");
+        let now = Utc::now();
+        self.mutate_in_flight_span(&key, |span| {
+            if phase == "started" {
+                span.tool_calls.push(ExecutionToolCallDto {
+                    tool_call_id: tool_call_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    input_summary: summary.to_string(),
+                    output_summary: String::new(),
+                    is_error: false,
+                    duration_ms: 0,
+                    started_at: now,
+                    finished_at: None,
+                });
+            } else if let Some(tc) = span
+                .tool_calls
+                .iter_mut()
+                .rev()
+                .find(|t| t.tool_call_id == tool_call_id || t.tool_name == tool_name)
+            {
+                tc.output_summary = summary.to_string();
+                tc.is_error = is_error;
+                tc.finished_at = Some(now);
+                tc.duration_ms = now
+                    .signed_duration_since(tc.started_at)
+                    .num_milliseconds()
+                    .max(0) as u64;
+            }
+        });
+    }
+
+    pub(crate) fn record_builder_span_reasoning(
+        &self,
+        project_id: &str,
+        harness: &str,
+        summary: &str,
+    ) {
+        let key = format!("builder:{project_id}:{harness}");
+        self.mutate_in_flight_span(&key, |span| {
+            span.reasoning_summary = Some(truncate_preview(summary, 400));
+        });
+    }
+
+    pub(crate) fn record_builder_span_tokens(
+        &self,
+        project_id: &str,
+        harness: &str,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_input_tokens: u64,
+    ) {
+        let key = format!("builder:{project_id}:{harness}");
+        self.mutate_in_flight_span(&key, |span| {
+            if !model.is_empty() {
+                span.model = model.to_string();
+            }
+            span.input_tokens = span.input_tokens.saturating_add(input_tokens);
+            span.output_tokens = span.output_tokens.saturating_add(output_tokens);
+            span.cached_input_tokens = span
+                .cached_input_tokens
+                .saturating_add(cached_input_tokens);
+        });
+    }
+
+    pub(crate) fn finish_builder_span(
+        &self,
+        project_id: &str,
+        harness: &str,
+        model: &str,
+        requested_model: Option<String>,
+        status: &str,
+        output_text: String,
+        failure_detail: Option<String>,
+    ) {
+        let key = format!("builder:{project_id}:{harness}");
+        let now = Utc::now();
+        let Some(mut span) = self.take_in_flight_span(&key) else {
+            return;
+        };
+        span.status = status.to_string();
+        if !model.is_empty() {
+            span.model = model.to_string();
+        }
+        if requested_model.is_some() {
+            span.requested_model = requested_model;
+        }
+        if !output_text.trim().is_empty() {
+            span.output_text = truncate_preview(&output_text, 1200);
+        }
+        span.failure_detail = failure_detail;
+        span.finished_at = Some(now);
+        span.duration_ms = now
+            .signed_duration_since(span.started_at)
+            .num_milliseconds()
+            .max(0) as u64;
+        self.persist_span(span);
+    }
+
+    fn persist_span(&self, span: ExecutionSpanDto) {
+        let _ = self.store().upsert_execution_span(&span);
+        if self.leadership().is_writable_leader() {
+            let _ = self.emit_event(DaemonEvent::ExecutionSpanRecorded { span });
+        }
+    }
+
+    /// Inspect live & recent execution spans, prompts, context, reasoning, tokens, tool calls,
+    /// failure details, and DB changes for any clicked Iso building (`ANV-14`).
+    pub async fn inspect_building_execution(
+        &self,
+        building_id: &str,
+        limit: usize,
+    ) -> Result<BuildingDebugSnapshotDto> {
+        let normalized_id = self.normalize_debug_building_id(building_id).await;
+        let (project_id, harness, target_role) = parse_building_dimensions(&normalized_id);
+
+        let mut spans = self
+            .store()
+            .list_execution_spans_for_building(&normalized_id, limit)
+            .unwrap_or_default();
+
+        // Also match project-level spans if inspecting a project or builder bay
+        if spans.is_empty()
+            && let Some(ref pid) = project_id
+        {
+            spans = self
+                .store()
+                .list_execution_spans_for_project(pid, limit)
+                .unwrap_or_default();
+        }
+
+        let active_span = self.find_in_flight_span_for_building(&normalized_id);
+        let live_context = self
+            .inspect_context_composition(project_id.as_deref(), &target_role, harness.as_deref())
+            .await
+            .ok();
+
+        let recent_db_changes = self
+            .collect_recent_db_changes_for_building(&normalized_id, project_id.as_deref(), 20);
+
+        let mut total_in = 0u64;
+        let mut total_out = 0u64;
+        let mut total_cached = 0u64;
+        if let Some(ref active) = active_span {
+            total_in += active.input_tokens;
+            total_out += active.output_tokens;
+            total_cached += active.cached_input_tokens;
+        }
+        for s in &spans {
+            total_in += s.input_tokens;
+            total_out += s.output_tokens;
+            total_cached += s.cached_input_tokens;
+        }
+
+        let current_model = self.resolve_building_current_model(&normalized_id, project_id.as_deref(), harness.as_deref()).await;
+        let building_label = active_span
+            .as_ref()
+            .map(|s| s.building_label.clone())
+            .or_else(|| spans.first().map(|s| s.building_label.clone()))
+            .unwrap_or_else(|| friendly_building_label(&normalized_id));
+
+        Ok(BuildingDebugSnapshotDto {
+            building_id: normalized_id,
+            building_label,
+            project_id,
+            harness,
+            current_model,
+            active_span,
+            recent_spans: spans,
+            live_context,
+            recent_db_changes,
+            total_input_tokens: total_in,
+            total_output_tokens: total_out,
+            total_cached_input_tokens: total_cached,
+            generated_at: Utc::now(),
+        })
+    }
+
+    async fn normalize_debug_building_id(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        // Resolve Iso `project:<index>` node IDs to `project:<project_id>`
+        if let Some(rest) = trimmed.strip_prefix("project:")
+            && let Ok(idx) = rest.parse::<usize>()
+        {
+            if let Ok(ctx) = self.registry().global_context().await
+                && let Some(snap) = ctx.projects.get(idx)
+            {
+                return format!("project:{}", snap.project.id);
+            }
+        }
+        // Resolve `fs:<project_id>@<worker>` to builder bay if active
+        if let Some(rest) = trimmed.strip_prefix("fs:")
+            && let Some((pid, _worker)) = rest.split_once('@')
+        {
+            if let Ok(Some(proj)) = self.registry().get_project(&ProjectId::new(pid)).await {
+                return format!("builder:{}:{}", proj.id, proj.properties.preferred_harness);
+            }
+        }
+        trimmed.to_string()
+    }
+
+    async fn resolve_building_current_model(
+        &self,
+        building_id: &str,
+        project_id: Option<&str>,
+        harness: Option<&str>,
+    ) -> Option<String> {
+        let models = self.building_models_snapshot();
+        if let Some(pid) = project_id {
+            if harness.is_some() {
+                if let Ok(Some(proj)) = self.registry().get_project(&ProjectId::new(pid)).await {
+                    return Some(proj.properties.preferred_model);
+                }
+            } else if let Some(m) = models.get(&format!("project_manager:{pid}")) {
+                return Some(m.clone());
+            } else if let Some(m) = models.get("project_manager") {
+                return Some(m.clone());
+            }
+        }
+        let slot = match building_id {
+            "belt" => "categorizer",
+            "outbound_bus" => "outbound_composer",
+            "lane_q" => "lane_q",
+            "lane_unsure" => "lane_unsure",
+            "lane_ops" => "system_ops",
+            "goal_director" => "goal_director",
+            "human_trier" => "human_trier",
+            other => other,
+        };
+        models
+            .get(slot)
+            .cloned()
+            .or_else(|| Some(self.llm_status.model.clone()))
+    }
+
+    fn collect_recent_db_changes_for_building(
+        &self,
+        building_id: &str,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<DbChangeRecordDto> {
+        let events = self
+            .store()
+            .all_events_after(0, 400)
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for env in events.into_iter().rev() {
+            if out.len() >= limit {
+                break;
+            }
+            let rec = match &env.event {
+                DaemonEvent::WorkItemChanged {
+                    project_id: pid,
+                    work_item_id,
+                    title,
+                    status,
+                    ..
+                } if project_id.is_none() || project_id == Some(pid.as_str()) => {
+                    Some(DbChangeRecordDto {
+                        table: "work_items".to_string(),
+                        operation: format!("status={status}"),
+                        entity_id: format!("{pid}/{work_item_id}"),
+                        summary: format!("{work_item_id}: {title} ({status})"),
+                        timestamp: env.timestamp,
+                    })
+                }
+                DaemonEvent::KbDocWritten {
+                    project_id: pid,
+                    slug,
+                    title,
+                    ..
+                } if project_id.is_none() || project_id == Some(pid.as_str()) => {
+                    Some(DbChangeRecordDto {
+                        table: "knowledge_base".to_string(),
+                        operation: "upsert_doc".to_string(),
+                        entity_id: format!("{pid}/{slug}.md"),
+                        summary: format!("Wrote KB doc '{title}' ({slug}.md)"),
+                        timestamp: env.timestamp,
+                    })
+                }
+                DaemonEvent::LeaseChanged {
+                    project_id: pid,
+                    lease_id,
+                    harness,
+                    state,
+                    ..
+                } if project_id.is_none() || project_id == Some(pid.as_str()) => {
+                    Some(DbChangeRecordDto {
+                        table: "project_leases".to_string(),
+                        operation: format!("state={state}"),
+                        entity_id: lease_id.clone(),
+                        summary: format!("{harness} lease {lease_id} -> {state}"),
+                        timestamp: env.timestamp,
+                    })
+                }
+                DaemonEvent::ProjectUpserted {
+                    project_id: pid,
+                    name,
+                    ..
+                } if project_id.is_none() || project_id == Some(pid.as_str()) => {
+                    Some(DbChangeRecordDto {
+                        table: "projects".to_string(),
+                        operation: "upsert".to_string(),
+                        entity_id: pid.clone(),
+                        summary: format!("Updated project '{name}'"),
+                        timestamp: env.timestamp,
+                    })
+                }
+                DaemonEvent::GlobalGoalUpdated { goal }
+                    if building_id == "goal_director" || project_id.is_none() =>
+                {
+                    Some(DbChangeRecordDto {
+                        table: "global_goals".to_string(),
+                        operation: "upsert".to_string(),
+                        entity_id: goal.id.clone(),
+                        summary: format!("Goal '{}' ({:?})", goal.title, goal.status),
+                        timestamp: env.timestamp,
+                    })
+                }
+                DaemonEvent::ScheduledTaskChanged {
+                    task_id,
+                    title,
+                    action,
+                    ..
+                } if building_id == "scheduler" || project_id.is_none() => {
+                    Some(DbChangeRecordDto {
+                        table: "scheduled_tasks".to_string(),
+                        operation: action.clone(),
+                        entity_id: task_id.clone(),
+                        summary: format!("Schedule '{title}' ({action})"),
+                        timestamp: env.timestamp,
+                    })
+                }
+                DaemonEvent::ComposableContextChanged {
+                    context_id,
+                    name,
+                    action,
+                    ..
+                } if building_id == "contexts_hub" || project_id.is_none() => {
+                    Some(DbChangeRecordDto {
+                        table: "composable_contexts".to_string(),
+                        operation: action.clone(),
+                        entity_id: context_id.clone(),
+                        summary: format!("Context '{name}' ({action})"),
+                        timestamp: env.timestamp,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(r) = rec {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    // ========================================================================
+    // ANV-20 — Make Context Composition Transparent
+    // ========================================================================
+
+    /// Compute a transparent pre-execution context composition report detailing every included
+    /// and excluded KB doc, project history item, skill, instruction, and conversation turn,
+    /// why each was selected or excluded, and estimated token usage (`ANV-20`).
+    pub async fn inspect_context_composition(
+        &self,
+        project_id: Option<&str>,
+        target_role: &str,
+        harness: Option<&str>,
+    ) -> Result<ContextCompositionReportDto> {
+        let role_enum = match target_role.trim().to_ascii_lowercase().as_str() {
+            "builder" | "coding_builder" => CompositionRole::Builder,
+            "specialist" | "specialist_agent" => CompositionRole::Specialist,
+            "system_ops" | "ops" => CompositionRole::SystemOps,
+            "readonly_pm" | "ro_pm" => CompositionRole::ReadOnlyPm,
+            "human_trier" | "trier" => CompositionRole::HumanTrier,
+            _ => CompositionRole::ProjectManager,
+        };
+        let pid_opt = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ProjectId::new);
+        let project = match pid_opt.as_ref() {
+            Some(pid) => self.registry().get_project(pid).await.ok().flatten(),
+            None => None,
+        };
+        let context_policy = project
+            .as_ref()
+            .map(|p| p.properties.default_context_policy)
+            .unwrap_or(ContextPolicy::ProjectOnly);
+
+        let mut included_kb_docs = Vec::new();
+        let mut project_history = Vec::new();
+        let mut selected_skills = Vec::new();
+        let mut active_instructions = Vec::new();
+        let mut relevant_conversations = Vec::new();
+        let mut excluded_context = Vec::new();
+
+        // 1. Knowledge-base documents (included within 2,400-char budget vs truncated/excluded)
+        if let Some(ref pid) = pid_opt {
+            let docs = self
+                .registry()
+                .kb()
+                .list_docs(pid)
+                .await
+                .unwrap_or_default();
+            let mut used_chars = 0usize;
+            for doc in docs {
+                let doc_chars = doc.content.chars().count();
+                if used_chars < KB_BUDGET_CHARS {
+                    let remaining = KB_BUDGET_CHARS - used_chars;
+                    let taken = doc_chars.min(remaining);
+                    let truncated = doc_chars > remaining;
+                    used_chars += taken;
+                    included_kb_docs.push(ContextSelectionItemDto {
+                        id: format!("kb:{}", doc.slug),
+                        category: "kb".to_string(),
+                        title: doc.title.clone(),
+                        source: format!("{}.md", doc.slug),
+                        chars: taken,
+                        estimated_tokens: estimate_tokens(taken),
+                        selection_reason: if doc.slug == "overview" {
+                            "Primary project overview doc (always prioritized first)".to_string()
+                        } else if truncated {
+                            format!(
+                                "Included sequentially (truncated to fit {KB_BUDGET_CHARS}-char KB budget)"
+                            )
+                        } else {
+                            format!("Fits within {KB_BUDGET_CHARS}-char project KB budget")
+                        },
+                        preview: Some(truncate_preview(&doc.content, 240)),
+                    });
+                    if truncated {
+                        let dropped = doc_chars - taken;
+                        excluded_context.push(ContextExclusionItemDto {
+                            id: format!("kb:{}:overflow", doc.slug),
+                            category: "kb".to_string(),
+                            title: format!("{} (tail overflow)", doc.title),
+                            source: format!("{}.md", doc.slug),
+                            chars: dropped,
+                            estimated_tokens: estimate_tokens(dropped),
+                            exclusion_reason: format!(
+                                "Truncated by {KB_BUDGET_CHARS}-char KB summary budget"
+                            ),
+                        });
+                    }
+                } else {
+                    excluded_context.push(ContextExclusionItemDto {
+                        id: format!("kb:{}", doc.slug),
+                        category: "kb".to_string(),
+                        title: doc.title,
+                        source: format!("{}.md", doc.slug),
+                        chars: doc_chars,
+                        estimated_tokens: estimate_tokens(doc_chars),
+                        exclusion_reason: format!(
+                            "Excluded: {KB_BUDGET_CHARS}-char KB budget already exhausted by earlier docs"
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 2. Project history (open work + recent completed window vs older completed items excluded)
+        if let Some(ref pid) = pid_opt {
+            let all_items = self
+                .registry()
+                .list_work_items(pid)
+                .await
+                .unwrap_or_default();
+            let mut completed_seen = 0usize;
+            for wi in all_items {
+                let text = format!(
+                    "{}: {} {}",
+                    wi.id,
+                    wi.title,
+                    wi.result_summary
+                        .as_deref()
+                        .or(wi.progress_note.as_deref())
+                        .unwrap_or(&wi.prompt)
+                );
+                let chars = text.chars().count();
+                if wi.status.is_open() {
+                    project_history.push(ContextSelectionItemDto {
+                        id: wi.id.to_string(),
+                        category: "project_history".to_string(),
+                        title: format!("[{}] {}", wi.status.as_str(), wi.title),
+                        source: format!("projects/{pid}/stack"),
+                        chars,
+                        estimated_tokens: estimate_tokens(chars),
+                        selection_reason: format!(
+                            "Open stack item (priority {}, status={})",
+                            wi.priority,
+                            wi.status.as_str()
+                        ),
+                        preview: Some(truncate_preview(&wi.prompt, 180)),
+                    });
+                } else if wi.status == WorkItemStatus::Completed {
+                    completed_seen += 1;
+                    if completed_seen <= COMPLETED_WORK_HISTORY_WINDOW {
+                        project_history.push(ContextSelectionItemDto {
+                            id: wi.id.to_string(),
+                            category: "project_history".to_string(),
+                            title: format!("[completed] {}", wi.title),
+                            source: format!("projects/{pid}/history"),
+                            chars,
+                            estimated_tokens: estimate_tokens(chars),
+                            selection_reason: format!(
+                                "Within most recent {COMPLETED_WORK_HISTORY_WINDOW} completed work items"
+                            ),
+                            preview: wi.result_summary.as_deref().map(|s| truncate_preview(s, 180)),
+                        });
+                    } else {
+                        excluded_context.push(ContextExclusionItemDto {
+                            id: wi.id.to_string(),
+                            category: "project_history".to_string(),
+                            title: format!("[completed] {}", wi.title),
+                            source: format!("projects/{pid}/history"),
+                            chars,
+                            estimated_tokens: estimate_tokens(chars),
+                            exclusion_reason: format!(
+                                "Older than the {COMPLETED_WORK_HISTORY_WINDOW}-item completed history window"
+                            ),
+                        });
+                    }
+                } else {
+                    excluded_context.push(ContextExclusionItemDto {
+                        id: wi.id.to_string(),
+                        category: "project_history".to_string(),
+                        title: format!("[{}] {}", wi.status.as_str(), wi.title),
+                        source: format!("projects/{pid}/history"),
+                        chars,
+                        estimated_tokens: estimate_tokens(chars),
+                        exclusion_reason: format!(
+                            "Terminal item ({}) omitted from default active prompt",
+                            wi.status.as_str()
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 3. Active instructions & Composable Contexts (included vs disabled/out-of-scope excluded)
+        let bundle = compose_project_contexts(
+            &self.registry(),
+            pid_opt.as_ref(),
+            &[],
+            &[],
+            role_enum,
+            harness,
+        )
+        .await;
+        let active_ctx_ids: BTreeSet<String> = bundle
+            .active
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+
+        // Built-in role system instruction
+        let role_sys_chars = match role_enum {
+            CompositionRole::ProjectManager => 4200,
+            CompositionRole::ReadOnlyPm => 1600,
+            CompositionRole::Builder => 1800,
+            CompositionRole::Specialist => 2100,
+            CompositionRole::SystemOps => 2400,
+            CompositionRole::HumanTrier => 2600,
+        };
+        active_instructions.push(ContextSelectionItemDto {
+            id: format!("builtin:{target_role}"),
+            category: "instructions".to_string(),
+            title: format!("Built-in {target_role} system prompt"),
+            source: "anvil-runtime/builtin".to_string(),
+            chars: role_sys_chars,
+            estimated_tokens: estimate_tokens(role_sys_chars),
+            selection_reason: format!("Mandatory core system prompt for role `{target_role}`"),
+            preview: None,
+        });
+
+        let all_contexts = self
+            .registry()
+            .list_composable_contexts()
+            .await
+            .unwrap_or_default();
+        let proj_disabled = project
+            .as_ref()
+            .map(|p| p.properties.disabled_contexts.clone())
+            .unwrap_or_default();
+        for ctx in &all_contexts {
+            let chars = ctx.directive.chars().count();
+            if active_ctx_ids.contains(&ctx.id) {
+                active_instructions.push(ContextSelectionItemDto {
+                    id: ctx.id.clone(),
+                    category: "instructions".to_string(),
+                    title: format!("[{:?}] {}", ctx.kind, ctx.name),
+                    source: format!("composable_context:{}", ctx.id),
+                    chars,
+                    estimated_tokens: estimate_tokens(chars),
+                    selection_reason: format!(
+                        "Enabled, scope={:?}, priority={}, matches role `{target_role}`",
+                        ctx.scope, ctx.priority
+                    ),
+                    preview: Some(truncate_preview(&ctx.directive, 200)),
+                });
+            } else {
+                let reason = if !ctx.enabled {
+                    "Context is disabled globally".to_string()
+                } else if proj_disabled.iter().any(|d| d == &ctx.id) {
+                    "Explicitly disabled in project overrides".to_string()
+                } else {
+                    format!(
+                        "Scope ({:?}) or target filter does not match role `{target_role}` / project",
+                        ctx.scope
+                    )
+                };
+                excluded_context.push(ContextExclusionItemDto {
+                    id: ctx.id.clone(),
+                    category: "instructions".to_string(),
+                    title: format!("[{:?}] {}", ctx.kind, ctx.name),
+                    source: format!("composable_context:{}", ctx.id),
+                    chars,
+                    estimated_tokens: estimate_tokens(chars),
+                    exclusion_reason: reason,
+                });
+            }
+        }
+
+        // Project root instructions (CLAUDE.md / AGENTS.md) — included only under ProjectOnly/HostDefault
+        if let Some(ref proj) = project
+            && let Some(binding) = proj.properties.git_repo.as_acquired()
+        {
+            if let Some(root_md) = read_project_root_instructions(std::path::Path::new(&binding.path))
+                && !root_md.trim().is_empty()
+            {
+                let chars = root_md.chars().count();
+                if matches!(context_policy, ContextPolicy::Strict) {
+                    excluded_context.push(ContextExclusionItemDto {
+                        id: "project_root_instructions".to_string(),
+                        category: "instructions".to_string(),
+                        title: "Repository AGENTS.md / CLAUDE.md".to_string(),
+                        source: binding.path.clone(),
+                        chars,
+                        estimated_tokens: estimate_tokens(chars),
+                        exclusion_reason: "Excluded by ContextPolicy::Strict isolation".to_string(),
+                    });
+                } else {
+                    active_instructions.push(ContextSelectionItemDto {
+                        id: "project_root_instructions".to_string(),
+                        category: "instructions".to_string(),
+                        title: "Repository AGENTS.md / CLAUDE.md".to_string(),
+                        source: binding.path.clone(),
+                        chars,
+                        estimated_tokens: estimate_tokens(chars),
+                        selection_reason: format!(
+                            "Included under ContextPolicy::{:?} for workspace",
+                            context_policy
+                        ),
+                        preview: Some(truncate_preview(&root_md, 200)),
+                    });
+                }
+            }
+        }
+
+        // 4. Skills (explicitly composed vs host-available skills excluded by isolation)
+        let workspace_path = project
+            .as_ref()
+            .and_then(|p| p.properties.git_repo.as_acquired())
+            .map(|b| std::path::Path::new(b.path.as_str()));
+        let available_skills = discover_available_skills(workspace_path);
+        let bundle_skill_names = bundle.skill_names();
+        let selected_skill_set: BTreeSet<String> = bundle_skill_names
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        for skill in &bundle_skill_names {
+            let matching = available_skills
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(skill));
+            let chars = matching.map(|m| m.description.len().max(120)).unwrap_or(120);
+            selected_skills.push(ContextSelectionItemDto {
+                id: format!("skill:{skill}"),
+                category: "skills".to_string(),
+                title: skill.clone(),
+                source: matching
+                    .map(|m| m.source.clone())
+                    .unwrap_or_else(|| "configured".to_string()),
+                chars,
+                estimated_tokens: estimate_tokens(chars),
+                selection_reason: "Explicitly attached via project default_skills or active ComposableContext"
+                    .to_string(),
+                preview: matching.map(|m| m.description.clone()),
+            });
+        }
+        for avail in available_skills.iter().take(24) {
+            if !selected_skill_set.contains(&avail.name.to_ascii_lowercase()) {
+                excluded_context.push(ContextExclusionItemDto {
+                    id: format!("skill:{}", avail.name),
+                    category: "skills".to_string(),
+                    title: avail.name.clone(),
+                    source: avail.source.clone(),
+                    chars: avail.description.len().max(80),
+                    estimated_tokens: estimate_tokens(avail.description.len().max(80)),
+                    exclusion_reason: format!(
+                        "Not explicitly attached; host auto-discovery disabled under ContextPolicy::{:?}",
+                        context_policy
+                    ),
+                });
+            }
+        }
+
+        // 5. Relevant previous conversations (recent 6-message window vs older messages excluded)
+        if let Ok(page) = self.store().chat_timeline("local_chat", None, None, 20) {
+            let total_msgs = page.entries.len();
+            let window_start = total_msgs.saturating_sub(HISTORY_TAIL_WINDOW);
+            for (idx, msg) in page.entries.iter().enumerate() {
+                let chars = msg.content.chars().count();
+                if idx >= window_start {
+                    relevant_conversations.push(ContextSelectionItemDto {
+                        id: msg.message_id.clone(),
+                        category: "conversations".to_string(),
+                        title: format!("{} (#{})", msg.sender, msg.seq),
+                        source: format!("chat/{}", msg.destination),
+                        chars,
+                        estimated_tokens: estimate_tokens(chars),
+                        selection_reason: format!(
+                            "Inside active {HISTORY_TAIL_WINDOW}-message conversation tail window"
+                        ),
+                        preview: Some(truncate_preview(&msg.content, 160)),
+                    });
+                } else {
+                    excluded_context.push(ContextExclusionItemDto {
+                        id: msg.message_id.clone(),
+                        category: "conversations".to_string(),
+                        title: format!("{} (#{})", msg.sender, msg.seq),
+                        source: format!("chat/{}", msg.destination),
+                        chars,
+                        estimated_tokens: estimate_tokens(chars),
+                        exclusion_reason: format!(
+                            "Outside active {HISTORY_TAIL_WINDOW}-message tail (available via archive search)"
+                        ),
+                    });
+                }
+            }
+        }
+
+        let kb_tokens: u64 = included_kb_docs.iter().map(|i| i.estimated_tokens).sum();
+        let project_history_tokens: u64 = project_history.iter().map(|i| i.estimated_tokens).sum();
+        let skills_tokens: u64 = selected_skills.iter().map(|i| i.estimated_tokens).sum();
+        let instructions_tokens: u64 = active_instructions.iter().map(|i| i.estimated_tokens).sum();
+        let conversations_tokens: u64 = relevant_conversations
+            .iter()
+            .map(|i| i.estimated_tokens)
+            .sum();
+        let excluded_estimated_tokens: u64 =
+            excluded_context.iter().map(|i| i.estimated_tokens).sum();
+        let total_estimated_tokens = kb_tokens
+            + project_history_tokens
+            + skills_tokens
+            + instructions_tokens
+            + conversations_tokens;
+
+        let composed_prompt_preview = if let (Some(pid), CompositionRole::Builder) =
+            (pid_opt.as_ref(), role_enum)
+        {
+            let h_kind = harness
+                .and_then(HarnessKind::parse_loose)
+                .or_else(|| project.as_ref().map(|p| p.properties.preferred_harness))
+                .unwrap_or_default();
+            build_stack_contract_markdown_for_harness(&self.registry(), pid, h_kind).await
+        } else {
+            bundle.prompt_markdown.clone()
+        };
+
+        Ok(ContextCompositionReportDto {
+            target_role: target_role.to_string(),
+            project_id: pid_opt.map(|p| p.to_string()),
+            harness: harness.map(str::to_string),
+            context_policy: format!("{:?}", context_policy),
+            included_kb_docs,
+            project_history,
+            selected_skills,
+            active_instructions,
+            relevant_conversations,
+            excluded_context,
+            token_breakdown: ContextTokenBreakdownDto {
+                kb_tokens,
+                project_history_tokens,
+                skills_tokens,
+                instructions_tokens,
+                conversations_tokens,
+                total_estimated_tokens,
+                excluded_estimated_tokens,
+            },
+            composed_prompt_preview,
+            generated_at: Utc::now(),
+        })
+    }
+
+    // ========================================================================
+    // ANV-15 — Follow a Message Through the Entire Factory
+    // ========================================================================
+
+    pub async fn list_recent_message_traces(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<MessageTraceSummaryDto>> {
+        let events = self
+            .store()
+            .all_events_after(0, 1000)
+            .unwrap_or_default();
+        let mut user_msgs = Vec::new();
+        for env in &events {
+            if let DaemonEvent::UserMessageAccepted {
+                message_id,
+                history_seq,
+                destination,
+                content,
+                ..
+            } = &env.event
+            {
+                user_msgs.push((
+                    message_id.clone(),
+                    *history_seq,
+                    destination.clone(),
+                    content.clone(),
+                    env.timestamp,
+                ));
+            }
+        }
+        user_msgs.reverse();
+        user_msgs.truncate(limit.clamp(1, 100));
+
+        let mut out = Vec::with_capacity(user_msgs.len());
+        for (mid, seq, dest, content, ts) in user_msgs {
+            let trace = self.get_message_trace(&mid).await.ok();
+            out.push(MessageTraceSummaryDto {
+                message_id: mid,
+                history_seq: seq,
+                destination: dest,
+                content_preview: truncate_preview(&content, 100),
+                timestamp: ts,
+                projects_count: trace.as_ref().map(|t| t.projects_affected.len()).unwrap_or(0),
+                work_items_count: trace
+                    .as_ref()
+                    .map(|t| t.work_items_created.len())
+                    .unwrap_or(0),
+                has_response: trace
+                    .as_ref()
+                    .and_then(|t| t.final_response.as_ref())
+                    .is_some(),
+                has_active_work: trace.as_ref().is_some_and(|t| t.has_active_work),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn get_message_trace(&self, message_id: &str) -> Result<MessageTraceDto> {
+        let events = self
+            .store()
+            .all_events_after(0, 2000)
+            .unwrap_or_default();
+
+        let mut original_msg: Option<TraceMessageDto> = None;
+        let mut msg_event_seq = 0u64;
+        for env in &events {
+            if let DaemonEvent::UserMessageAccepted {
+                message_id: mid,
+                history_seq,
+                destination,
+                sender,
+                content,
+                ..
+            } = &env.event
+                && mid == message_id
+            {
+                original_msg = Some(TraceMessageDto {
+                    message_id: mid.clone(),
+                    history_seq: *history_seq,
+                    destination: destination.clone(),
+                    sender: sender.clone(),
+                    content: content.clone(),
+                    timestamp: env.timestamp,
+                });
+                msg_event_seq = env.cursor.seq;
+                break;
+            }
+        }
+        let original_message = original_msg.ok_or_else(|| {
+            RuntimeError::NotFound(format!("message '{message_id}' not found in event log"))
+        })?;
+
+        let mut highlighted_nodes: BTreeSet<String> = BTreeSet::new();
+        let mut highlighted_routes: BTreeSet<String> = BTreeSet::new();
+        let mut highlighted_belts: BTreeSet<String> = BTreeSet::new();
+        let mut highlighted_projects: BTreeSet<String> = BTreeSet::new();
+        let mut highlighted_files: BTreeSet<String> = BTreeSet::new();
+
+        highlighted_nodes.insert("history".to_string());
+
+        // 2. Burst containing this message (by history_seq)
+        let mut burst: Option<TraceBurstDto> = None;
+        for env in &events {
+            if let DaemonEvent::BurstFlushed {
+                burst_id,
+                message_seqs,
+                flush_reason,
+                ..
+            } = &env.event
+                && message_seqs.contains(&original_message.history_seq)
+            {
+                burst = Some(TraceBurstDto {
+                    burst_id: burst_id.clone(),
+                    message_ids: vec![original_message.message_id.clone()],
+                    flush_reason: flush_reason.clone(),
+                    timestamp: env.timestamp,
+                });
+                highlighted_nodes.insert("belt".to_string());
+                highlighted_belts.insert("burst_in".to_string());
+                break;
+            }
+        }
+
+        let burst_id_opt = burst.as_ref().map(|b| b.burst_id.clone());
+
+        // 3 & 4. Clauses & routing decisions (from spans + VizTelemetry/project matching)
+        let mut clauses = Vec::new();
+        let mut routing_decisions = Vec::new();
+        if let Some(ref bid) = burst_id_opt {
+            let cat_spans = self
+                .store()
+                .list_execution_spans_for_building("belt", 50)
+                .unwrap_or_default();
+            if let Some(span) = cat_spans
+                .iter()
+                .find(|s| s.burst_id.as_deref() == Some(bid.as_str()))
+            {
+                highlighted_nodes.insert("router_splitter".to_string());
+                highlighted_belts.insert("mixed_trunk".to_string());
+                for (idx, line) in span.output_text.lines().enumerate() {
+                    let clean = line.trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    clauses.push(TraceClauseDto {
+                        clause_index: idx,
+                        text: clean.to_string(),
+                        intent: "categorized".to_string(),
+                        subject: "routed".to_string(),
+                        confidence: "clear".to_string(),
+                        target_label: None,
+                    });
+                }
+            }
+        }
+
+        // 5, 6, 7, 8, 9. Projects affected, Work Items created/steered, Agents dispatched, Files changed, Verification
+        let global_ctx = self.registry().global_context().await.unwrap_or_default();
+        let mut projects_affected = Vec::new();
+        let mut work_items_created = Vec::new();
+        let mut agents_dispatched = Vec::new();
+        let mut files_changed = Vec::new();
+        let mut verification = Vec::new();
+        let mut has_active_work = false;
+
+        for (pidx, snap) in global_ctx.projects.iter().enumerate() {
+            let pid = &snap.project.id;
+            let all_items = self.registry().list_work_items(pid).await.unwrap_or_default();
+            let matching_items: Vec<WorkItem> = all_items
+                .into_iter()
+                .filter(|w| {
+                    w.source_message_ids.iter().any(|id| id == message_id)
+                        || w.steering_notes
+                            .iter()
+                            .any(|n| n.source_message_ids.iter().any(|id| id == message_id))
+                })
+                .collect();
+
+            if matching_items.is_empty() {
+                continue;
+            }
+
+            let iso_proj_node = format!("project:{pidx}");
+            highlighted_projects.insert(pid.to_string());
+            highlighted_nodes.insert("belt".to_string());
+            highlighted_nodes.insert("router_splitter".to_string());
+            highlighted_nodes.insert(iso_proj_node.clone());
+            highlighted_belts.insert("burst_in".to_string());
+            highlighted_belts.insert("mixed_trunk".to_string());
+            highlighted_belts.insert("project_manifold".to_string());
+
+            projects_affected.push(TraceProjectDto {
+                project_id: pid.to_string(),
+                project_name: snap.project.name.clone(),
+                iso_node_id: iso_proj_node.clone(),
+            });
+            let trace_route_id = format!("trace-route-{pid}");
+            highlighted_routes.insert(trace_route_id.clone());
+            routing_decisions.push(TraceRouteDto {
+                route_id: trace_route_id,
+                clause_index: routing_decisions.len(),
+                lane: "project".to_string(),
+                action: "delegated_to_project_agent".to_string(),
+                target_node_id: iso_proj_node.clone(),
+                target_label: snap.project.name.clone(),
+                rationale: format!(
+                    "Matched {} work item(s) on project {}",
+                    matching_items.len(),
+                    snap.project.name
+                ),
+            });
+
+            let matched_wi_ids: BTreeSet<String> =
+                matching_items.iter().map(|w| w.id.to_string()).collect();
+
+            for wi in &matching_items {
+                if wi.status.is_open() {
+                    has_active_work = true;
+                }
+                work_items_created.push(TraceWorkItemDto {
+                    project_id: pid.to_string(),
+                    work_item_id: wi.id.to_string(),
+                    title: wi.title.clone(),
+                    status: wi.status.as_str().to_string(),
+                    priority: wi.priority,
+                    agent_name: wi.agent_name.clone(),
+                    assigned_machine: wi.assigned_machine.clone(),
+                });
+
+                for path in &wi.files_modified {
+                    highlighted_files.insert(path.clone());
+                    files_changed.push(TraceFileChangeDto {
+                        project_id: pid.to_string(),
+                        worker_id: wi
+                            .assigned_machine
+                            .clone()
+                            .unwrap_or_else(|| self.identity().node_id.to_string()),
+                        path: path.clone(),
+                        status: "modified".to_string(),
+                        added_lines: 0,
+                        removed_lines: 0,
+                    });
+                }
+
+                for ev in &wi.verification_evidence {
+                    verification.push(TraceVerificationDto {
+                        kind: ev.kind.clone(),
+                        title: ev.title.clone(),
+                        status: ev.status.clone(),
+                        summary: ev.summary.clone(),
+                        work_item_id: Some(wi.id.to_string()),
+                    });
+                }
+            }
+
+            // Dispatched builder threads & leases touching these work items
+            let threads = self.registry().list_threads(pid).await.unwrap_or_default();
+            let leases = self.registry().list_leases(pid, 20).await.unwrap_or_default();
+            let mut seen_threads = BTreeSet::new();
+            for lease in leases {
+                if lease
+                    .claimed_work_ids
+                    .iter()
+                    .any(|id| matched_wi_ids.contains(id.as_str()))
+                {
+                    let iso_island = format!("fs:{pid}@{}", lease.worker_id);
+                    highlighted_nodes.insert(iso_island.clone());
+                    if seen_threads.insert(lease.thread_id.clone()) {
+                        let model = threads
+                            .iter()
+                            .find(|t| t.thread_id == lease.thread_id)
+                            .map(|t| t.model.clone())
+                            .unwrap_or_else(|| snap.project.properties.preferred_model.clone());
+                        agents_dispatched.push(TraceAgentDispatchDto {
+                            project_id: pid.to_string(),
+                            worker_id: lease.worker_id.to_string(),
+                            harness: lease.harness_kind.to_string(),
+                            model,
+                            thread_id: lease.thread_id.clone(),
+                            iso_node_id: iso_island,
+                            status: lease.state.as_str().to_string(),
+                            work_item_ids: lease
+                                .claimed_work_ids
+                                .iter()
+                                .map(|id| id.to_string())
+                                .collect(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 10. Final outbound response after this message on same destination
+        let mut final_response: Option<TraceResponseDto> = None;
+        for env in &events {
+            if env.cursor.seq <= msg_event_seq {
+                continue;
+            }
+            if let DaemonEvent::OutboundDelivered {
+                message_id: reply_id,
+                destination,
+                content,
+                widgets,
+                project_id,
+                ..
+            } = &env.event
+                && destination == &original_message.destination
+            {
+                if project_id.is_none()
+                    || project_id
+                        .as_ref()
+                        .is_some_and(|p| highlighted_projects.contains(p))
+                    || highlighted_projects.is_empty()
+                {
+                    highlighted_nodes.insert("outbound_bus".to_string());
+                    highlighted_belts.insert("outbound_chat".to_string());
+                    final_response = Some(TraceResponseDto {
+                        message_id: reply_id.clone(),
+                        text_preview: truncate_preview(content, 240),
+                        timestamp: env.timestamp,
+                        widgets_count: widgets.len(),
+                    });
+                    break;
+                }
+            }
+        }
+
+        Ok(MessageTraceDto {
+            original_message,
+            burst,
+            clauses,
+            routing_decisions,
+            projects_affected,
+            work_items_created,
+            agents_dispatched,
+            files_changed,
+            verification,
+            final_response,
+            highlighted_node_ids: highlighted_nodes.into_iter().collect(),
+            highlighted_route_ids: highlighted_routes.into_iter().collect(),
+            highlighted_belt_keys: highlighted_belts.into_iter().collect(),
+            highlighted_project_ids: highlighted_projects.into_iter().collect(),
+            highlighted_file_paths: highlighted_files.into_iter().collect(),
+            has_active_work,
+        })
+    }
+
+    // ========================================================================
+    // ANV-16 — Real Execution Inbox
+    // ========================================================================
+
+    pub async fn get_execution_inbox(&self) -> Result<ExecutionInboxDto> {
+        let mut entries: Vec<InboxEntryDto> = Vec::new();
+        let global_ctx = self.registry().global_context().await.unwrap_or_default();
+        let project_iso_map: HashMap<String, String> = global_ctx
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (s.project.id.to_string(), format!("project:{idx}")))
+            .collect();
+
+        // 1. Questions awaiting answers (`question_prompts` + `pending_replies`)
+        let open_questions = self
+            .store()
+            .list_question_prompts(None, false)
+            .unwrap_or_default();
+        for q in open_questions {
+            if q.status != QuestionPromptStatus::Pending {
+                continue;
+            }
+            let first_q = q
+                .questions
+                .first()
+                .map(|item| item.question.clone())
+                .unwrap_or_else(|| q.title.clone());
+            entries.push(InboxEntryDto {
+                id: format!("question:{}", q.prompt_id),
+                category: InboxCategory::QuestionAwaitingAnswer,
+                severity: InboxSeverity::Critical,
+                title: q.title.clone(),
+                summary: first_q,
+                detail: Some(format!(
+                    "{} question(s) awaiting your answer",
+                    q.questions.len()
+                )),
+                project_id: q.project_id.clone(),
+                work_item_id: None,
+                iso_node_id: q
+                    .project_id
+                    .as_ref()
+                    .and_then(|p| project_iso_map.get(p).cloned())
+                    .or_else(|| Some("outbound_bus".to_string())),
+                created_at: q.created_at,
+                metadata: serde_json::to_value(&q).unwrap_or(json!({})),
+                actions: vec![
+                    InboxActionDto {
+                        kind: "answer_question".to_string(),
+                        label: "Answer".to_string(),
+                        style: "primary".to_string(),
+                        payload: json!({ "prompt_id": q.prompt_id, "destination": q.destination }),
+                    },
+                    InboxActionDto {
+                        kind: "dismiss_question".to_string(),
+                        label: "Dismiss".to_string(),
+                        style: "secondary".to_string(),
+                        payload: json!({ "prompt_id": q.prompt_id }),
+                    },
+                ],
+            });
+        }
+
+        let pending_replies = self.store().list_pending_replies(None).unwrap_or_default();
+        for pr in pending_replies {
+            entries.push(InboxEntryDto {
+                id: format!("pending_reply:{}", pr.message_id),
+                category: if pr.kind == "blocker" {
+                    InboxCategory::BlockedAgent
+                } else {
+                    InboxCategory::QuestionAwaitingAnswer
+                },
+                severity: InboxSeverity::High,
+                title: pr
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("Reply requested ({})", pr.kind)),
+                summary: pr
+                    .question
+                    .clone()
+                    .unwrap_or_else(|| truncate_preview(&pr.content, 160)),
+                detail: Some(pr.content.clone()),
+                project_id: pr.project_id.clone(),
+                work_item_id: None,
+                iso_node_id: pr
+                    .project_id
+                    .as_ref()
+                    .and_then(|p| project_iso_map.get(p).cloned())
+                    .or_else(|| Some("history".to_string())),
+                created_at: pr.created_at,
+                metadata: json!({
+                    "message_id": pr.message_id,
+                    "destination": pr.destination,
+                    "choices": pr.choices,
+                }),
+                actions: vec![
+                    InboxActionDto {
+                        kind: "open_chat_reply".to_string(),
+                        label: "Reply in Chat".to_string(),
+                        style: "primary".to_string(),
+                        payload: json!({ "destination": pr.destination, "message_id": pr.message_id }),
+                    },
+                    InboxActionDto {
+                        kind: "resolve_pending_reply".to_string(),
+                        label: "Mark Resolved".to_string(),
+                        style: "secondary".to_string(),
+                        payload: json!({ "message_id": pr.message_id }),
+                    },
+                ],
+            });
+        }
+
+        // 2. Blocked agents (WaitingForUser leases, offline hosts, waiting browser handoffs)
+        let handoffs = self.list_browser_handoffs().await;
+        for h in handoffs {
+            if h.status == BrowserHandoffStatus::WaitingForUser {
+                entries.push(InboxEntryDto {
+                    id: format!("browser_handoff:{}", h.session_id),
+                    category: InboxCategory::BlockedAgent,
+                    severity: InboxSeverity::Critical,
+                    title: format!("Browser takeover needed: {}", h.title),
+                    summary: h.reason.clone(),
+                    detail: Some(format!(
+                        "Node: {} · URL: {}",
+                        h.node_label,
+                        h.current_url.as_deref().unwrap_or("(none)")
+                    )),
+                    project_id: None,
+                    work_item_id: None,
+                    iso_node_id: Some("lane_ops".to_string()),
+                    created_at: h.created_at,
+                    metadata: json!({ "session_id": h.session_id, "node_label": h.node_label }),
+                    actions: vec![
+                        InboxActionDto {
+                            kind: "open_browser_handoff".to_string(),
+                            label: "Take Over Browser".to_string(),
+                            style: "primary".to_string(),
+                            payload: json!({ "session_id": h.session_id }),
+                        },
+                        InboxActionDto {
+                            kind: "complete_browser_handoff".to_string(),
+                            label: "Mark Complete".to_string(),
+                            style: "secondary".to_string(),
+                            payload: json!({ "session_id": h.session_id }),
+                        },
+                    ],
+                });
+            }
+        }
+
+        // 4. Conflicting changes (workspace sync conflicts & cluster partition reconciliation)
+        for conflict in self.list_workspace_sync_conflicts(None) {
+            entries.push(InboxEntryDto {
+                id: format!("sync_conflict:{}", conflict.conflict_id),
+                category: InboxCategory::ConflictingChange,
+                severity: InboxSeverity::Critical,
+                title: format!(
+                    "Workspace sync conflict on {} ({} → {})",
+                    conflict.project_id, conflict.source_worker, conflict.target_worker
+                ),
+                summary: conflict.reason.clone(),
+                detail: Some(format!("{} conflicting file(s)", conflict.files.len())),
+                project_id: Some(conflict.project_id.clone()),
+                work_item_id: None,
+                iso_node_id: project_iso_map.get(&conflict.project_id).cloned(),
+                created_at: conflict.detected_at,
+                metadata: serde_json::to_value(&conflict).unwrap_or(json!({})),
+                actions: vec![
+                    InboxActionDto {
+                        kind: "resolve_conflict".to_string(),
+                        label: "Backup & Apply Source".to_string(),
+                        style: "primary".to_string(),
+                        payload: json!({
+                            "conflict_id": conflict.conflict_id,
+                            "resolution": "backup_target_and_apply_source"
+                        }),
+                    },
+                    InboxActionDto {
+                        kind: "resolve_conflict".to_string(),
+                        label: "Keep Destination".to_string(),
+                        style: "secondary".to_string(),
+                        payload: json!({
+                            "conflict_id": conflict.conflict_id,
+                            "resolution": "keep_destination"
+                        }),
+                    },
+                    InboxActionDto {
+                        kind: "open_conflicts_modal".to_string(),
+                        label: "Inspect Diffs".to_string(),
+                        style: "secondary".to_string(),
+                        payload: json!({ "conflict_id": conflict.conflict_id }),
+                    },
+                ],
+            });
+        }
+
+        if let Some(recon) = self.leadership().pending_reconciliation() {
+            entries.push(InboxEntryDto {
+                id: "cluster_reconciliation".to_string(),
+                category: InboxCategory::ConflictingChange,
+                severity: InboxSeverity::Critical,
+                title: "Cluster partition reconciliation required".to_string(),
+                summary: recon.reason.clone(),
+                detail: Some(format!(
+                    "Local seq {} vs leader seq {}",
+                    recon.local_seq, recon.leader_seq
+                )),
+                project_id: None,
+                work_item_id: None,
+                iso_node_id: Some("cluster_mesh".to_string()),
+                created_at: Utc::now(),
+                metadata: serde_json::to_value(&recon).unwrap_or(json!({})),
+                actions: vec![
+                    InboxActionDto {
+                        kind: "reconcile_cluster".to_string(),
+                        label: "Backup & Adopt Leader".to_string(),
+                        style: "primary".to_string(),
+                        payload: json!({ "strategy": "backup_and_adopt_leader" }),
+                    },
+                    InboxActionDto {
+                        kind: "reconcile_cluster".to_string(),
+                        label: "Acknowledge".to_string(),
+                        style: "secondary".to_string(),
+                        payload: json!({ "strategy": "acknowledge" }),
+                    },
+                ],
+            });
+        }
+
+        // 6. Decisions requiring approval (Goal Director PendingVeto / AwaitingApproval)
+        let dispatches = self.list_goal_dispatches(50).unwrap_or_default();
+        for d in dispatches {
+            match d.status {
+                GoalDispatchStatus::PendingVeto | GoalDispatchStatus::AwaitingApproval => {
+                    entries.push(InboxEntryDto {
+                        id: format!("goal_dispatch:{}", d.id),
+                        category: InboxCategory::DecisionAwaitingApproval,
+                        severity: if d.status == GoalDispatchStatus::AwaitingApproval {
+                            InboxSeverity::High
+                        } else {
+                            InboxSeverity::Normal
+                        },
+                        title: format!("Goal approval: {}", d.goal_title),
+                        summary: d.rationale.clone(),
+                        detail: Some(format!(
+                            "Goal '{}' -> project {} ({:?})",
+                            d.goal_title, d.project_id, d.status
+                        )),
+                        project_id: Some(d.project_id.clone()),
+                        work_item_id: d.work_item_id.clone(),
+                        iso_node_id: Some("goal_director".to_string()),
+                        created_at: d.created_at,
+                        metadata: json!({
+                            "dispatch_id": d.id,
+                            "execute_at": d.execute_at,
+                            "status": d.status,
+                        }),
+                        actions: vec![
+                            InboxActionDto {
+                                kind: "approve_goal_dispatch".to_string(),
+                                label: "Approve & Run Now".to_string(),
+                                style: "primary".to_string(),
+                                payload: json!({ "dispatch_id": d.id }),
+                            },
+                            InboxActionDto {
+                                kind: "veto_goal_dispatch".to_string(),
+                                label: "Veto".to_string(),
+                                style: "danger".to_string(),
+                                payload: json!({ "dispatch_id": d.id }),
+                            },
+                        ],
+                    });
+                }
+                GoalDispatchStatus::Failed => {
+                    entries.push(InboxEntryDto {
+                        id: format!("goal_failed:{}", d.id),
+                        category: InboxCategory::FailedTask,
+                        severity: InboxSeverity::Normal,
+                        title: format!("Goal dispatch failed: {}", d.goal_title),
+                        summary: d
+                            .resolution_note
+                            .clone()
+                            .unwrap_or_else(|| "Goal dispatch failed".to_string()),
+                        detail: Some(format!("Project: {}", d.project_id)),
+                        project_id: Some(d.project_id.clone()),
+                        work_item_id: d.work_item_id.clone(),
+                        iso_node_id: Some("goal_director".to_string()),
+                        created_at: d.created_at,
+                        metadata: json!({ "dispatch_id": d.id }),
+                        actions: vec![InboxActionDto {
+                            kind: "focus_iso_node".to_string(),
+                            label: "Inspect Goal Director".to_string(),
+                            style: "secondary".to_string(),
+                            payload: json!({ "node_id": "goal_director" }),
+                        }],
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // Per-project scan for Blocked Agents, Failed Tasks, Completed awaiting inspection, and Waiting on Resources
+        let checkpoints = self.store().list_execution_checkpoints(None).unwrap_or_default();
+        for snap in &global_ctx.projects {
+            let pid = &snap.project.id;
+            let pid_str = pid.to_string();
+            let iso_node = project_iso_map.get(&pid_str).cloned();
+
+            // Check workspace host offline
+            let binding = snap.project.properties.git_repo.as_acquired();
+            let host_status = self
+                .leadership()
+                .workspace_host_status(binding.map(|b| &b.worker_id));
+            if let WorkspaceHostStatus::HostOffline { host_id, reason } = &host_status {
+                entries.push(InboxEntryDto {
+                    id: format!("host_offline:{pid_str}"),
+                    category: InboxCategory::AgentWaitingResources,
+                    severity: InboxSeverity::High,
+                    title: format!("Host `{host_id}` offline for {}", snap.project.name),
+                    summary: reason.clone(),
+                    detail: Some("Work is waiting for this machine to reconnect or be reassigned.".to_string()),
+                    project_id: Some(pid_str.clone()),
+                    work_item_id: None,
+                    iso_node_id: iso_node.clone(),
+                    created_at: snap.project.updated_at,
+                    metadata: json!({ "host_id": host_id.to_string() }),
+                    actions: vec![InboxActionDto {
+                        kind: "focus_iso_node".to_string(),
+                        label: "Inspect Project".to_string(),
+                        style: "primary".to_string(),
+                        payload: json!({ "node_id": iso_node }),
+                    }],
+                });
+            }
+
+            // WaitingForUser leases -> BlockedAgent
+            let active_leases = self.registry().list_active_leases(pid).await.unwrap_or_default();
+            for lease in &active_leases {
+                if lease.state == LeaseState::WaitingForUser {
+                    entries.push(InboxEntryDto {
+                        id: format!("blocked_lease:{}", lease.lease_id),
+                        category: InboxCategory::BlockedAgent,
+                        severity: InboxSeverity::High,
+                        title: format!("Builder `{}` blocked on {}", lease.harness_kind, snap.project.name),
+                        summary: lease
+                            .note
+                            .clone()
+                            .unwrap_or_else(|| "Builder lease is waiting for user decision or input".to_string()),
+                        detail: Some(format!("Thread {} on {}", lease.thread_id, lease.worker_id)),
+                        project_id: Some(pid_str.clone()),
+                        work_item_id: lease.claimed_work_ids.first().map(|w| w.to_string()),
+                        iso_node_id: Some(format!("fs:{pid_str}@{}", lease.worker_id)),
+                        created_at: lease.updated_at,
+                        metadata: json!({
+                            "lease_id": lease.lease_id,
+                            "harness": lease.harness_kind.to_string(),
+                            "worker_id": lease.worker_id.to_string(),
+                        }),
+                        actions: vec![
+                            InboxActionDto {
+                                kind: "open_intervention".to_string(),
+                                label: "Intervene".to_string(),
+                                style: "primary".to_string(),
+                                payload: json!({ "project_id": pid_str, "harness": lease.harness_kind.to_string() }),
+                            },
+                            InboxActionDto {
+                                kind: "trigger_feeder".to_string(),
+                                label: "Nudge PM".to_string(),
+                                style: "secondary".to_string(),
+                                payload: json!({ "project_id": pid_str }),
+                            },
+                        ],
+                    });
+                }
+            }
+
+            // Threads in Error state -> FailedTask
+            let threads = self.registry().list_threads(pid).await.unwrap_or_default();
+            for t in &threads {
+                if t.status == ThreadStatus::Error {
+                    let latest_cp = checkpoints
+                        .iter()
+                        .find(|c| c.project_id == pid_str && c.status == "active");
+                    let mut actions = vec![InboxActionDto {
+                        kind: "open_intervention".to_string(),
+                        label: "Intervene / Switch Model".to_string(),
+                        style: "primary".to_string(),
+                        payload: json!({ "project_id": pid_str, "harness": t.harness_kind.to_string() }),
+                    }];
+                    if let Some(cp) = latest_cp {
+                        actions.insert(
+                            0,
+                            InboxActionDto {
+                                kind: "resume_checkpoint".to_string(),
+                                label: "Resume Checkpoint".to_string(),
+                                style: "primary".to_string(),
+                                payload: json!({ "checkpoint_id": cp.checkpoint_id }),
+                            },
+                        );
+                    }
+                    entries.push(InboxEntryDto {
+                        id: format!("thread_error:{pid_str}:{}", t.thread_id),
+                        category: InboxCategory::FailedTask,
+                        severity: InboxSeverity::High,
+                        title: format!("Builder {} errored on {}", t.harness_kind, snap.project.name),
+                        summary: truncate_preview(&t.rolling_summary, 180),
+                        detail: Some(format!("Model: {} · Node: {}", t.model, t.worker_id)),
+                        project_id: Some(pid_str.clone()),
+                        work_item_id: t.active_work_ids.first().map(|w| w.to_string()),
+                        iso_node_id: Some(format!("fs:{pid_str}@{}", t.worker_id)),
+                        created_at: t.updated_at,
+                        metadata: json!({ "thread_id": t.thread_id, "harness": t.harness_kind.to_string() }),
+                        actions,
+                    });
+                }
+            }
+
+            // Paused project with queued work -> AgentWaitingResources
+            let all_items = self.registry().list_work_items(pid).await.unwrap_or_default();
+            let queued_count = all_items
+                .iter()
+                .filter(|w| w.status == WorkItemStatus::Queued)
+                .count();
+            if snap.project.properties.builder_paused && queued_count > 0 {
+                entries.push(InboxEntryDto {
+                    id: format!("paused_queue:{pid_str}"),
+                    category: InboxCategory::AgentWaitingResources,
+                    severity: InboxSeverity::Normal,
+                    title: format!("{} queued item(s) paused on {}", queued_count, snap.project.name),
+                    summary: "Builder feeding is paused for this project.".to_string(),
+                    detail: None,
+                    project_id: Some(pid_str.clone()),
+                    work_item_id: None,
+                    iso_node_id: iso_node.clone(),
+                    created_at: snap.project.updated_at,
+                    metadata: json!({ "queued_count": queued_count }),
+                    actions: vec![InboxActionDto {
+                        kind: "unpause_builder".to_string(),
+                        label: "Resume Builder".to_string(),
+                        style: "primary".to_string(),
+                        payload: json!({ "project_id": pid_str }),
+                    }],
+                });
+            }
+
+            // Failed work items & Completed work awaiting inspection
+            for wi in all_items {
+                if wi.status == WorkItemStatus::Failed {
+                    let latest_cp = checkpoints.iter().find(|c| {
+                        c.project_id == pid_str
+                            && (c.work_item_ids.is_empty()
+                                || c.work_item_ids.iter().any(|id| id == wi.id.as_str()))
+                    });
+                    let mut actions = vec![
+                        InboxActionDto {
+                            kind: "reopen_work".to_string(),
+                            label: "Reopen & Retry".to_string(),
+                            style: "primary".to_string(),
+                            payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
+                        },
+                        InboxActionDto {
+                            kind: "inspect_work".to_string(),
+                            label: "Inspect".to_string(),
+                            style: "secondary".to_string(),
+                            payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
+                        },
+                    ];
+                    if let Some(cp) = latest_cp {
+                        actions.push(InboxActionDto {
+                            kind: "resume_checkpoint".to_string(),
+                            label: "Resume Checkpoint".to_string(),
+                            style: "secondary".to_string(),
+                            payload: json!({ "checkpoint_id": cp.checkpoint_id }),
+                        });
+                    }
+                    entries.push(InboxEntryDto {
+                        id: format!("failed_work:{pid_str}:{}", wi.id),
+                        category: InboxCategory::FailedTask,
+                        severity: InboxSeverity::High,
+                        title: format!("Failed: {} ({})", wi.title, wi.id),
+                        summary: wi
+                            .result_summary
+                            .clone()
+                            .unwrap_or_else(|| "Work item failed".to_string()),
+                        detail: Some(format!("Project: {} · Agent: {}", snap.project.name, wi.agent_name)),
+                        project_id: Some(pid_str.clone()),
+                        work_item_id: Some(wi.id.to_string()),
+                        iso_node_id: iso_node.clone(),
+                        created_at: wi.updated_at,
+                        metadata: json!({ "work_item_id": wi.id.to_string() }),
+                        actions,
+                    });
+                } else if wi.status == WorkItemStatus::Completed
+                    && wi.review_status == WorkReviewStatus::PendingReview
+                {
+                    let ev_count = wi.verification_evidence.len();
+                    entries.push(InboxEntryDto {
+                        id: format!("review_work:{pid_str}:{}", wi.id),
+                        category: InboxCategory::CompletedAwaitingInspection,
+                        severity: InboxSeverity::Normal,
+                        title: format!("Completed: {} ({})", wi.title, wi.id),
+                        summary: wi
+                            .result_summary
+                            .clone()
+                            .unwrap_or_else(|| "Work item completed; ready for inspection".to_string()),
+                        detail: Some(format!(
+                            "Project: {} · {} evidence item(s) · {} modified file(s)",
+                            snap.project.name,
+                            ev_count,
+                            wi.files_modified.len()
+                        )),
+                        project_id: Some(pid_str.clone()),
+                        work_item_id: Some(wi.id.to_string()),
+                        iso_node_id: iso_node.clone(),
+                        created_at: wi.updated_at,
+                        metadata: json!({
+                            "evidence_count": ev_count,
+                            "files_modified": wi.files_modified,
+                        }),
+                        actions: vec![
+                            InboxActionDto {
+                                kind: "inspect_work".to_string(),
+                                label: "Inspect Evidence".to_string(),
+                                style: "primary".to_string(),
+                                payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
+                            },
+                            InboxActionDto {
+                                kind: "approve_work".to_string(),
+                                label: "Approve".to_string(),
+                                style: "secondary".to_string(),
+                                payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
+                            },
+                            InboxActionDto {
+                                kind: "reopen_work".to_string(),
+                                label: "Reopen".to_string(),
+                                style: "danger".to_string(),
+                                payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
+                            },
+                        ],
+                    });
+                }
+            }
+        }
+
+        // Low provider quotas -> AgentWaitingResources
+        let quotas = self.inspect_subscription_quotas(false).await;
+        for sub in &quotas.subscriptions {
+            if let Some(low) = sub.windows.iter().find(|w| w.remaining_percent <= 10.0) {
+                entries.push(InboxEntryDto {
+                    id: format!("low_quota:{}:{}", sub.provider, low.id),
+                    category: InboxCategory::AgentWaitingResources,
+                    severity: InboxSeverity::High,
+                    title: format!(
+                        "{} quota low ({:.0}% left)",
+                        sub.display_name, low.remaining_percent
+                    ),
+                    summary: format!(
+                        "Window '{}' is nearly exhausted; agents on [{}] may stall.",
+                        low.label,
+                        sub.harnesses.join(", ")
+                    ),
+                    detail: low.resets_at.as_ref().map(|r| format!("Resets at {r}")),
+                    project_id: None,
+                    work_item_id: None,
+                    iso_node_id: Some("cluster_mesh".to_string()),
+                    created_at: Utc::now(),
+                    metadata: json!({ "provider": sub.provider, "remaining_percent": low.remaining_percent }),
+                    actions: vec![InboxActionDto {
+                        kind: "open_resources_view".to_string(),
+                        label: "Inspect Capacity & Quotas".to_string(),
+                        style: "primary".to_string(),
+                        payload: json!({}),
+                    }],
+                });
+            }
+        }
+
+        // Sort: Critical -> High -> Normal -> Low, then newest first
+        entries.sort_by(|a, b| {
+            severity_rank(a.severity)
+                .cmp(&severity_rank(b.severity))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+
+        let mut counts_by_category: BTreeMap<String, usize> = BTreeMap::new();
+        let mut critical_count = 0usize;
+        for e in &entries {
+            if matches!(e.severity, InboxSeverity::Critical | InboxSeverity::High) {
+                critical_count += 1;
+            }
+            let key = serde_json::to_value(e.category)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "other".to_string());
+            *counts_by_category.entry(key).or_insert(0) += 1;
+        }
+
+        Ok(ExecutionInboxDto {
+            total_count: entries.len(),
+            critical_count,
+            counts_by_category,
+            entries,
+            generated_at: Utc::now(),
+        })
+    }
+
+    // ========================================================================
+    // ANV-18 & ANV-23 — Inspectable Work Items & Evidence-Based Completion
+    // ========================================================================
+
+    pub async fn get_work_item_detail(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+    ) -> Result<WorkItemDetailDto> {
+        let pid = ProjectId::new(project_id);
+        let wid = WorkItemId::new(work_item_id);
+        let project = self
+            .registry()
+            .get_project(&pid)
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            .ok_or_else(|| RuntimeError::NotFound(format!("project '{project_id}' not found")))?;
+        let all_items = self
+            .registry()
+            .list_work_items(&pid)
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        let item = all_items
+            .iter()
+            .find(|w| w.id == wid)
+            .cloned()
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!(
+                    "work item '{work_item_id}' not found in project '{project_id}'"
+                ))
+            })?;
+
+        let dependencies = item
+            .depends_on
+            .iter()
+            .map(|dep_id| {
+                if let Some(dep) = all_items.iter().find(|w| &w.id == dep_id) {
+                    WorkDependencyStatusDto {
+                        work_item_id: dep.id.to_string(),
+                        title: dep.title.clone(),
+                        status: dep.status.as_str().to_string(),
+                        satisfied: dep.status == WorkItemStatus::Completed,
+                    }
+                } else {
+                    WorkDependencyStatusDto {
+                        work_item_id: dep_id.to_string(),
+                        title: "(unknown work item)".to_string(),
+                        status: "missing".to_string(),
+                        satisfied: false,
+                    }
+                }
+            })
+            .collect();
+
+        // Resolve original source messages from daemon event log
+        let mut source_messages = Vec::new();
+        if !item.source_message_ids.is_empty() {
+            let events = self
+                .store()
+                .all_events_after(0, 1500)
+                .unwrap_or_default();
+            for env in events {
+                if let DaemonEvent::UserMessageAccepted {
+                    message_id,
+                    history_seq,
+                    destination,
+                    sender,
+                    content,
+                    ..
+                } = env.event
+                    && item.source_message_ids.iter().any(|id| id == &message_id)
+                {
+                    source_messages.push(TraceMessageDto {
+                        message_id,
+                        history_seq,
+                        destination,
+                        sender,
+                        content,
+                        timestamp: env.timestamp,
+                    });
+                }
+            }
+        }
+
+        let original_request = item
+            .original_request
+            .clone()
+            .or_else(|| source_messages.first().map(|m| m.content.clone()))
+            .or_else(|| Some(item.prompt.clone()));
+
+        let assigned_machine = item.assigned_machine.clone().or_else(|| {
+            project
+                .properties
+                .git_repo
+                .as_acquired()
+                .map(|b| b.worker_id.to_string())
+        });
+
+        let execution_spans = self
+            .store()
+            .list_execution_spans_for_work_item(project_id, work_item_id, 25)
+            .unwrap_or_default();
+        let checkpoints: Vec<ExecutionCheckpointDto> = self
+            .store()
+            .list_execution_checkpoints(Some(project_id))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|cp| {
+                cp.work_item_ids.is_empty()
+                    || cp.work_item_ids.iter().any(|id| id == work_item_id)
+            })
+            .collect();
+
+        let steering_history = item
+            .steering_notes
+            .iter()
+            .map(|n| WorkSteeringEntryDto {
+                id: n.id.clone(),
+                directive: n.directive.clone(),
+                source_message_ids: n.source_message_ids.clone(),
+                created_at: n.created_at,
+            })
+            .collect();
+
+        let lifecycle_history = item
+            .lifecycle_history
+            .iter()
+            .map(|e| WorkLifecycleEntryDto {
+                seq: e.seq,
+                timestamp: e.timestamp,
+                kind: e.kind.clone(),
+                actor: e.actor.clone(),
+                summary: e.summary.clone(),
+                detail: e.detail.clone(),
+            })
+            .collect();
+
+        let verification_evidence = item
+            .verification_evidence
+            .iter()
+            .map(map_evidence_to_dto)
+            .collect();
+
+        Ok(WorkItemDetailDto {
+            project_id: project.id.to_string(),
+            project_name: project.name,
+            work_item_id: item.id.to_string(),
+            permanent_uri: format!("anvil://work/{}/{}", project.id, item.id),
+            title: item.title,
+            prompt: item.prompt,
+            status: item.status.as_str().to_string(),
+            priority: item.priority,
+            origin: item.origin,
+            original_request,
+            creation_reason: item.creation_reason,
+            source_messages,
+            dependencies,
+            assigned_agent: item.agent_name,
+            required_harness: item.required_harness,
+            required_model: item.required_model,
+            assigned_machine,
+            assigned_thread_id: item.assigned_thread_id,
+            progress_note: item.progress_note,
+            completion_summary: item.result_summary,
+            files_modified: item.files_modified,
+            steering_history,
+            lifecycle_history,
+            execution_spans,
+            verification_evidence,
+            checkpoints,
+            review_status: item.review_status.as_str().to_string(),
+            reopen_count: item.reopen_count,
+            last_reopen_reason: item.last_reopen_reason,
+            created_at: item.created_at,
+            updated_at: item.updated_at,
+        })
+    }
+
+    pub async fn list_all_work_items_json(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let projects = match project_id {
+            Some(pid) => self
+                .registry()
+                .get_project(&ProjectId::new(pid))
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                .into_iter()
+                .collect::<Vec<_>>(),
+            None => self
+                .registry()
+                .list_projects()
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?,
+        };
+        let mut rows = Vec::new();
+        for p in projects {
+            let items = self
+                .registry()
+                .list_work_items(&p.id)
+                .await
+                .unwrap_or_default();
+            for wi in items {
+                rows.push(json!({
+                    "project_id": p.id.as_str(),
+                    "project_name": p.name,
+                    "work_item_id": wi.id.as_str(),
+                    "permanent_uri": format!("anvil://work/{}/{}", p.id, wi.id),
+                    "title": wi.title,
+                    "status": wi.status.as_str(),
+                    "priority": wi.priority,
+                    "agent_name": wi.agent_name,
+                    "assigned_machine": wi.assigned_machine,
+                    "review_status": wi.review_status.as_str(),
+                    "evidence_count": wi.verification_evidence.len(),
+                    "files_modified_count": wi.files_modified.len(),
+                    "dependencies_count": wi.depends_on.len(),
+                    "reopen_count": wi.reopen_count,
+                    "completion_summary": wi.result_summary,
+                    "progress_note": wi.progress_note,
+                    "created_at": wi.created_at,
+                    "updated_at": wi.updated_at,
+                }));
+            }
+        }
+        Ok(json!({ "items": rows }))
+    }
+
+    pub async fn record_work_evidence(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+        evidence: WorkVerificationEvidenceDto,
+    ) -> Result<WorkItemDetailDto> {
+        let pid = ProjectId::new(project_id);
+        let wid = WorkItemId::new(work_item_id);
+        self.registry()
+            .record_verification_evidence(&pid, &wid, map_dto_to_evidence(evidence))
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        self.get_work_item_detail(project_id, work_item_id).await
+    }
+
+    pub async fn reopen_work_item(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+        reason: String,
+    ) -> Result<WorkItemDetailDto> {
+        let pid = ProjectId::new(project_id);
+        let wid = WorkItemId::new(work_item_id);
+        self.registry()
+            .reopen(&pid, &wid, reason.clone(), "operator")
+            .await
+            .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?;
+        let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
+            project_id: pid,
+            reason: format!("reopened {work_item_id}: {reason}"),
+        });
+        self.get_work_item_detail(project_id, work_item_id).await
+    }
+
+    pub async fn acknowledge_work_review(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+        accepted: bool,
+        note: Option<String>,
+    ) -> Result<WorkItemDetailDto> {
+        if !accepted {
+            let reason = note
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Completion evidence did not satisfy original request".to_string());
+            return self.reopen_work_item(project_id, work_item_id, reason).await;
+        }
+        let pid = ProjectId::new(project_id);
+        let wid = WorkItemId::new(work_item_id);
+        self.registry()
+            .set_work_review_status(&pid, &wid, WorkReviewStatus::Approved, note, "operator")
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        self.get_work_item_detail(project_id, work_item_id).await
+    }
+
+    pub async fn update_work_item_scope(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+        title: Option<String>,
+        prompt: Option<String>,
+        priority: Option<i32>,
+        depends_on: Option<Vec<String>>,
+    ) -> Result<WorkItemDetailDto> {
+        let pid = ProjectId::new(project_id);
+        let wid = WorkItemId::new(work_item_id);
+        let deps = depends_on.map(|list| list.into_iter().map(WorkItemId::new).collect());
+        self.registry()
+            .update_work_scope(&pid, &wid, title, prompt, priority, deps, "operator")
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        self.get_work_item_detail(project_id, work_item_id).await
+    }
+
+    // ========================================================================
+    // ANV-19 — Agent Execution Checkpoints & Recovery
+    // ========================================================================
+
+    pub async fn capture_execution_checkpoint(
+        &self,
+        project_id: &str,
+        thread_id: Option<&str>,
+        reason: &str,
+    ) -> Result<ExecutionCheckpointDto> {
+        let pid = ProjectId::new(project_id);
+        let project = self
+            .registry()
+            .get_project(&pid)
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            .ok_or_else(|| RuntimeError::NotFound(format!("project '{project_id}' not found")))?;
+        let stack = self
+            .registry()
+            .project_stack(&pid)
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        let threads = self.registry().list_threads(&pid).await.unwrap_or_default();
+        let chosen_thread = thread_id
+            .and_then(|tid| threads.iter().find(|t| t.thread_id == tid))
+            .or_else(|| threads.iter().find(|t| t.status == ThreadStatus::Busy))
+            .or_else(|| threads.first());
+
+        let worker_id = chosen_thread
+            .map(|t| t.worker_id.to_string())
+            .or_else(|| {
+                project
+                    .properties
+                    .git_repo
+                    .as_acquired()
+                    .map(|b| b.worker_id.to_string())
+            })
+            .unwrap_or_else(|| self.identity().node_id.to_string());
+        let harness_kind = chosen_thread
+            .map(|t| t.harness_kind.to_string())
+            .unwrap_or_else(|| project.properties.preferred_harness.to_string());
+        let model = chosen_thread
+            .map(|t| t.model.clone())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| project.properties.preferred_model.clone());
+
+        let work_item_ids: Vec<String> = stack
+            .active_items
+            .iter()
+            .map(|w| w.id.to_string())
+            .chain(stack.queued.iter().take(2).map(|w| w.id.to_string()))
+            .collect();
+        let objective = stack
+            .active_items
+            .first()
+            .or_else(|| stack.queued.first())
+            .map(|w| format!("{}: {} — {}", w.id, w.title, truncate_preview(&w.prompt, 240)))
+            .unwrap_or_else(|| format!("Continue work on project {}", project.name));
+        let progress_summary = chosen_thread
+            .map(|t| truncate_preview(&t.rolling_summary, 400))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                stack
+                    .active_items
+                    .first()
+                    .and_then(|w| w.progress_note.clone())
+            })
+            .unwrap_or_else(|| "Checkpoint captured from current project stack state".to_string());
+
+        let (harness_events, _) = self
+            .registry()
+            .list_recent_harness_events(&pid, 24)
+            .await
+            .unwrap_or_default();
+        let completed_actions: Vec<String> = harness_events
+            .iter()
+            .filter(|e| e.event_type == "tool_finished")
+            .map(|e| truncate_preview(&e.summary, 140))
+            .filter(|s| !s.is_empty())
+            .take(12)
+            .collect();
+
+        let mut outstanding_actions: Vec<String> = stack
+            .active_items
+            .iter()
+            .map(|w| format!("Complete active {}: {}", w.id, w.title))
+            .collect();
+        for q in stack.queued.iter().take(4) {
+            outstanding_actions.push(format!("Queued {}: {}", q.id, q.title));
+        }
+
+        let checkpoint_id = format!("cp-{}-{}", project_id, &Uuid::new_v4().simple().to_string()[..8]);
+        let workspace_path = project
+            .properties
+            .git_repo
+            .as_acquired()
+            .map(|b| b.path.clone());
+        let mut git_head = None;
+        let mut git_checkpoint_ref = None;
+        let mut dirty_files = Vec::new();
+        let mut workspace_fingerprint = String::new();
+
+        if let Some(ref ws_path) = workspace_path {
+            if let Ok(snap) = capture_local_workspace_checkpoint(ws_path, &checkpoint_id).await {
+                git_head = snap.git_head;
+                git_checkpoint_ref = snap.git_checkpoint_ref;
+                dirty_files = snap.dirty_files;
+                workspace_fingerprint = snap.fingerprint;
+            }
+        }
+
+        let cp = ExecutionCheckpointDto {
+            checkpoint_id: checkpoint_id.clone(),
+            project_id: project_id.to_string(),
+            work_item_ids,
+            worker_id,
+            harness_kind,
+            model,
+            thread_id: chosen_thread.map(|t| t.thread_id.clone()),
+            session_ref: chosen_thread.map(|t| t.session_ref.clone()),
+            objective,
+            progress_summary,
+            completed_actions,
+            outstanding_actions,
+            workspace_path,
+            git_head,
+            git_checkpoint_ref,
+            dirty_files,
+            workspace_fingerprint,
+            trigger_reason: reason.to_string(),
+            status: "active".to_string(),
+            resumed_by_harness: None,
+            resumed_by_worker_id: None,
+            created_at: Utc::now(),
+        };
+
+        self.store().upsert_execution_checkpoint(&cp)?;
+        if self.leadership().is_writable_leader() {
+            let _ = self.emit_event(DaemonEvent::ExecutionCheckpointUpdated {
+                checkpoint: cp.clone(),
+            });
+        }
+        Ok(cp)
+    }
+
+    pub async fn assess_checkpoint_recovery(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<CheckpointRecoveryAssessmentDto> {
+        let cp = self
+            .store()
+            .get_execution_checkpoint(checkpoint_id)?
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("checkpoint '{checkpoint_id}' not found"))
+            })?;
+
+        let (current_git_head, current_dirty_files, current_fp) = match cp.workspace_path.as_deref()
+        {
+            Some(path) => compute_workspace_fingerprint(path)
+                .await
+                .unwrap_or_else(|_| (None, Vec::new(), String::new())),
+            None => (None, Vec::new(), String::new()),
+        };
+
+        let workspace_drifted =
+            !cp.workspace_fingerprint.is_empty() && current_fp != cp.workspace_fingerprint;
+
+        let pid = ProjectId::new(&cp.project_id);
+        let items = self.registry().list_work_items(&pid).await.unwrap_or_default();
+
+        let mut already_succeeded = cp.completed_actions.clone();
+        let mut still_outstanding = Vec::new();
+
+        for action in &cp.outstanding_actions {
+            // Check if a referenced work item already completed since the checkpoint
+            let already_done = items.iter().any(|w| {
+                w.status == WorkItemStatus::Completed && action.contains(w.id.as_str())
+            });
+            if already_done {
+                already_succeeded.push(format!("{action} (verified completed on stack)"));
+            } else {
+                still_outstanding.push(action.clone());
+            }
+        }
+
+        // Also detect files already present/dirty on disk so the resuming agent does not redo them
+        for f in &current_dirty_files {
+            if !cp.dirty_files.contains(f) {
+                already_succeeded.push(format!("File change already present on disk: {f}"));
+            }
+        }
+
+        let recommended_resume_prompt = format!(
+            "## Resuming From Checkpoint `{}`\n\
+             **Objective:** {}\n\
+             **Previous Progress:** {}\n\
+             **Workspace State:** HEAD=`{}`, dirty_files=[{}], drifted={}\n\
+             **Already Succeeded (verify on disk & DO NOT duplicate):**\n{}\n\
+             **Outstanding Actions to Finish:**\n{}\n\
+             Verify the current workspace first, keep already-completed work intact, and finish the remaining actions cleanly.",
+            cp.checkpoint_id,
+            cp.objective,
+            cp.progress_summary,
+            current_git_head.as_deref().unwrap_or("unknown"),
+            current_dirty_files.join(", "),
+            workspace_drifted,
+            if already_succeeded.is_empty() {
+                "- (none recorded)".to_string()
+            } else {
+                already_succeeded
+                    .iter()
+                    .map(|a| format!("- {a}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+            if still_outstanding.is_empty() {
+                "- Verify completion and summarize results".to_string()
+            } else {
+                still_outstanding
+                    .iter()
+                    .map(|a| format!("- {a}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        );
+
+        Ok(CheckpointRecoveryAssessmentDto {
+            checkpoint_id: cp.checkpoint_id,
+            workspace_drifted,
+            current_git_head,
+            current_dirty_files,
+            already_succeeded_actions: already_succeeded,
+            still_outstanding_actions: still_outstanding,
+            recommended_resume_prompt,
+            assessed_at: Utc::now(),
+        })
+    }
+
+    pub async fn resume_from_checkpoint(
+        &self,
+        checkpoint_id: &str,
+        target_worker_id: Option<&str>,
+        target_harness: Option<&str>,
+        target_model: Option<&str>,
+        extra_instructions: Option<&str>,
+    ) -> Result<CheckpointResumeResultDto> {
+        let mut cp = self
+            .store()
+            .get_execution_checkpoint(checkpoint_id)?
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("checkpoint '{checkpoint_id}' not found"))
+            })?;
+        let assessment = self.assess_checkpoint_recovery(checkpoint_id).await?;
+        let pid = ProjectId::new(&cp.project_id);
+        let project = self
+            .registry()
+            .get_project(&pid)
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("project '{}' not found", cp.project_id))
+            })?;
+
+        let chosen_harness = target_harness
+            .and_then(HarnessKind::parse_loose)
+            .or_else(|| HarnessKind::parse_loose(&cp.harness_kind))
+            .unwrap_or(project.properties.preferred_harness);
+        let chosen_model = target_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if chosen_harness == project.properties.preferred_harness {
+                    project.properties.preferred_model.clone()
+                } else {
+                    chosen_harness.default_model().to_string()
+                }
+            });
+        let chosen_worker = target_worker_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| cp.worker_id.clone());
+
+        // Switch project preferred builder if a different harness/model was requested
+        if chosen_harness != project.properties.preferred_harness
+            || chosen_model != project.properties.preferred_model
+        {
+            let _ = self
+                .registry()
+                .set_preferred_builder(&pid, chosen_harness, Some(chosen_model.clone()))
+                .await;
+            let _ = self.workers().shutdown_all_for_project(&pid).await;
+        }
+        if project.properties.builder_paused {
+            let _ = self.registry().set_builder_paused(&pid, false).await;
+        }
+
+        // Replicate workspace if moving to another machine
+        if let Some(binding) = project.properties.git_repo.as_acquired()
+            && binding.worker_id.as_str() != chosen_worker
+        {
+            let _ = self
+                .workers()
+                .replicate_workspace_with_options(
+                    &pid,
+                    &binding.worker_id,
+                    &binding.path,
+                    &WorkerId::new(&chosen_worker),
+                    None,
+                    WorkspaceReplicationOptions::default(),
+                )
+                .await;
+        }
+
+        let mut prompt = assessment.recommended_resume_prompt.clone();
+        if let Some(extra) = extra_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+            prompt.push_str(&format!("\n\n**Operator Recovery Instructions:**\n{extra}"));
+        }
+
+        // Re-open any failed work items referenced by the checkpoint so execution can continue cleanly
+        for wid_str in &cp.work_item_ids {
+            let wid = WorkItemId::new(wid_str);
+            if let Ok(Some(wi)) = self.registry().get_work_item(&pid, &wid).await
+                && wi.status == WorkItemStatus::Failed
+            {
+                let _ = self
+                    .registry()
+                    .reopen(
+                        &pid,
+                        &wid,
+                        format!("Resumed from checkpoint {} on {chosen_harness}@{chosen_worker}", cp.checkpoint_id),
+                        "checkpoint_recovery",
+                    )
+                    .await;
+            }
+        }
+
+        // Attempt direct dispatch if workspace is bound; always also wake the PM floor
+        let mut dispatch_note = String::new();
+        if let Some(binding) = project.properties.git_repo.as_acquired() {
+            let wid_obj = WorkerId::new(&chosen_worker);
+            let mut target_binding = binding.clone();
+            target_binding.worker_id = wid_obj.clone();
+            if self
+                .workers()
+                .ensure_managed_thread(&pid, &target_binding, chosen_harness, &chosen_model)
+                .await
+                .is_ok()
+            {
+                if self
+                    .workers()
+                    .dispatch(&pid, &wid_obj, chosen_harness, DispatchMode::Prompt, &prompt)
+                    .await
+                    .is_ok()
+                {
+                    dispatch_note = format!(
+                        "Dispatched recovery directly to {chosen_harness} ({chosen_model}) on {chosen_worker}."
+                    );
+                }
+            }
+        }
+        if dispatch_note.is_empty() {
+            let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid,
+                reason: format!(
+                    "resume_checkpoint:{}: {}",
+                    cp.checkpoint_id,
+                    truncate_preview(&prompt, 240)
+                ),
+            });
+            dispatch_note = format!(
+                "Queued checkpoint recovery via Project Manager for {chosen_harness} ({chosen_model}) on {chosen_worker}."
+            );
+        }
+
+        cp.status = "resumed".to_string();
+        cp.resumed_by_harness = Some(chosen_harness.to_string());
+        cp.resumed_by_worker_id = Some(chosen_worker.clone());
+        self.store().upsert_execution_checkpoint(&cp)?;
+        if self.leadership().is_writable_leader() {
+            let _ = self.emit_event(DaemonEvent::ExecutionCheckpointUpdated {
+                checkpoint: cp.clone(),
+            });
+        }
+
+        Ok(CheckpointResumeResultDto {
+            checkpoint: cp,
+            assessment,
+            dispatched_worker_id: chosen_worker,
+            dispatched_harness: chosen_harness.to_string(),
+            dispatched_model: chosen_model,
+            message: dispatch_note,
+        })
+    }
+
+    // ========================================================================
+    // ANV-21 — Live Intervention Mode
+    // ========================================================================
+
+    pub async fn execute_intervention(
+        &self,
+        action: InterventionActionDto,
+    ) -> Result<InterventionRecordDto> {
+        let intervention_id = format!("int-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let created_at = Utc::now();
+
+        let (project_id, target_harness, target_worker_id, ack_status, ack_detail, response_text, checkpoint_id) =
+            match &action {
+                InterventionActionDto::PauseAgent {
+                    project_id,
+                    harness,
+                    ..
+                } => {
+                    let pid = ProjectId::new(project_id);
+                    let proj = self
+                        .registry()
+                        .set_builder_paused(&pid, true)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                    let h = harness
+                        .as_deref()
+                        .and_then(HarnessKind::parse_loose)
+                        .unwrap_or(proj.properties.preferred_harness);
+                    let worker = proj
+                        .properties
+                        .git_repo
+                        .as_acquired()
+                        .map(|b| b.worker_id.clone())
+                        .unwrap_or_else(WorkerId::local);
+                    let cp_id = self
+                        .capture_execution_checkpoint(project_id, None, "pre_intervention")
+                        .await
+                        .ok()
+                        .map(|c| c.checkpoint_id);
+                    let abort_res = self.workers().abort(&pid, &worker, h).await;
+                    let (status, detail) = match abort_res {
+                        Ok(()) => (
+                            InterventionAckStatus::Acknowledged,
+                            format!("Paused {project_id} and interrupted active {h} worker on {worker}."),
+                        ),
+                        Err(_) => (
+                            InterventionAckStatus::Delivered,
+                            format!("Paused {project_id} builder floor (no active {h} turn needed interruption)."),
+                        ),
+                    };
+                    (
+                        Some(project_id.clone()),
+                        Some(h.to_string()),
+                        Some(worker.to_string()),
+                        status,
+                        detail,
+                        None,
+                        cp_id,
+                    )
+                }
+                InterventionActionDto::ResumeAgent {
+                    project_id,
+                    harness,
+                    ..
+                } => {
+                    let pid = ProjectId::new(project_id);
+                    let proj = self
+                        .registry()
+                        .set_builder_paused(&pid, false)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                    let h = harness
+                        .as_deref()
+                        .and_then(HarnessKind::parse_loose)
+                        .unwrap_or(proj.properties.preferred_harness);
+                    let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
+                        project_id: pid,
+                        reason: "operator_live_intervention_resume".to_string(),
+                    });
+                    (
+                        Some(project_id.clone()),
+                        Some(h.to_string()),
+                        proj.properties
+                            .git_repo
+                            .as_acquired()
+                            .map(|b| b.worker_id.to_string()),
+                        InterventionAckStatus::Acknowledged,
+                        format!("Resumed {project_id} ({h}) and triggered PM dispatch check."),
+                        None,
+                        None,
+                    )
+                }
+                InterventionActionDto::UpdateInstructions {
+                    project_id,
+                    work_item_id,
+                    harness,
+                    directive,
+                } => {
+                    let pid = ProjectId::new(project_id);
+                    let target_wi = work_item_id.as_deref().map(WorkItemId::new);
+                    let _ = self
+                        .registry()
+                        .steer(&pid, target_wi.as_ref(), directive.clone(), Vec::new())
+                        .await;
+                    let proj = self
+                        .registry()
+                        .get_project(&pid)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                        .ok_or_else(|| {
+                            RuntimeError::NotFound(format!("project '{project_id}' not found"))
+                        })?;
+                    let h = harness
+                        .as_deref()
+                        .and_then(HarnessKind::parse_loose)
+                        .unwrap_or(proj.properties.preferred_harness);
+                    let worker = proj
+                        .properties
+                        .git_repo
+                        .as_acquired()
+                        .map(|b| b.worker_id.clone())
+                        .unwrap_or_else(WorkerId::local);
+
+                    // Deliver mid-turn steer directly to live worker when active!
+                    let steer_msg = format!("[LIVE OPERATOR INTERVENTION]\n{directive}");
+                    let (ack, detail) = match self
+                        .workers()
+                        .dispatch(&pid, &worker, h, DispatchMode::Steer, &steer_msg)
+                        .await
+                    {
+                        Ok(disp) => (
+                            InterventionAckStatus::Acknowledged,
+                            format!("Worker {h}@{worker} acknowledged live steering directive ({disp})."),
+                        ),
+                        Err(e) => (
+                            InterventionAckStatus::Delivered,
+                            format!(
+                                "Saved steering note on stack contract (worker not live-steerable right now: {e})."
+                            ),
+                        ),
+                    };
+                    (
+                        Some(project_id.clone()),
+                        Some(h.to_string()),
+                        Some(worker.to_string()),
+                        ack,
+                        detail,
+                        None,
+                        None,
+                    )
+                }
+                InterventionActionDto::ModifyScope {
+                    project_id,
+                    work_item_id,
+                    owned_paths,
+                    access,
+                    prompt_override,
+                    priority,
+                } => {
+                    let pid = ProjectId::new(project_id);
+                    let mut notes = Vec::new();
+                    if let Some(wid_s) = work_item_id.as_deref() {
+                        let wid = WorkItemId::new(wid_s);
+                        self.registry()
+                            .update_work_scope(
+                                &pid,
+                                &wid,
+                                None,
+                                prompt_override.clone(),
+                                *priority,
+                                None,
+                                "live_intervention",
+                            )
+                            .await
+                            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                        notes.push(format!("Updated work item {wid_s}"));
+                    }
+                    if owned_paths.is_some() || access.is_some() {
+                        if let Ok(Some(mut lease)) = self.registry().get_active_lease(&pid).await {
+                            if let Some(paths) = owned_paths {
+                                lease.owned_paths = paths.clone();
+                                notes.push(format!("owned_paths=[{}]", paths.join(", ")));
+                            }
+                            if let Some(acc) = access.as_deref() {
+                                lease.access = LeaseAccess::parse_loose(acc).unwrap_or(lease.access);
+                                notes.push(format!("access={:?}", lease.access));
+                            }
+                            lease.updated_at = Utc::now();
+                            let _ = self.registry().upsert_lease(lease).await;
+                        }
+                    }
+                    (
+                        Some(project_id.clone()),
+                        None,
+                        None,
+                        InterventionAckStatus::Acknowledged,
+                        if notes.is_empty() {
+                            "Scope unchanged (no fields provided)".to_string()
+                        } else {
+                            format!("Scope updated: {}", notes.join("; "))
+                        },
+                        None,
+                        None,
+                    )
+                }
+                InterventionActionDto::ReassignMachine {
+                    project_id,
+                    target_worker_id,
+                    harness,
+                    ..
+                } => {
+                    let pid = ProjectId::new(project_id);
+                    let cp = self
+                        .capture_execution_checkpoint(project_id, None, "pre_intervention")
+                        .await
+                        .ok();
+                    let cp_id = cp.as_ref().map(|c| c.checkpoint_id.clone());
+                    let proj = self
+                        .registry()
+                        .get_project(&pid)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                        .ok_or_else(|| {
+                            RuntimeError::NotFound(format!("project '{project_id}' not found"))
+                        })?;
+                    let h = harness
+                        .as_deref()
+                        .and_then(HarnessKind::parse_loose)
+                        .unwrap_or(proj.properties.preferred_harness);
+
+                    // Record placement decision for operator override (ANV-22)
+                    let _ = self
+                        .evaluate_and_record_placement(
+                            Some(project_id),
+                            None,
+                            None,
+                            Some(target_worker_id),
+                            "Operator live reassignment",
+                        )
+                        .await;
+
+                    if let Some(binding) = proj.properties.git_repo.as_acquired() {
+                        let _ = self.workers().abort(&pid, &binding.worker_id, h).await;
+                        match self
+                            .workers()
+                            .replicate_workspace_with_options(
+                                &pid,
+                                &binding.worker_id,
+                                &binding.path,
+                                &WorkerId::new(target_worker_id),
+                                None,
+                                WorkspaceReplicationOptions::default(),
+                            )
+                            .await
+                        {
+                            Ok(rep) => {
+                                let replica = anvil_projects::WorkspaceReplica {
+                                    worker_id: WorkerId::new(target_worker_id),
+                                    worker_label: target_worker_id.clone(),
+                                    path: rep.target_path.clone(),
+                                    branch: rep.branch.clone(),
+                                    head_commit: rep.head_commit.clone(),
+                                    sync_commit: rep.sync_commit.clone(),
+                                    working_tree_oid: None,
+                                    has_dirty_snapshot: rep.has_dirty_snapshot,
+                                    sync_generation: 0,
+                                    last_synced_at: Utc::now(),
+                                };
+                                let _ = self
+                                    .registry()
+                                    .record_workspace_replica(&pid, replica, true)
+                                    .await;
+                                let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
+                                    project_id: pid,
+                                    reason: format!("reassigned_to:{target_worker_id}"),
+                                });
+                                (
+                                    Some(project_id.clone()),
+                                    Some(h.to_string()),
+                                    Some(target_worker_id.clone()),
+                                    InterventionAckStatus::Acknowledged,
+                                    format!(
+                                        "Checkpointed, replicated workspace to `{target_worker_id}`, promoted primary, and triggered execution."
+                                    ),
+                                    None,
+                                    cp_id,
+                                )
+                            }
+                            Err(err) => (
+                                Some(project_id.clone()),
+                                Some(h.to_string()),
+                                Some(target_worker_id.clone()),
+                                InterventionAckStatus::Failed,
+                                format!("Failed to replicate workspace to `{target_worker_id}`: {err}"),
+                                None,
+                                cp_id,
+                            ),
+                        }
+                    } else {
+                        (
+                            Some(project_id.clone()),
+                            Some(h.to_string()),
+                            Some(target_worker_id.clone()),
+                            InterventionAckStatus::Failed,
+                            "Project has no bound git workspace to reassign".to_string(),
+                            None,
+                            cp_id,
+                        )
+                    }
+                }
+                InterventionActionDto::ChangeModel {
+                    project_id,
+                    harness,
+                    new_model,
+                } => {
+                    let pid = ProjectId::new(project_id);
+                    let cp_id = self
+                        .capture_execution_checkpoint(project_id, None, "pre_intervention")
+                        .await
+                        .ok()
+                        .map(|c| c.checkpoint_id);
+                    let proj = self
+                        .registry()
+                        .get_project(&pid)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                        .ok_or_else(|| {
+                            RuntimeError::NotFound(format!("project '{project_id}' not found"))
+                        })?;
+                    let h = harness
+                        .as_deref()
+                        .and_then(HarnessKind::parse_loose)
+                        .unwrap_or(proj.properties.preferred_harness);
+                    self.registry()
+                        .set_preferred_builder(&pid, h, Some(new_model.clone()))
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                    let _ = self.workers().shutdown_all_for_project(&pid).await;
+                    let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
+                        project_id: pid,
+                        reason: format!("model_changed:{h}:{new_model}"),
+                    });
+                    (
+                        Some(project_id.clone()),
+                        Some(h.to_string()),
+                        proj.properties
+                            .git_repo
+                            .as_acquired()
+                            .map(|b| b.worker_id.to_string()),
+                        InterventionAckStatus::Acknowledged,
+                        format!(
+                            "Switched {project_id} builder to {h} model `{new_model}` (restarted worker cleanly)."
+                        ),
+                        None,
+                        cp_id,
+                    )
+                }
+                InterventionActionDto::AskUnderstanding {
+                    project_id,
+                    harness,
+                    question,
+                } => {
+                    let pid = ProjectId::new(project_id);
+                    let proj = self
+                        .registry()
+                        .get_project(&pid)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                        .ok_or_else(|| {
+                            RuntimeError::NotFound(format!("project '{project_id}' not found"))
+                        })?;
+                    let h = harness
+                        .as_deref()
+                        .and_then(HarnessKind::parse_loose)
+                        .unwrap_or(proj.properties.preferred_harness);
+                    let worker = proj
+                        .properties
+                        .git_repo
+                        .as_acquired()
+                        .map(|b| b.worker_id.clone())
+                        .unwrap_or_else(WorkerId::local);
+
+                    let q = question
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(
+                            "Summarize your current understanding of the objective, what you have done so far, your next planned steps, and any uncertainties.",
+                        );
+
+                    // Try read-only side-thread consult first (non-destructive); fall back to live snapshot synthesis
+                    let binding = proj.properties.git_repo.as_acquired();
+                    let consult_res = if let Some(b) = binding {
+                        self.workers()
+                            .consult_side_thread(b, h, &proj.properties.preferred_model, q)
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+
+                    match consult_res {
+                        Some(answer) => (
+                            Some(project_id.clone()),
+                            Some(h.to_string()),
+                            Some(worker.to_string()),
+                            InterventionAckStatus::Acknowledged,
+                            format!("Worker {h}@{worker} reported its current understanding."),
+                            Some(answer),
+                            None,
+                        ),
+                        None => {
+                            let stack = self.registry().project_stack(&pid).await.ok();
+                            let threads = self.registry().list_threads(&pid).await.unwrap_or_default();
+                            let t_summary = threads
+                                .first()
+                                .map(|t| t.rolling_summary.clone())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "No active thread telemetry yet.".to_string());
+                            let active_desc = stack
+                                .as_ref()
+                                .and_then(|s| s.active_items.first())
+                                .map(|w| format!("Active {}: {} ({})", w.id, w.title, w.progress_note.as_deref().unwrap_or("in progress")))
+                                .unwrap_or_else(|| "No currently active work item.".to_string());
+                            let fallback = format!("{active_desc}\n\nLatest worker summary:\n{t_summary}");
+                            (
+                                Some(project_id.clone()),
+                                Some(h.to_string()),
+                                Some(worker.to_string()),
+                                InterventionAckStatus::Delivered,
+                                "Synthesized live understanding from tracked worker state & stack.".to_string(),
+                                Some(fallback),
+                                None,
+                            )
+                        }
+                    }
+                }
+                InterventionActionDto::StopMessageWork { message_id, reason } => {
+                    let stop_reason = reason
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            format!("Stopped all work associated with message {message_id}")
+                        });
+                    let trace = self.get_message_trace(message_id).await?;
+                    let mut cancelled_count = 0usize;
+                    let mut aborted_projects = BTreeSet::new();
+
+                    for wi in &trace.work_items_created {
+                        let pid = ProjectId::new(&wi.project_id);
+                        let wid = WorkItemId::new(&wi.work_item_id);
+                        if let Ok(Some(item)) = self.registry().get_work_item(&pid, &wid).await
+                            && item.status.is_open()
+                        {
+                            let _ = self
+                                .registry()
+                                .cancel(&pid, Some(&wid), stop_reason.clone())
+                                .await;
+                            cancelled_count += 1;
+                            aborted_projects.insert(wi.project_id.clone());
+                        }
+                    }
+
+                    for pid_str in &aborted_projects {
+                        let pid = ProjectId::new(pid_str);
+                        if let Ok(Some(proj)) = self.registry().get_project(&pid).await {
+                            let worker = proj
+                                .properties
+                                .git_repo
+                                .as_acquired()
+                                .map(|b| b.worker_id.clone())
+                                .unwrap_or_else(WorkerId::local);
+                            let _ = self
+                                .workers()
+                                .abort(&pid, &worker, proj.properties.preferred_harness)
+                                .await;
+                        }
+                    }
+
+                    (
+                        trace.projects_affected.first().map(|p| p.project_id.clone()),
+                        None,
+                        None,
+                        InterventionAckStatus::Acknowledged,
+                        format!(
+                            "Cancelled {cancelled_count} open work item(s) and aborted {} active builder(s) for message `{message_id}`.",
+                            aborted_projects.len()
+                        ),
+                        None,
+                        None,
+                    )
+                }
+            };
+
+        let rec = InterventionRecordDto {
+            intervention_id,
+            project_id,
+            target_harness,
+            target_worker_id,
+            action,
+            ack_status,
+            ack_detail,
+            response_text,
+            checkpoint_id,
+            created_at,
+            acknowledged_at: matches!(
+                ack_status,
+                InterventionAckStatus::Acknowledged | InterventionAckStatus::Delivered
+            )
+            .then_some(Utc::now()),
+        };
+
+        self.store().upsert_intervention(&rec)?;
+        if self.leadership().is_writable_leader() {
+            let _ = self.emit_event(DaemonEvent::InterventionUpdated {
+                intervention: rec.clone(),
+            });
+        }
+        Ok(rec)
+    }
+
+    // ========================================================================
+    // ANV-22 — Make Resource Allocation & Placement Decisions Visible
+    // ========================================================================
+
+    pub async fn get_cluster_capacity_report(
+        &self,
+        refresh_quotas: bool,
+    ) -> Result<ClusterCapacityReportDto> {
+        let resources = self.inspect_node_resources(None).await;
+        let quotas = self.inspect_subscription_quotas(refresh_quotas).await;
+        let node_summaries = self.leadership().cluster_node_summaries();
+        let global_ctx = self.registry().global_context().await.unwrap_or_default();
+
+        // Collect active & waiting agents grouped by machine
+        let mut active_by_node: HashMap<String, Vec<MachineActiveAgentDto>> = HashMap::new();
+        let mut waiting_by_node: HashMap<String, usize> = HashMap::new();
+
+        for snap in &global_ctx.projects {
+            let pid = &snap.project.id;
+            let bound_node = snap
+                .project
+                .properties
+                .git_repo
+                .as_acquired()
+                .map(|b| b.worker_id.to_string())
+                .unwrap_or_else(|| self.identity().node_id.to_string());
+            let waiting_items = snap.stack.queued.len();
+            if waiting_items > 0 {
+                *waiting_by_node.entry(bound_node.clone()).or_insert(0) += waiting_items;
+            }
+            let threads = self.registry().list_threads(pid).await.unwrap_or_default();
+            for t in threads {
+                if t.status == ThreadStatus::Busy {
+                    let wi = t
+                        .active_work_ids
+                        .first()
+                        .and_then(|id| snap.stack.active_items.iter().find(|w| &w.id == id))
+                        .or_else(|| snap.stack.active_items.first());
+                    let entry = MachineActiveAgentDto {
+                        project_id: pid.to_string(),
+                        harness: t.harness_kind.to_string(),
+                        model: t.model.clone(),
+                        status: "busy".to_string(),
+                        work_item_id: wi.map(|w| w.id.to_string()),
+                        work_title: wi.map(|w| w.title.clone()),
+                    };
+                    active_by_node
+                        .entry(t.worker_id.to_string())
+                        .or_default()
+                        .push(entry);
+                }
+            }
+        }
+
+        let mut machines = Vec::new();
+        for res in &resources.nodes {
+            let summary = node_summaries
+                .iter()
+                .find(|n| n.node_id == res.node_id || n.label == res.node_label);
+            let active_agents = active_by_node
+                .get(&res.node_id)
+                .or_else(|| active_by_node.get(&res.node_label))
+                .cloned()
+                .unwrap_or_default();
+            let waiting_count = *waiting_by_node
+                .get(&res.node_id)
+                .or_else(|| waiting_by_node.get(&res.node_label))
+                .unwrap_or(&0);
+            let available_harnesses = summary
+                .map(|s| s.harnesses.clone())
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| res.active_harnesses.clone());
+            let pressure_level = compute_pressure_level(
+                res.online,
+                res.cpu_usage_percent,
+                Some(res.mem_used_percent),
+                Some(res.disk_used_percent),
+            );
+            let (availability_score, estimated_availability) = compute_availability(
+                res.online,
+                pressure_level,
+                active_agents.len(),
+                waiting_count,
+                res.cpu_usage_percent,
+                Some(res.mem_used_percent),
+            );
+
+            // Filter provider quotas relevant to harnesses available on this machine
+            let node_quotas: Vec<_> = quotas
+                .subscriptions
+                .iter()
+                .filter(|q| {
+                    available_harnesses.is_empty()
+                        || q.harnesses.iter().any(|qh| {
+                            available_harnesses
+                                .iter()
+                                .any(|ah| ah.eq_ignore_ascii_case(qh))
+                        })
+                })
+                .cloned()
+                .collect();
+
+            machines.push(MachineCapacityDto {
+                node_id: res.node_id.clone(),
+                node_label: res.node_label.clone(),
+                role: res.role.clone(),
+                os: summary.map(|s| s.os.clone()).unwrap_or_default(),
+                arch: summary.map(|s| s.arch.clone()).unwrap_or_default(),
+                environment: summary.map(|s| s.environment.clone()).unwrap_or_default(),
+                online: res.online,
+                capabilities: summary.map(|s| s.capabilities.clone()).unwrap_or_default(),
+                available_harnesses,
+                logical_cpus: res.logical_cpus as u32,
+                cpu_usage_percent: res.cpu_usage_percent,
+                load_avg_1m: res.load_avg_1m,
+                mem_total_mib: res.mem_total_mib,
+                mem_used_mib: res.mem_used_mib,
+                mem_used_percent: Some(res.mem_used_percent),
+                disk_total_gib: res.disk_total_gib,
+                disk_used_gib: res.disk_used_gib,
+                disk_available_gib: res.disk_available_gib,
+                disk_used_percent: Some(res.disk_used_percent),
+                pressure_level,
+                active_agents,
+                waiting_agents_count: waiting_count,
+                provider_quotas: node_quotas,
+                estimated_availability,
+                availability_score,
+                error: res.error.clone(),
+            });
+        }
+
+        let recent_placements = self
+            .store()
+            .list_recent_placement_decisions(30)
+            .unwrap_or_default();
+
+        let sampled_at = chrono::DateTime::parse_from_rfc3339(&resources.sampled_at)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+
+        Ok(ClusterCapacityReportDto {
+            sampled_at,
+            machines,
+            provider_quotas: quotas.subscriptions,
+            recent_placements,
+        })
+    }
+
+    /// Evaluate cluster machines with capability + live CPU/RAM/builder-load awareness, explain
+    /// why the chosen machine was selected, persist the decision, and emit `PlacementDecisionRecorded`.
+    pub async fn evaluate_and_record_placement(
+        &self,
+        project_id: Option<&str>,
+        work_item_id: Option<&str>,
+        message_id: Option<&str>,
+        explicit_target: Option<&str>,
+        text_hint: &str,
+    ) -> PlacementDecisionRecordDto {
+        let nodes = self.leadership().cluster_node_summaries();
+        let res_snap = self.inspect_node_resources(None).await;
+        let required_caps = infer_required_capabilities(text_hint);
+        let base_decision = resolve_node_placement(&nodes, explicit_target, text_hint);
+
+        let mut candidates = Vec::new();
+        for node in &nodes {
+            let metrics = res_snap
+                .nodes
+                .iter()
+                .find(|r| r.node_id == node.node_id || r.label_matches(&node.label));
+            let cpu = metrics.and_then(|m| m.cpu_usage_percent);
+            let mem = metrics.map(|m| m.mem_used_percent);
+            let active = metrics.map(|m| m.active_builders).unwrap_or(0);
+            let caps_ok = required_caps.is_empty() || node.satisfies_all(&required_caps);
+            let eligible = node.online && caps_ok;
+            let rejection_reason = if !node.online {
+                Some("Machine is offline".to_string())
+            } else if !caps_ok {
+                Some(format!(
+                    "Missing required capabilities [{}]",
+                    required_caps.join(", ")
+                ))
+            } else {
+                None
+            };
+            let mut score = 100i32;
+            if let Some(c) = cpu {
+                score -= (c * 0.45) as i32;
+            }
+            if let Some(m) = mem {
+                score -= (m * 0.35) as i32;
+            }
+            score -= (active as i32) * 15;
+            if node.is_local {
+                score += 5;
+            }
+            if !eligible {
+                score = -100;
+            }
+            candidates.push(PlacementCandidateScoreDto {
+                node_id: node.node_id.clone(),
+                node_label: node.label.clone(),
+                online: node.online,
+                eligible,
+                score,
+                cpu_usage_percent: cpu,
+                mem_used_percent: mem,
+                active_builders: active,
+                rejection_reason,
+            });
+        }
+
+        let (chosen_node_id, chosen_node_label, strategy, mut reasons) = match base_decision {
+            NodePlacementDecision::Explicit { node, warning } => {
+                let mut r = vec![format!(
+                    "Explicitly pinned by operator to `{}` ({}/{})",
+                    node.label, node.os, node.environment
+                )];
+                if let Some(w) = warning {
+                    r.push(format!("Warning: {w}"));
+                }
+                (Some(node.node_id), Some(node.label), "explicit".to_string(), r)
+            }
+            NodePlacementDecision::AutoMatched {
+                node,
+                required_capabilities,
+                reason,
+            } => (
+                Some(node.node_id),
+                Some(node.label),
+                "capability_match".to_string(),
+                vec![
+                    reason,
+                    format!("Matched required capabilities: [{}]", required_capabilities.join(", ")),
+                ],
+            ),
+            NodePlacementDecision::AutoDefault { node } => {
+                // Pick highest-scoring eligible candidate when multiple online nodes exist
+                let best = candidates
+                    .iter()
+                    .filter(|c| c.eligible)
+                    .max_by_key(|c| c.score);
+                if let Some(b) = best {
+                    let mut r = vec![format!(
+                        "Highest capacity score ({}) among {} online machine(s)",
+                        b.score,
+                        candidates.iter().filter(|c| c.online).count()
+                    )];
+                    if let (Some(cpu), Some(mem)) = (b.cpu_usage_percent, b.mem_used_percent) {
+                        r.push(format!(
+                            "Observed load: CPU {:.0}%, RAM {:.0}%, {} active builder(s)",
+                            cpu, mem, b.active_builders
+                        ));
+                    }
+                    (
+                        Some(b.node_id.clone()),
+                        Some(b.node_label.clone()),
+                        "capacity_balanced".to_string(),
+                        r,
+                    )
+                } else {
+                    (
+                        Some(node.node_id),
+                        Some(node.label),
+                        "auto_default".to_string(),
+                        vec!["Defaulted to local leader node".to_string()],
+                    )
+                }
+            }
+            NodePlacementDecision::UnsatisfiedRequirement { reason, .. } => (
+                None,
+                None,
+                "unsatisfied".to_string(),
+                vec![reason],
+            ),
+        };
+
+        if let Some(ref chosen_id) = chosen_node_id
+            && let Some(c) = candidates.iter().find(|x| &x.node_id == chosen_id)
+            && !reasons.iter().any(|r| r.contains("CPU"))
+        {
+            if let (Some(cpu), Some(mem)) = (c.cpu_usage_percent, c.mem_used_percent) {
+                reasons.push(format!(
+                    "Capacity on `{}`: CPU {:.0}%, RAM {:.0}%, {} active builder(s)",
+                    c.node_label, cpu, mem, c.active_builders
+                ));
+            }
+        }
+
+        let decision = PlacementDecisionRecordDto {
+            decision_id: format!("place-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            project_id: project_id.map(str::to_string),
+            work_item_id: work_item_id.map(str::to_string),
+            message_id: message_id.map(str::to_string),
+            task_summary: truncate_preview(text_hint, 160),
+            chosen_node_id,
+            chosen_node_label,
+            strategy,
+            reasons,
+            candidates,
+            timestamp: Utc::now(),
+        };
+
+        let _ = self.store().insert_placement_decision(&decision);
+        if self.leadership().is_writable_leader() {
+            let _ = self.emit_event(DaemonEvent::PlacementDecisionRecorded {
+                decision: decision.clone(),
+            });
+        }
+        decision
+    }
+
+    // ========================================================================
+    // ANV-24 — Time-Travel Historical Branching
+    // ========================================================================
+
+    /// Create a new isolated runtime profile branched from a historical snapshot or event
+    /// sequence point so alternative executions never mutate the main profile (`ANV-24`).
+    pub async fn branch_from_history(
+        &self,
+        name: String,
+        source_snapshot_id: Option<String>,
+        up_to_seq: Option<u64>,
+        description: Option<String>,
+        switch_immediately: bool,
+    ) -> Result<HistoricalBranchResultDto> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "branch profile name must not be empty".to_string(),
+            ));
+        }
+
+        // Case 1: Branch directly from an immutable snapshot
+        if let Some(snap_id) = source_snapshot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (profile, _catalog) = self
+                .create_profile(
+                    clean_name.to_string(),
+                    description.or_else(|| Some(format!("Time-travel branch from snapshot {snap_id}"))),
+                    vec!["branch".to_string(), "time-travel".to_string()],
+                    anvil_protocol::ProfileSeedMode::FromSnapshot,
+                    None,
+                    Some(snap_id.to_string()),
+                    switch_immediately,
+                )
+                .await?;
+            return Ok(HistoricalBranchResultDto {
+                profile_id: profile.id,
+                profile_name: profile.name,
+                source_snapshot_id: Some(snap_id.to_string()),
+                branched_at_seq: up_to_seq,
+                switched: switch_immediately,
+                summary: format!(
+                    "Branched isolated profile '{}' from snapshot {snap_id}.",
+                    clean_name
+                ),
+            });
+        }
+
+        // Case 2: Clone current state and optionally trim event history to `up_to_seq`
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let (active_id, active_name) = self.active_profile_info();
+        let mut snap_state = self.export_snapshot_inner().await?;
+        if let Some(cutoff) = up_to_seq {
+            snap_state.events.retain(|env| env.cursor.seq <= cutoff);
+            if let Some(last) = snap_state.events.last() {
+                snap_state.seq = last.cursor.seq;
+                snap_state.term = last.cursor.term;
+            }
+        }
+        let desc = description.unwrap_or_else(|| match up_to_seq {
+            Some(seq) => format!("Time-travel branch from '{active_name}' at seq #{seq}"),
+            None => format!("Time-travel branch from '{active_name}'"),
+        });
+        let created = self.profiles.create_profile(
+            clean_name.to_string(),
+            desc.clone(),
+            vec!["branch".to_string(), "time-travel".to_string()],
+            None,
+            Some(active_id),
+            snap_state,
+        )?;
+        if switch_immediately {
+            self.switch_profile_locked(&created.id).await?;
+        } else {
+            let _ = self.emit_event(DaemonEvent::ProfilesCatalogChanged);
+        }
+        Ok(HistoricalBranchResultDto {
+            profile_id: created.id,
+            profile_name: created.name,
+            source_snapshot_id: None,
+            branched_at_seq: up_to_seq,
+            switched: switch_immediately,
+            summary: desc,
+        })
+    }
+}
+
+trait NodeLabelMatch {
+    fn label_matches(&self, label: &str) -> bool;
+}
+
+impl NodeLabelMatch for anvil_protocol::NodeResourceSnapshot {
+    fn label_matches(&self, label: &str) -> bool {
+        self.node_label.eq_ignore_ascii_case(label)
+    }
+}
+
+fn severity_rank(s: InboxSeverity) -> u8 {
+    match s {
+        InboxSeverity::Critical => 0,
+        InboxSeverity::High => 1,
+        InboxSeverity::Normal => 2,
+        InboxSeverity::Low => 3,
+    }
+}
+
+fn parse_building_dimensions(building_id: &str) -> (Option<String>, Option<String>, String) {
+    if let Some(rest) = building_id.strip_prefix("builder:") {
+        let mut parts = rest.splitn(2, ':');
+        let pid = parts.next().map(str::to_string);
+        let harness = parts.next().map(str::to_string);
+        return (pid, harness, "builder".to_string());
+    }
+    if let Some(pid) = building_id.strip_prefix("project:") {
+        return (Some(pid.to_string()), None, "project_manager".to_string());
+    }
+    if building_id == "lane_ops" || building_id == "system_ops" {
+        return (None, None, "system_ops".to_string());
+    }
+    (None, None, "project_manager".to_string())
+}
+
+fn friendly_building_label(building_id: &str) -> String {
+    match building_id {
+        "history" => "History Stack & Burst Crate".to_string(),
+        "belt" => "Cutter & Categorizer AI".to_string(),
+        "router_splitter" => "Deterministic Router Splitter".to_string(),
+        "outbound_bus" => "Outbound Chat Bus & Composer AI".to_string(),
+        "global" => "Global Project Context".to_string(),
+        "scheduler" => "Global Scheduler".to_string(),
+        "goal_director" => "Goal Director AI".to_string(),
+        "human_trier" => "Human Trier QA Station".to_string(),
+        "agent_hall" => "Shared Specialist Agent Hall".to_string(),
+        "fluff_bin" => "Cancel / Fluff Bin".to_string(),
+        "lane_q" => "General Q AI".to_string(),
+        "lane_unsure" => "? Lookback AI".to_string(),
+        "lane_ops" => "System Ops & Cluster Gate".to_string(),
+        "cluster_mesh" => "Cluster Mesh Pad".to_string(),
+        "contexts_hub" => "Composable Contexts & Laws Deck".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn compute_pressure_level(
+    online: bool,
+    cpu: Option<f64>,
+    mem: Option<f64>,
+    disk: Option<f64>,
+) -> MachinePressureLevel {
+    if !online {
+        return MachinePressureLevel::Offline;
+    }
+    let max_metric = [cpu, mem, disk]
+        .into_iter()
+        .flatten()
+        .fold(0.0f64, f64::max);
+    if max_metric >= 92.0 {
+        MachinePressureLevel::Critical
+    } else if max_metric >= 80.0 {
+        MachinePressureLevel::High
+    } else if max_metric >= 60.0 {
+        MachinePressureLevel::Elevated
+    } else {
+        MachinePressureLevel::Healthy
+    }
+}
+
+fn compute_availability(
+    online: bool,
+    pressure: MachinePressureLevel,
+    active_builders: usize,
+    waiting_count: usize,
+    cpu: Option<f64>,
+    mem: Option<f64>,
+) -> (u32, String) {
+    if !online {
+        return (0, "Offline".to_string());
+    }
+    let mut score = 100i32;
+    if let Some(c) = cpu {
+        score -= (c * 0.45) as i32;
+    }
+    if let Some(m) = mem {
+        score -= (m * 0.35) as i32;
+    }
+    score -= (active_builders as i32) * 18;
+    score -= (waiting_count as i32) * 4;
+    let clamped = score.clamp(5, 100) as u32;
+    let label = match pressure {
+        MachinePressureLevel::Critical => {
+            format!("Constrained (critical resource pressure; {active_builders} active)")
+        }
+        MachinePressureLevel::High => {
+            format!("Busy / high pressure (~5m; {active_builders} active, {waiting_count} waiting)")
+        }
+        _ if active_builders == 0 => "Available now".to_string(),
+        _ => format!(
+            "~{}m ({active_builders} active, {waiting_count} queued)",
+            (active_builders * 2 + waiting_count).max(1)
+        ),
+    };
+    (clamped, label)
+}

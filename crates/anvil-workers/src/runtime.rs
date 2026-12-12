@@ -65,6 +65,7 @@ pub struct ManagedRuntimeState {
     pub last_reported_total_cached: u64,
     pub rolling_lines: VecDeque<String>,
     pub delta_lines: VecDeque<String>,
+    pub last_reasoning_summary: Option<String>,
     pub last_assistant_text: Option<String>,
     pub last_injected_contract: Option<String>,
     pub updated_at: DateTime<Utc>,
@@ -101,6 +102,7 @@ impl ManagedRuntimeState {
             last_reported_total_cached: 0,
             rolling_lines: VecDeque::new(),
             delta_lines: VecDeque::new(),
+            last_reasoning_summary: None,
             last_assistant_text: None,
             last_injected_contract: None,
             updated_at: Utc::now(),
@@ -196,6 +198,7 @@ impl ManagedRuntimeState {
             output_tokens: self.output_tokens,
             cached_input_tokens: self.cached_input_tokens,
             rolling_summary: self.rolling_summary(),
+            last_reasoning_summary: self.last_reasoning_summary.clone(),
             last_assistant_text: self.last_assistant_text.clone(),
             updated_at: self.updated_at,
         }

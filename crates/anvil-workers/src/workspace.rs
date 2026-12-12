@@ -185,6 +185,109 @@ pub async fn inspect_local_workspace_diff(path: &str) -> Result<WorkspaceEvidenc
     })
 }
 
+/// Captured workspace state for an execution checkpoint (`ANV-19`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceCheckpointSnapshot {
+    pub workspace_path: String,
+    pub exists: bool,
+    pub is_git_repo: bool,
+    pub git_head: Option<String>,
+    pub git_checkpoint_ref: Option<String>,
+    pub dirty_files: Vec<String>,
+    pub fingerprint: String,
+}
+
+/// Deterministic FNV-1a 64-bit hex fingerprint over git HEAD + dirty status + diff stat.
+fn fnv1a64_hex(data: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+async fn workspace_fingerprint_for_evidence(
+    dir: &Path,
+    evidence: &WorkspaceEvidence,
+) -> String {
+    let diff_body = if evidence.exists && evidence.is_git_repo {
+        run_git(dir, &["diff", "HEAD"])
+            .await
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let payload = format!(
+        "head={}\nstatus={}\ndiff_stat={}\ndiff_body={}",
+        evidence.head_commit.as_deref().unwrap_or("none"),
+        evidence.status_short,
+        evidence.diff_stat,
+        diff_body
+    );
+    fnv1a64_hex(payload.as_bytes())
+}
+
+/// Compute a fast deterministic workspace state fingerprint (`HEAD` + `git status --short` + `git diff HEAD`)
+/// so checkpoint recovery can detect whether files changed or prior actions already succeeded (`ANV-19`).
+pub async fn compute_workspace_fingerprint(path: &str) -> Result<(Option<String>, Vec<String>, String)> {
+    let trimmed = path.trim();
+    let p = PathBuf::from(trimmed);
+    let evidence = inspect_local_workspace_diff(trimmed).await?;
+    let fp = workspace_fingerprint_for_evidence(&p, &evidence).await;
+    Ok((
+        evidence.head_commit,
+        evidence.changed_files,
+        fp,
+    ))
+}
+
+/// Capture a non-destructive git checkpoint snapshot (HEAD, dirty files, fingerprint, and optional
+/// `refs/anvil/checkpoints/<id>` stash tree ref when dirty) without modifying the working tree (`ANV-19`).
+pub async fn capture_local_workspace_checkpoint(
+    path: &str,
+    checkpoint_id: &str,
+) -> Result<WorkspaceCheckpointSnapshot> {
+    let trimmed = path.trim();
+    let p = PathBuf::from(trimmed);
+    let evidence = inspect_local_workspace_diff(trimmed).await?;
+    let fingerprint = workspace_fingerprint_for_evidence(&p, &evidence).await;
+    let mut git_checkpoint_ref = None;
+    if evidence.exists && evidence.is_git_repo {
+        let safe_id = sanitize_worktree_slug(checkpoint_id);
+        let ref_name = format!("refs/anvil/checkpoints/{safe_id}");
+        // Non-destructive `git stash create` writes a dangling commit of tracked dirty changes
+        // without touching HEAD or the working tree; pin it under `refs/anvil/checkpoints/*`.
+        let stash_oid = run_git(&p, &["stash", "create"])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let target_oid = match stash_oid {
+            Some(oid) => Some(oid),
+            None => run_git(&p, &["rev-parse", "HEAD"])
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        };
+        if let Some(oid) = target_oid
+            && run_git(&p, &["update-ref", &ref_name, &oid]).await.is_ok()
+        {
+            git_checkpoint_ref = Some(ref_name);
+        }
+    }
+    Ok(WorkspaceCheckpointSnapshot {
+        workspace_path: trimmed.to_string(),
+        exists: evidence.exists,
+        is_git_repo: evidence.is_git_repo,
+        git_head: evidence.head_commit,
+        git_checkpoint_ref,
+        dirty_files: evidence.changed_files,
+        fingerprint,
+    })
+}
+
 /// Summarize relative file paths into compact, deterministic app sections / top-level areas
 /// so the Project Manager LLM can see at a glance whether two worktrees or tasks touch
 /// completely disjoint sections of the codebase.

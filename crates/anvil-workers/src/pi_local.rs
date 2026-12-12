@@ -1091,13 +1091,37 @@ pub fn parse_pi_rpc_event(
                 return None;
             }
             let text = extract_message_text(msg);
-            if text.is_empty() {
+            if !text.is_empty() {
+                return Some(CanonicalThreadEvent::AssistantMessage {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    text,
+                });
+            }
+            let thinking = msg
+                .get("content")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("thinking"))
+                        .filter_map(|b| {
+                            b.get("thinking")
+                                .or_else(|| b.get("text"))
+                                .and_then(|t| t.as_str())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            let clean = thinking.trim();
+            if clean.is_empty() {
                 return None;
             }
-            Some(CanonicalThreadEvent::AssistantMessage {
+            Some(CanonicalThreadEvent::ReasoningUpdated {
                 project_id: project_id.clone(),
                 thread_id: thread_id.to_string(),
-                text,
+                summary: truncate_line(clean, 320),
+                is_final: true,
             })
         }
         "queue_update" => {
@@ -1520,6 +1544,9 @@ fn spawn_pi_stdout_reader(
                         } else if !result_summary.is_empty() {
                             st.push_note(format!("tool {tool_name} ok: {result_summary}"));
                         }
+                    }
+                    CanonicalThreadEvent::ReasoningUpdated { summary, .. } => {
+                        st.last_reasoning_summary = Some(truncate_line(summary, 320));
                     }
                     CanonicalThreadEvent::AssistantMessage { text, .. } => {
                         st.last_assistant_text = Some(text.clone());

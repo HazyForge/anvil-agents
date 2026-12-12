@@ -79,6 +79,8 @@ pub enum VizEventKind {
     WorkspaceReplicated,
     LlmUsageRecorded,
     BuilderTokenUsage,
+    BuilderReasoningUpdated,
+    PlacementDecisionRecorded,
     GoalDirectorStatus,
     QuestionPromptUpdated,
 }
@@ -137,6 +139,8 @@ impl VizEventKind {
             Self::WorkspaceReplicated => "workspace_replicated",
             Self::LlmUsageRecorded => "llm_usage_recorded",
             Self::BuilderTokenUsage => "builder_token_usage",
+            Self::BuilderReasoningUpdated => "builder_reasoning_updated",
+            Self::PlacementDecisionRecorded => "placement_decision_recorded",
             Self::GoalDirectorStatus => "goal_director_status",
             Self::QuestionPromptUpdated => "question_prompt_updated",
         }
@@ -724,6 +728,8 @@ pub enum VizEvent {
         project_id: String,
         slug: String,
         title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content: String,
     },
     /// Project Property Steward / workspace properties changed (`git_repo`, worker, harness, pause).
     ProjectPropertiesUpdated {
@@ -1061,6 +1067,28 @@ pub enum VizEvent {
         #[serde(default)]
         output_tokens: u64,
     },
+    /// Builder reasoning / thinking summary update (`ANV-14` / `ANV-24`).
+    BuilderReasoningUpdated {
+        project_id: String,
+        thread_id: String,
+        worker_id: String,
+        harness: String,
+        summary: String,
+        #[serde(default)]
+        is_final: bool,
+    },
+    /// Machine placement rationale record (`ANV-22`).
+    PlacementDecisionRecorded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chosen_node_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chosen_node_label: Option<String>,
+        strategy: String,
+        #[serde(default)]
+        reasons: Vec<String>,
+    },
     /// Live lifecycle update for an interactive structured question prompt card (pending -> answered/dismissed).
     QuestionPromptUpdated {
         destination: String,
@@ -1122,6 +1150,8 @@ impl VizEvent {
             Self::WorkspaceReplicated { .. } => VizEventKind::WorkspaceReplicated,
             Self::LlmUsageRecorded { .. } => VizEventKind::LlmUsageRecorded,
             Self::BuilderTokenUsage { .. } => VizEventKind::BuilderTokenUsage,
+            Self::BuilderReasoningUpdated { .. } => VizEventKind::BuilderReasoningUpdated,
+            Self::PlacementDecisionRecorded { .. } => VizEventKind::PlacementDecisionRecorded,
             Self::GoalDirectorStatus { .. } => VizEventKind::GoalDirectorStatus,
             Self::QuestionPromptUpdated { .. } => VizEventKind::QuestionPromptUpdated,
         }

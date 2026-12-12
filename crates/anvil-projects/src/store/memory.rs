@@ -461,7 +461,18 @@ impl ProjectStore for InMemoryProjectStore {
         };
 
         let now = Utc::now();
-        let item = WorkItem {
+        let origin = input
+            .origin
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "user".to_string());
+        let creation_reason = input.creation_reason.clone().or_else(|| {
+            if origin == "user" {
+                Some("Created from user request".to_string())
+            } else {
+                Some(format!("Created by {origin}"))
+            }
+        });
+        let mut item = WorkItem {
             id: WorkItemId::from_seq(seq),
             project_id: project_id.clone(),
             title: input.title,
@@ -469,19 +480,33 @@ impl ProjectStore for InMemoryProjectStore {
             status: WorkItemStatus::Queued,
             priority: input.priority,
             agent_name: input.agent_name.unwrap_or(default_agent),
-            origin: input
-                .origin
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "user".to_string()),
+            origin: origin.clone(),
             required_harness: input.required_harness,
             required_model: input.required_model,
             source_message_ids: input.source_message_ids,
             steering_notes: Vec::new(),
             progress_note: None,
             result_summary: None,
+            original_request: input.original_request,
+            creation_reason: creation_reason.clone(),
+            depends_on: input.depends_on,
+            assigned_machine: None,
+            assigned_thread_id: None,
+            files_modified: Vec::new(),
+            verification_evidence: Vec::new(),
+            lifecycle_history: Vec::new(),
+            review_status: crate::types::WorkReviewStatus::NotReady,
+            reopen_count: 0,
+            last_reopen_reason: None,
             created_at: now,
             updated_at: now,
         };
+        item.push_lifecycle(
+            "created",
+            origin,
+            format!("Queued '{}' (priority {})", item.title, item.priority),
+            creation_reason,
+        );
 
         guard
             .items
@@ -526,6 +551,7 @@ impl ProjectStore for InMemoryProjectStore {
         let now = Utc::now();
         list[idx].status = WorkItemStatus::Active;
         list[idx].updated_at = now;
+        list[idx].push_lifecycle("activated", "scheduler", "Claimed as active work item", None);
         let activated = list[idx].clone();
 
         if let Some(proj) = guard.projects.get_mut(project_id) {

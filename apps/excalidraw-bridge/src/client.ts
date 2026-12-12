@@ -5,18 +5,25 @@ import type {
   BrowserHandoffFrameDto,
   BrowserHandoffInput,
   BrowserHandoffSessionDto,
+  BuildingDebugSnapshotDto,
   BuiltinProcessContextSpec,
   BurstConfigDto,
   ChatArchiveSearchHit,
   ChatStackSummary,
+  CheckpointRecoveryAssessmentDto,
+  CheckpointResumeResultDto,
+  ClusterCapacityReportDto,
   ClusterDoctorReport,
   ClusterResourcesSnapshot,
   ComposableContext,
   ComposedContextsPreviewResponse,
+  ContextCompositionReportDto,
   DaemonClusterSnapshot,
   DaemonHealthSnapshot,
   DailyUsageAnalyticsDto,
   EditorOption,
+  ExecutionCheckpointDto,
+  ExecutionInboxDto,
   FileVisualDiff,
   FsTreeEntryViz,
   GlobalGoalDto,
@@ -25,7 +32,12 @@ import type {
   GoalDispatchDto,
   HarnessCapabilitiesSnapshot,
   HarnessEventRecordSnapshot,
+  HistoricalBranchResultDto,
+  InterventionActionDto,
+  InterventionRecordDto,
   LocalDirBrowseListing,
+  MessageTraceDto,
+  MessageTraceSummaryDto,
   OpenInEditorResult,
   OpsCodeRunDto,
   PairedDeviceDto,
@@ -49,6 +61,9 @@ import type {
   AgentProfileSnapshot,
   StackLeaseSnapshot,
   TrackedThreadSnapshot,
+  WorkItemDetailDto,
+  WorkItemSummaryRow,
+  WorkVerificationEvidenceDto,
   WorkspaceBindingSnapshot,
   WorkspaceEvidenceSnapshot,
   WorkspaceSyncConflictDto,
@@ -769,6 +784,130 @@ export const bridgeApi = {
       `/api/questions/${encodeURIComponent(promptId)}/dismiss`,
       { reason }
     ),
+
+  // --- ANV-14..ANV-24 Workbench Endpoints ---
+  inspectBuildingExecution: (buildingId: string, limit = 25) =>
+    getJson<{ ok: boolean; snapshot: BuildingDebugSnapshotDto }>(
+      `/api/debug/building/${encodeURIComponent(buildingId)}?limit=${limit}`
+    ),
+  inspectContextComposition: (opts: {
+    project_id?: string | null;
+    target_role?: string;
+    harness?: string | null;
+  }) => {
+    const params = new URLSearchParams();
+    if (opts.project_id) params.set("project_id", opts.project_id);
+    if (opts.target_role) params.set("target_role", opts.target_role);
+    if (opts.harness) params.set("harness", opts.harness);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return getJson<{ ok: boolean; report: ContextCompositionReportDto }>(
+      `/api/context/composition${qs}`
+    );
+  },
+  listRecentMessageTraces: (limit = 30) =>
+    getJson<{ ok: boolean; traces: MessageTraceSummaryDto[] }>(
+      `/api/traces/messages?limit=${limit}`
+    ),
+  getMessageTrace: (messageId: string) =>
+    getJson<{ ok: boolean; trace: MessageTraceDto }>(
+      `/api/traces/messages/${encodeURIComponent(messageId)}`
+    ),
+  getExecutionInbox: () =>
+    getJson<{ ok: boolean; inbox: ExecutionInboxDto }>("/api/inbox"),
+  listAllWorkItems: (projectId?: string) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    return getJson<{ ok: boolean; items: WorkItemSummaryRow[] }>(`/api/work-items${qs}`);
+  },
+  getWorkItemDetail: (projectId: string, workItemId: string) =>
+    getJson<{ ok: boolean; detail: WorkItemDetailDto }>(
+      `/api/work-items/${encodeURIComponent(projectId)}/${encodeURIComponent(workItemId)}`
+    ),
+  recordWorkEvidence: (
+    projectId: string,
+    workItemId: string,
+    evidence: WorkVerificationEvidenceDto
+  ) =>
+    postJson<{ ok: boolean; detail: WorkItemDetailDto }>(
+      `/api/work-items/${encodeURIComponent(projectId)}/${encodeURIComponent(workItemId)}/evidence`,
+      evidence
+    ),
+  reopenWorkItem: (projectId: string, workItemId: string, reason: string) =>
+    postJson<{ ok: boolean; detail: WorkItemDetailDto }>(
+      `/api/work-items/${encodeURIComponent(projectId)}/${encodeURIComponent(workItemId)}/reopen`,
+      { reason }
+    ),
+  acknowledgeWorkReview: (
+    projectId: string,
+    workItemId: string,
+    accepted: boolean,
+    note?: string
+  ) =>
+    postJson<{ ok: boolean; detail: WorkItemDetailDto }>(
+      `/api/work-items/${encodeURIComponent(projectId)}/${encodeURIComponent(workItemId)}/review`,
+      { accepted, note }
+    ),
+  updateWorkScope: (
+    projectId: string,
+    workItemId: string,
+    body: { title?: string; prompt?: string; priority?: number; depends_on?: string[] }
+  ) =>
+    postJson<{ ok: boolean; detail: WorkItemDetailDto }>(
+      `/api/work-items/${encodeURIComponent(projectId)}/${encodeURIComponent(workItemId)}/scope`,
+      body
+    ),
+  listExecutionCheckpoints: (projectId?: string) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    return getJson<{ ok: boolean; checkpoints: ExecutionCheckpointDto[] }>(
+      `/api/checkpoints${qs}`
+    );
+  },
+  captureExecutionCheckpoint: (project_id: string, thread_id?: string, reason?: string) =>
+    postJson<{ ok: boolean; checkpoint: ExecutionCheckpointDto }>("/api/checkpoints/capture", {
+      project_id,
+      thread_id,
+      reason,
+    }),
+  assessCheckpointRecovery: (checkpointId: string) =>
+    getJson<{ ok: boolean; assessment: CheckpointRecoveryAssessmentDto }>(
+      `/api/checkpoints/${encodeURIComponent(checkpointId)}/assess`
+    ),
+  resumeFromCheckpoint: (
+    checkpointId: string,
+    body: {
+      target_worker_id?: string;
+      target_harness?: string;
+      target_model?: string;
+      extra_instructions?: string;
+    }
+  ) =>
+    postJson<{ ok: boolean; result: CheckpointResumeResultDto }>(
+      `/api/checkpoints/${encodeURIComponent(checkpointId)}/resume`,
+      body
+    ),
+  listInterventions: (projectId?: string, limit = 25) => {
+    const params = new URLSearchParams();
+    if (projectId) params.set("project_id", projectId);
+    params.set("limit", String(limit));
+    return getJson<{ ok: boolean; interventions: InterventionRecordDto[] }>(
+      `/api/interventions?${params.toString()}`
+    );
+  },
+  executeIntervention: (action: InterventionActionDto) =>
+    postJson<{ ok: boolean; intervention: InterventionRecordDto }>(
+      "/api/interventions/execute",
+      action
+    ),
+  getClusterCapacityReport: (refresh = false) =>
+    getJson<{ ok: boolean; report: ClusterCapacityReportDto }>(
+      `/api/capacity${refresh ? "?refresh=true" : ""}`
+    ),
+  branchFromHistory: (body: {
+    name: string;
+    source_snapshot_id?: string;
+    up_to_seq?: number;
+    description?: string;
+    switch_immediately?: boolean;
+  }) => postJson<{ ok: boolean; branch: HistoricalBranchResultDto }>("/api/history/branch", body),
   reset: () =>
     postJson<{ ok: boolean; recovery_snapshot_id?: string | null }>("/api/reset"),
 };

@@ -15,6 +15,7 @@ pub mod ops;
 pub mod peer;
 pub mod profiles;
 pub mod wire;
+pub mod workbench;
 
 pub use auth::{
     ActiveSessionDto, AuthScope, ClaimedDeviceTokenDto, NotificationHookDto,
@@ -70,4 +71,17 @@ pub use profiles::{
 pub use wire::{
     ClientRequest, ClientRequestFrame, ClientResponsePayload, DaemonHealthDto, DaemonWireFrame,
     ProjectOverviewDto, WireError, WireErrorCode, WorkspaceReplicaDto,
+};
+pub use workbench::{
+    BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto, CheckpointResumeResultDto,
+    ClusterCapacityReportDto, ContextCompositionReportDto, ContextExclusionItemDto,
+    ContextSelectionItemDto, ContextTokenBreakdownDto, DbChangeRecordDto,
+    ExecutionCheckpointDto, ExecutionInboxDto, ExecutionSpanDto, ExecutionToolCallDto,
+    HistoricalBranchResultDto, InboxActionDto, InboxCategory, InboxEntryDto, InboxSeverity,
+    InterventionAckStatus, InterventionActionDto, InterventionRecordDto, MachineActiveAgentDto,
+    MachineCapacityDto, MachinePressureLevel, MessageTraceDto, MessageTraceSummaryDto,
+    PlacementCandidateScoreDto, PlacementDecisionRecordDto, TraceAgentDispatchDto, TraceBurstDto,
+    TraceClauseDto, TraceFileChangeDto, TraceMessageDto, TraceProjectDto, TraceResponseDto,
+    TraceRouteDto, TraceVerificationDto, TraceWorkItemDto, WorkDependencyStatusDto,
+    WorkItemDetailDto, WorkLifecycleEntryDto, WorkSteeringEntryDto, WorkVerificationEvidenceDto,
 };

@@ -32,7 +32,8 @@ pub use types::{
     ProjectSignalSourceKind, ProjectSnapshot, ProjectStack, PropertyState, ProposedWorkItem,
     ScheduleKind, ScheduleTarget, ScheduledTask, SpecialistAgentReport, SpecialistCommandOutcome,
     StackLease, SteeringNote, ThreadOwnership, ThreadStatus, TrackedThread, WorkItem, WorkItemId,
-    WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica, infer_required_capabilities,
+    WorkItemStatus, WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, WorkerId,
+    WorkspaceBinding, WorkspaceReplica, infer_required_capabilities,
     is_human_trier_agent, lease_scope_paths_overlap, normalize_lease_scope_path,
     resolve_node_placement, sanitize_profile_id,
 };

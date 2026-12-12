@@ -5,6 +5,7 @@ import type {
   EditorOption,
   InspectInfo,
   IsoPalette,
+  IsoTraceHighlight,
   RenderPrimitive,
   RenderScene,
   RouteDecisionViz,
@@ -279,6 +280,11 @@ interface IsoViewportProps {
   selectedRouteId?: string | null;
   previewRouteId?: string | null;
   highlightedContextId?: string | null;
+  traceHighlight?: IsoTraceHighlight | null;
+  onClearTraceHighlight?: () => void;
+  onInspectBuilding?: (nodeId: string, primId: string, inspect: InspectInfo) => void;
+  onOpenIntervention?: (nodeId: string, inspect?: InspectInfo) => void;
+  onOpenCapacity?: () => void;
   replayNonce?: number;
   conveyorMotion?: ConveyorMotionMode;
   onSelectRoute?: (routeId: string | null) => void;
@@ -360,6 +366,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       selectedRouteId = null,
       previewRouteId = null,
       highlightedContextId = null,
+      traceHighlight = null,
+      onClearTraceHighlight,
+      onInspectBuilding,
+      onOpenIntervention,
+      onOpenCapacity,
       replayNonce = 0,
       conveyorMotion = "on",
       onSelectRoute,
@@ -420,6 +431,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       zoom: number;
       hoveredId: string | null;
       activeRouteId: string | null;
+      traceHighlight: IsoTraceHighlight | null;
       hitRegions: HitRegion[];
     };
     const staticLayerRef = useRef<StaticLayerCache | null>(null);
@@ -445,6 +457,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     const highlightedContextIdRef = useRef<string | null>(highlightedContextId);
     highlightedContextIdRef.current = highlightedContextId;
 
+    const traceHighlightRef = useRef<IsoTraceHighlight | null>(traceHighlight);
+    traceHighlightRef.current = traceHighlight;
+
     const hoveredRouteIdRef = useRef<string | null>(null);
     const hoveredContextIdRef = useRef<string | null>(null);
     const routeLaunchAtRef = useRef<Map<string, number>>(new Map());
@@ -467,17 +482,21 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         }
       }
       requestRenderRef.current();
-    }, [replayNonce, selectedRouteId, previewRouteId, highlightedContextId, scene, conveyorMotion]);
+    }, [replayNonce, selectedRouteId, previewRouteId, highlightedContextId, traceHighlight, scene, conveyorMotion]);
 
     useEffect(() => {
       if (selectedRouteId) {
         setPinned(null);
+        setPinnedNodeId(null);
+        setPinnedPrimId(null);
         setPinnedModelTargetId(null);
       }
     }, [selectedRouteId]);
 
     useEffect(() => {
       setPinned(null);
+      setPinnedNodeId(null);
+      setPinnedPrimId(null);
       setPinnedModelTargetId(null);
       setHovered(null);
     }, [profileResetKey]);
@@ -529,6 +548,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     const hoveredRef = useRef(hovered);
     hoveredRef.current = hovered;
     const [pinned, setPinned] = useState<InspectInfo | null>(null);
+    const [pinnedNodeId, setPinnedNodeId] = useState<string | null>(null);
+    const [pinnedPrimId, setPinnedPrimId] = useState<string | null>(null);
     const [pinnedModelTargetId, setPinnedModelTargetId] = useState<string | null>(null);
     const [draftHarness, setDraftHarness] = useState<string>("pi");
     const [draftModel, setDraftModel] = useState<string>("");
@@ -570,16 +591,26 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       activeBuildingModelTarget?.current_model,
     ]);
 
-    const pinHitInspect = useCallback((hit: HitRegion | null) => {
-      if (!hit?.inspect) {
-        setPinned(null);
-        setPinnedModelTargetId(null);
-        return;
-      }
-      setPinned(hit.inspect);
-      const bm = buildingModelIndexRef.current.byPrim.get(hit.id) ?? null;
-      setPinnedModelTargetId(bm ? bm.id : null);
-    }, []);
+    const pinHitInspect = useCallback(
+      (hit: HitRegion | null) => {
+        if (!hit?.inspect) {
+          setPinned(null);
+          setPinnedNodeId(null);
+          setPinnedPrimId(null);
+          setPinnedModelTargetId(null);
+          return;
+        }
+        setPinned(hit.inspect);
+        setPinnedNodeId(hit.nodeId || null);
+        setPinnedPrimId(hit.id || null);
+        const bm = buildingModelIndexRef.current.byPrim.get(hit.id) ?? null;
+        setPinnedModelTargetId(bm ? bm.id : null);
+        if (onInspectBuilding && hit.nodeId) {
+          onInspectBuilding(hit.nodeId, hit.id, hit.inspect);
+        }
+      },
+      [onInspectBuilding]
+    );
 
     const submitBuildingModelUpdate = useCallback(
       async (target: BuildingModelTarget, nextModel: string | null, nextHarness?: string) => {
@@ -834,6 +865,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         }
         if (e.code === "Escape") {
           setPinned(null);
+          setPinnedNodeId(null);
+          setPinnedPrimId(null);
           setPinnedModelTargetId(null);
         }
       };
@@ -1042,6 +1075,85 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         const activeRoute = activeRouteId
           ? visibleRoutes.find((r) => r.id === activeRouteId) ?? null
           : null;
+
+        const activeTrace = traceHighlightRef.current;
+        const traceNodeSet = activeTrace ? new Set(activeTrace.nodeIds) : null;
+        const traceRouteSet = activeTrace ? new Set(activeTrace.routeIds) : null;
+        const traceBeltSet = activeTrace ? new Set(activeTrace.beltKeys) : null;
+        const traceProjectSet = activeTrace ? new Set(activeTrace.projectIds) : null;
+
+        const isTraceNodeHighlighted = (nodeId: string): boolean => {
+          if (!activeTrace || !traceNodeSet) return true;
+          if (!nodeId) return false;
+          if (traceNodeSet.has(nodeId)) return true;
+          if (nodeId.startsWith("proj:")) {
+            const pid = nodeId.slice("proj:".length);
+            if (traceProjectSet?.has(pid)) return true;
+          }
+          if (nodeId.startsWith("project:")) {
+            const rest = nodeId.slice("project:".length);
+            if (traceProjectSet?.has(rest)) return true;
+          }
+          if (nodeId.startsWith("fs:")) {
+            const pid = nodeId.slice("fs:".length).split("@")[0];
+            if (traceProjectSet?.has(pid)) return true;
+          }
+          return false;
+        };
+
+        const isTraceBeltHighlighted = (routeKey: string): boolean => {
+          if (!activeTrace || !traceBeltSet) return true;
+          if (traceBeltSet.has(routeKey)) return true;
+          if (routeKey.startsWith("project:")) {
+            const pid = routeKey.slice("project:".length);
+            if (traceProjectSet?.has(pid)) return true;
+          }
+          return false;
+        };
+
+        const isTraceRouteHighlighted = (route: RouteDecisionViz): boolean => {
+          if (!activeTrace || !traceRouteSet) return true;
+          if (traceRouteSet.has(route.id)) return true;
+          if (isTraceNodeHighlighted(route.target_node_id)) return true;
+          return false;
+        };
+
+        const drawTraceHalo = (
+          hctx: CanvasRenderingContext2D,
+          node: DraggableNodeInfo,
+          ox: number,
+          oy: number
+        ) => {
+          const pulse = 0.5 + 0.5 * Math.sin(now * 0.0055);
+          const pad = 0.55 + pulse * 0.28;
+          const h0 = toScreen(node.anchor.x + ox - pad, node.anchor.y + oy - pad, 0.07);
+          const h1 = toScreen(node.anchor.x + ox + node.width + pad, node.anchor.y + oy - pad, 0.07);
+          const h2 = toScreen(
+            node.anchor.x + ox + node.width + pad,
+            node.anchor.y + oy + node.depth + pad,
+            0.07
+          );
+          const h3 = toScreen(
+            node.anchor.x + ox - pad,
+            node.anchor.y + oy + node.depth + pad,
+            0.07
+          );
+          hctx.save();
+          hctx.beginPath();
+          hctx.moveTo(h0.x, h0.y);
+          hctx.lineTo(h1.x, h1.y);
+          hctx.lineTo(h2.x, h2.y);
+          hctx.lineTo(h3.x, h3.y);
+          hctx.closePath();
+          hctx.globalAlpha = 0.12 + pulse * 0.1;
+          hctx.fillStyle = "#f59e0b";
+          hctx.fill();
+          hctx.globalAlpha = 0.78 + pulse * 0.22;
+          hctx.strokeStyle = "#d97706";
+          hctx.lineWidth = 2.4;
+          hctx.stroke();
+          hctx.restore();
+        };
 
         const {
           connectors,
@@ -1626,6 +1738,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           for (const cap of captions) {
             const node = nodeMap.get(cap.node_id);
             if (!node) continue;
+            const dimmedByTrace = activeTrace !== null && !isTraceNodeHighlighted(cap.node_id);
             const isDragged = activeDrag?.nodeId === cap.node_id;
             const ox = isDragged ? dragIsoDelta.x : 0;
             const oy = isDragged ? dragIsoDelta.y : 0;
@@ -1660,6 +1773,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             const top = cy - pillH * 0.5;
 
             cctx.save();
+            if (dimmedByTrace) cctx.globalAlpha = 0.22;
             cctx.fillStyle = "rgba(255, 255, 255, 0.92)";
             cctx.strokeStyle = "#cbd5e1";
             cctx.lineWidth = 1;
@@ -1686,6 +1800,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           isActive: boolean,
           outHits: HitRegion[]
         ) => {
+          const dimmedByTrace = activeTrace !== null && !isTraceRouteHighlighted(route);
+          if (dimmedByTrace) {
+            rctx.save();
+            rctx.globalAlpha = 0.15;
+          }
           const fromNode = route.from_node_id ?? "belt";
           const fromDx = activeDrag?.nodeId === fromNode ? dragIsoDelta.x : 0;
           const fromDy = activeDrag?.nodeId === fromNode ? dragIsoDelta.y : 0;
@@ -1748,6 +1867,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               },
             });
           }
+          if (dimmedByTrace) {
+            rctx.restore();
+          }
         };
 
         const renderOneExternalCable = (
@@ -1787,6 +1909,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           mt: Extract<RenderPrimitive, { kind: "model_tag" }>,
           outHits: HitRegion[]
         ) => {
+          const dimmedByTrace = activeTrace !== null && !isTraceNodeHighlighted(mt.node_id);
+          if (dimmedByTrace) {
+            mctx.save();
+            mctx.globalAlpha = 0.18;
+          }
           const isDragged = activeDrag?.nodeId === mt.node_id;
           const ox = isDragged ? dragIsoDelta.x : 0;
           const oy = isDragged ? dragIsoDelta.y : 0;
@@ -1809,6 +1936,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                   ? "#15803d"
                   : "#64748b",
           });
+          if (dimmedByTrace) {
+            mctx.restore();
+          }
         };
 
         const renderActionChips = (actx: CanvasRenderingContext2D, outHits: HitRegion[]) => {
@@ -1843,18 +1973,25 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         const renderBeltRuns = (bctx: CanvasRenderingContext2D, outHits: HitRegion[]) => {
           for (const belt of beltRuns) {
             const isHovered = hoveredIdRef.current === belt.id;
+            const beltHighlighted = isTraceBeltHighlighted(belt.route_key);
+            const dimmedByTrace = activeTrace !== null && !beltHighlighted;
             const liveActive =
               (belt.route_key === "mixed_trunk" && trunkActiveByParcel) ||
               (belt.route_key === "burst_in" && burstInActiveByParcel) ||
               (belt.route_key === "outbound_chat" && outboundChatActiveByParcel) ||
               activeBranchKeys.has(belt.route_key);
             const activeFlow =
-              motionMode !== "off" &&
-              (liveActive ||
-                (belt.active_flow &&
-                  (belt.route_key === "burst_in" ||
-                    belt.route_key === "outbound_chat" ||
-                    anyParcelMoving)));
+              (activeTrace !== null && beltHighlighted) ||
+              (motionMode !== "off" &&
+                (liveActive ||
+                  (belt.active_flow &&
+                    (belt.route_key === "burst_in" ||
+                      belt.route_key === "outbound_chat" ||
+                      anyParcelMoving))));
+            if (dimmedByTrace) {
+              bctx.save();
+              bctx.globalAlpha = 0.16;
+            }
             const poly = drawIsoBeltRun(
               bctx,
               toScreen,
@@ -1863,8 +2000,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               activeFlow,
               phaseClockMs,
               cam.zoom,
-              isHovered
+              isHovered || (activeTrace !== null && beltHighlighted)
             );
+            if (dimmedByTrace) {
+              bctx.restore();
+            }
             if (poly.length > 0) {
               outHits.push({
                 id: belt.id,
@@ -1930,7 +2070,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             sl.panY !== cam.panY ||
             sl.zoom !== cam.zoom ||
             sl.hoveredId !== hoveredIdRef.current ||
-            sl.activeRouteId !== activeRouteId;
+            sl.activeRouteId !== activeRouteId ||
+            sl.traceHighlight !== activeTrace;
 
           if (!sl || needsRebuild) {
             const off = sl?.canvas ?? document.createElement("canvas");
@@ -1951,7 +2092,14 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                 if (conn.animated) continue;
                 const a = toScreen(conn.from.x, conn.from.y, conn.from.z);
                 const b = toScreen(conn.to.x, conn.to.y, conn.to.z);
-                drawConnectorArrow(sctx, a, b, conn.color, conn.dashed, false, now);
+                if (activeTrace) {
+                  sctx.save();
+                  sctx.globalAlpha = 0.22;
+                  drawConnectorArrow(sctx, a, b, conn.color, conn.dashed, false, now);
+                  sctx.restore();
+                } else {
+                  drawConnectorArrow(sctx, a, b, conn.color, conn.dashed, false, now);
+                }
               }
 
               // Always-visible floor conveyor belts (drawn under nodes & docks)
@@ -1961,6 +2109,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               for (const node of cache.sortedNodes) {
                 const prims = byNode.get(node.node_id);
                 if (!prims) continue;
+                const nodeDimmed = activeTrace !== null && !isTraceNodeHighlighted(node.node_id);
+                if (nodeDimmed) {
+                  sctx.save();
+                  sctx.globalAlpha = 0.17;
+                }
 
                 const s0 = toScreen(node.anchor.x + 0.3, node.anchor.y + 0.3, -0.35);
                 const s1 = toScreen(node.anchor.x + node.width + 0.3, node.anchor.y + 0.3, -0.35);
@@ -1982,6 +2135,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                 for (const prim of prims) {
                   if (isDynamicNodePrim(prim)) continue;
                   renderNodePrimitive(sctx, prim, 0, 0, false, staticHits);
+                }
+                if (nodeDimmed) {
+                  sctx.restore();
                 }
               }
 
@@ -2026,6 +2182,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               zoom: cam.zoom,
               hoveredId: hoveredIdRef.current,
               activeRouteId,
+              traceHighlight: activeTrace,
               hitRegions: staticHits,
             };
             staticLayerRef.current = sl;
@@ -2090,12 +2247,28 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             }
           }
 
+          if (activeTrace) {
+            for (const node of cache.sortedNodes) {
+              if (isTraceNodeHighlighted(node.node_id)) {
+                drawTraceHalo(ctx, node, 0, 0);
+              }
+            }
+          }
+
           for (const node of cache.sortedNodes) {
             const prims = byNode.get(node.node_id);
             if (!prims) continue;
+            const nodeDimmed = activeTrace !== null && !isTraceNodeHighlighted(node.node_id);
+            if (nodeDimmed) {
+              ctx.save();
+              ctx.globalAlpha = 0.17;
+            }
             for (const prim of prims) {
               if (!isDynamicNodePrim(prim)) continue;
               renderNodePrimitive(ctx, prim, 0, 0, false, hitRegions);
+            }
+            if (nodeDimmed) {
+              ctx.restore();
             }
           }
 
@@ -2217,6 +2390,15 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             const ox = isDragged ? dragIsoDelta.x : 0;
             const oy = isDragged ? dragIsoDelta.y : 0;
             const isRouteTarget = activeRoute?.target_node_id === node.node_id;
+            const nodeDimmed = activeTrace !== null && !isTraceNodeHighlighted(node.node_id);
+
+            if (activeTrace !== null && !nodeDimmed) {
+              drawTraceHalo(ctx, node, ox, oy);
+            }
+            if (nodeDimmed) {
+              ctx.save();
+              ctx.globalAlpha = 0.17;
+            }
 
             const s0 = toScreen(node.anchor.x + ox + 0.3, node.anchor.y + oy + 0.3, -0.35);
             const s1 = toScreen(
@@ -2281,6 +2463,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
             for (const prim of prims) {
               renderNodePrimitive(ctx, prim, ox, oy, isDragged, hitRegions);
+            }
+            if (nodeDimmed) {
+              ctx.restore();
             }
           }
 
@@ -2484,7 +2669,10 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           (anyParcelMoving && !showcaseState && motionMode !== "off");
         lastThrottleMs = hasBriskMotion ? 16 : 48;
         const keepAnimating =
-          hasBriskMotion || cache.hasAnimatedPrimitives || activeRoute !== null;
+          hasBriskMotion ||
+          cache.hasAnimatedPrimitives ||
+          activeRoute !== null ||
+          activeTrace !== null;
         if (keepAnimating) {
           scheduleDraw(false);
         }
@@ -2822,15 +3010,15 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           if (hit.inspect) {
             pinHitInspect(hit);
           }
-        } else if (panOnly && hit?.inspect) {
-          pinHitInspect(hit);
-        } else if (hit?.inspect && buildingModelIndexRef.current.byPrim.has(hit.id)) {
+        } else if (hit?.inspect) {
           pinHitInspect(hit);
         } else {
           if (onSelectContext && highlightedContextIdRef.current) {
             onSelectContext(null);
           }
           setPinned(null);
+          setPinnedNodeId(null);
+          setPinnedPrimId(null);
           setPinnedModelTargetId(null);
         }
       }
@@ -2921,6 +3109,31 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         onWheel={handleWheel}
       >
         <canvas ref={canvasRef} className="iso-canvas" />
+
+        {traceHighlight && (
+          <div
+            className="iso-trace-banner"
+            onPointerDown={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+          >
+            <span className="iso-trace-dot" />
+            <span className="iso-trace-label">
+              Tracing: <strong>{traceHighlight.label || traceHighlight.messageId || "Message"}</strong>
+              {traceHighlight.nodeIds.length > 0 && (
+                <> · {traceHighlight.nodeIds.length} buildings</>
+              )}
+            </span>
+            {onClearTraceHighlight && (
+              <button
+                type="button"
+                className="iso-trace-clear"
+                onClick={onClearTraceHighlight}
+              >
+                Clear Trace
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Subtle bottom-left zoom & gesture bar */}
         <div className="viewport-footer-controls">
@@ -3219,6 +3432,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                   className="pin-close"
                   onClick={() => {
                     setPinned(null);
+                    setPinnedNodeId(null);
+                    setPinnedPrimId(null);
                     setPinnedModelTargetId(null);
                   }}
                   title="Close (Esc)"
@@ -3376,6 +3591,48 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                     {savingBuildingModel ? "…" : "Apply"}
                   </button>
                 </form>
+              </div>
+            )}
+            {pinnedNodeId && (onInspectBuilding || onOpenIntervention || onOpenCapacity) && (
+              <div className="pinned-workbench-actions">
+                {onInspectBuilding && (
+                  <button
+                    type="button"
+                    className="iso-tooltip-btn primary"
+                    onClick={() =>
+                      onInspectBuilding(pinnedNodeId, pinnedPrimId ?? pinnedNodeId, pinned)
+                    }
+                  >
+                    Execution Debugger
+                  </button>
+                )}
+                {onOpenIntervention &&
+                  (pinnedNodeId.startsWith("project:") ||
+                    pinnedNodeId.startsWith("proj:") ||
+                    pinnedNodeId.startsWith("fs:") ||
+                    pinnedNodeId === "lane_ops" ||
+                    pinnedNodeId === "system_ops" ||
+                    pinnedNodeId === "belt" ||
+                    pinnedNodeId === "human_trier" ||
+                    pinnedNodeId === "goal_director" ||
+                    pinnedNodeId === "scheduler") && (
+                    <button
+                      type="button"
+                      className="iso-tooltip-btn"
+                      onClick={() => onOpenIntervention(pinnedNodeId, pinned)}
+                    >
+                      Live Intervene
+                    </button>
+                  )}
+                {onOpenCapacity && pinnedNodeId === "cluster_mesh" && (
+                  <button
+                    type="button"
+                    className="iso-tooltip-btn"
+                    onClick={onOpenCapacity}
+                  >
+                    Cluster Resources
+                  </button>
+                )}
               </div>
             )}
           </div>

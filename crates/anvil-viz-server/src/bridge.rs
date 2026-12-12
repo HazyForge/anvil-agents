@@ -389,6 +389,7 @@ pub enum ServerWireMsg {
     },
     ContextsUpdated,
     GoalsUpdated,
+    WorkbenchUpdated,
     ProfilesUpdated {
         catalog: anvil_protocol::ProfileCatalogDto,
     },
@@ -1582,6 +1583,9 @@ impl LiveBridge {
                     crate::daemon_attach::DaemonPumpUpdate::GoalsChanged => {
                         let _ = tx.send(ServerWireMsg::GoalsUpdated);
                     }
+                    crate::daemon_attach::DaemonPumpUpdate::WorkbenchChanged => {
+                        let _ = tx.send(ServerWireMsg::WorkbenchUpdated);
+                    }
                     crate::daemon_attach::DaemonPumpUpdate::WorkspaceSyncConflictsChanged => {
                         let conflicts = cli
                             .list_workspace_sync_conflicts(None)
@@ -1974,6 +1978,10 @@ impl LiveBridge {
             cached: false,
             subscriptions: anvil_agentd::telemetry::merge_cluster_subscription_quotas(subs),
         })
+    }
+
+    pub fn daemon_client(&self) -> Option<&anvil_agentd::DaemonClient> {
+        self.daemon_client.as_ref()
     }
 
     pub async fn get_cluster_doctor(&self) -> Result<anvil_protocol::ClusterDoctorReport, String> {
@@ -2579,21 +2587,42 @@ impl LiveBridge {
     async fn current_daemon_topology(&self) -> Option<anvil_iso::DaemonTopologyViz> {
         let health = self.daemon_health().await?;
         let cluster = self.daemon_cluster().await;
+        let capacity = match self.daemon_client.as_ref() {
+            Some(cli) => cli.get_cluster_capacity_report(false).await.ok(),
+            None => None,
+        };
+        let find_cap = |nid: &str, lbl: &str| {
+            capacity.as_ref().and_then(|rep| {
+                rep.machines
+                    .iter()
+                    .find(|m| m.node_id == nid || m.node_label.eq_ignore_ascii_case(lbl))
+            })
+        };
         let peers = cluster
             .as_ref()
             .map(|c| {
                 c.peers
                     .iter()
-                    .map(|p| anvil_iso::DaemonPeerViz {
-                        node_id: p.node_id.to_string(),
-                        label: p.label.clone(),
-                        role: p.role.clone(),
-                        mesh_provider: c.mesh.provider.to_string(),
-                        online: p.online,
-                        os: p.platform.os.clone(),
-                        environment: p.platform.environment.clone(),
-                        capabilities: p.platform.capabilities.clone(),
-                        harnesses: p.harnesses.clone(),
+                    .map(|p| {
+                        let cap = find_cap(p.node_id.as_str(), &p.label);
+                        anvil_iso::DaemonPeerViz {
+                            node_id: p.node_id.to_string(),
+                            label: p.label.clone(),
+                            role: p.role.clone(),
+                            mesh_provider: c.mesh.provider.to_string(),
+                            online: p.online,
+                            os: p.platform.os.clone(),
+                            environment: p.platform.environment.clone(),
+                            capabilities: p.platform.capabilities.clone(),
+                            harnesses: p.harnesses.clone(),
+                            cpu_pct: cap.and_then(|m| m.cpu_usage_percent.map(|v| v.round() as u32)),
+                            mem_pct: cap.and_then(|m| m.mem_used_percent.map(|v| v.round() as u32)),
+                            disk_pct: cap.and_then(|m| m.disk_used_percent.map(|v| v.round() as u32)),
+                            active_builders: cap.map(|m| m.active_agents.len()).unwrap_or(0),
+                            waiting_agents: cap.map(|m| m.waiting_agents_count).unwrap_or(0),
+                            pressure_level: cap.map(|m| format!("{:?}", m.pressure_level).to_lowercase()),
+                            availability_label: cap.map(|m| m.estimated_availability.clone()),
+                        }
                     })
                     .collect()
             })
@@ -2606,6 +2635,7 @@ impl LiveBridge {
             .as_ref()
             .map(|c| c.self_harnesses.clone())
             .unwrap_or_default();
+        let self_cap = find_cap(health.node.node_id.as_str(), &health.node.label);
         Some(anvil_iso::DaemonTopologyViz {
             attached: true,
             role: health.role.as_str().to_string(),
@@ -2617,6 +2647,13 @@ impl LiveBridge {
             self_environment: self_plat.environment,
             self_capabilities: self_plat.capabilities,
             self_harnesses,
+            self_cpu_pct: self_cap.and_then(|m| m.cpu_usage_percent.map(|v| v.round() as u32)),
+            self_mem_pct: self_cap.and_then(|m| m.mem_used_percent.map(|v| v.round() as u32)),
+            self_disk_pct: self_cap.and_then(|m| m.disk_used_percent.map(|v| v.round() as u32)),
+            self_active_builders: self_cap.map(|m| m.active_agents.len()).unwrap_or(0),
+            self_waiting_agents: self_cap.map(|m| m.waiting_agents_count).unwrap_or(0),
+            self_pressure_level: self_cap.map(|m| format!("{:?}", m.pressure_level).to_lowercase()),
+            self_availability_label: self_cap.map(|m| m.estimated_availability.clone()),
             peers,
         })
     }
@@ -10377,10 +10414,40 @@ fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
             title: work_item.title,
             error,
         },
+        ProjectEvent::WorkReopened {
+            project_id,
+            work_item,
+            ..
+        } => VizEvent::WorkAmended {
+            project_id: project_id.to_string(),
+            work_id: work_item.id.to_string(),
+            title: work_item.title,
+            priority: Some(work_item.priority),
+        },
+        ProjectEvent::WorkEvidenceRecorded {
+            project_id,
+            work_item_id,
+            evidence,
+        } => VizEvent::WorkProgressUpdated {
+            project_id: project_id.to_string(),
+            work_id: work_item_id.to_string(),
+            progress: format!("Evidence [{}]: {}", evidence.status, evidence.title),
+        },
+        ProjectEvent::WorkReviewUpdated {
+            project_id,
+            work_item_id,
+            review_status,
+            note,
+        } => VizEvent::WorkProgressUpdated {
+            project_id: project_id.to_string(),
+            work_id: work_item_id.to_string(),
+            progress: note.unwrap_or_else(|| format!("Review: {}", review_status.as_str())),
+        },
         ProjectEvent::KbUpdated { project_id, slug } => VizEvent::KbUpdated {
             project_id: project_id.to_string(),
             title: slug.clone(),
             slug,
+            content: String::new(),
         },
         ProjectEvent::ScheduledTaskChanged { task, action } => {
             let (schedule_kind, interval_secs, next_run_at) = match task.schedule {

@@ -24,7 +24,7 @@ pub use project::{Project, default_agent_name};
 pub use stack::ProjectStack;
 pub use work_item::{
     HUMAN_TRIER_AGENT_NAME, NewWorkItem, SteeringNote, WorkItem, WorkItemStatus,
-    is_human_trier_agent,
+    WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, is_human_trier_agent,
 };
 pub use worker::{
     ContextPolicy, DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT,

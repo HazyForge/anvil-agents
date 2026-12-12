@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use anvil_protocol::{
     AuthScope, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClaimedDeviceTokenDto,
     ClientSurface, DaemonEvent, DaemonEventEnvelope, DaemonWireFrame, DailyModelUsageDto,
-    DailyProviderUsageDto, DailyUsageAnalyticsDto, EventCursor, GlobalGoalDto, GlobalGoalStatus,
-    GoalDispatchDto, GoalDispatchStatus, NodeId, NotificationHookDto, NotificationHookTarget,
-    PairedDeviceDto, PairingCodeDto, PendingReplyItem, ProviderPaceInsightDto, QuestionPromptDto,
-    SubscriptionQuotasSnapshot, SubscriptionTopic,
+    DailyProviderUsageDto, DailyUsageAnalyticsDto, EventCursor, ExecutionCheckpointDto,
+    ExecutionSpanDto, GlobalGoalDto, GlobalGoalStatus, GoalDispatchDto, GoalDispatchStatus,
+    InterventionRecordDto, NodeId, NotificationHookDto, NotificationHookTarget, PairedDeviceDto,
+    PairingCodeDto, PendingReplyItem, PlacementDecisionRecordDto, ProviderPaceInsightDto,
+    QuestionPromptDto, SubscriptionQuotasSnapshot, SubscriptionTopic,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -265,7 +266,51 @@ impl DaemonStore {
                 PRIMARY KEY (date_utc, provider, harness, model)
             );
             CREATE INDEX IF NOT EXISTS idx_model_daily_usage_date
-                ON model_daily_usage(date_utc DESC);",
+                ON model_daily_usage(date_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS execution_spans (
+                span_id TEXT PRIMARY KEY,
+                building_id TEXT NOT NULL,
+                project_id TEXT,
+                work_item_id TEXT,
+                burst_id TEXT,
+                status TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                span_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_execution_spans_building_started
+                ON execution_spans(building_id, started_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_execution_spans_project_started
+                ON execution_spans(project_id, started_at DESC);
+
+            CREATE TABLE IF NOT EXISTS execution_checkpoints (
+                checkpoint_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                checkpoint_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_execution_checkpoints_project_created
+                ON execution_checkpoints(project_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS interventions (
+                intervention_id TEXT PRIMARY KEY,
+                project_id TEXT,
+                created_at TEXT NOT NULL,
+                intervention_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_interventions_project_created
+                ON interventions(project_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS placement_decisions (
+                decision_id TEXT PRIMARY KEY,
+                project_id TEXT,
+                chosen_node_id TEXT,
+                created_at TEXT NOT NULL,
+                decision_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_placement_decisions_created
+                ON placement_decisions(created_at DESC);",
         )
         .map_err(sqlite_err)?;
 
@@ -353,7 +398,11 @@ impl DaemonStore {
                  DELETE FROM pending_replies;
                  DELETE FROM question_prompts;
                  DELETE FROM global_goals;
-                 DELETE FROM goal_dispatches;",
+                 DELETE FROM goal_dispatches;
+                 DELETE FROM execution_spans;
+                 DELETE FROM execution_checkpoints;
+                 DELETE FROM interventions;
+                 DELETE FROM placement_decisions;",
             )
             .map_err(sqlite_err)?;
             Ok(())
@@ -2341,6 +2390,331 @@ impl DaemonStore {
             model_daily,
         })
     }
+
+    // -----------------------------------------------------------------------
+    // ANV-14..ANV-24 Workbench Stores (Spans, Checkpoints, Interventions, Placements)
+    // -----------------------------------------------------------------------
+
+    pub fn upsert_execution_span(&self, span: &ExecutionSpanDto) -> Result<()> {
+        let json = serde_json::to_string(span)?;
+        let started = format_ts(&span.started_at);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO execution_spans (
+                    span_id, building_id, project_id, work_item_id, burst_id, status, started_at, span_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(span_id) DO UPDATE SET
+                    building_id = excluded.building_id,
+                    project_id = excluded.project_id,
+                    work_item_id = excluded.work_item_id,
+                    burst_id = excluded.burst_id,
+                    status = excluded.status,
+                    started_at = excluded.started_at,
+                    span_json = excluded.span_json",
+                params![
+                    &span.span_id,
+                    &span.building_id,
+                    &span.project_id,
+                    &span.work_item_id,
+                    &span.burst_id,
+                    &span.status,
+                    &started,
+                    &json,
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn list_execution_spans_for_building(
+        &self,
+        building_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ExecutionSpanDto>> {
+        let cap = limit.clamp(1, 200) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT span_json FROM execution_spans
+                     WHERE building_id = ?1
+                     ORDER BY started_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![building_id, cap], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                if let Ok(parsed) = serde_json::from_str::<ExecutionSpanDto>(&raw) {
+                    out.push(parsed);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_execution_spans_for_project(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ExecutionSpanDto>> {
+        let cap = limit.clamp(1, 200) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT span_json FROM execution_spans
+                     WHERE project_id = ?1
+                     ORDER BY started_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![project_id, cap], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                if let Ok(parsed) = serde_json::from_str::<ExecutionSpanDto>(&raw) {
+                    out.push(parsed);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_execution_spans_for_work_item(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ExecutionSpanDto>> {
+        let cap = limit.clamp(1, 100) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT span_json FROM execution_spans
+                     WHERE project_id = ?1 AND (work_item_id = ?2 OR work_item_id IS NULL)
+                     ORDER BY started_at DESC
+                     LIMIT ?3",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![project_id, work_item_id, cap], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                if let Ok(parsed) = serde_json::from_str::<ExecutionSpanDto>(&raw) {
+                    if parsed.work_item_id.as_deref() == Some(work_item_id)
+                        || parsed.input_text.contains(work_item_id)
+                        || parsed.actual_prompt.contains(work_item_id)
+                    {
+                        out.push(parsed);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_execution_checkpoint(&self, cp: &ExecutionCheckpointDto) -> Result<()> {
+        let json = serde_json::to_string(cp)?;
+        let created = format_ts(&cp.created_at);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO execution_checkpoints (
+                    checkpoint_id, project_id, status, created_at, checkpoint_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(checkpoint_id) DO UPDATE SET
+                    project_id = excluded.project_id,
+                    status = excluded.status,
+                    checkpoint_json = excluded.checkpoint_json",
+                params![&cp.checkpoint_id, &cp.project_id, &cp.status, &created, &json],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn get_execution_checkpoint(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<Option<ExecutionCheckpointDto>> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT checkpoint_json FROM execution_checkpoints WHERE checkpoint_id = ?1",
+                    params![checkpoint_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            match raw {
+                Some(s) => Ok(serde_json::from_str(&s).ok()),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn list_execution_checkpoints(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<ExecutionCheckpointDto>> {
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            if let Some(pid) = project_id {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT checkpoint_json FROM execution_checkpoints
+                         WHERE project_id = ?1
+                         ORDER BY created_at DESC
+                         LIMIT 100",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![pid], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    if let Ok(cp) = serde_json::from_str::<ExecutionCheckpointDto>(&row.map_err(sqlite_err)?) {
+                        out.push(cp);
+                    }
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT checkpoint_json FROM execution_checkpoints
+                         ORDER BY created_at DESC
+                         LIMIT 100",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    if let Ok(cp) = serde_json::from_str::<ExecutionCheckpointDto>(&row.map_err(sqlite_err)?) {
+                        out.push(cp);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_intervention(&self, rec: &InterventionRecordDto) -> Result<()> {
+        let json = serde_json::to_string(rec)?;
+        let created = format_ts(&rec.created_at);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO interventions (
+                    intervention_id, project_id, created_at, intervention_json
+                 ) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(intervention_id) DO UPDATE SET
+                    project_id = excluded.project_id,
+                    intervention_json = excluded.intervention_json",
+                params![&rec.intervention_id, &rec.project_id, &created, &json],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn list_interventions(
+        &self,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<InterventionRecordDto>> {
+        let cap = limit.clamp(1, 200) as i64;
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            if let Some(pid) = project_id {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT intervention_json FROM interventions
+                         WHERE project_id = ?1
+                         ORDER BY created_at DESC
+                         LIMIT ?2",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![pid, cap], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    if let Ok(rec) = serde_json::from_str::<InterventionRecordDto>(&row.map_err(sqlite_err)?) {
+                        out.push(rec);
+                    }
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT intervention_json FROM interventions
+                         ORDER BY created_at DESC
+                         LIMIT ?1",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![cap], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    if let Ok(rec) = serde_json::from_str::<InterventionRecordDto>(&row.map_err(sqlite_err)?) {
+                        out.push(rec);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn insert_placement_decision(&self, decision: &PlacementDecisionRecordDto) -> Result<()> {
+        let json = serde_json::to_string(decision)?;
+        let created = format_ts(&decision.timestamp);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO placement_decisions (
+                    decision_id, project_id, chosen_node_id, created_at, decision_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(decision_id) DO UPDATE SET
+                    decision_json = excluded.decision_json",
+                params![
+                    &decision.decision_id,
+                    &decision.project_id,
+                    &decision.chosen_node_id,
+                    &created,
+                    &json,
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn list_recent_placement_decisions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PlacementDecisionRecordDto>> {
+        let cap = limit.clamp(1, 200) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT decision_json FROM placement_decisions
+                     ORDER BY created_at DESC
+                     LIMIT ?1",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![cap], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let Ok(d) = serde_json::from_str::<PlacementDecisionRecordDto>(&row.map_err(sqlite_err)?) {
+                    out.push(d);
+                }
+            }
+            Ok(out)
+        })
+    }
 }
 
 fn goal_status_rank(status: anvil_protocol::GlobalGoalStatus) -> u8 {
@@ -2413,6 +2787,11 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::BuilderToolActivity { .. } => "builder_tool_activity",
         DaemonEvent::BuilderPlanUpdated { .. } => "builder_plan_updated",
         DaemonEvent::BuilderTokenUsage { .. } => "builder_token_usage",
+        DaemonEvent::BuilderReasoningUpdated { .. } => "builder_reasoning_updated",
+        DaemonEvent::ExecutionSpanRecorded { .. } => "execution_span_recorded",
+        DaemonEvent::ExecutionCheckpointUpdated { .. } => "execution_checkpoint_updated",
+        DaemonEvent::InterventionUpdated { .. } => "intervention_updated",
+        DaemonEvent::PlacementDecisionRecorded { .. } => "placement_decision_recorded",
         DaemonEvent::LlmUsageRecorded { .. } => "llm_usage_recorded",
         DaemonEvent::LeadershipChanged { .. } => "leadership_changed",
         DaemonEvent::PeerStatusChanged { .. } => "peer_status_changed",
@@ -2623,6 +3002,93 @@ fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnve
                 *cached_input_tokens,
                 &format_ts(&envelope.timestamp),
             )?;
+        }
+        DaemonEvent::ExecutionSpanRecorded { span } => {
+            let span_json = serde_json::to_string(span)?;
+            let started = format_ts(&span.started_at);
+            tx.execute(
+                "INSERT INTO execution_spans (
+                    span_id, building_id, project_id, work_item_id, burst_id, status, started_at, span_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(span_id) DO UPDATE SET
+                    building_id = excluded.building_id,
+                    project_id = excluded.project_id,
+                    work_item_id = excluded.work_item_id,
+                    burst_id = excluded.burst_id,
+                    status = excluded.status,
+                    started_at = excluded.started_at,
+                    span_json = excluded.span_json",
+                params![
+                    &span.span_id,
+                    &span.building_id,
+                    &span.project_id,
+                    &span.work_item_id,
+                    &span.burst_id,
+                    &span.status,
+                    &started,
+                    &span_json,
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+        DaemonEvent::ExecutionCheckpointUpdated { checkpoint } => {
+            let cp_json = serde_json::to_string(checkpoint)?;
+            let created = format_ts(&checkpoint.created_at);
+            tx.execute(
+                "INSERT INTO execution_checkpoints (
+                    checkpoint_id, project_id, status, created_at, checkpoint_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(checkpoint_id) DO UPDATE SET
+                    project_id = excluded.project_id,
+                    status = excluded.status,
+                    checkpoint_json = excluded.checkpoint_json",
+                params![
+                    &checkpoint.checkpoint_id,
+                    &checkpoint.project_id,
+                    &checkpoint.status,
+                    &created,
+                    &cp_json,
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+        DaemonEvent::InterventionUpdated { intervention } => {
+            let int_json = serde_json::to_string(intervention)?;
+            let created = format_ts(&intervention.created_at);
+            tx.execute(
+                "INSERT INTO interventions (
+                    intervention_id, project_id, created_at, intervention_json
+                 ) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(intervention_id) DO UPDATE SET
+                    project_id = excluded.project_id,
+                    intervention_json = excluded.intervention_json",
+                params![
+                    &intervention.intervention_id,
+                    &intervention.project_id,
+                    &created,
+                    &int_json,
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+        DaemonEvent::PlacementDecisionRecorded { decision } => {
+            let dec_json = serde_json::to_string(decision)?;
+            let created = format_ts(&decision.timestamp);
+            tx.execute(
+                "INSERT INTO placement_decisions (
+                    decision_id, project_id, chosen_node_id, created_at, decision_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(decision_id) DO UPDATE SET
+                    decision_json = excluded.decision_json",
+                params![
+                    &decision.decision_id,
+                    &decision.project_id,
+                    &decision.chosen_node_id,
+                    &created,
+                    &dec_json,
+                ],
+            )
+            .map_err(sqlite_err)?;
         }
         _ => {}
     }

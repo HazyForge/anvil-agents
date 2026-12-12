@@ -173,6 +173,16 @@ impl WasmIsoBridge {
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
+    /// Reconstructed full historical state at the current scrubbed timeline cursor (`ANV-24`):
+    /// projects, agents, KB docs & contents, workspace changes, tasks, active instructions,
+    /// model responses, and machine placement decisions.
+    pub fn inspect_state_at_cursor_json(&self) -> Result<String, JsValue> {
+        let snap = self
+            .engine
+            .inspect_state_at_cursor(self.cursor, self.events.len());
+        serde_json::to_string(&snap).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
     /// Apply one serialized [`VizEvent`] JSON string and return the mutated Excalidraw elements JSON.
     pub fn apply_event_json(&mut self, event_json: &str) -> Result<String, JsValue> {
         let event: VizEvent =

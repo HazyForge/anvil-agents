@@ -115,6 +115,14 @@ pub enum CanonicalThreadEvent {
         thread_id: String,
         items: Vec<String>,
     },
+    /// Reasoning / thinking summary emitted by a builder harness (`ANV-14`).
+    ReasoningUpdated {
+        project_id: ProjectId,
+        thread_id: String,
+        summary: String,
+        #[serde(default)]
+        is_final: bool,
+    },
     AssistantMessage {
         project_id: ProjectId,
         thread_id: String,
@@ -181,6 +189,7 @@ impl CanonicalThreadEvent {
             | Self::ToolStarted { project_id, .. }
             | Self::ToolFinished { project_id, .. }
             | Self::PlanUpdated { project_id, .. }
+            | Self::ReasoningUpdated { project_id, .. }
             | Self::AssistantMessage { project_id, .. }
             | Self::QueueUpdated { project_id, .. }
             | Self::AgentSettled { project_id, .. }
@@ -218,6 +227,8 @@ pub struct ThreadSnapshot {
     #[serde(default)]
     pub cached_input_tokens: u64,
     pub rolling_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reasoning_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_assistant_text: Option<String>,
     pub updated_at: DateTime<Utc>,

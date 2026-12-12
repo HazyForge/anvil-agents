@@ -31,6 +31,23 @@ import {
   OpsCodeTabView,
   applyOpsCodeStreamEvent,
 } from "./OpsCodeStreamPanel";
+import { BuildingDebuggerPanel, type DebuggerSubTab } from "./BuildingDebuggerPanel";
+import { MessageTracePanel } from "./MessageTracePanel";
+import { ExecutionInboxView } from "./ExecutionInboxView";
+import { WorkItemsView } from "./WorkItemsView";
+import { ClusterCapacityView } from "./ClusterCapacityView";
+import { ContextTransparencyView } from "./ContextTransparencyView";
+import { TimeTravelView } from "./TimeTravelView";
+import { FloatingWindow } from "./FloatingWindow";
+import {
+  clampDockWidth,
+  loadStudioLayoutPrefs,
+  saveStudioLayoutPrefs,
+  type DetachedPanelId,
+  type FloatingPanelRect,
+  type StudioLayoutPrefs,
+  type StudioWorkspaceView,
+} from "./layoutPrefs";
 import { IsoMotionOverlay, useIsoMotion } from "./iso-motion";
 import { pickStoryboard } from "./showcase/storyboards";
 import { createStudioHost } from "./showcase/studioHost";
@@ -43,6 +60,7 @@ import type {
   ChatMessageItem,
   ChatProcessingFailureDto,
   ChatStackSummary,
+  ClusterCapacityReportDto,
   ClusterDoctorReport,
   ClusterResourcesSnapshot,
   ComposableContext,
@@ -50,6 +68,7 @@ import type {
   DaemonHealthSnapshot,
   DaemonTopologyViz,
   EditorOption,
+  ExecutionInboxDto,
   FileDiffPreviewViz,
   FileVisualDiff,
   GlobalProjectContextSnapshot,
@@ -57,12 +76,15 @@ import type {
   GoalDispatchStatus,
   HarnessCapabilitiesSnapshot,
   HarnessEventRecordSnapshot,
+  InspectInfo,
+  IsoTraceHighlight,
   LlmProviderStatus,
   OpsCodeRunDto,
   OutboundDeliveryTelemetry,
   PartCatalogEntry,
   ReconciliationStrategy,
   StudioRuntimeModeDto,
+  TimeTravelStateSnapshot,
   WorkspaceSyncConflictDto,
   ProfileCatalogDto,
   QuestionAnswer,
@@ -85,6 +107,8 @@ import type {
 
 type StudioTab =
   | "chat"
+  | "debugger"
+  | "trace"
   | "ops"
   | "stacks"
   | "builder"
@@ -1566,10 +1590,43 @@ export default function App() {
   // Showcase renders as if connected so the chat composer and status chips look live.
   const liveUi = connectedToRustServer || showcaseMode;
 
+  const initialLayoutPrefs = useMemo<StudioLayoutPrefs>(
+    () => (showcaseMode || initialLiveIso ? loadStudioLayoutPrefs("__volatile__") : loadStudioLayoutPrefs("default")),
+    [showcaseMode, initialLiveIso]
+  );
+
+  const [activeView, setActiveView] = useState<StudioWorkspaceView>(
+    showcaseMode || initialLiveIso ? "factory" : initialLayoutPrefs.activeView
+  );
+  const [dockWidth, setDockWidth] = useState<number>(initialLayoutPrefs.dockWidth);
+  const [factorySplitMode, setFactorySplitMode] = useState<boolean>(
+    showcaseMode || initialLiveIso ? false : initialLayoutPrefs.factorySplitMode
+  );
+  const [detachedPanels, setDetachedPanels] = useState<Record<DetachedPanelId, FloatingPanelRect>>(
+    showcaseMode || initialLiveIso
+      ? {
+          chat: { open: false, x: 24, y: 64, w: 420, h: 560 },
+          debugger: { open: false, x: 64, y: 80, w: 480, h: 580 },
+          trace: { open: false, x: 96, y: 92, w: 460, h: 560 },
+          time_travel: { open: false, x: 120, y: 84, w: 540, h: 520 },
+        }
+      : initialLayoutPrefs.detachedPanels
+  );
+  const [floatingZOrder, setFloatingZOrder] = useState<DetachedPanelId[]>([
+    "chat",
+    "debugger",
+    "trace",
+    "time_travel",
+  ]);
+  const [adminMenuOpen, setAdminMenuOpen] = useState(false);
+  const [automationSubTab, setAutomationSubTab] = useState<"schedules" | "goals">("goals");
+
   const [renderScene, setRenderScene] = useState<RenderScene | null>(null);
-  const [showGrid, setShowGrid] = useState(true);
-  const [showFsTree, setShowFsTree] = useState(true);
-  const [conveyorMotion, setConveyorMotion] = useState<ConveyorMotionMode>("on");
+  const [showGrid, setShowGrid] = useState(initialLayoutPrefs.showGrid);
+  const [showFsTree, setShowFsTree] = useState(initialLayoutPrefs.showFsTree);
+  const [conveyorMotion, setConveyorMotion] = useState<ConveyorMotionMode>(
+    initialLayoutPrefs.conveyorMotion
+  );
   const [adoptModalOpen, setAdoptModalOpen] = useState(false);
   const [availableEditors, setAvailableEditors] = useState<EditorOption[]>([]);
   const [preferredEditor, setPreferredEditor] = useState<string>(() => {
@@ -1590,8 +1647,31 @@ export default function App() {
   } | null>(null);
   const [deleteWorktreeModal, setDeleteWorktreeModal] = useState<WorktreeHoverMeta | null>(null);
   const [snapStep, setSnapStep] = useState<number>(1);
-  const [studioOpen, setStudioOpen] = useState(!initialLiveIso);
-  const [tab, setTab] = useState<StudioTab>("chat");
+  const [studioOpen, setStudioOpen] = useState(
+    showcaseMode ? true : initialLiveIso ? false : initialLayoutPrefs.dockOpen
+  );
+  const [tab, setTab] = useState<StudioTab>(
+    showcaseMode ? "chat" : (initialLayoutPrefs.dockTab as StudioTab)
+  );
+
+  // ANV-14..ANV-24 Workbench state
+  const [workbenchEpoch, setWorkbenchEpoch] = useState(0);
+  const [executionInbox, setExecutionInbox] = useState<ExecutionInboxDto | null>(null);
+  const [inboxLoading, setInboxLoading] = useState(false);
+  const [capacityReport, setCapacityReport] = useState<ClusterCapacityReportDto | null>(null);
+  const [capacityLoading, setCapacityLoading] = useState(false);
+  const [debuggerBuildingId, setDebuggerBuildingId] = useState<string>("belt");
+  const [debuggerInitialTab, setDebuggerInitialTab] = useState<DebuggerSubTab>("debug");
+  const [debuggerInspectHint, setDebuggerInspectHint] = useState<InspectInfo | null>(null);
+  const [traceMessageId, setTraceMessageId] = useState<string | null>(null);
+  const [traceHighlight, setTraceHighlight] = useState<IsoTraceHighlight | null>(null);
+  const [selectedWorkItem, setSelectedWorkItem] = useState<{
+    projectId: string;
+    workItemId: string;
+  } | null>(null);
+  const [timeTravelSnapshot, setTimeTravelSnapshot] = useState<TimeTravelStateSnapshot | null>(
+    null
+  );
 
   const [telemetry, setTelemetry] = useState<SceneTelemetry | null>(null);
   const [parts, setParts] = useState<PartCatalogEntry[]>([]);
@@ -1776,6 +1856,170 @@ export default function App() {
       setDoctorLoading(false);
     }
   }, []);
+
+  const refreshExecutionInbox = useCallback(async () => {
+    if (!connectedToRustServer || showcaseMode) return;
+    setInboxLoading(true);
+    try {
+      const res = await bridgeApi.getExecutionInbox();
+      setExecutionInbox(res.inbox);
+    } catch {
+      // ignore transient network errors
+    } finally {
+      setInboxLoading(false);
+    }
+  }, [connectedToRustServer, showcaseMode]);
+
+  const refreshCapacityReport = useCallback(
+    async (force = false) => {
+      if (!connectedToRustServer || showcaseMode) return;
+      setCapacityLoading(true);
+      try {
+        const res = await bridgeApi.getClusterCapacityReport(force);
+        setCapacityReport(res.report);
+      } catch {
+        // ignore transient network errors
+      } finally {
+        setCapacityLoading(false);
+      }
+    },
+    [connectedToRustServer, showcaseMode]
+  );
+
+  // Persist user's Studio layout preferences (ANV-17)
+  useEffect(() => {
+    if (showcaseMode || liveIsoMode) return;
+    const dockTabSafe: StudioLayoutPrefs["dockTab"] =
+      tab === "chat" ||
+      tab === "debugger" ||
+      tab === "trace" ||
+      tab === "stacks" ||
+      tab === "builder" ||
+      tab === "ops" ||
+      tab === "events" ||
+      tab === "behaviors"
+        ? tab
+        : "chat";
+    saveStudioLayoutPrefs(
+      {
+        activeView,
+        dockOpen: studioOpen,
+        dockWidth,
+        dockTab: dockTabSafe,
+        factorySplitMode,
+        detachedPanels,
+        showGrid,
+        showFsTree,
+        conveyorMotion,
+        stackBuilderEvents,
+        showParallelTracks,
+      },
+      "default"
+    );
+  }, [
+    showcaseMode,
+    liveIsoMode,
+    activeView,
+    studioOpen,
+    dockWidth,
+    tab,
+    factorySplitMode,
+    detachedPanels,
+    showGrid,
+    showFsTree,
+    conveyorMotion,
+    stackBuilderEvents,
+    showParallelTracks,
+  ]);
+
+  // Refresh Inbox & Cluster Capacity on connect, workbench updates, and periodic 20s cadence
+  useEffect(() => {
+    if (!connectedToRustServer || showcaseMode) return;
+    void refreshExecutionInbox();
+    void refreshCapacityReport(false);
+  }, [connectedToRustServer, showcaseMode, workbenchEpoch, refreshExecutionInbox, refreshCapacityReport]);
+
+  useEffect(() => {
+    if (!connectedToRustServer || showcaseMode) return;
+    const timer = window.setInterval(() => {
+      void refreshExecutionInbox();
+      void refreshCapacityReport(false);
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [connectedToRustServer, showcaseMode, refreshExecutionInbox, refreshCapacityReport]);
+
+  const focusFloatingPanel = useCallback((id: DetachedPanelId) => {
+    setFloatingZOrder((prev) => [...prev.filter((k) => k !== id), id]);
+  }, []);
+
+  const detachPanel = useCallback(
+    (id: DetachedPanelId) => {
+      setDetachedPanels((prev) => ({
+        ...prev,
+        [id]: { ...prev[id], open: true },
+      }));
+      focusFloatingPanel(id);
+    },
+    [focusFloatingPanel]
+  );
+
+  const dockPanelBack = useCallback((id: DetachedPanelId) => {
+    setDetachedPanels((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], open: false },
+    }));
+    if (id === "time_travel") {
+      setActiveView("time_travel");
+    } else {
+      setActiveView("factory");
+      setStudioOpen(true);
+      setTab(id);
+    }
+  }, []);
+
+  const closeDetachedPanel = useCallback((id: DetachedPanelId) => {
+    setDetachedPanels((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], open: false },
+    }));
+  }, []);
+
+  const updateDetachedRect = useCallback((id: DetachedPanelId, next: FloatingPanelRect) => {
+    setDetachedPanels((prev) => ({ ...prev, [id]: next }));
+  }, []);
+
+  const startDockResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = dockWidth;
+      const onMove = (ev: PointerEvent) => {
+        const dx = startX - ev.clientX;
+        setDockWidth(clampDockWidth(startW + dx));
+      };
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    },
+    [dockWidth]
+  );
+
+  // Keep Time-Travel snapshot synced with WASM cursor when Time-Travel view or floating panel is visible
+  useEffect(() => {
+    const b = bridgeRef.current;
+    if (!wasmReady || !b || typeof b.inspect_state_at_cursor_json !== "function") return;
+    if (activeView !== "time_travel" && !detachedPanels.time_travel.open) return;
+    try {
+      const parsed = JSON.parse(b.inspect_state_at_cursor_json()) as TimeTravelStateSnapshot;
+      setTimeTravelSnapshot(parsed);
+    } catch {
+      // ignore transient parse errors
+    }
+  }, [wasmReady, timelineCursor, timelineEvents.length, renderScene, activeView, detachedPanels.time_travel.open]);
 
   useEffect(() => {
     if (!connectedToRustServer || showcaseMode) return;
@@ -2107,13 +2351,16 @@ export default function App() {
     setTelemetry(parsed.telemetry);
   }, []);
 
-  // Sync live daemon role & mesh peer topology into the Rust WASM scene so the west-edge
-  // Leader Gate + external off-grid cables reflect our active leader/peer state immediately.
+  // Sync live daemon role, mesh peer topology, and ANV-22 capacity/pressure metrics into the Rust WASM scene
   useEffect(() => {
     const bridge = bridgeRef.current;
     if (!wasmReady || !bridge || typeof bridge.set_daemon_topology_bundle_json !== "function") {
       return;
     }
+    const machineById = new Map(
+      (capacityReport?.machines ?? []).map((m) => [m.node_id, m])
+    );
+    const selfCap = daemonHealth ? machineById.get(daemonHealth.node.node_id) : undefined;
     const payload = activeRecording
       ? activeRecording.daemonTopology ?? null
       : daemonAttached && daemonHealth
@@ -2130,17 +2377,52 @@ export default function App() {
             self_capabilities:
               daemonCluster?.self_platform?.capabilities ?? daemonHealth.platform?.capabilities ?? [],
             self_harnesses: daemonCluster?.self_harnesses ?? [],
-            peers: (daemonCluster?.peers ?? []).map((p) => ({
-              node_id: p.node_id,
-              label: p.label,
-              role: p.role,
-              mesh_provider: daemonCluster?.mesh.provider ?? daemonHealth.mesh_provider,
-              online: p.online,
-              os: p.platform?.os ?? "",
-              environment: p.platform?.environment ?? "",
-              capabilities: p.platform?.capabilities ?? [],
-              harnesses: p.harnesses ?? [],
-            })),
+            self_cpu_pct:
+              typeof selfCap?.cpu_usage_percent === "number"
+                ? Math.round(selfCap.cpu_usage_percent)
+                : null,
+            self_mem_pct:
+              typeof selfCap?.mem_used_percent === "number"
+                ? Math.round(selfCap.mem_used_percent)
+                : null,
+            self_disk_pct:
+              typeof selfCap?.disk_used_percent === "number"
+                ? Math.round(selfCap.disk_used_percent)
+                : null,
+            self_active_builders: selfCap?.active_agents.length ?? 0,
+            self_waiting_agents: selfCap?.waiting_agents_count ?? 0,
+            self_pressure_level: selfCap?.pressure_level ?? null,
+            self_availability_label: selfCap?.estimated_availability ?? null,
+            peers: (daemonCluster?.peers ?? []).map((p) => {
+              const pCap = machineById.get(p.node_id);
+              return {
+                node_id: p.node_id,
+                label: p.label,
+                role: p.role,
+                mesh_provider: daemonCluster?.mesh.provider ?? daemonHealth.mesh_provider,
+                online: p.online,
+                os: p.platform?.os ?? "",
+                environment: p.platform?.environment ?? "",
+                capabilities: p.platform?.capabilities ?? [],
+                harnesses: p.harnesses ?? [],
+                cpu_pct:
+                  typeof pCap?.cpu_usage_percent === "number"
+                    ? Math.round(pCap.cpu_usage_percent)
+                    : null,
+                mem_pct:
+                  typeof pCap?.mem_used_percent === "number"
+                    ? Math.round(pCap.mem_used_percent)
+                    : null,
+                disk_pct:
+                  typeof pCap?.disk_used_percent === "number"
+                    ? Math.round(pCap.disk_used_percent)
+                    : null,
+                active_builders: pCap?.active_agents.length ?? 0,
+                waiting_agents: pCap?.waiting_agents_count ?? 0,
+                pressure_level: pCap?.pressure_level ?? null,
+                availability_label: pCap?.estimated_availability ?? null,
+              };
+            }),
           }
         : null;
     try {
@@ -2148,7 +2430,15 @@ export default function App() {
     } catch {
       // Ignore transient bridge init timing
     }
-  }, [wasmReady, activeRecording, daemonAttached, daemonHealth, daemonCluster, applyBundleJson]);
+  }, [
+    wasmReady,
+    activeRecording,
+    daemonAttached,
+    daemonHealth,
+    daemonCluster,
+    capacityReport,
+    applyBundleJson,
+  ]);
 
   // Sync live application-level Composable Contexts + per-project overrides into the Rust WASM
   // engine so the 3D Laws & Contexts Deck (`contexts_hub`) and its overhead target wires reflect
@@ -2415,9 +2705,13 @@ export default function App() {
         ev.type === "feeder_dispatched" ||
         ev.type === "project_properties_updated" ||
         ev.type === "work_completed" ||
+        ev.type === "work_enqueued" ||
+        ev.type === "work_activated" ||
+        ev.type === "question_prompt_updated" ||
         ev.type === "builder_tool_activity"
       ) {
         setBuilderRefreshNonce((n) => n + 1);
+        setWorkbenchEpoch((n) => n + 1);
       }
 
       const speed = speedRef.current;
@@ -2804,6 +3098,9 @@ export default function App() {
               .catch(() => {});
           } else if (msg.kind === "goals_updated") {
             setGoalsRefreshNonce((n) => n + 1);
+            setWorkbenchEpoch((n) => n + 1);
+          } else if (msg.kind === "workbench_updated") {
+            setWorkbenchEpoch((n) => n + 1);
           } else if (msg.kind === "profiles_updated") {
             if (msg.catalog) {
               setProfilesCatalog(msg.catalog);
@@ -4577,6 +4874,80 @@ export default function App() {
         onSelect: () => toggleFsTree(),
       },
       {
+        id: "nav:inbox",
+        group: "Navigation",
+        label: "Execution Inbox",
+        subtitle: "Questions, blocked agents, failed tasks, conflicts, approvals, and review queue",
+        badge: `${executionInbox?.total_count ?? 0}`,
+        keywords: ["inbox", "attention", "blocked", "approval", "review", "questions", "anv-16"],
+        onSelect: () => {
+          setActiveView("inbox");
+          void refreshExecutionInbox();
+        },
+      },
+      {
+        id: "nav:work-items",
+        group: "Navigation",
+        label: "Work Items, Evidence & Checkpoints",
+        subtitle: "Inspect work item lifecycles, permanent URIs, evidence, and cross-agent checkpoints",
+        badge: `${totalOpenTodos} open`,
+        keywords: ["work", "evidence", "checkpoints", "recovery", "reopen", "anv-18", "anv-19", "anv-23"],
+        onSelect: () => setActiveView("work"),
+      },
+      {
+        id: "nav:resources",
+        group: "Navigation",
+        label: "Cluster Capacity & Placement",
+        subtitle: "CPU/RAM/disk pressure, harnesses, quotas, and machine placement reasons",
+        badge: `${capacityReport?.machines.filter((m) => m.online).length ?? 0} nodes`,
+        keywords: ["resources", "capacity", "ubuntu", "arch", "mac", "placement", "quotas", "anv-22"],
+        onSelect: () => {
+          setActiveView("resources");
+          void refreshCapacityReport(true);
+        },
+      },
+      {
+        id: "nav:context-inspector",
+        group: "Navigation",
+        label: "Context Composition Transparency",
+        subtitle: "Inspect included & excluded KB docs, skills, instructions, and token breakdown",
+        keywords: ["context", "transparency", "tokens", "excluded", "skills", "kb", "anv-20"],
+        onSelect: () => setActiveView("context"),
+      },
+      {
+        id: "nav:time-travel",
+        group: "Navigation",
+        label: "Time-Travel Inspection & Branching",
+        subtitle: "Inspect historical state at any event cursor and branch alternative executions",
+        badge: `${timelineCursor}/${timelineEvents.length}`,
+        keywords: ["time", "travel", "history", "branch", "recordings", "anv-24"],
+        onSelect: () => setActiveView("time_travel"),
+      },
+      {
+        id: "nav:debugger",
+        group: "Navigation",
+        label: "Execution Debugger & Live Intervention",
+        subtitle: "Inspect active prompts, reasoning, tool calls, DB changes, or intervene live",
+        keywords: ["debug", "debugger", "intervene", "pause", "steer", "anv-14", "anv-21"],
+        onSelect: () => {
+          setActiveView("factory");
+          setStudioOpen(true);
+          setTab("debugger");
+        },
+      },
+      {
+        id: "nav:trace",
+        group: "Navigation",
+        label: "Follow Message Through Factory",
+        subtitle: "Trace a chat message across all 10 stages and highlight its path in Iso",
+        keywords: ["trace", "follow", "message", "causal", "highlight", "anv-15"],
+        onSelect: () => {
+          setActiveView("factory");
+          setStudioOpen(true);
+          setTab("trace");
+        },
+      },
+      {
         id: "cluster:toggle-belt",
         group: "Cluster & Diagnostics",
         label: "Cycle Belt Motion",
@@ -4623,7 +4994,150 @@ export default function App() {
     handleCreateNewChat,
     toggleGrid,
     toggleFsTree,
+    executionInbox?.total_count,
+    capacityReport?.machines,
+    timelineCursor,
+    refreshExecutionInbox,
+    refreshCapacityReport,
   ]);
+
+  const availableDebugBuildings = useMemo(() => {
+    const base: Array<{ id: string; label: string }> = [
+      { id: "belt", label: "Categorizer (Belt)" },
+      { id: "lane_q", label: "General Q AI" },
+      { id: "lane_unsure", label: "Lookback ? Clarify" },
+      { id: "lane_ops", label: "System Ops" },
+      { id: "outbound_bus", label: "Outbound Bus Composer" },
+      { id: "goal_director", label: "Goal Director" },
+      { id: "scheduler", label: "Scheduler" },
+      { id: "human_trier", label: "Human Trier" },
+      { id: "contexts_hub", label: "Contexts Hub" },
+      { id: "cluster_mesh", label: "Cluster Mesh" },
+    ];
+    for (const snap of globalContext.projects ?? []) {
+      base.push({
+        id: `project:${snap.project.id}`,
+        label: `Project PM · ${snap.project.name}`,
+      });
+      const h = snap.project.properties?.preferred_harness ?? snap.project.default_agent;
+      if (h) {
+        base.push({
+          id: `builder:${snap.project.id}:${h}`,
+          label: `Builder (${h}) · ${snap.project.name}`,
+        });
+      }
+    }
+    return base;
+  }, [globalContext.projects]);
+
+  const resolveProjectIsoNodeId = useCallback(
+    (nodeId: string): string => {
+      if (nodeId.startsWith("project:")) {
+        const rest = nodeId.slice("project:".length);
+        if (!/^\d+$/.test(rest)) {
+          const idx = (globalContext.projects ?? []).findIndex((p) => p.project.id === rest);
+          if (idx >= 0) return `project:${idx}`;
+        }
+      }
+      return nodeId;
+    },
+    [globalContext.projects]
+  );
+
+  const focusIsoFromAnywhere = useCallback(
+    (nodeId: string) => {
+      const target = resolveProjectIsoNodeId(nodeId);
+      if (activeView !== "factory" && !factorySplitMode) {
+        setActiveView("factory");
+      }
+      window.requestAnimationFrame(() => {
+        viewportRef.current?.focusNode(target);
+      });
+    },
+    [activeView, factorySplitMode, resolveProjectIsoNodeId]
+  );
+
+  const openBuildingDebugger = useCallback(
+    (
+      nodeId: string,
+      initialTab: DebuggerSubTab = "debug",
+      inspectHint?: InspectInfo | null
+    ) => {
+      setDebuggerBuildingId(nodeId);
+      setDebuggerInitialTab(initialTab);
+      if (inspectHint !== undefined) setDebuggerInspectHint(inspectHint);
+      if (detachedPanels.debugger.open) {
+        focusFloatingPanel("debugger");
+      } else {
+        if (activeView !== "factory" && !factorySplitMode) {
+          setActiveView("factory");
+        }
+        setStudioOpen(true);
+        setTab("debugger");
+      }
+    },
+    [activeView, factorySplitMode, detachedPanels.debugger.open, focusFloatingPanel]
+  );
+
+  const openMessageTrace = useCallback(
+    (messageId: string) => {
+      setTraceMessageId(messageId);
+      if (detachedPanels.trace.open) {
+        focusFloatingPanel("trace");
+      } else {
+        if (activeView !== "factory" && !factorySplitMode) {
+          setActiveView("factory");
+        }
+        setStudioOpen(true);
+        setTab("trace");
+      }
+    },
+    [activeView, factorySplitMode, detachedPanels.trace.open, focusFloatingPanel]
+  );
+
+  const openWorkItemView = useCallback((projectId: string, workItemId: string) => {
+    setSelectedWorkItem({ projectId, workItemId });
+    setActiveView("work");
+  }, []);
+
+  const showFactoryCanvas = showcaseMode || liveIsoMode || activeView === "factory" || factorySplitMode;
+  const showSideDock =
+    studioOpen && (showcaseMode || liveIsoMode || activeView === "factory");
+
+  const contextsPanelElement = (
+    <ContextsPanel
+      connected={connectedToRustServer}
+      projects={globalContext.projects}
+      refreshVersion={contextsRefreshNonce}
+      highlightedContextId={highlightedContextId}
+      onFocusContextOnMap={(contextId) => {
+        setHighlightedContextId((prev) => (prev === contextId ? null : contextId));
+        focusIsoFromAnywhere("contexts_hub");
+      }}
+      onToast={showToast}
+      onProjectsUpdated={() => {
+        void bridgeApi
+          .getStateSnapshot()
+          .then((snap) => {
+            setGlobalContext(snap.global_context ?? { projects: [] });
+            setGlobalPrompt(snap.global_context_prompt);
+            if (Array.isArray(snap.composable_contexts)) {
+              setComposableContexts(snap.composable_contexts);
+            }
+          })
+          .catch(() => {});
+        void bridgeApi
+          .listProcessContexts()
+          .then((res) => {
+            if (Array.isArray(res?.contexts)) setComposableContexts(res.contexts);
+          })
+          .catch(() => {});
+      }}
+    />
+  );
+
+  const inboxCount = executionInbox?.total_count ?? 0;
+  const inboxCritical = executionInbox?.critical_count ?? 0;
 
   return (
     <div className={`app-shell ${showcaseMode ? "showcase-mode" : ""} ${liveIsoMode ? "live-iso-mode" : ""}`}>
@@ -4727,254 +5241,311 @@ export default function App() {
           </div>
         </header>
       ) : (
-      <header className="top-floating-bar">
+      <header className="top-floating-bar studio-nav-bar">
         <div className="top-bar-group">
-          <span className="brand-title">ANVIL AGENTS</span>
+          <span className="brand-title">ANVIL</span>
           {activeRecording ? (
             <>
               <span
                 className="status-dot llm-busy"
                 style={{ background: "#fef3c7", color: "#92400e", border: "1px solid #f59e0b" }}
-                title={`Read-only recorded playback: ${activeRecording.name} (${activeRecording.eventCount} events · ${activeRecording.model}). Live daemon state cannot be modified during replay.`}
+                title={`Read-only recorded playback: ${activeRecording.name} (${activeRecording.eventCount} events · ${activeRecording.model})`}
               >
-                ● REPLAY (READ-ONLY) · {activeRecording.eventCount}ev
+                ● REPLAY · {activeRecording.eventCount}ev
               </span>
               {!showcaseMode && (
                 <button
                   className="pill-btn active"
                   onClick={() => void exitRecordingReplay()}
-                  title="Exit read-only recorded playback and return to live :4177 stream"
                 >
-                  Back to Live :4177
+                  Live
                 </button>
               )}
             </>
-          ) : (
+          ) : runtimeMode.kind === "simulation" ? (
             <>
-              {runtimeMode.kind === "simulation" ? (
-                <>
-                  <span
-                    className="status-dot llm-busy"
-                    style={{ background: "#dbeafe", color: "#1d4ed8", border: "1px solid #60a5fa" }}
-                    title={`Isolated simulation profile (${runtimeMode.simulation_name}). Production profile "${runtimeMode.previous_profile_name ?? "Main"}" is untouched.`}
-                  >
-                    ◈ SIMULATION (ISOLATED) · {runtimeMode.simulation_name}
-                  </span>
-                  {!showcaseMode && (
-                    <button
-                      className="pill-btn"
-                      onClick={() => void handleExitSimulationIsolation(false)}
-                      title={`Return to ${runtimeMode.previous_profile_name ?? "Main"} live profile`}
-                    >
-                      Exit Sim
-                    </button>
-                  )}
-                </>
-              ) : connectedToRustServer && daemonAttached && daemonHealth ? (
-                <span
-                  className="status-dot daemon-live"
-                  title={`LIVE · Attached to anvil-agentd (${daemonHealth.node.node_id}) · role=${daemonHealth.role.role} · term=${daemonHealth.role.term} · mesh=${daemonHealth.mesh_provider} (${daemonHealth.mesh_ip ?? "-"}) · peers=${daemonCluster?.peers.length ?? 0}`}
-                >
-                  ● LIVE · {daemonHealth.role.role.toUpperCase()} t{daemonHealth.role.term} ·{" "}
-                  {daemonHealth.node.label}
-                  {daemonHealth.mesh_provider !== "static"
-                    ? ` · ${daemonHealth.mesh_provider}`
-                    : ""}
-                  {daemonCluster && daemonCluster.peers.length > 0
-                    ? ` · ${daemonCluster.peers.filter((p) => p.online).length}/${daemonCluster.peers.length}p`
-                    : ""}
-                </span>
-              ) : (
-                <span className={`status-dot ${connectedToRustServer ? "live" : "local"}`}>
-                  {connectedToRustServer ? "● LIVE :4177" : "● SERVER OFFLINE"}
-                </span>
-              )}
+              <span
+                className="status-dot llm-busy"
+                style={{ background: "#dbeafe", color: "#1d4ed8", border: "1px solid #60a5fa" }}
+                title={`Isolated simulation profile (${runtimeMode.simulation_name})`}
+              >
+                ◈ SIM · {runtimeMode.simulation_name}
+              </span>
               {!showcaseMode && (
                 <button
-                  className={`profile-switcher-pill ${activeProfileIsMain ? "is-main" : "is-alt"}`}
-                  disabled={!connectedToRustServer}
-                  onClick={() => setProfilesModalOpen(true)}
-                  title={`Active Profile: ${activeProfileName} (${activeProfileId}) · ${profilesCatalog?.profiles.length ?? 1} profile(s), ${savedSnapshotsCount} snapshot(s) — Click to switch profiles or capture/revisit snapshots`}
+                  className="pill-btn"
+                  onClick={() => void handleExitSimulationIsolation(false)}
                 >
-                  <span className="profile-pill-dot" />
-                  <span className="profile-pill-prefix">Profile:</span>
-                  <strong>{activeProfileName}</strong>
-                  {savedSnapshotsCount > 0 && (
-                    <span className="profile-pill-count">{savedSnapshotsCount} snap</span>
-                  )}
+                  Exit Sim
                 </button>
               )}
             </>
-          )}
-          {!showcaseMode && workspaceSyncConflicts.length > 0 && (
-            <button
-              className="pill-btn"
-              style={{
-                background: "#fff7ed",
-                borderColor: "#f97316",
-                color: "#c2410c",
-                fontWeight: 700,
-              }}
-              onClick={() => setSyncConflictsModalOpen(true)}
-              title="Inspect and resolve divergent workspace sync conflicts before synchronizing"
-            >
-              ⚠ Sync Conflicts ({workspaceSyncConflicts.length})
-            </button>
-          )}
-          {!showcaseMode && connectedToRustServer && daemonAttached && (
-            <button
-              className={`pill-btn ${devicesModalOpen ? "active" : ""}`}
-              onClick={() => setDevicesModalOpen(true)}
-              title="Manage paired remote devices, View/Execute/Admin permissions, and active remote sessions"
-            >
-              Devices
-            </button>
-          )}
-          {liveUi && (
+          ) : connectedToRustServer && daemonAttached && daemonHealth ? (
             <span
-              className={`status-dot ${
-                anyAiBusy ? "llm-busy" : llmStatus?.configured ? "llm-ok" : "llm-err"
-              }`}
-              title={
-                llmStatus?.configured
-                  ? `${llmStatus.provider} · ${llmStatus.model} (${llmStatus.auth_source})`
-                  : llmStatus?.error ?? "LLM provider unconfigured"
-              }
+              className="status-dot daemon-live"
+              title={`LIVE · ${daemonHealth.node.label} (${daemonHealth.role.role} t${daemonHealth.role.term})`}
             >
-              {llmInflight
-                ? `● CATEGORIZER · ${activeCallModel ?? "unknown"}`
-                : outboundComposerBusy
-                  ? `● BUS COMPOSER · ${activeCallModel ?? "unknown"}`
-                  : responderLane === "general"
-                    ? `● Q AI CALLING · ${activeCallModel ?? "unknown"}`
-                    : responderLane === "unsure"
-                      ? `● ? AI CALLING · ${activeCallModel ?? "unknown"}`
-                      : responderLane === "system_ops"
-                        ? `● SYSTEM OPS · ${activeCallModel ?? "unknown"}`
-                        : responderLane === "project"
-                        ? `● ${responderProject ?? "PROJECT"} AI · ${activeCallModel ?? "unknown"}`
-                        : llmStatus?.configured
-                          ? `● LLM: ${llmStatus.model}`
-                          : "● LLM UNCONFIGURED"}
+              ● {daemonHealth.node.label}
+              {daemonCluster && daemonCluster.peers.length > 0
+                ? ` · ${daemonCluster.peers.filter((p) => p.online).length}/${daemonCluster.peers.length}p`
+                : ""}
+            </span>
+          ) : (
+            <span className={`status-dot ${connectedToRustServer ? "live" : "local"}`}>
+              {connectedToRustServer ? "● LIVE" : "● OFFLINE"}
             </span>
           )}
-          <span className="metric-chip">
-            {telemetry?.total_messages ?? 0} msgs · {telemetry?.total_bursts ?? 0} bursts ·{" "}
-            {telemetry?.routed_clauses ?? 0} clauses · {totalOpenTodos} todos
-          </span>
-          <button
-            className={`token-metric-pill ${tokenPopoverOpen ? "active" : ""}`}
-            onClick={() => setTokenPopoverOpen((open) => !open)}
-            title={
-              telemetry?.run_tokens
-                ? `Run Total Tokens: ${formatExactTokens(telemetry.run_tokens.total.total_tokens)} (${formatExactTokens(telemetry.run_tokens.total.input_tokens)} in / ${formatExactTokens(telemetry.run_tokens.total.output_tokens)} out${telemetry.run_tokens.total.cached_input_tokens > 0 ? ` · ${formatExactTokens(telemetry.run_tokens.total.cached_input_tokens)} cached` : ""}) — Click for breakdown`
-                : "Run Total Tokens — Click for breakdown"
-            }
-          >
-            Σ {formatCompactTokens(telemetry?.run_tokens?.total.total_tokens ?? 0)} tok
-          </button>
-          {!showcaseMode && (
+          {!showcaseMode && !activeRecording && (
             <button
-              className={`token-metric-pill ${quotasModalOpen ? "active" : ""}`}
-              onClick={() => {
-                const next = !quotasModalOpen;
-                setQuotasModalOpen(next);
-                if (next) void loadQuotasAndResources(false);
-              }}
-              title="Read-only subscription quotas (% left) & live cluster CPU/RAM/disk — Click to inspect"
+              className={`profile-switcher-pill ${activeProfileIsMain ? "is-main" : "is-alt"}`}
+              disabled={!connectedToRustServer}
+              onClick={() => setProfilesModalOpen(true)}
+              title={`Active Profile: ${activeProfileName} · ${savedSnapshotsCount} snapshot(s)`}
             >
-              {formatCompactQuotaPill(quotasSnapshot)}
+              <span className="profile-pill-dot" />
+              <strong>{activeProfileName}</strong>
             </button>
+          )}
+          {liveUi && anyAiBusy && (
+            <span
+              className="status-dot llm-busy"
+              title={activeCallModel ?? llmStatus?.model ?? "AI Active"}
+            >
+              ● {activeCallModel ?? llmStatus?.model ?? "AI"}
+            </span>
           )}
         </div>
 
+        {!showcaseMode && (
+          <nav className="studio-view-nav" aria-label="Workspace views">
+            <button
+              type="button"
+              className={`view-nav-btn ${activeView === "factory" ? "active" : ""}`}
+              onClick={() => setActiveView("factory")}
+            >
+              Factory
+            </button>
+            <button
+              type="button"
+              className={`view-nav-btn ${activeView === "inbox" ? "active" : ""} ${inboxCritical > 0 ? "has-critical" : ""}`}
+              onClick={() => {
+                setActiveView("inbox");
+                void refreshExecutionInbox();
+              }}
+            >
+              Inbox
+              {inboxCount > 0 && (
+                <span className={`nav-badge ${inboxCritical > 0 ? "critical" : ""}`}>
+                  {inboxCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`view-nav-btn ${activeView === "work" ? "active" : ""}`}
+              onClick={() => setActiveView("work")}
+            >
+              Work
+              {totalOpenTodos > 0 && <span className="nav-badge">{totalOpenTodos}</span>}
+            </button>
+            <button
+              type="button"
+              className={`view-nav-btn ${activeView === "resources" ? "active" : ""}`}
+              onClick={() => {
+                setActiveView("resources");
+                void refreshCapacityReport(false);
+              }}
+            >
+              Resources
+            </button>
+            <button
+              type="button"
+              className={`view-nav-btn ${activeView === "context" ? "active" : ""}`}
+              onClick={() => setActiveView("context")}
+            >
+              Context
+            </button>
+            <button
+              type="button"
+              className={`view-nav-btn ${activeView === "automation" ? "active" : ""}`}
+              onClick={() => setActiveView("automation")}
+            >
+              Automation
+              {pendingGoalVetosCount > 0 && (
+                <span className="nav-badge warn">⏱{pendingGoalVetosCount}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`view-nav-btn ${activeView === "time_travel" ? "active" : ""}`}
+              onClick={() => setActiveView("time_travel")}
+            >
+              Time Travel
+            </button>
+          </nav>
+        )}
+
         <div className="top-bar-group">
+          {!showcaseMode && traceHighlight && (
+            <button
+              type="button"
+              className="pill-btn trace-active-pill"
+              onClick={() => {
+                setActiveView("factory");
+                setStudioOpen(true);
+                setTab("trace");
+              }}
+              title="Active message trace highlight in Iso"
+            >
+              ★ Tracing
+            </button>
+          )}
+          {!showcaseMode && activeView !== "factory" && (
+            <button
+              type="button"
+              className={`pill-btn ${factorySplitMode ? "active" : ""}`}
+              onClick={() => setFactorySplitMode((v) => !v)}
+              title="Keep the live 3D Factory canvas open side-by-side"
+            >
+              {factorySplitMode ? "◧ Split ON" : "◧ Split Factory"}
+            </button>
+          )}
+          <button
+            className={`token-metric-pill ${tokenPopoverOpen ? "active" : ""}`}
+            onClick={() => setTokenPopoverOpen((open) => !open)}
+            title="Run Total Tokens — Click for breakdown"
+          >
+            Σ {formatCompactTokens(telemetry?.run_tokens?.total.total_tokens ?? 0)}
+          </button>
           {!showcaseMode && (
             <button
               className={`pill-btn cmd-topbar-btn ${commandPaletteOpen ? "active" : ""}`}
               onClick={() => setCommandPaletteOpen(true)}
               title={`Open Studio Command Palette (${commandShortcutLabel})`}
             >
-              <span>Commands</span>
               <kbd className="cmd-topbar-kbd">{commandShortcutLabel}</kbd>
             </button>
           )}
           {!showcaseMode && (
+            <div className="admin-menu-wrap">
+              <button
+                type="button"
+                className={`pill-btn ${adminMenuOpen ? "active" : ""}`}
+                onClick={() => setAdminMenuOpen((v) => !v)}
+                title="Administrative tools, canvas settings, devices, profiles, and export"
+              >
+                Admin ▾
+                {workspaceSyncConflicts.length > 0 && (
+                  <span className="nav-badge critical">{workspaceSyncConflicts.length}</span>
+                )}
+              </button>
+              {adminMenuOpen && (
+                <div
+                  className="admin-dropdown"
+                  onClick={() => setAdminMenuOpen(false)}
+                >
+                  <div className="admin-dropdown-section">Operations &amp; Cluster</div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuotasModalOpen(true);
+                      void loadQuotasAndResources(false);
+                    }}
+                  >
+                    Quotas &amp; Resources ({formatCompactQuotaPill(quotasSnapshot)})
+                  </button>
+                  <button type="button" onClick={() => openClusterDoctor()}>
+                    Cluster Doctor
+                  </button>
+                  {daemonAttached && (
+                    <button type="button" onClick={() => setDevicesModalOpen(true)}>
+                      Devices &amp; Sessions
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!connectedToRustServer}
+                    onClick={() => setProfilesModalOpen(true)}
+                  >
+                    Profiles &amp; Snapshots ({savedSnapshotsCount})
+                  </button>
+                  <button type="button" onClick={() => setSyncConflictsModalOpen(true)}>
+                    Sync Conflicts ({workspaceSyncConflicts.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!connectedToRustServer}
+                    onClick={() => setAdoptModalOpen(true)}
+                  >
+                    + Adopt Local Repo
+                  </button>
+
+                  <div className="admin-dropdown-section">Factory Canvas</div>
+                  <button type="button" onClick={toggleGrid}>
+                    Grid: {showGrid ? "ON" : "OFF"}
+                  </button>
+                  <button type="button" onClick={toggleFsTree}>
+                    FS Tree: {showFsTree ? "ON" : "OFF"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setConveyorMotion((m) => (m === "on" ? "fast" : m === "fast" ? "off" : "on"))
+                    }
+                  >
+                    Belt Motion: {conveyorMotion.toUpperCase()}
+                  </button>
+                  <button type="button" onClick={() => changeSnapStep(snapStep === 1 ? 2 : 1)}>
+                    Snap Pitch: {snapStep}c
+                  </button>
+                  <button type="button" onClick={resetLayout}>
+                    Reset Iso Layout
+                  </button>
+                  <button type="button" onClick={toggleLiveIsoMode}>
+                    ● Full-Screen Live Iso
+                  </button>
+
+                  <div className="admin-dropdown-section">Data &amp; Diagnostics</div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveView("factory");
+                      setStudioOpen(true);
+                      setTab("behaviors");
+                    }}
+                  >
+                    Behavior Rules &amp; Macros ({rules.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!connectedToRustServer || savingRecording}
+                    onClick={() => void saveLiveRunToLibrary()}
+                  >
+                    {savingRecording ? "Saving…" : "Save Run to Recordings"}
+                  </button>
+                  <button type="button" onClick={exportExcalidraw}>
+                    Export .excalidraw
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    disabled={!connectedToRustServer || Boolean(activeRecording)}
+                    onClick={handleResetAll}
+                  >
+                    Reset Runtime State…
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          {!showcaseMode && activeView === "factory" && (
             <button
-              className="pill-btn"
-              onClick={toggleLiveIsoMode}
-              title="Switch to always-on full-screen scrollable Live Iso mode (/live)"
+              className={`pill-btn ${studioOpen ? "active" : ""}`}
+              onClick={() => setStudioOpen((v) => !v)}
+              title="Toggle resizable execution dock"
             >
-              ● Live Iso
-            </button>
-          )}
-          <button
-            className={`pill-btn ${studioOpen && tab === "chat" ? "active" : ""}`}
-            onClick={openChatWindow}
-            title="Open live Chat Window to talk and reply to system prompts"
-          >
-            Chat ({chatMessages.length})
-            {unreadReplies > 0 && <span className="unread-dot">{unreadReplies}</span>}
-          </button>
-          <button className={`pill-btn ${showGrid ? "active" : ""}`} onClick={toggleGrid}>
-            Grid {showGrid ? "ON" : "OFF"}
-          </button>
-          <button
-            className={`pill-btn ${showFsTree ? "active" : ""}`}
-            onClick={toggleFsTree}
-            title="App-level toggle for isometric filesystem trees & live file edit animations"
-          >
-            FS Tree {showFsTree ? "ON" : "OFF"}
-          </button>
-          {!showcaseMode && (
-            <>
-              <button
-                className={`pill-btn ${conveyorMotion !== "off" ? "active" : ""}`}
-                onClick={() =>
-                  setConveyorMotion((m) => (m === "on" ? "fast" : m === "fast" ? "off" : "on"))
-                }
-                title="Toggle live conveyor belt parcel animation (On / Fast / Off — zero runtime impact)"
-              >
-                Belt {conveyorMotion.toUpperCase()}
-              </button>
-              <button
-                className="pill-btn"
-                disabled={!connectedToRustServer}
-                onClick={() => setAdoptModalOpen(true)}
-                title="Browse & adopt an existing local folder / git repo through the Burst Belt"
-              >
-                + Adopt Repo
-              </button>
-              <button
-                className="pill-btn"
-                onClick={() => changeSnapStep(snapStep === 1 ? 2 : 1)}
-                title="Drag-end isometric grid snap pitch"
-              >
-                Snap: {snapStep}c
-              </button>
-              <button className="pill-btn" onClick={resetLayout}>
-                Reset Grid
-              </button>
-              <button
-                className="pill-btn"
-                disabled={!connectedToRustServer || savingRecording}
-                onClick={() => void saveLiveRunToLibrary()}
-                title="Save the current live run into your persistent Recordings library"
-              >
-                {savingRecording ? "Saving…" : "Save Run"}
-              </button>
-            </>
-          )}
-          <button
-            className="pill-btn"
-            onClick={exportExcalidraw}
-            title="Download current live scene as .excalidraw v2 file"
-          >
-            Export .excalidraw
-          </button>
-          {!showcaseMode && (
-            <button className="pill-btn active" onClick={() => setStudioOpen((v) => !v)}>
-              {studioOpen ? "Hide Panel" : "Show Panel"}
+              {studioOpen ? "Hide Dock" : "Dock"}
+              {unreadReplies > 0 && <span className="unread-dot">{unreadReplies}</span>}
             </button>
           )}
         </div>
@@ -5050,8 +5621,9 @@ export default function App() {
           </div>
         )}
 
-      <div className="workspace-row">
-        <div className="canvas-pane">
+      <div className={`workspace-row ${!showcaseMode && !liveIsoMode && activeView !== "factory" ? "view-mode" : ""}`}>
+        {showFactoryCanvas && (
+        <div className={`canvas-pane ${!showcaseMode && !liveIsoMode && activeView !== "factory" ? "split-factory-pane" : ""}`}>
           {wasmError ? (
             <div style={{ padding: 32 }}>
               <h3>Failed to load Rust WASM engine</h3>
@@ -5065,18 +5637,31 @@ export default function App() {
               selectedRouteId={routeDockOpen && !showcaseMode ? selectedRoute?.id ?? null : null}
               previewRouteId={previewRouteId}
               highlightedContextId={highlightedContextId}
+              traceHighlight={traceHighlight}
+              onClearTraceHighlight={() => setTraceHighlight(null)}
+              onInspectBuilding={(nodeId, _primId, inspect) => {
+                if (!showcaseMode) {
+                  openBuildingDebugger(nodeId, "debug", inspect);
+                }
+              }}
+              onOpenIntervention={(nodeId, inspect) => {
+                if (!showcaseMode) {
+                  openBuildingDebugger(nodeId, "intervene", inspect ?? null);
+                }
+              }}
+              onOpenCapacity={() => setActiveView("resources")}
               replayNonce={replayNonce}
               conveyorMotion={conveyorMotion}
               onSelectRoute={handleSelectRoute}
               onSelectContext={setHighlightedContextId}
               onOpenScheduler={() => {
-                setStudioOpen(true);
-                setTab("schedules");
+                setAutomationSubTab("schedules");
+                setActiveView("automation");
                 setSchedulesRefreshNonce((n) => n + 1);
               }}
               onOpenGoals={() => {
-                setStudioOpen(true);
-                setTab("goals");
+                setAutomationSubTab("goals");
+                setActiveView("automation");
                 setGoalsRefreshNonce((n) => n + 1);
               }}
               onIsoAction={handleIsoAction}
@@ -5670,26 +6255,257 @@ export default function App() {
 
           {snapToast && !showcaseMode && <div className="snap-toast">{snapToast}</div>}
         </div>
+        )}
 
-        {studioOpen && (
-          <aside className="studio-drawer">
+        {!showcaseMode && !liveIsoMode && activeView !== "factory" && (
+          <main className="wb-view-container">
+            {activeView === "inbox" && (
+              <ExecutionInboxView
+                inbox={executionInbox}
+                loading={inboxLoading}
+                onRefresh={() => void refreshExecutionInbox()}
+                onFocusIsoNode={focusIsoFromAnywhere}
+                onOpenWorkItem={openWorkItemView}
+                onInspectBuilding={(bid, initialTab) =>
+                  openBuildingDebugger(bid, initialTab ?? "debug")
+                }
+                onOpenChat={() => {
+                  setActiveView("factory");
+                  openChatWindow();
+                }}
+                onOpenBrowserHandoff={(sid) => {
+                  if (sid) setActiveHandoffId(sid);
+                }}
+                onOpenSyncConflicts={() => setSyncConflictsModalOpen(true)}
+                onOpenClusterReconcile={() =>
+                  void handleReconcileCluster("backup_and_adopt_leader")
+                }
+                onNotify={(msg) => showToast(msg)}
+              />
+            )}
+
+            {activeView === "work" && (
+              <WorkItemsView
+                initialSelection={selectedWorkItem}
+                clusterMachines={capacityReport?.machines ?? []}
+                workbenchEpoch={workbenchEpoch}
+                onOpenFileDiff={(pid, p) => void openFileVisualDiff(pid, p)}
+                onTraceMessage={openMessageTrace}
+                onFocusIsoNode={focusIsoFromAnywhere}
+                onNotify={(msg) => showToast(msg)}
+              />
+            )}
+
+            {activeView === "resources" && (
+              <ClusterCapacityView
+                report={capacityReport}
+                loading={capacityLoading}
+                onRefresh={(force) => void refreshCapacityReport(Boolean(force))}
+                onFocusIsoNode={focusIsoFromAnywhere}
+                onInspectBuilding={(bid) => openBuildingDebugger(bid, "debug")}
+              />
+            )}
+
+            {activeView === "context" && (
+              <ContextTransparencyView
+                projects={globalContext.projects}
+                workbenchEpoch={workbenchEpoch}
+                contextsEditorNode={contextsPanelElement}
+              />
+            )}
+
+            {activeView === "automation" && (
+              <div className="wb-fullscreen-view">
+                <header className="wb-view-header">
+                  <div>
+                    <h2>Automation · Goal Director &amp; Schedules</h2>
+                    <p className="wb-muted">
+                      Manage autonomous goals, dispatch approvals/vetoes, and recurring schedules.
+                    </p>
+                  </div>
+                  <div className="wb-subtabs inline">
+                    <button
+                      type="button"
+                      className={automationSubTab === "goals" ? "active" : ""}
+                      onClick={() => {
+                        setAutomationSubTab("goals");
+                        setGoalsRefreshNonce((n) => n + 1);
+                      }}
+                    >
+                      Goals ({activeGoalsCount})
+                    </button>
+                    <button
+                      type="button"
+                      className={automationSubTab === "schedules" ? "active" : ""}
+                      onClick={() => {
+                        setAutomationSubTab("schedules");
+                        setSchedulesRefreshNonce((n) => n + 1);
+                      }}
+                    >
+                      Schedules ({armedSchedulesCount})
+                    </button>
+                  </div>
+                </header>
+                <div className="wb-view-scroll">
+                  {automationSubTab === "goals" ? (
+                    <GoalsPanel
+                      connected={connectedToRustServer}
+                      projects={globalContext.projects}
+                      refreshVersion={goalsRefreshNonce}
+                      onFocusGoalDirectorOnMap={() => focusIsoFromAnywhere("goal_director")}
+                      onToast={showToast}
+                      onOverviewChanged={applyGoalsOverviewState}
+                    />
+                  ) : (
+                    <SchedulerPanel
+                      connected={connectedToRustServer}
+                      projects={globalContext.projects}
+                      initialTasks={scheduledTasks}
+                      refreshVersion={schedulesRefreshNonce}
+                      onFocusSchedulerOnMap={() => focusIsoFromAnywhere("scheduler")}
+                      onToast={showToast}
+                      onTasksChanged={(nextTasks) => setScheduledTasks(nextTasks)}
+                    />
+                  )}
+                </div>
+              </div>
+            )}
+
+            {activeView === "time_travel" && (
+              <TimeTravelView
+                snapshot={timeTravelSnapshot}
+                cursor={timelineCursor}
+                totalEvents={timelineEvents.length}
+                onSeekCursor={scrubTo}
+                onRefreshProfiles={() => {
+                  void bridgeApi
+                    .listProfiles()
+                    .then((res) => setProfilesCatalog(res.catalog))
+                    .catch(() => {});
+                }}
+                onNotify={(msg) => showToast(msg)}
+                onDetach={() => detachPanel("time_travel")}
+                recordingsNode={
+                  <div className="wb-recordings-embedded">
+                    <div className="wb-btn-row" style={{ marginBottom: 10 }}>
+                      <button
+                        type="button"
+                        className="btn-secondary-sm"
+                        disabled={!connectedToRustServer}
+                        onClick={() => void refreshSavedRecordings()}
+                      >
+                        ↻ Refresh Recordings ({savedRecordings.length})
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-primary-sm"
+                        disabled={!connectedToRustServer || savingRecording}
+                        onClick={() => void saveLiveRunToLibrary(recordingNameDraft)}
+                      >
+                        {savingRecording ? "Saving…" : "Save Current Run"}
+                      </button>
+                    </div>
+                    <div className="wb-inbox-grid">
+                      {savedRecordings.map((rec) => (
+                        <div key={rec.id} className="wb-section-box">
+                          <div className="wb-iv-head">
+                            <strong>{rec.name}</strong>
+                            <span className="wb-pill-muted">{rec.event_count} ev</span>
+                          </div>
+                          <div className="wb-meta-xs">
+                            {formatRecordingAge(rec.recorded_at_unix_ms)} · {rec.model}
+                          </div>
+                          {rec.description && <p style={{ marginTop: 4 }}>{rec.description}</p>}
+                          <div className="wb-btn-row" style={{ marginTop: 8 }}>
+                            <button
+                              type="button"
+                              className="btn-primary-sm"
+                              onClick={() => void loadSavedRecordingById(rec.id)}
+                            >
+                              ▶ Load &amp; Inspect
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-secondary-sm"
+                              onClick={() =>
+                                void loadSavedRecordingById(rec.id, {
+                                  autoPlay: false,
+                                  startAtEnd: true,
+                                })
+                              }
+                            >
+                              Final State
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                }
+              />
+            )}
+
+            {!factorySplitMode && (
+              <div className="factory-quick-pill">
+                <button
+                  type="button"
+                  className="btn-primary-sm"
+                  onClick={() => setActiveView("factory")}
+                >
+                  ⬡ Return to Factory
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary-sm"
+                  onClick={() => setFactorySplitMode(true)}
+                >
+                  ◧ Split View
+                </button>
+              </div>
+            )}
+          </main>
+        )}
+
+        {showSideDock && (
+          <aside
+            className="studio-drawer"
+            style={showcaseMode ? undefined : { width: dockWidth }}
+          >
+            {!showcaseMode && (
+              <div
+                className="studio-resize-handle"
+                onPointerDown={startDockResize}
+                title="Drag to resize execution dock"
+              />
+            )}
             <div className="studio-header">
               <h2>
-                Anvil Studio
+                Execution Dock
                 {activeRecording ? " (Replay)" : runtimeMode.kind === "simulation" ? " (Sim)" : ""}
               </h2>
-              <button
-                className="pill-btn"
-                onClick={handleResetAll}
-                disabled={!connectedToRustServer || Boolean(activeRecording)}
-                title={
-                  activeRecording
-                    ? "Replay mode is read-only — exit recorded playback before resetting live state"
-                    : "Reset state (captures an automatic pre-reset recovery snapshot first)"
-                }
-              >
-                Reset State
-              </button>
+              <div className="row" style={{ gap: 4 }}>
+                {!showcaseMode &&
+                  (tab === "chat" || tab === "debugger" || tab === "trace") && (
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={() => detachPanel(tab)}
+                      title="Detach this panel into a floating resizable window"
+                    >
+                      ⧉ Detach
+                    </button>
+                  )}
+                {!showcaseMode && (
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => setStudioOpen(false)}
+                    title="Collapse dock"
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="studio-tabs">
@@ -5697,11 +6513,17 @@ export default function App() {
                 Chat ({chatMessages.length})
                 {unreadReplies > 0 && <span className="unread-dot">{unreadReplies}</span>}
               </button>
-              <button className={tab === "ops" ? "active" : ""} onClick={() => setTab("ops")}>
-                Ops ({opsRuns.length})
-                {opsRuns.some((r) => r.status === "running") && (
-                  <span className="ops-live-tab-dot" title="Ops code streaming live" />
-                )}
+              <button
+                className={tab === "debugger" ? "active" : ""}
+                onClick={() => setTab("debugger")}
+              >
+                Debug
+              </button>
+              <button
+                className={tab === "trace" ? "active" : ""}
+                onClick={() => setTab("trace")}
+              >
+                Trace{traceHighlight ? " ★" : ""}
               </button>
               <button
                 className={tab === "stacks" ? "active" : ""}
@@ -5715,63 +6537,17 @@ export default function App() {
               >
                 Builders ({builderEventCountAtCursor})
               </button>
-              <button
-                className={tab === "contexts" ? "active" : ""}
-                onClick={() => {
-                  setTab("contexts");
-                  setContextsRefreshNonce((n) => n + 1);
-                }}
-              >
-                Contexts{composableContextsCount > 0 ? ` (${composableContextsCount})` : ""}
-              </button>
-              <button
-                className={tab === "schedules" ? "active" : ""}
-                onClick={() => {
-                  setTab("schedules");
-                  setSchedulesRefreshNonce((n) => n + 1);
-                }}
-              >
-                Schedules{armedSchedulesCount > 0 ? ` (${armedSchedulesCount})` : ""}
-              </button>
-              <button
-                className={tab === "goals" ? "active" : ""}
-                onClick={() => {
-                  setTab("goals");
-                  setGoalsRefreshNonce((n) => n + 1);
-                }}
-                style={
-                  pendingGoalVetosCount > 0
-                    ? { borderColor: "#f59e0b", color: "#b45309", fontWeight: 700 }
-                    : undefined
-                }
-              >
-                Goals
-                {pendingGoalVetosCount > 0
-                  ? ` (⏱${pendingGoalVetosCount})`
-                  : activeGoalsCount > 0
-                  ? ` (${activeGoalsCount})`
-                  : ""}
-              </button>
-              <button
-                className={tab === "behaviors" ? "active" : ""}
-                onClick={() => setTab("behaviors")}
-              >
-                Rules ({rules.length})
+              <button className={tab === "ops" ? "active" : ""} onClick={() => setTab("ops")}>
+                Ops ({opsRuns.length})
+                {opsRuns.some((r) => r.status === "running") && (
+                  <span className="ops-live-tab-dot" title="Ops code streaming live" />
+                )}
               </button>
               <button
                 className={tab === "events" ? "active" : ""}
                 onClick={() => setTab("events")}
               >
                 Events ({timelineEvents.length})
-              </button>
-              <button
-                className={tab === "recordings" ? "active" : ""}
-                onClick={() => {
-                  setTab("recordings");
-                  void refreshSavedRecordings();
-                }}
-              >
-                Recs ({savedRecordings.length})
               </button>
             </div>
 
@@ -6439,6 +7215,20 @@ export default function App() {
                                       : m.origin_node}
                                   </span>
                                 )}
+                                {!showcaseMode && (
+                                  <button
+                                    type="button"
+                                    className={`chat-route-link ${
+                                      traceHighlight?.messageId === m.id ? "active" : ""
+                                    }`}
+                                    onClick={() => openMessageTrace(m.id)}
+                                    title="Trace everything this message caused across the factory"
+                                  >
+                                    {traceHighlight?.messageId === m.id
+                                      ? "★ tracing"
+                                      : "trace →"}
+                                  </button>
+                                )}
                               </>
                             )}
                           </div>
@@ -6723,6 +7513,45 @@ export default function App() {
                 )}
 
                 {actionError && <div className="error-banner">{actionError}</div>}
+
+                {tab === "debugger" && (
+                  <BuildingDebuggerPanel
+                    buildingId={debuggerBuildingId}
+                    initialTab={debuggerInitialTab}
+                    inspectHint={debuggerInspectHint}
+                    availableBuildings={availableDebugBuildings}
+                    clusterMachines={capacityReport?.machines ?? []}
+                    workbenchEpoch={workbenchEpoch}
+                    onSelectBuilding={(bid) => {
+                      setDebuggerBuildingId(bid);
+                      setDebuggerInspectHint(null);
+                    }}
+                    onFocusIsoNode={focusIsoFromAnywhere}
+                    onOpenWorkItem={openWorkItemView}
+                    onTraceMessage={openMessageTrace}
+                    onNotify={(msg) => showToast(msg)}
+                    onDetach={() => detachPanel("debugger")}
+                  />
+                )}
+
+                {tab === "trace" && (
+                  <MessageTracePanel
+                    selectedMessageId={traceMessageId}
+                    onSelectMessageId={setTraceMessageId}
+                    onApplyTraceHighlight={setTraceHighlight}
+                    activeHighlight={traceHighlight}
+                    onFocusIsoNode={focusIsoFromAnywhere}
+                    onInspectBuilding={(bid) => openBuildingDebugger(bid, "debug")}
+                    onOpenWorkItem={openWorkItemView}
+                    onOpenFileDiff={(pid, p, wid) =>
+                      void openFileVisualDiff(pid, p, undefined, wid)
+                    }
+                    onNotify={(msg) => showToast(msg)}
+                    timelineEvents={timelineEvents}
+                    workbenchEpoch={workbenchEpoch}
+                    onDetach={() => detachPanel("trace")}
+                  />
+                )}
 
                 {tab === "stacks" && (
                   <>
@@ -9572,6 +10401,143 @@ export default function App() {
           </div>
         );
       })()}
+      {!showcaseMode && (
+        <>
+          <FloatingWindow
+            title="Detached Chat"
+            subtitle={`${chatMessages.length} messages`}
+            rect={detachedPanels.chat}
+            zIndex={38 + floatingZOrder.indexOf("chat")}
+            onChangeRect={(r) => updateDetachedRect("chat", r)}
+            onDock={() => dockPanelBack("chat")}
+            onClose={() => closeDetachedPanel("chat")}
+            onFocus={() => focusFloatingPanel("chat")}
+          >
+            <div className="wb-detached-chat">
+              <div className="wb-detached-chat-list">
+                {visibleChatMessages.slice(-40).map((m) => (
+                  <div
+                    key={`det-${m.id}-${m.seq}`}
+                    className={`wb-detached-msg ${m.sender === "assistant" ? "assistant" : "user"}`}
+                  >
+                    <div className="wb-iv-head">
+                      <span className="wb-meta-xs">
+                        {m.sender === "assistant" ? `assistant · a${m.seq}` : `you · m${m.seq}`}
+                      </span>
+                      {m.sender !== "assistant" && (
+                        <button
+                          type="button"
+                          className="chat-route-link"
+                          onClick={() => openMessageTrace(m.id)}
+                        >
+                          trace →
+                        </button>
+                      )}
+                    </div>
+                    <div className="wb-detached-msg-body">{m.content}</div>
+                  </div>
+                ))}
+              </div>
+              <form className="wb-detached-chat-form" onSubmit={handleSendMessage}>
+                <input
+                  type="text"
+                  className="wb-input"
+                  value={msgInput}
+                  onChange={(e) => setMsgInput(e.target.value)}
+                  placeholder="Message Anvil from detached chat…"
+                  disabled={!liveUi}
+                />
+                <button type="submit" className="btn-primary-sm" disabled={!liveUi}>
+                  Send
+                </button>
+              </form>
+            </div>
+          </FloatingWindow>
+
+          <FloatingWindow
+            title="Execution Debugger"
+            subtitle={debuggerBuildingId}
+            rect={detachedPanels.debugger}
+            zIndex={38 + floatingZOrder.indexOf("debugger")}
+            onChangeRect={(r) => updateDetachedRect("debugger", r)}
+            onDock={() => dockPanelBack("debugger")}
+            onClose={() => closeDetachedPanel("debugger")}
+            onFocus={() => focusFloatingPanel("debugger")}
+          >
+            <BuildingDebuggerPanel
+              buildingId={debuggerBuildingId}
+              initialTab={debuggerInitialTab}
+              inspectHint={debuggerInspectHint}
+              availableBuildings={availableDebugBuildings}
+              clusterMachines={capacityReport?.machines ?? []}
+              workbenchEpoch={workbenchEpoch}
+              onSelectBuilding={(bid) => {
+                setDebuggerBuildingId(bid);
+                setDebuggerInspectHint(null);
+              }}
+              onFocusIsoNode={focusIsoFromAnywhere}
+              onOpenWorkItem={openWorkItemView}
+              onTraceMessage={openMessageTrace}
+              onNotify={(msg) => showToast(msg)}
+              isDetached
+            />
+          </FloatingWindow>
+
+          <FloatingWindow
+            title="Message Trace"
+            subtitle={traceHighlight?.label || "Causal Graph"}
+            rect={detachedPanels.trace}
+            zIndex={38 + floatingZOrder.indexOf("trace")}
+            onChangeRect={(r) => updateDetachedRect("trace", r)}
+            onDock={() => dockPanelBack("trace")}
+            onClose={() => closeDetachedPanel("trace")}
+            onFocus={() => focusFloatingPanel("trace")}
+          >
+            <MessageTracePanel
+              selectedMessageId={traceMessageId}
+              onSelectMessageId={setTraceMessageId}
+              onApplyTraceHighlight={setTraceHighlight}
+              activeHighlight={traceHighlight}
+              onFocusIsoNode={focusIsoFromAnywhere}
+              onInspectBuilding={(bid) => openBuildingDebugger(bid, "debug")}
+              onOpenWorkItem={openWorkItemView}
+              onOpenFileDiff={(pid, p, wid) =>
+                void openFileVisualDiff(pid, p, undefined, wid)
+              }
+              onNotify={(msg) => showToast(msg)}
+              timelineEvents={timelineEvents}
+              workbenchEpoch={workbenchEpoch}
+              isDetached
+            />
+          </FloatingWindow>
+
+          <FloatingWindow
+            title="Time-Travel Inspector"
+            subtitle={`Event ${timelineCursor} / ${timelineEvents.length}`}
+            rect={detachedPanels.time_travel}
+            zIndex={38 + floatingZOrder.indexOf("time_travel")}
+            onChangeRect={(r) => updateDetachedRect("time_travel", r)}
+            onDock={() => dockPanelBack("time_travel")}
+            onClose={() => closeDetachedPanel("time_travel")}
+            onFocus={() => focusFloatingPanel("time_travel")}
+          >
+            <TimeTravelView
+              snapshot={timeTravelSnapshot}
+              cursor={timelineCursor}
+              totalEvents={timelineEvents.length}
+              onSeekCursor={scrubTo}
+              onRefreshProfiles={() => {
+                void bridgeApi
+                  .listProfiles()
+                  .then((res) => setProfilesCatalog(res.catalog))
+                  .catch(() => {});
+              }}
+              onNotify={(msg) => showToast(msg)}
+              isDetached
+            />
+          </FloatingWindow>
+        </>
+      )}
       {showcaseMode && <IsoMotionOverlay store={showcaseStore} />}
     </div>
   );

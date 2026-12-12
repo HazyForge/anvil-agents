@@ -2112,6 +2112,495 @@ impl DaemonClient {
         }
     }
 
+    // --- ANV-14..ANV-24 Workbench Typed Helpers ---
+
+    pub async fn inspect_building_execution(
+        &self,
+        building_id: &str,
+        limit: usize,
+    ) -> Result<anvil_protocol::BuildingDebugSnapshotDto, String> {
+        match self
+            .call(
+                ClientRequest::InspectBuildingExecution {
+                    building_id: building_id.to_string(),
+                    limit,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::BuildingDebugSnapshot(snap)),
+                ..
+            } => Ok(snap),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected inspect_building_execution response: {other:?}")),
+        }
+    }
+
+    pub async fn inspect_context_composition(
+        &self,
+        project_id: Option<String>,
+        target_role: &str,
+        harness: Option<String>,
+    ) -> Result<anvil_protocol::ContextCompositionReportDto, String> {
+        match self
+            .call(
+                ClientRequest::InspectContextComposition {
+                    project_id,
+                    target_role: target_role.to_string(),
+                    harness,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ContextComposition(report)),
+                ..
+            } => Ok(report),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected inspect_context_composition response: {other:?}")),
+        }
+    }
+
+    pub async fn get_message_trace(
+        &self,
+        message_id: &str,
+    ) -> Result<anvil_protocol::MessageTraceDto, String> {
+        match self
+            .call(
+                ClientRequest::GetMessageTrace {
+                    message_id: message_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::MessageTrace(trace)),
+                ..
+            } => Ok(trace),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected get_message_trace response: {other:?}")),
+        }
+    }
+
+    pub async fn list_recent_message_traces(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<anvil_protocol::MessageTraceSummaryDto>, String> {
+        match self
+            .call(ClientRequest::ListRecentMessageTraces { limit }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::MessageTraces { traces }),
+                ..
+            } => Ok(traces),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected list_recent_message_traces response: {other:?}")),
+        }
+    }
+
+    pub async fn get_execution_inbox(&self) -> Result<anvil_protocol::ExecutionInboxDto, String> {
+        match self.call(ClientRequest::GetExecutionInbox, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ExecutionInbox(inbox)),
+                ..
+            } => Ok(inbox),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected get_execution_inbox response: {other:?}")),
+        }
+    }
+
+    pub async fn get_work_item_detail(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+    ) -> Result<anvil_protocol::WorkItemDetailDto, String> {
+        match self
+            .call(
+                ClientRequest::GetWorkItemDetail {
+                    project_id: project_id.to_string(),
+                    work_item_id: work_item_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::WorkItemDetail(detail)),
+                ..
+            } => Ok(detail),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected get_work_item_detail response: {other:?}")),
+        }
+    }
+
+    pub async fn list_all_work_items(
+        &self,
+        project_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        match self
+            .call(ClientRequest::ListAllWorkItems { project_id }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Json(val)),
+                ..
+            } => Ok(val),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected list_all_work_items response: {other:?}")),
+        }
+    }
+
+    pub async fn record_work_evidence(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+        evidence: anvil_protocol::WorkVerificationEvidenceDto,
+    ) -> Result<anvil_protocol::WorkItemDetailDto, String> {
+        match self
+            .call(
+                ClientRequest::RecordWorkEvidence {
+                    project_id: project_id.to_string(),
+                    work_item_id: work_item_id.to_string(),
+                    evidence,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::WorkItemDetail(detail)),
+                ..
+            } => Ok(detail),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected record_work_evidence response: {other:?}")),
+        }
+    }
+
+    pub async fn reopen_work(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+        reason: String,
+    ) -> Result<anvil_protocol::WorkItemDetailDto, String> {
+        match self
+            .call(
+                ClientRequest::ReopenWork {
+                    project_id: project_id.to_string(),
+                    work_item_id: work_item_id.to_string(),
+                    reason,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::WorkItemDetail(detail)),
+                ..
+            } => Ok(detail),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected reopen_work response: {other:?}")),
+        }
+    }
+
+    pub async fn acknowledge_work_review(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+        accepted: bool,
+        note: Option<String>,
+    ) -> Result<anvil_protocol::WorkItemDetailDto, String> {
+        match self
+            .call(
+                ClientRequest::AcknowledgeWorkReview {
+                    project_id: project_id.to_string(),
+                    work_item_id: work_item_id.to_string(),
+                    accepted,
+                    note,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::WorkItemDetail(detail)),
+                ..
+            } => Ok(detail),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected acknowledge_work_review response: {other:?}")),
+        }
+    }
+
+    pub async fn update_work_scope(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+        title: Option<String>,
+        prompt: Option<String>,
+        priority: Option<i32>,
+        depends_on: Option<Vec<String>>,
+    ) -> Result<anvil_protocol::WorkItemDetailDto, String> {
+        match self
+            .call(
+                ClientRequest::UpdateWorkScope {
+                    project_id: project_id.to_string(),
+                    work_item_id: work_item_id.to_string(),
+                    title,
+                    prompt,
+                    priority,
+                    depends_on,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::WorkItemDetail(detail)),
+                ..
+            } => Ok(detail),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected update_work_scope response: {other:?}")),
+        }
+    }
+
+    pub async fn list_execution_checkpoints(
+        &self,
+        project_id: Option<String>,
+    ) -> Result<Vec<anvil_protocol::ExecutionCheckpointDto>, String> {
+        match self
+            .call(ClientRequest::ListExecutionCheckpoints { project_id }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ExecutionCheckpoints { checkpoints }),
+                ..
+            } => Ok(checkpoints),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected list_execution_checkpoints response: {other:?}")),
+        }
+    }
+
+    pub async fn capture_execution_checkpoint(
+        &self,
+        project_id: &str,
+        thread_id: Option<String>,
+        reason: Option<String>,
+    ) -> Result<anvil_protocol::ExecutionCheckpointDto, String> {
+        match self
+            .call(
+                ClientRequest::CaptureExecutionCheckpoint {
+                    project_id: project_id.to_string(),
+                    thread_id,
+                    reason,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ExecutionCheckpoint(cp)),
+                ..
+            } => Ok(cp),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected capture_execution_checkpoint response: {other:?}")),
+        }
+    }
+
+    pub async fn assess_checkpoint_recovery(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<anvil_protocol::CheckpointRecoveryAssessmentDto, String> {
+        match self
+            .call(
+                ClientRequest::AssessCheckpointRecovery {
+                    checkpoint_id: checkpoint_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::CheckpointRecoveryAssessment(a)),
+                ..
+            } => Ok(a),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected assess_checkpoint_recovery response: {other:?}")),
+        }
+    }
+
+    pub async fn resume_from_checkpoint(
+        &self,
+        checkpoint_id: &str,
+        target_worker_id: Option<String>,
+        target_harness: Option<String>,
+        target_model: Option<String>,
+        extra_instructions: Option<String>,
+    ) -> Result<anvil_protocol::CheckpointResumeResultDto, String> {
+        match self
+            .call(
+                ClientRequest::ResumeFromCheckpoint {
+                    checkpoint_id: checkpoint_id.to_string(),
+                    target_worker_id,
+                    target_harness,
+                    target_model,
+                    extra_instructions,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::CheckpointResumeResult(res)),
+                ..
+            } => Ok(res),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected resume_from_checkpoint response: {other:?}")),
+        }
+    }
+
+    pub async fn execute_intervention(
+        &self,
+        action: anvil_protocol::InterventionActionDto,
+    ) -> Result<anvil_protocol::InterventionRecordDto, String> {
+        match self
+            .call(ClientRequest::ExecuteIntervention { action }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Intervention(rec)),
+                ..
+            } => Ok(rec),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected execute_intervention response: {other:?}")),
+        }
+    }
+
+    pub async fn list_interventions(
+        &self,
+        project_id: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<anvil_protocol::InterventionRecordDto>, String> {
+        match self
+            .call(ClientRequest::ListInterventions { project_id, limit }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Interventions { interventions }),
+                ..
+            } => Ok(interventions),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected list_interventions response: {other:?}")),
+        }
+    }
+
+    pub async fn get_cluster_capacity_report(
+        &self,
+        refresh_quotas: bool,
+    ) -> Result<anvil_protocol::ClusterCapacityReportDto, String> {
+        match self
+            .call(ClientRequest::GetClusterCapacityReport { refresh_quotas }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ClusterCapacityReport(rep)),
+                ..
+            } => Ok(rep),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected get_cluster_capacity_report response: {other:?}")),
+        }
+    }
+
+    pub async fn branch_from_history(
+        &self,
+        name: String,
+        source_snapshot_id: Option<String>,
+        up_to_seq: Option<u64>,
+        description: Option<String>,
+        switch_immediately: bool,
+    ) -> Result<anvil_protocol::HistoricalBranchResultDto, String> {
+        match self
+            .call(
+                ClientRequest::BranchFromHistory {
+                    name,
+                    source_snapshot_id,
+                    up_to_seq,
+                    description,
+                    switch_immediately,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::HistoricalBranch(res)),
+                ..
+            } => Ok(res),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected branch_from_history response: {other:?}")),
+        }
+    }
+
     pub async fn collect_next_event(
         stream: &mut EventStreamHandle,
         timeout: Duration,

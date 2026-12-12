@@ -1,0 +1,186 @@
+use std::sync::Arc;
+
+use anvil_projects::{
+    InMemoryKnowledgeBase, InMemoryProjectStore, NewWorkItem, NoopGitLogReader, Project,
+    ProjectId, ProjectRegistry, ProjectStore, WorkItemStatus, WorkReviewStatus,
+    WorkVerificationEvidence,
+};
+#[cfg(feature = "sqlite")]
+use anvil_projects::SqliteProjectStore;
+use chrono::Utc;
+use uuid::Uuid;
+
+async fn run_work_lifecycle_suite(store: Arc<dyn ProjectStore>) {
+    let kb = Arc::new(InMemoryKnowledgeBase::new());
+    let git = Arc::new(NoopGitLogReader);
+    let reg = ProjectRegistry::new(store, kb, git);
+
+    let proj = Project::new("billing-api", "Billing API").with_default_agent("codex");
+    reg.register_project(proj).await.expect("register project");
+    let pid = ProjectId::new("billing-api");
+
+    // 1. Enqueue upstream dependency item + main work item with original request & creation reason
+    let dep = reg
+        .enqueue(&pid, NewWorkItem::new("Add schema migration", "Create invoices table"))
+        .await
+        .expect("enqueue dep");
+
+    let mut main_new = NewWorkItem::new(
+        "Implement invoice PDF export",
+        "Render invoice PDF and expose /invoices/:id.pdf",
+    );
+    main_new.original_request = Some("Please let customers download PDF invoices".into());
+    main_new.creation_reason = Some("Direct user request routed to billing-api".into());
+    main_new.depends_on = vec![dep.id.clone()];
+    let item = reg.enqueue(&pid, main_new).await.expect("enqueue main");
+
+    assert_eq!(
+        item.original_request.as_deref(),
+        Some("Please let customers download PDF invoices")
+    );
+    assert_eq!(item.depends_on, vec![dep.id.clone()]);
+    assert!(!item.lifecycle_history.is_empty());
+
+    // 2. Record assignment, machine, thread, and modified files
+    let assigned = reg
+        .update_work_assignment(
+            &pid,
+            &item.id,
+            Some("archlinux".into()),
+            Some("thread-codex-1".into()),
+            Some("codex".into()),
+            vec!["src/pdf.rs".into(), "src/routes.rs".into()],
+        )
+        .await
+        .expect("update assignment");
+    assert_eq!(assigned.assigned_machine.as_deref(), Some("archlinux"));
+    assert_eq!(assigned.assigned_thread_id.as_deref(), Some("thread-codex-1"));
+    assert_eq!(assigned.files_modified.len(), 2);
+
+    // 3. Claim & complete dep, then claim & complete main item -> review_status becomes PendingReview
+    let claimed_dep = reg.claim_next(&pid).await.expect("claim dep").expect("dep claimed");
+    assert_eq!(claimed_dep.id, dep.id);
+    reg.complete(&pid, &dep.id, "Schema migration applied", None)
+        .await
+        .expect("complete dep");
+
+    let claimed_main = reg.claim_next(&pid).await.expect("claim main").expect("main claimed");
+    assert_eq!(claimed_main.id, item.id);
+    let completed = reg
+        .complete(&pid, &item.id, "Exported PDF invoices with tests passing", None)
+        .await
+        .expect("complete item");
+    assert_eq!(completed.status, WorkItemStatus::Completed);
+    assert_eq!(completed.review_status, WorkReviewStatus::PendingReview);
+
+    // 4. Record ANV-23 verification evidence
+    let evidenced = reg
+        .record_verification_evidence(
+            &pid,
+            &item.id,
+            WorkVerificationEvidence {
+                id: "ev-1".into(),
+                kind: "deployment_check".into(),
+                title: "Live PDF endpoint verification".into(),
+                summary: "GET /invoices/42.pdf returned 200 application/pdf".into(),
+                status: "passed".into(),
+                before_artifact: None,
+                after_artifact: Some("/tmp/invoice-42.pdf".into()),
+                running_version: Some("v0.4.2".into()),
+                observed_behavior: Some("Valid 2-page PDF rendered in 42ms".into()),
+                command: Some("curl -I http://127.0.0.1:8080/invoices/42.pdf".into()),
+                exit_code: Some(0),
+                recorded_by: Some("human_trier".into()),
+                recorded_at: Utc::now(),
+            },
+        )
+        .await
+        .expect("record evidence");
+    assert_eq!(evidenced.verification_evidence.len(), 1);
+    assert_eq!(
+        evidenced.verification_evidence[0].running_version.as_deref(),
+        Some("v0.4.2")
+    );
+
+    // 5. Reopen when evidence does not satisfy request
+    let reopened = reg
+        .reopen(
+            &pid,
+            &item.id,
+            "Currency symbol missing on EUR invoices",
+            "operator",
+        )
+        .await
+        .expect("reopen item");
+    assert_eq!(reopened.status, WorkItemStatus::Queued);
+    assert_eq!(reopened.review_status, WorkReviewStatus::Reopened);
+    assert_eq!(reopened.reopen_count, 1);
+    assert_eq!(
+        reopened.last_reopen_reason.as_deref(),
+        Some("Currency symbol missing on EUR invoices")
+    );
+
+    // 6. Update scope & approve after second completion
+    let scoped = reg
+        .update_work_scope(
+            &pid,
+            &item.id,
+            None,
+            Some("Include localized currency symbol on all invoice line items".into()),
+            Some(95),
+            None,
+            "operator",
+        )
+        .await
+        .expect("update scope");
+    assert_eq!(scoped.priority, 95);
+
+    let reclaimed = reg
+        .claim_next(&pid)
+        .await
+        .expect("reclaim reopened")
+        .expect("reopened item claimed");
+    assert_eq!(reclaimed.id, item.id);
+    reg.complete(&pid, &item.id, "Fixed EUR currency formatting", None)
+        .await
+        .expect("complete 2nd time");
+    let approved = reg
+        .set_work_review_status(
+            &pid,
+            &item.id,
+            WorkReviewStatus::Approved,
+            Some("Verified EUR & USD PDFs".into()),
+            "operator",
+        )
+        .await
+        .expect("approve review");
+    assert_eq!(approved.review_status, WorkReviewStatus::Approved);
+
+    // Reload from store to confirm durable metadata_json round-trip
+    let fetched = reg
+        .get_work_item(&pid, &item.id)
+        .await
+        .expect("get work item")
+        .expect("item exists");
+    assert_eq!(fetched.reopen_count, 1);
+    assert_eq!(fetched.verification_evidence.len(), 1);
+    assert_eq!(fetched.review_status, WorkReviewStatus::Approved);
+    assert!(fetched.lifecycle_history.len() >= 6);
+}
+
+#[tokio::test]
+async fn work_item_lifecycle_and_evidence_in_memory() {
+    run_work_lifecycle_suite(Arc::new(InMemoryProjectStore::new())).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn work_item_lifecycle_and_evidence_sqlite() {
+    let db_path = std::env::temp_dir().join(format!(
+        "anvil-projects-lifecycle-{}.db",
+        Uuid::new_v4().simple()
+    ));
+    let store = SqliteProjectStore::open(&db_path).expect("open sqlite store");
+    run_work_lifecycle_suite(Arc::new(store)).await;
+    let _ = std::fs::remove_file(&db_path);
+}

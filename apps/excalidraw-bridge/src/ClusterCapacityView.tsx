@@ -1,0 +1,354 @@
+import React, { useState } from "react";
+import type { ClusterCapacityReportDto, MachineCapacityDto } from "./types";
+
+interface ClusterCapacityViewProps {
+  report: ClusterCapacityReportDto | null;
+  loading: boolean;
+  onRefresh: (force?: boolean) => void;
+  onFocusIsoNode: (nodeId: string) => void;
+  onInspectBuilding: (buildingId: string) => void;
+}
+
+function pct(val?: number | null): number {
+  if (val === null || val === undefined || !Number.isFinite(val)) return 0;
+  return Math.max(0, Math.min(100, Math.round(val)));
+}
+
+function pressureColor(p: MachineCapacityDto["pressure_level"]): string {
+  switch (p) {
+    case "critical":
+      return "#dc2626";
+    case "high":
+      return "#ea580c";
+    case "elevated":
+      return "#d97706";
+    case "offline":
+      return "#64748b";
+    default:
+      return "#15803d";
+  }
+}
+
+function fmtReset(secs?: number | null): string {
+  if (!secs || secs <= 0) return "";
+  if (secs < 3600) return `resets in ${Math.round(secs / 60)}m`;
+  if (secs < 86400) return `resets in ${(secs / 3600).toFixed(1)}h`;
+  return `resets in ${(secs / 86400).toFixed(1)}d`;
+}
+
+export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
+  report,
+  loading,
+  onRefresh,
+  onFocusIsoNode,
+  onInspectBuilding,
+}) => {
+  const [expandedPlacement, setExpandedPlacement] = useState<string | null>(null);
+  const machines = report?.machines ?? [];
+  const quotas = report?.provider_quotas ?? [];
+  const placements = report?.recent_placements ?? [];
+
+  return (
+    <div className="wb-fullscreen-view">
+      <header className="wb-view-header">
+        <div>
+          <h2>Cluster Capacity &amp; Resource Allocation</h2>
+          <p className="wb-muted">
+            Live CPU, RAM, disk pressure, active/waiting agents, harnesses, provider quotas,
+            and exact reasons each task was placed on Ubuntu, Arch, or Mac.
+          </p>
+        </div>
+        <div className="wb-header-stats">
+          <span className="wb-pill-muted">
+            {machines.filter((m) => m.online).length}/{machines.length} machines online
+          </span>
+          <button
+            type="button"
+            className="btn-ghost-xs"
+            onClick={() => onFocusIsoNode("cluster_mesh")}
+          >
+            Focus Mesh in Factory
+          </button>
+          <button
+            type="button"
+            className="btn-secondary-sm"
+            onClick={() => onRefresh(true)}
+            disabled={loading}
+          >
+            {loading ? "Sampling…" : "↻ Live Sample"}
+          </button>
+        </div>
+      </header>
+
+      <div className="wb-view-scroll">
+        {/* Machines Grid */}
+        <section className="wb-section-block">
+          <h3 className="wb-block-heading">Machines ({machines.length})</h3>
+          {machines.length === 0 ? (
+            <div className="wb-empty-card">No cluster machines reported yet.</div>
+          ) : (
+            <div className="wb-machine-grid">
+              {machines.map((m) => {
+                const cpuP = pct(m.cpu_usage_percent);
+                const ramP = pct(m.mem_used_percent);
+                const diskP = pct(m.disk_used_percent);
+                const color = pressureColor(m.pressure_level);
+                return (
+                  <article
+                    key={m.node_id}
+                    className={`wb-machine-card ${m.online ? "" : "offline"}`}
+                    style={{ borderTopColor: color }}
+                  >
+                    <div className="wb-iv-head">
+                      <div>
+                        <h4>{m.node_label}</h4>
+                        <div className="wb-meta-xs">
+                          {m.os} ({m.arch}) · {m.environment} · role: {m.role}
+                        </div>
+                      </div>
+                      <span
+                        className="wb-pressure-badge"
+                        style={{ background: color }}
+                      >
+                        {m.online ? `${m.pressure_level} · ${m.availability_score}%` : "offline"}
+                      </span>
+                    </div>
+
+                    <div className="wb-availability-line">
+                      <strong>Availability:</strong> {m.estimated_availability}
+                    </div>
+
+                    <div className="wb-meter-stack">
+                      <div className="wb-meter-row">
+                        <span>CPU ({m.logical_cpus} cores)</span>
+                        <strong>
+                          {m.cpu_usage_percent !== null && m.cpu_usage_percent !== undefined
+                            ? `${cpuP}%`
+                            : "—"}
+                        </strong>
+                      </div>
+                      <div className="wb-meter-track">
+                        <div
+                          className="wb-meter-fill"
+                          style={{
+                            width: `${cpuP}%`,
+                            background: cpuP > 85 ? "#dc2626" : cpuP > 65 ? "#d97706" : "#0284c7",
+                          }}
+                        />
+                      </div>
+
+                      <div className="wb-meter-row">
+                        <span>
+                          RAM ({Math.round(m.mem_used_mib / 1024 * 10) / 10}/
+                          {Math.round(m.mem_total_mib / 1024 * 10) / 10} GiB)
+                        </span>
+                        <strong>{ramP}%</strong>
+                      </div>
+                      <div className="wb-meter-track">
+                        <div
+                          className="wb-meter-fill"
+                          style={{
+                            width: `${ramP}%`,
+                            background: ramP > 85 ? "#dc2626" : ramP > 70 ? "#d97706" : "#7c3aed",
+                          }}
+                        />
+                      </div>
+
+                      <div className="wb-meter-row">
+                        <span>
+                          Disk ({m.disk_used_gib.toFixed(0)}/{m.disk_total_gib.toFixed(0)} GiB)
+                        </span>
+                        <strong>{diskP}%</strong>
+                      </div>
+                      <div className="wb-meter-track">
+                        <div
+                          className="wb-meter-fill"
+                          style={{
+                            width: `${diskP}%`,
+                            background: diskP > 88 ? "#dc2626" : diskP > 75 ? "#d97706" : "#059669",
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="wb-kv-row" style={{ marginTop: 10 }}>
+                      <span>
+                        Active Agents: <strong>{m.active_agents.length}</strong>
+                      </span>
+                      <span>
+                        Waiting: <strong>{m.waiting_agents_count}</strong>
+                      </span>
+                    </div>
+
+                    {m.active_agents.length > 0 && (
+                      <div className="wb-list-compact" style={{ marginTop: 6 }}>
+                        {m.active_agents.map((ag, idx) => (
+                          <button
+                            key={`${ag.project_id}:${ag.harness}:${idx}`}
+                            type="button"
+                            className="wb-clickable-row"
+                            onClick={() =>
+                              onInspectBuilding(`builder:${ag.project_id}:${ag.harness}`)
+                            }
+                          >
+                            <div className="wb-iv-head">
+                              <strong>
+                                {ag.project_id} ({ag.harness})
+                              </strong>
+                              <span className="wb-pill-muted">{ag.status}</span>
+                            </div>
+                            <div className="wb-meta-xs">
+                              {ag.model}
+                              {ag.work_title ? ` · ${ag.work_title}` : ""}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="wb-chip-wrap" style={{ marginTop: 8 }}>
+                      {m.available_harnesses.map((h) => (
+                        <span key={h} className="wb-pill-blue">
+                          {h}
+                        </span>
+                      ))}
+                      {m.capabilities.slice(0, 5).map((cap) => (
+                        <span key={cap} className="wb-pill-muted">
+                          {cap}
+                        </span>
+                      ))}
+                    </div>
+
+                    {m.error && <div className="wb-alert-error">{m.error}</div>}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Provider Quotas */}
+        <section className="wb-section-block">
+          <h3 className="wb-block-heading">Remaining Provider Quotas ({quotas.length})</h3>
+          {quotas.length === 0 ? (
+            <div className="wb-empty-xs">No provider quota snapshots available.</div>
+          ) : (
+            <div className="wb-quota-grid">
+              {quotas.map((q) => (
+                <div key={`${q.provider}:${q.source_node}`} className="wb-section-box">
+                  <div className="wb-iv-head">
+                    <strong>{q.display_name}</strong>
+                    <span className="wb-pill-muted">
+                      {q.plan || q.status} · {q.source_node}
+                    </span>
+                  </div>
+                  <div className="wb-meta-xs">
+                    Harnesses: {q.harnesses.join(", ") || "—"}
+                    {q.credits_balance !== null && q.credits_balance !== undefined
+                      ? ` · Credits $${q.credits_balance.toFixed(2)}`
+                      : ""}
+                  </div>
+                  {q.windows.map((w) => (
+                    <div key={w.id} style={{ marginTop: 8 }}>
+                      <div className="wb-meter-row">
+                        <span>{w.label}</span>
+                        <strong>
+                          {Math.round(w.remaining_percent)}% left{" "}
+                          <span className="wb-meta-xs">{fmtReset(w.reset_after_secs)}</span>
+                        </strong>
+                      </div>
+                      <div className="wb-meter-track">
+                        <div
+                          className="wb-meter-fill"
+                          style={{
+                            width: `${pct(w.remaining_percent)}%`,
+                            background:
+                              w.remaining_percent < 15
+                                ? "#dc2626"
+                                : w.remaining_percent < 35
+                                  ? "#d97706"
+                                  : "#15803d",
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                  {q.error && <div className="wb-meta-xs">{q.error}</div>}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Placement Decisions Audit */}
+        <section className="wb-section-block">
+          <h3 className="wb-block-heading">
+            Why Tasks Were Placed Where ({placements.length})
+          </h3>
+          {placements.length === 0 ? (
+            <div className="wb-empty-card">
+              No placement decisions recorded yet. Dispatch a task or send a chat message to
+              see candidate scoring across Ubuntu, Arch, and Mac nodes.
+            </div>
+          ) : (
+            <div className="wb-list-compact">
+              {placements.map((pl) => {
+                const isOpen = expandedPlacement === pl.decision_id;
+                return (
+                  <div key={pl.decision_id} className="wb-placement-card">
+                    <div className="wb-iv-head">
+                      <div>
+                        <strong>
+                          {pl.chosen_node_label || pl.chosen_node_id || "Unplaced"}
+                        </strong>{" "}
+                        <span className="wb-pill-blue">{pl.strategy}</span>
+                        {pl.project_id && (
+                          <span className="wb-pill-muted">{pl.project_id}</span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-ghost-xs"
+                        onClick={() =>
+                          setExpandedPlacement(isOpen ? null : pl.decision_id)
+                        }
+                      >
+                        {isOpen ? "Hide Candidates" : `Candidates (${pl.candidates.length})`}
+                      </button>
+                    </div>
+                    <div className="wb-placement-summary">{pl.task_summary}</div>
+                    <ul className="wb-reason-list">
+                      {pl.reasons.map((r, i) => (
+                        <li key={i}>{r}</li>
+                      ))}
+                    </ul>
+                    {isOpen && pl.candidates.length > 0 && (
+                      <div className="wb-candidate-table">
+                        {pl.candidates.map((c) => (
+                          <div
+                            key={c.node_id}
+                            className={`wb-candidate-row ${c.eligible ? "" : "rejected"}`}
+                          >
+                            <strong>{c.node_label}</strong>
+                            <span>Score: {c.score}</span>
+                            <span>
+                              CPU {c.cpu_usage_percent ?? "—"}% · RAM {c.mem_used_percent ?? "—"}%
+                            </span>
+                            <span>Builders: {c.active_builders}</span>
+                            <span className="wb-meta-xs">
+                              {c.rejection_reason || (c.eligible ? "eligible" : "ineligible")}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+};

@@ -9,6 +9,8 @@
 
 #[path = "cluster_doctor.rs"]
 mod cluster_doctor;
+#[path = "workbench.rs"]
+mod workbench;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -55,7 +57,7 @@ use anvil_protocol::{
     ChatReceiptItemDto, ChatStackSummaryDto, ChatWidgetDto, ClientRequest, ClientRequestFrame,
     ClientResponsePayload, ClusterResourcesSnapshot, ClusterStatus,
     DEFAULT_PROFILE_ID, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame,
-    DailyUsageAnalyticsDto, DiscoveredMeshPeer, EventCursor, FailoverPolicy, GlobalGoalDto,
+    DailyUsageAnalyticsDto, DiscoveredMeshPeer, EventCursor, ExecutionSpanDto, FailoverPolicy, GlobalGoalDto,
     GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto, GoalDirectorOverviewDto,
     GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchStatus, GoalProgressNoteDto,
     MeshProviderKind, NodeId, NodeIdentity, NodePlatform, NodeResourceSnapshot, OpsCallerPrincipal,
@@ -251,6 +253,7 @@ pub struct AnvilRuntime {
     active_sessions: Arc<std::sync::RwLock<HashMap<String, TrackedActiveSession>>>,
     workspace_sync_conflicts: Arc<std::sync::RwLock<HashMap<String, WorkspaceSyncConflictDto>>>,
     burst_destinations: Arc<std::sync::RwLock<HashMap<String, (String, Vec<String>)>>>,
+    active_spans: Arc<std::sync::RwLock<HashMap<String, ExecutionSpanDto>>>,
 }
 
 impl AnvilRuntime {
@@ -498,6 +501,7 @@ impl AnvilRuntime {
             active_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
             workspace_sync_conflicts: Arc::new(std::sync::RwLock::new(HashMap::new())),
             burst_destinations: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            active_spans: Arc::new(std::sync::RwLock::new(HashMap::new())),
         };
 
         let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
@@ -5797,7 +5801,7 @@ impl AnvilRuntime {
         } else {
             AuthScope::default_paired()
         };
-        self.execute_request_with_scopes(frame, &scopes, None).await
+        Box::pin(self.execute_request_with_scopes(frame, &scopes, None)).await
     }
 
     /// Execute a client RPC enforcing explicit [`AuthScope`] permissions (`ANV-04`) and
@@ -6151,8 +6155,10 @@ impl AnvilRuntime {
 
                 match self.ingress().ingest(inbound).await {
                     Ok(stored) => {
+                        let stored_msg_id = stored.id.to_string();
+                        let stored_content_for_place = stored.content.clone();
                         let env = self.emit_event(DaemonEvent::UserMessageAccepted {
-                            message_id: stored.id.to_string(),
+                            message_id: stored_msg_id.clone(),
                             history_seq: stored.seq,
                             sender: stored.sender.to_string(),
                             destination: dest_key,
@@ -6160,6 +6166,21 @@ impl AnvilRuntime {
                             idempotency_key,
                             source_surface,
                         });
+                        if is_user_msg {
+                            let rt_place = self.clone();
+                            let target_w = target_worker.clone();
+                            tokio::spawn(async move {
+                                let _ = rt_place
+                                    .evaluate_and_record_placement(
+                                        None,
+                                        None,
+                                        Some(&stored_msg_id),
+                                        target_w.as_deref(),
+                                        &stored_content_for_place,
+                                    )
+                                    .await;
+                            });
+                        }
                         match env {
                             Ok(envelope) => DaemonWireFrame::ok(
                                 req_id,
@@ -8376,6 +8397,340 @@ impl AnvilRuntime {
                     ),
                 }
             }
+            req @ (ClientRequest::InspectBuildingExecution { .. }
+            | ClientRequest::InspectContextComposition { .. }
+            | ClientRequest::GetMessageTrace { .. }
+            | ClientRequest::ListRecentMessageTraces { .. }
+            | ClientRequest::GetExecutionInbox
+            | ClientRequest::GetWorkItemDetail { .. }
+            | ClientRequest::ListAllWorkItems { .. }
+            | ClientRequest::RecordWorkEvidence { .. }
+            | ClientRequest::ReopenWork { .. }
+            | ClientRequest::AcknowledgeWorkReview { .. }
+            | ClientRequest::UpdateWorkScope { .. }
+            | ClientRequest::ListExecutionCheckpoints { .. }
+            | ClientRequest::CaptureExecutionCheckpoint { .. }
+            | ClientRequest::AssessCheckpointRecovery { .. }
+            | ClientRequest::ResumeFromCheckpoint { .. }
+            | ClientRequest::ExecuteIntervention { .. }
+            | ClientRequest::ListInterventions { .. }
+            | ClientRequest::GetClusterCapacityReport { .. }
+            | ClientRequest::BranchFromHistory { .. }) => {
+                Box::pin(self.execute_workbench_request(req_id.to_string(), req)).await
+            }
+        }
+    }
+
+    async fn execute_workbench_request(
+        &self,
+        req_id: String,
+        request: ClientRequest,
+    ) -> DaemonWireFrame {
+        match request {
+            ClientRequest::InspectBuildingExecution { building_id, limit } => {
+                match Box::pin(self.inspect_building_execution(&building_id, limit)).await {
+                    Ok(snap) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::BuildingDebugSnapshot(snap),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::InspectContextComposition {
+                project_id,
+                target_role,
+                harness,
+            } => {
+                match Box::pin(self.inspect_context_composition(
+                    project_id.as_deref(),
+                    &target_role,
+                    harness.as_deref(),
+                ))
+                .await
+                {
+                    Ok(report) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::ContextComposition(report),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::GetMessageTrace { message_id } => {
+                match Box::pin(self.get_message_trace(&message_id)).await {
+                    Ok(trace) => {
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::MessageTrace(trace))
+                    }
+                    Err(RuntimeError::NotFound(msg)) => {
+                        DaemonWireFrame::err(req_id, WireError::new(WireErrorCode::NotFound, msg))
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::ListRecentMessageTraces { limit } => {
+                match Box::pin(self.list_recent_message_traces(limit)).await {
+                    Ok(traces) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::MessageTraces { traces },
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::GetExecutionInbox => match Box::pin(self.get_execution_inbox()).await {
+                Ok(inbox) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::ExecutionInbox(inbox))
+                }
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::Internal, err.to_string()),
+                ),
+            },
+            ClientRequest::GetWorkItemDetail {
+                project_id,
+                work_item_id,
+            } => match Box::pin(self.get_work_item_detail(&project_id, &work_item_id)).await {
+                Ok(detail) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::WorkItemDetail(detail))
+                }
+                Err(RuntimeError::NotFound(msg)) => {
+                    DaemonWireFrame::err(req_id, WireError::new(WireErrorCode::NotFound, msg))
+                }
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::Internal, err.to_string()),
+                ),
+            },
+            ClientRequest::ListAllWorkItems { project_id } => {
+                match Box::pin(self.list_all_work_items_json(project_id.as_deref())).await {
+                    Ok(val) => DaemonWireFrame::ok(req_id, ClientResponsePayload::Json(val)),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::RecordWorkEvidence {
+                project_id,
+                work_item_id,
+                evidence,
+            } => match Box::pin(self.record_work_evidence(&project_id, &work_item_id, evidence))
+                .await
+            {
+                Ok(detail) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::WorkItemDetail(detail))
+                }
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                ),
+            },
+            ClientRequest::ReopenWork {
+                project_id,
+                work_item_id,
+                reason,
+            } => match Box::pin(self.reopen_work_item(&project_id, &work_item_id, reason)).await {
+                Ok(detail) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::WorkItemDetail(detail))
+                }
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                ),
+            },
+            ClientRequest::AcknowledgeWorkReview {
+                project_id,
+                work_item_id,
+                accepted,
+                note,
+            } => match Box::pin(self.acknowledge_work_review(
+                &project_id,
+                &work_item_id,
+                accepted,
+                note,
+            ))
+            .await
+            {
+                Ok(detail) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::WorkItemDetail(detail))
+                }
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                ),
+            },
+            ClientRequest::UpdateWorkScope {
+                project_id,
+                work_item_id,
+                title,
+                prompt,
+                priority,
+                depends_on,
+            } => match Box::pin(self.update_work_item_scope(
+                &project_id,
+                &work_item_id,
+                title,
+                prompt,
+                priority,
+                depends_on,
+            ))
+            .await
+            {
+                Ok(detail) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::WorkItemDetail(detail))
+                }
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                ),
+            },
+            ClientRequest::ListExecutionCheckpoints { project_id } => {
+                match self
+                    .daemon_store
+                    .list_execution_checkpoints(project_id.as_deref())
+                {
+                    Ok(checkpoints) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::ExecutionCheckpoints { checkpoints },
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::CaptureExecutionCheckpoint {
+                project_id,
+                thread_id,
+                reason,
+            } => match Box::pin(self.capture_execution_checkpoint(
+                &project_id,
+                thread_id.as_deref(),
+                reason.as_deref().unwrap_or("manual"),
+            ))
+            .await
+            {
+                Ok(cp) => DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::ExecutionCheckpoint(cp),
+                ),
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                ),
+            },
+            ClientRequest::AssessCheckpointRecovery { checkpoint_id } => {
+                match Box::pin(self.assess_checkpoint_recovery(&checkpoint_id)).await {
+                    Ok(assessment) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::CheckpointRecoveryAssessment(assessment),
+                    ),
+                    Err(RuntimeError::NotFound(msg)) => {
+                        DaemonWireFrame::err(req_id, WireError::new(WireErrorCode::NotFound, msg))
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::ResumeFromCheckpoint {
+                checkpoint_id,
+                target_worker_id,
+                target_harness,
+                target_model,
+                extra_instructions,
+            } => match Box::pin(self.resume_from_checkpoint(
+                &checkpoint_id,
+                target_worker_id.as_deref(),
+                target_harness.as_deref(),
+                target_model.as_deref(),
+                extra_instructions.as_deref(),
+            ))
+            .await
+            {
+                Ok(res) => DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::CheckpointResumeResult(res),
+                ),
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                ),
+            },
+            ClientRequest::ExecuteIntervention { action } => {
+                match Box::pin(self.execute_intervention(action)).await {
+                    Ok(rec) => {
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::Intervention(rec))
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::ListInterventions { project_id, limit } => {
+                match self
+                    .daemon_store
+                    .list_interventions(project_id.as_deref(), limit)
+                {
+                    Ok(interventions) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Interventions { interventions },
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::GetClusterCapacityReport { refresh_quotas } => {
+                match Box::pin(self.get_cluster_capacity_report(refresh_quotas)).await {
+                    Ok(report) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::ClusterCapacityReport(report),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::BranchFromHistory {
+                name,
+                source_snapshot_id,
+                up_to_seq,
+                description,
+                switch_immediately,
+            } => match Box::pin(self.branch_from_history(
+                name,
+                source_snapshot_id,
+                up_to_seq,
+                description,
+                switch_immediately,
+            ))
+            .await
+            {
+                Ok(branch) => DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::HistoricalBranch(branch),
+                ),
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                ),
+            },
+            _ => unreachable!("non-workbench request routed to execute_workbench_request"),
         }
     }
 
@@ -9089,6 +9444,17 @@ impl AnvilRuntime {
                             steering_notes: Vec::new(),
                             progress_note: None,
                             result_summary: None,
+                            original_request: None,
+                            creation_reason: None,
+                            depends_on: Vec::new(),
+                            assigned_machine: None,
+                            assigned_thread_id: None,
+                            files_modified: Vec::new(),
+                            verification_evidence: Vec::new(),
+                            lifecycle_history: Vec::new(),
+                            review_status: anvil_projects::WorkReviewStatus::NotReady,
+                            reopen_count: 0,
+                            last_reopen_reason: None,
                             created_at: envelope.timestamp,
                             updated_at: envelope.timestamp,
                         });
@@ -9585,6 +9951,18 @@ impl AnvilRuntime {
                             tool_name,
                             args_summary,
                         } => {
+                            let (_, harness) = rt
+                                .resolve_thread_worker_and_harness(&project_id, &thread_id)
+                                .await;
+                            rt.record_builder_span_tool(
+                                project_id.as_str(),
+                                &harness.to_string(),
+                                &tool_call_id,
+                                &tool_name,
+                                "started",
+                                false,
+                                &args_summary,
+                            );
                             let _ = rt.emit_event(DaemonEvent::BuilderToolActivity {
                                 project_id: project_id.to_string(),
                                 thread_id,
@@ -9603,6 +9981,18 @@ impl AnvilRuntime {
                             is_error,
                             result_summary,
                         } => {
+                            let (_, harness) = rt
+                                .resolve_thread_worker_and_harness(&project_id, &thread_id)
+                                .await;
+                            rt.record_builder_span_tool(
+                                project_id.as_str(),
+                                &harness.to_string(),
+                                &tool_call_id,
+                                &tool_name,
+                                "finished",
+                                is_error,
+                                &result_summary,
+                            );
                             let _ = rt.emit_event(DaemonEvent::BuilderToolActivity {
                                 project_id: project_id.to_string(),
                                 thread_id,
@@ -9624,6 +10014,29 @@ impl AnvilRuntime {
                                 items,
                             });
                         }
+                        CanonicalThreadEvent::ReasoningUpdated {
+                            project_id,
+                            thread_id,
+                            summary,
+                            is_final,
+                        } => {
+                            let (wid, harness) = rt
+                                .resolve_thread_worker_and_harness(&project_id, &thread_id)
+                                .await;
+                            rt.record_builder_span_reasoning(
+                                project_id.as_str(),
+                                &harness.to_string(),
+                                &summary,
+                            );
+                            let _ = rt.emit_event(DaemonEvent::BuilderReasoningUpdated {
+                                project_id: project_id.to_string(),
+                                thread_id,
+                                worker_id: wid.to_string(),
+                                harness: harness.to_string(),
+                                summary,
+                                is_final,
+                            });
+                        }
                         CanonicalThreadEvent::TokenUsageReported {
                             project_id,
                             thread_id,
@@ -9634,6 +10047,14 @@ impl AnvilRuntime {
                             output_tokens,
                             cached_input_tokens,
                         } => {
+                            rt.record_builder_span_tokens(
+                                project_id.as_str(),
+                                &harness_kind.to_string(),
+                                &model,
+                                input_tokens,
+                                output_tokens,
+                                cached_input_tokens,
+                            );
                             let _ = rt.emit_event(DaemonEvent::BuilderTokenUsage {
                                 project_id: project_id.to_string(),
                                 thread_id,
@@ -9711,6 +10132,15 @@ impl AnvilRuntime {
                                 }
                             }
 
+                            rt.finish_builder_span(
+                                project_id.as_str(),
+                                &harness.to_string(),
+                                &settled_model,
+                                settled_req_model.clone(),
+                                if aborted { "aborted" } else { "completed" },
+                                last_assistant_text.clone().unwrap_or_default(),
+                                None,
+                            );
                             let _ = rt.emit_event(DaemonEvent::BuilderThreadChanged {
                                 project_id: project_id.to_string(),
                                 thread_id,
@@ -9825,6 +10255,24 @@ impl AnvilRuntime {
                                 }
                             };
 
+                            rt.finish_builder_span(
+                                project_id.as_str(),
+                                &harness.to_string(),
+                                &err_model,
+                                err_req_model.clone(),
+                                "failed",
+                                drained_delta.clone(),
+                                Some(message.clone()),
+                            );
+                            if rt.leadership.is_writable_leader() {
+                                let _ = rt
+                                    .capture_execution_checkpoint(
+                                        project_id.as_str(),
+                                        Some(&thread_id),
+                                        "worker_error",
+                                    )
+                                    .await;
+                            }
                             let _ = rt.emit_event(DaemonEvent::BuilderThreadChanged {
                                 project_id: project_id.to_string(),
                                 thread_id: thread_id.clone(),
@@ -10596,7 +11044,44 @@ impl AnvilRuntime {
             .cloned()
     }
 
+    pub(crate) fn upsert_in_flight_span(&self, key: String, span: ExecutionSpanDto) {
+        if let Ok(mut guard) = self.active_spans.write() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(key, span);
+        }
+    }
+
+    pub(crate) fn mutate_in_flight_span<F: FnOnce(&mut ExecutionSpanDto)>(&self, key: &str, f: F) {
+        if let Ok(mut guard) = self.active_spans.write()
+            && let Some(span) = guard.get_mut(key)
+        {
+            f(span);
+        }
+    }
+
+    pub(crate) fn take_in_flight_span(&self, key: &str) -> Option<ExecutionSpanDto> {
+        self.active_spans
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.remove(key))
+    }
+
+    pub(crate) fn find_in_flight_span_for_building(
+        &self,
+        building_id: &str,
+    ) -> Option<ExecutionSpanDto> {
+        self.active_spans.read().ok().and_then(|guard| {
+            guard
+                .values()
+                .find(|s| s.building_id == building_id)
+                .cloned()
+        })
+    }
+
     fn forward_categorizer_event(&self, ev: CategorizerEvent) {
+        self.record_categorizer_span(&ev);
         match &ev {
             CategorizerEvent::CategorizationStarted {
                 burst_id,
@@ -11031,6 +11516,11 @@ impl AnvilRuntime {
             | ProjectEvent::WorkCompleted {
                 project_id,
                 work_item,
+            }
+            | ProjectEvent::WorkReopened {
+                project_id,
+                work_item,
+                ..
             } => {
                 let is_completed = work_item.status == anvil_projects::WorkItemStatus::Completed;
                 let wi_id_str = work_item.id.to_string();
@@ -11200,6 +11690,59 @@ impl AnvilRuntime {
                     agent_name,
                     origin,
                 });
+            }
+            ProjectEvent::WorkEvidenceRecorded {
+                project_id,
+                work_item_id,
+                evidence,
+            } => {
+                let rev = self.project_revision(&project_id).await;
+                if let Ok(Some(w)) = self
+                    .registry()
+                    .store()
+                    .get_work_item(&project_id, &work_item_id)
+                    .await
+                {
+                    let _ = self.emit_event(DaemonEvent::WorkItemChanged {
+                        project_id: project_id.to_string(),
+                        work_item_id: work_item_id.to_string(),
+                        title: w.title,
+                        status: w.status.as_str().to_string(),
+                        priority: w.priority,
+                        summary: format!("Evidence [{}]: {}", evidence.status, evidence.title),
+                        stack_revision: rev,
+                        prompt: None,
+                        agent_name: w.agent_name,
+                        origin: w.origin,
+                    });
+                }
+            }
+            ProjectEvent::WorkReviewUpdated {
+                project_id,
+                work_item_id,
+                review_status,
+                note,
+            } => {
+                let rev = self.project_revision(&project_id).await;
+                if let Ok(Some(w)) = self
+                    .registry()
+                    .store()
+                    .get_work_item(&project_id, &work_item_id)
+                    .await
+                {
+                    let _ = self.emit_event(DaemonEvent::WorkItemChanged {
+                        project_id: project_id.to_string(),
+                        work_item_id: work_item_id.to_string(),
+                        title: w.title,
+                        status: w.status.as_str().to_string(),
+                        priority: w.priority,
+                        summary: note.unwrap_or_else(|| format!("Review: {}", review_status.as_str())),
+                        stack_revision: rev,
+                        prompt: None,
+                        agent_name: w.agent_name,
+                        origin: w.origin,
+                    });
+                }
             }
             ProjectEvent::LeaseUpdated { lease } => {
                 let lease_closed = !lease.state.is_open();
@@ -12358,7 +12901,18 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::GetProjectHarnessEvents { .. }
         | ClientRequest::GetProjectEvidence { .. }
         | ClientRequest::GetProjectLeases { .. }
-        | ClientRequest::ClaimPairingCode { .. } => AuthScope::View,
+        | ClientRequest::ClaimPairingCode { .. }
+        | ClientRequest::InspectBuildingExecution { .. }
+        | ClientRequest::InspectContextComposition { .. }
+        | ClientRequest::GetMessageTrace { .. }
+        | ClientRequest::ListRecentMessageTraces { .. }
+        | ClientRequest::GetExecutionInbox
+        | ClientRequest::GetWorkItemDetail { .. }
+        | ClientRequest::ListAllWorkItems { .. }
+        | ClientRequest::ListExecutionCheckpoints { .. }
+        | ClientRequest::AssessCheckpointRecovery { .. }
+        | ClientRequest::ListInterventions { .. }
+        | ClientRequest::GetClusterCapacityReport { .. } => AuthScope::View,
 
         // Interactive execution operations
         ClientRequest::SendMessage { .. }
@@ -12394,7 +12948,14 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::CompleteBrowserHandoff { .. }
         | ClientRequest::CloseBrowserHandoff { .. }
         | ClientRequest::SyncProjectWorkspace { .. }
-        | ClientRequest::ResolveWorkspaceSyncConflict { .. } => AuthScope::Execute,
+        | ClientRequest::ResolveWorkspaceSyncConflict { .. }
+        | ClientRequest::RecordWorkEvidence { .. }
+        | ClientRequest::ReopenWork { .. }
+        | ClientRequest::AcknowledgeWorkReview { .. }
+        | ClientRequest::UpdateWorkScope { .. }
+        | ClientRequest::CaptureExecutionCheckpoint { .. }
+        | ClientRequest::ResumeFromCheckpoint { .. }
+        | ClientRequest::ExecuteIntervention { .. } => AuthScope::Execute,
 
         // Privileged administrative operations
         ClientRequest::ConnectPeer { .. }
@@ -12436,7 +12997,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::DisconnectSession { .. }
         | ClientRequest::RegisterNotificationHook { .. }
         | ClientRequest::ListNotificationHooks
-        | ClientRequest::RemoveNotificationHook { .. } => AuthScope::Admin,
+        | ClientRequest::RemoveNotificationHook { .. }
+        | ClientRequest::BranchFromHistory { .. } => AuthScope::Admin,
     }
 }
 
@@ -12517,6 +13079,14 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::ExecuteGoalDispatchNow { .. }
             | ClientRequest::RegisterNotificationHook { .. }
             | ClientRequest::RemoveNotificationHook { .. }
+            | ClientRequest::RecordWorkEvidence { .. }
+            | ClientRequest::ReopenWork { .. }
+            | ClientRequest::AcknowledgeWorkReview { .. }
+            | ClientRequest::UpdateWorkScope { .. }
+            | ClientRequest::CaptureExecutionCheckpoint { .. }
+            | ClientRequest::ResumeFromCheckpoint { .. }
+            | ClientRequest::ExecuteIntervention { .. }
+            | ClientRequest::BranchFromHistory { .. }
     )
 }
 

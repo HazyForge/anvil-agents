@@ -31,6 +31,12 @@ use crate::peer::{
     WorkspaceSyncConflictDto, WorkspaceSyncResolution,
 };
 use crate::profiles::{ProfileCatalogDto, ProfileSeedMode, RuntimeProfileDto, RuntimeSnapshotDto};
+use crate::workbench::{
+    BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto, CheckpointResumeResultDto,
+    ClusterCapacityReportDto, ContextCompositionReportDto, ExecutionCheckpointDto,
+    ExecutionInboxDto, HistoricalBranchResultDto, InterventionActionDto, InterventionRecordDto,
+    MessageTraceDto, MessageTraceSummaryDto, WorkItemDetailDto, WorkVerificationEvidenceDto,
+};
 
 /// Structured wire error returned on failed `ClientRequestFrame` execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -748,6 +754,133 @@ pub enum ClientRequest {
     RemoveNotificationHook {
         hook_id: String,
     },
+
+    // --- ANV-14..ANV-24: Workbench, Debugger, Trace, Inbox, Checkpoints, Interventions, Capacity & Branching ---
+    /// Inspect live & recent execution spans, prompts, tokens, reasoning, tool calls, and DB changes for an Iso building (`ANV-14`).
+    InspectBuildingExecution {
+        building_id: String,
+        #[serde(default = "default_span_limit")]
+        limit: usize,
+    },
+    /// Inspect transparent pre-execution context composition (included/excluded items & token breakdown) (`ANV-20`).
+    InspectContextComposition {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        target_role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+    },
+    /// Trace a user message end-to-end across bursts, clauses, routes, projects, work items, agents, files, verification, and reply (`ANV-15`).
+    GetMessageTrace {
+        message_id: String,
+    },
+    /// List recent traceable user messages (`ANV-15`).
+    ListRecentMessageTraces {
+        #[serde(default = "default_trace_list_limit")]
+        limit: usize,
+    },
+    /// Fetch the unified Execution Inbox aggregating all items requiring operator attention (`ANV-16`).
+    GetExecutionInbox,
+    /// Open one work item as a complete inspectable lifecycle object (`ANV-18`, `ANV-23`).
+    GetWorkItemDetail {
+        project_id: String,
+        work_item_id: String,
+    },
+    /// List all work items (active, queued, completed, failed, cancelled) across one or all projects (`ANV-18`).
+    ListAllWorkItems {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
+    /// Attach structured verification evidence to a work item (`ANV-23`).
+    RecordWorkEvidence {
+        project_id: String,
+        work_item_id: String,
+        evidence: WorkVerificationEvidenceDto,
+    },
+    /// Reopen a completed/failed/cancelled work item when evidence is insufficient (`ANV-23`).
+    ReopenWork {
+        project_id: String,
+        work_item_id: String,
+        reason: String,
+    },
+    /// Approve or reject completed work during evidence review (`ANV-16`, `ANV-23`).
+    AcknowledgeWorkReview {
+        project_id: String,
+        work_item_id: String,
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// Modify a work item's scope (title, prompt, priority, dependencies) (`ANV-18`, `ANV-21`).
+    UpdateWorkScope {
+        project_id: String,
+        work_item_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depends_on: Option<Vec<String>>,
+    },
+    /// List execution checkpoints for recovery (`ANV-19`).
+    ListExecutionCheckpoints {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
+    /// Capture an execution checkpoint preserving objective, progress, outstanding actions, and workspace state (`ANV-19`).
+    CaptureExecutionCheckpoint {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Assess workspace state against a checkpoint to detect which actions already succeeded (`ANV-19`).
+    AssessCheckpointRecovery {
+        checkpoint_id: String,
+    },
+    /// Resume work from a checkpoint on the same or another supported agent/machine (`ANV-19`).
+    ResumeFromCheckpoint {
+        checkpoint_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_worker_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra_instructions: Option<String>,
+    },
+    /// Execute a live operator intervention with explicit worker acknowledgment tracking (`ANV-21`).
+    ExecuteIntervention {
+        action: InterventionActionDto,
+    },
+    /// List recent live interventions and their worker acknowledgment statuses (`ANV-21`).
+    ListInterventions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default = "default_span_limit")]
+        limit: usize,
+    },
+    /// Inspect full cluster operational capacity, quotas, availability, and placement reasons (`ANV-22`).
+    GetClusterCapacityReport {
+        #[serde(default)]
+        refresh_quotas: bool,
+    },
+    /// Branch from a historical checkpoint/sequence into an isolated alternative execution profile (`ANV-24`).
+    BranchFromHistory {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_snapshot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up_to_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default)]
+        switch_immediately: bool,
+    },
 }
 
 fn default_timeline_limit() -> usize {
@@ -784,6 +917,14 @@ fn default_harness_events_limit() -> usize {
 
 fn default_leases_limit() -> usize {
     50
+}
+
+fn default_span_limit() -> usize {
+    25
+}
+
+fn default_trace_list_limit() -> usize {
+    30
 }
 
 /// Typed response payload inside [`DaemonWireFrame::Response`].
@@ -877,6 +1018,26 @@ pub enum ClientResponsePayload {
     GoalDirectorConfig(GoalDirectorConfigDto),
     GoalDispatch(GoalDispatchDto),
     DailyUsageAnalytics(DailyUsageAnalyticsDto),
+    BuildingDebugSnapshot(BuildingDebugSnapshotDto),
+    ContextComposition(ContextCompositionReportDto),
+    MessageTrace(MessageTraceDto),
+    MessageTraces {
+        traces: Vec<MessageTraceSummaryDto>,
+    },
+    ExecutionInbox(ExecutionInboxDto),
+    WorkItemDetail(WorkItemDetailDto),
+    ExecutionCheckpoint(ExecutionCheckpointDto),
+    ExecutionCheckpoints {
+        checkpoints: Vec<ExecutionCheckpointDto>,
+    },
+    CheckpointRecoveryAssessment(CheckpointRecoveryAssessmentDto),
+    CheckpointResumeResult(CheckpointResumeResultDto),
+    Intervention(InterventionRecordDto),
+    Interventions {
+        interventions: Vec<InterventionRecordDto>,
+    },
+    ClusterCapacityReport(ClusterCapacityReportDto),
+    HistoricalBranch(HistoricalBranchResultDto),
 }
 
 /// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.

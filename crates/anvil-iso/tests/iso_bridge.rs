@@ -143,6 +143,7 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             project_id: "hazy-trade".into(),
             slug: "conventions".into(),
             title: "Branch Conventions".into(),
+            content: String::new(),
         }
     );
     iso_emit!(
@@ -3957,7 +3958,9 @@ fn cluster_mesh_renders_leader_and_archlinux_peer_with_jit_replication() {
             environment: "archlinux".into(),
             capabilities: vec!["archlinux".into(), "linux".into()],
             harnesses: vec!["codex".into()],
+            ..Default::default()
         }],
+        ..Default::default()
     }));
 
     iso_emit!(
@@ -4103,7 +4106,9 @@ fn project_card_distinguishes_cluster_unbound_local_and_remote_hosts_cleanly() {
             environment: "archlinux".into(),
             capabilities: vec!["archlinux".into(), "linux".into()],
             harnesses: vec!["codex".into()],
+            ..Default::default()
         }],
+        ..Default::default()
     }));
 
     // 1. Unbound cluster project (no workspace yet)
@@ -4530,7 +4535,9 @@ fn composable_contexts_hub_renders_slabs_truthful_wires_overrides_and_zero_overl
             environment: "wsl".into(),
             capabilities: vec!["rust".into()],
             harnesses: vec!["pi".into(), "codex".into(), "claude".into()],
+            ..Default::default()
         }],
+        ..Default::default()
     }));
 
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
@@ -5227,4 +5234,119 @@ fn assert_unique_ids(elements: &[Value]) {
             .expect("every Excalidraw element has string id");
         assert!(seen.insert(id.to_string()), "duplicate element id '{id}'");
     }
+}
+
+#[test]
+fn anv22_and_anv24_capacity_badges_and_time_travel_inspection() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load assets");
+    engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
+        attached: true,
+        role: "leader".into(),
+        term: 4,
+        node_id: "node-ubuntu".into(),
+        node_label: "ubuntu-wsl".into(),
+        mesh_provider: "netbird".into(),
+        self_os: "linux".into(),
+        self_environment: "wsl".into(),
+        self_capabilities: vec!["rust".into(), "docker".into()],
+        self_harnesses: vec!["pi".into(), "codex".into(), "claude".into()],
+        self_cpu_pct: Some(42),
+        self_mem_pct: Some(58),
+        self_disk_pct: Some(61),
+        self_active_builders: 1,
+        self_waiting_agents: 2,
+        self_pressure_level: Some("elevated".into()),
+        self_availability_label: Some("Available (1 active)".into()),
+        peers: vec![anvil_iso::DaemonPeerViz {
+            node_id: "node-arch".into(),
+            label: "archlinux".into(),
+            role: "follower".into(),
+            mesh_provider: "netbird".into(),
+            online: true,
+            os: "linux".into(),
+            environment: "archlinux".into(),
+            capabilities: vec!["rust".into()],
+            harnesses: vec!["codex".into()],
+            cpu_pct: Some(15),
+            mem_pct: Some(30),
+            disk_pct: Some(40),
+            active_builders: 0,
+            waiting_agents: 0,
+            pressure_level: Some("healthy".into()),
+            availability_label: Some("Idle · ready now".into()),
+        }],
+    }));
+
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "demo-app".into(),
+        name: "Demo App".into(),
+        summary: "Test project".into(),
+        default_agent: "pi".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::KbUpdated {
+        project_id: "demo-app".into(),
+        slug: "overview".into(),
+        title: "Overview".into(),
+        content: "# Demo App\nArchitecture notes".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::WorkQueued {
+        project_id: "demo-app".into(),
+        work_id: "wi-1".into(),
+        title: "Add health endpoint".into(),
+        priority: 80,
+        agent_name: "pi".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::BuilderReasoningUpdated {
+        project_id: "demo-app".into(),
+        harness: "pi".into(),
+        thread_id: "thread-pi-1".into(),
+        worker_id: "node-ubuntu".into(),
+        summary: "Inspecting existing route handlers before adding /health".into(),
+        is_final: false,
+    });
+    engine.apply(anvil_iso::VizEvent::PlacementDecisionRecorded {
+        project_id: Some("demo-app".into()),
+        chosen_node_id: Some("node-arch".into()),
+        chosen_node_label: Some("archlinux".into()),
+        strategy: "load_balanced".into(),
+        reasons: vec!["Lowest CPU/RAM pressure (15% CPU, 0 active builders)".into()],
+    });
+
+    // ANV-22: cluster_mesh exposes CPU/RAM on ModelTag and active/waiting/availability on IsoBadge
+    let scene = engine.render_scene();
+    let has_cpu_tag = scene.primitives.iter().any(|p| match p {
+        anvil_iso::RenderPrimitive::ModelTag {
+            node_id,
+            detail: Some(d),
+            ..
+        } => node_id == "cluster_mesh" && d.contains("CPU 42% RAM 58%"),
+        _ => false,
+    });
+    assert!(has_cpu_tag, "expected live CPU/RAM telemetry on cluster_mesh ModelTag");
+    let has_capacity_badge = scene.primitives.iter().any(|p| match p {
+        anvil_iso::RenderPrimitive::IsoBadge { node_id, text, .. } => {
+            node_id == "cluster_mesh" && text.contains("1 act · 2 wait")
+        }
+        _ => false,
+    });
+    assert!(has_capacity_badge, "expected live active/waiting capacity IsoBadge on cluster_mesh");
+
+    // ANV-24: time-travel state snapshot exposes projects, agents, KB contents, tasks, placements
+    let snap = engine.inspect_state_at_cursor(5, 5);
+    assert_eq!(snap.cursor, 5);
+    assert_eq!(snap.projects.len(), 1);
+    assert_eq!(snap.projects[0].project_id, "demo-app");
+    assert_eq!(snap.kb_documents.len(), 1);
+    assert!(snap.kb_documents[0].content.contains("Architecture notes"));
+    assert_eq!(snap.outstanding_tasks.len(), 1);
+    assert_eq!(snap.outstanding_tasks[0].work_id, "wi-1");
+    assert_eq!(snap.placement_decisions.len(), 1);
+    assert_eq!(
+        snap.placement_decisions[0].chosen_node_label.as_deref(),
+        Some("archlinux")
+    );
+    assert!(snap
+        .agents
+        .iter()
+        .any(|a| a.reasoning_summary.as_deref() == Some("Inspecting existing route handlers before adding /health")));
 }
