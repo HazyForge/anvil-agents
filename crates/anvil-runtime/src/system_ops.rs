@@ -933,17 +933,23 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                         };
 
                         let nodes = rt.cluster_node_summaries().await;
-                        let placement = args
+                        let eval_hint = args
                             .get("evaluate_workload")
                             .and_then(Value::as_str)
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|hint| {
-                                let explicit = args
-                                    .get("explicit_target")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty());
+                            .filter(|s| !s.is_empty());
+                        let explicit_arg = args
+                            .get("explicit_target")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(hint) = eval_hint {
+                            let _ = rt
+                                .evaluate_and_record_placement(None, None, None, explicit_arg, hint)
+                                .await;
+                        }
+                        let placement = eval_hint.map(|hint| {
+                                let explicit = explicit_arg;
                                 match resolve_node_placement(&nodes, explicit, hint) {
                                     NodePlacementDecision::Explicit { node, warning } => json!({
                                         "mode": "explicit",

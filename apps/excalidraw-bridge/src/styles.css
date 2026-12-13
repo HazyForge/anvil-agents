@@ -719,15 +719,19 @@ body,
 
 .studio-tabs {
   display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
   border-bottom: 1px solid #e2e8f0;
   background: #f8fafc;
 }
 
 .studio-tabs button {
-  flex: 1;
+  flex: 0 0 auto;
+  white-space: nowrap;
   border: none;
   background: transparent;
-  padding: 8px 6px;
+  padding: 8px 10px;
   font-size: 11.5px;
   font-weight: 600;
   color: #475569;
@@ -6069,10 +6073,54 @@ label.field-label {
 }
 
 .canvas-pane.split-factory-pane {
-  flex: 0 0 42%;
-  max-width: 45%;
-  min-width: 340px;
+  position: relative;
+  flex: 0 0 460px;
+  max-width: 62%;
+  min-width: 300px;
   border-right: 1px solid #cbd5e1;
+}
+
+.split-resize-handle {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  width: 7px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 30;
+  background: transparent;
+}
+
+.split-resize-handle:hover,
+.split-resize-handle:active {
+  background: rgba(37, 99, 235, 0.28);
+}
+
+.wb-detached-placeholder {
+  margin: 18px 8px;
+  padding: 18px 14px;
+  border: 1px dashed #cbd5e1;
+  border-radius: 10px;
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.wb-artifact-img-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.snap-toast.error {
+  background: #991b1b;
+  color: #ffffff;
+  border: 1px solid #ef4444;
 }
 
 .wb-view-container {

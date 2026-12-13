@@ -283,6 +283,7 @@ impl PmToolScope {
                     | ProjectManagerTool::InvokeAgent
                     | ProjectManagerTool::ScheduleTask
                     | ProjectManagerTool::ResolveBuilderQuestion
+                    | ProjectManagerTool::RecordWorkEvidence
                     | ProjectManagerTool::SetBuilderHarness
                     | ProjectManagerTool::AbortBuilder
                     | ProjectManagerTool::ConsultSideThread
@@ -797,6 +798,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let pid = project_id.clone();
             let src_msgs = source_message_ids.clone();
             let accepted = Arc::clone(&accepted_mutations);
+            let default_original_req = if is_user_directive {
+                Some(truncate_str(user_prompt.trim(), 1200))
+            } else {
+                None
+            };
             builder = builder.tool_fn(
                 spec_for(
                     ProjectManagerTool::AddTodo,
@@ -809,6 +815,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "agent_name": { "type": ["string", "null"], "description": "Optional target harness/role: a coding builder ('codex', 'claude', 'agy', 'pi') OR 'human_trier' for QA review." },
                             "delivery_kind": { "type": ["string", "null"], "enum": ["implementation", "qa_only", null], "description": "Optional delivery requirement ('implementation' requires delivered code/test changes; 'qa_only' allows completion from QA observation alone)." },
                             "origin": { "type": ["string", "null"], "description": "Optional origin tag ('user', 'internal:pm_qa_review', or 'internal:<source_id>')" },
+                            "creation_reason": { "type": ["string", "null"], "description": "Concise explanation of why this work item was created (e.g. user request, QA regression follow-up, dependency split)." },
+                            "depends_on": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Optional list of upstream work item IDs (e.g. ['wi-1']) that must complete before this item runs." },
                             "required_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "ONLY set when explicitly demanded; otherwise null." },
                             "required_model": { "type": ["string", "null"], "description": "ONLY set when explicitly demanded; otherwise null." }
                         },
@@ -821,6 +829,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let pid = pid.clone();
                     let src_msgs = src_msgs.clone();
                     let accepted = Arc::clone(&accepted);
+                    let default_original_req = default_original_req.clone();
                     async move {
                         let title = args["title"].as_str().unwrap_or("").trim().to_string();
                         let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
@@ -828,6 +837,38 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         let mut new_item = NewWorkItem::new(title, prompt)
                             .with_priority(priority)
                             .with_source_messages(src_msgs);
+                        if let Some(ref orig) = default_original_req
+                            && !orig.is_empty()
+                        {
+                            new_item = new_item.with_original_request(orig.clone());
+                        }
+                        if let Some(reason) = args["creation_reason"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            new_item = new_item.with_creation_reason(reason);
+                        } else if is_user_directive {
+                            new_item = new_item.with_creation_reason(
+                                "Created by Project Manager from user directive",
+                            );
+                        } else {
+                            new_item = new_item.with_creation_reason(
+                                "Created by Project Manager during background follow-up",
+                            );
+                        }
+                        if let Some(deps) = args["depends_on"].as_array() {
+                            let dep_ids: Vec<WorkItemId> = deps
+                                .iter()
+                                .filter_map(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(WorkItemId::new)
+                                .collect();
+                            if !dep_ids.is_empty() {
+                                new_item = new_item.with_depends_on(dep_ids);
+                            }
+                        }
                         if let Some(dk) = args["delivery_kind"]
                             .as_str()
                             .and_then(anvil_projects::WorkDeliveryKind::parse_loose)
@@ -1166,6 +1207,86 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 )))
                             }
                             Err(e) => Ok(ToolOutput::error(format!("sync_work_status failed: {e}"))),
+                        }
+                    }
+                },
+            );
+        }
+
+        if tool_scope.includes(ProjectManagerTool::RecordWorkEvidence) {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::RecordWorkEvidence,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "work_id": { "type": "string", "description": "Target work item ID (e.g. wi-1)" },
+                            "kind": { "type": "string", "enum": ["test_output", "command_check", "screenshot_pair", "deployment_check", "git_diff"], "description": "Type of supporting verification evidence" },
+                            "title": { "type": "string", "description": "Short evidence title (e.g. 'Unit test suite' or 'Live deployment check')" },
+                            "summary": { "type": "string", "description": "Concrete summary of what was verified" },
+                            "status": { "type": ["string", "null"], "enum": ["passed", "failed", "info", null], "description": "Outcome status (defaults to 'passed')" },
+                            "command": { "type": ["string", "null"], "description": "Command run to verify (e.g. 'cargo test')" },
+                            "exit_code": { "type": ["integer", "null"], "description": "Exit code of verification command" },
+                            "running_version": { "type": ["string", "null"], "description": "Observed running version / commit SHA / image tag" },
+                            "observed_behavior": { "type": ["string", "null"], "description": "Observed runtime behavior or output snippet" },
+                            "before_artifact": { "type": ["string", "null"], "description": "Path to before screenshot or artifact" },
+                            "after_artifact": { "type": ["string", "null"], "description": "Path to after screenshot or artifact" }
+                        },
+                        "required": ["work_id", "kind", "title", "summary"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    async move {
+                        let wid = args["work_id"].as_str().unwrap_or("").trim().to_string();
+                        let kind = args["kind"].as_str().unwrap_or("command_check").trim().to_string();
+                        let title = args["title"].as_str().unwrap_or("").trim().to_string();
+                        let summary = args["summary"].as_str().unwrap_or("").trim().to_string();
+                        let status = args["status"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("passed")
+                            .to_string();
+                        if wid.is_empty() || title.is_empty() || summary.is_empty() {
+                            return Ok(ToolOutput::error(
+                                "record_work_evidence requires non-empty work_id, title, and summary",
+                            ));
+                        }
+                        let evidence = anvil_projects::WorkVerificationEvidence {
+                            id: format!("ev-pm-{}", uuid::Uuid::new_v4().simple()),
+                            kind,
+                            title: title.clone(),
+                            summary,
+                            status: status.clone(),
+                            before_artifact: args["before_artifact"].as_str().map(str::to_string),
+                            after_artifact: args["after_artifact"].as_str().map(str::to_string),
+                            running_version: args["running_version"].as_str().map(str::to_string),
+                            observed_behavior: args["observed_behavior"].as_str().map(str::to_string),
+                            command: args["command"].as_str().map(str::to_string),
+                            exit_code: args["exit_code"].as_i64().map(|n| n as i32),
+                            recorded_by: Some("project_manager".to_string()),
+                            recorded_at: chrono::Utc::now(),
+                        };
+                        match reg
+                            .record_verification_evidence(&pid, &WorkItemId::new(&wid), evidence)
+                            .await
+                        {
+                            Ok(updated) => Ok(ToolOutput::text(format!(
+                                "Recorded '{}' evidence ('{}', status={}) on {} ({} total evidence records).",
+                                title,
+                                status,
+                                updated.review_status.as_str(),
+                                updated.id,
+                                updated.verification_evidence.len()
+                            ))),
+                            Err(e) => Ok(ToolOutput::error(format!(
+                                "record_work_evidence failed: {e}"
+                            ))),
                         }
                     }
                 },
@@ -4381,30 +4502,186 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             prev.insert("tool_schemas".to_string(), tool_schema_hash);
             prev.insert("user_prompt".to_string(), user_prompt_hash);
         }
+        // Populate real KB docs, project history, active composable contexts, and excluded items
+        // so PM's captured runtime ContextCompositionReportDto (ANV-20) never shadows live_context with zeros.
+        let mut kb_items_json = Vec::new();
+        let mut kb_tok_total = 0u64;
+        let mut excluded_items_json = Vec::new();
+        let mut excluded_tok_total = 0u64;
+        if let Ok(docs) = registry.kb().list_docs(&project_id).await {
+            let mut used = 0usize;
+            for doc in docs {
+                let chars = doc.content.chars().count();
+                if used < 2400 {
+                    let taken = chars.min(2400 - used);
+                    used += taken;
+                    let tok = est_tokens(taken);
+                    kb_tok_total += tok;
+                    kb_items_json.push(json!({
+                        "id": format!("kb:{}", doc.slug),
+                        "category": "kb",
+                        "title": doc.title,
+                        "source": format!("{}.md", doc.slug),
+                        "chars": taken,
+                        "estimated_tokens": tok,
+                        "selection_reason": if doc.slug == "overview" {
+                            "Primary project overview doc injected into PM plinth"
+                        } else {
+                            "Fits within 2,400-char project KB summary budget"
+                        },
+                        "preview": truncate_str(&doc.content, 200),
+                    }));
+                    if chars > taken {
+                        let dropped = chars - taken;
+                        let dt = est_tokens(dropped);
+                        excluded_tok_total += dt;
+                        excluded_items_json.push(json!({
+                            "id": format!("kb:{}:overflow", doc.slug),
+                            "category": "kb",
+                            "title": format!("{} (tail overflow)", doc.title),
+                            "source": format!("{}.md", doc.slug),
+                            "chars": dropped,
+                            "estimated_tokens": dt,
+                            "exclusion_reason": "Truncated by 2,400-char PM KB summary budget",
+                        }));
+                    }
+                } else {
+                    let dt = est_tokens(chars);
+                    excluded_tok_total += dt;
+                    excluded_items_json.push(json!({
+                        "id": format!("kb:{}", doc.slug),
+                        "category": "kb",
+                        "title": doc.title,
+                        "source": format!("{}.md", doc.slug),
+                        "chars": chars,
+                        "estimated_tokens": dt,
+                        "exclusion_reason": "Excluded: 2,400-char PM KB budget exhausted by earlier docs",
+                    }));
+                }
+            }
+        }
+        let mut history_items_json = Vec::new();
+        let mut history_tok_total = 0u64;
+        if let Ok(all_items) = registry.list_work_items(&project_id).await {
+            let mut recent_done = 0usize;
+            for wi in all_items {
+                let text = format!(
+                    "{}: {} {}",
+                    wi.id,
+                    wi.title,
+                    wi.result_summary
+                        .as_deref()
+                        .or(wi.progress_note.as_deref())
+                        .unwrap_or(&wi.prompt)
+                );
+                let chars = text.chars().count();
+                let tok = est_tokens(chars);
+                if wi.status.is_open() {
+                    history_tok_total += tok;
+                    history_items_json.push(json!({
+                        "id": wi.id.to_string(),
+                        "category": "project_history",
+                        "title": format!("[{}] {}", wi.status.as_str(), wi.title),
+                        "source": format!("projects/{project_id}/stack"),
+                        "chars": chars,
+                        "estimated_tokens": tok,
+                        "selection_reason": format!("Open stack item (priority {}, status={})", wi.priority, wi.status.as_str()),
+                        "preview": truncate_str(&wi.prompt, 160),
+                    }));
+                } else if wi.status == WorkItemStatus::Completed && recent_done < 5 {
+                    recent_done += 1;
+                    history_tok_total += tok;
+                    history_items_json.push(json!({
+                        "id": wi.id.to_string(),
+                        "category": "project_history",
+                        "title": format!("[completed] {}", wi.title),
+                        "source": format!("projects/{project_id}/history"),
+                        "chars": chars,
+                        "estimated_tokens": tok,
+                        "selection_reason": "Included in compact recent_terminal plinth history",
+                        "preview": wi.result_summary.as_deref().map(|s| truncate_str(s, 160)),
+                    }));
+                } else {
+                    excluded_tok_total += tok;
+                    excluded_items_json.push(json!({
+                        "id": wi.id.to_string(),
+                        "category": "project_history",
+                        "title": format!("[{}] {}", wi.status.as_str(), wi.title),
+                        "source": format!("projects/{project_id}/history"),
+                        "chars": chars,
+                        "estimated_tokens": tok,
+                        "exclusion_reason": "Older/terminal item omitted from compact PM plinth",
+                    }));
+                }
+            }
+        }
+        let mut active_inst_json = vec![
+            json!({
+                "id": "pm:system_prompt",
+                "category": "instructions",
+                "title": "Project Manager compact stable prefix",
+                "source": "anvil-project-manager/core",
+                "chars": pm_system_prompt_chars,
+                "estimated_tokens": sys_tok,
+                "selection_reason": "Stable cacheable prefix for PM invocations",
+                "preview": truncate_str(PROJECT_FLOOR_SYSTEM_PROMPT, 220),
+            }),
+            json!({
+                "id": "pm:tool_schemas",
+                "category": "instructions",
+                "title": format!("Registered PM tool schemas ({}, scope={})", registered_tools.len(), tool_scope.as_str()),
+                "source": "anvil-project-manager/tools",
+                "chars": tool_schema_chars,
+                "estimated_tokens": tool_tok,
+                "selection_reason": "Trigger-scoped callable PM control-plane tools",
+            }),
+        ];
+        let active_ctx_ids: std::collections::HashSet<&str> =
+            pm_composed.active.iter().map(|c| c.id.as_str()).collect();
+        for ctx in &pm_composed.active {
+            let chars = ctx.directive.chars().count();
+            active_inst_json.push(json!({
+                "id": ctx.id,
+                "category": "instructions",
+                "title": format!("[{:?}] {}", ctx.kind, ctx.name),
+                "source": format!("composable_context:{}", ctx.id),
+                "chars": chars,
+                "estimated_tokens": est_tokens(chars),
+                "selection_reason": format!("Enabled composable context (scope={:?}, priority={})", ctx.scope, ctx.priority),
+                "preview": truncate_str(&ctx.directive, 180),
+            }));
+        }
+        if let Ok(all_ctxs) = registry.list_composable_contexts().await {
+            for ctx in all_ctxs {
+                if !active_ctx_ids.contains(ctx.id.as_str()) {
+                    let chars = ctx.directive.chars().count();
+                    let dt = est_tokens(chars);
+                    excluded_tok_total += dt;
+                    excluded_items_json.push(json!({
+                        "id": ctx.id,
+                        "category": "instructions",
+                        "title": format!("[{:?}] {}", ctx.kind, ctx.name),
+                        "source": format!("composable_context:{}", ctx.id),
+                        "chars": chars,
+                        "estimated_tokens": dt,
+                        "exclusion_reason": if !ctx.enabled {
+                            "Context is disabled globally".to_string()
+                        } else {
+                            format!("Scope ({:?}) or target filter did not match project_manager / {}", ctx.scope, project_id)
+                        },
+                    }));
+                }
+            }
+        }
+        let trigger_only_tok = user_tok.saturating_sub(kb_tok_total + history_tok_total);
         let context_report_json = Some(json!({
             "target_role": "project_manager",
             "project_id": project_id.to_string(),
             "context_policy": "scoped_stable_prefix",
-            "active_instructions": [
-                {
-                    "id": "pm:system_prompt",
-                    "category": "instructions",
-                    "title": "Project Manager compact stable prefix",
-                    "source": "anvil-project-manager/core",
-                    "chars": pm_system_prompt_chars,
-                    "estimated_tokens": sys_tok,
-                    "selection_reason": "Stable cacheable prefix for PM invocations"
-                },
-                {
-                    "id": "pm:tool_schemas",
-                    "category": "instructions",
-                    "title": format!("Registered PM tool schemas ({}, scope={})", registered_tools.len(), tool_scope.as_str()),
-                    "source": "anvil-project-manager/tools",
-                    "chars": tool_schema_chars,
-                    "estimated_tokens": tool_tok,
-                    "selection_reason": "Callable PM control-plane tools"
-                }
-            ],
+            "included_kb_docs": kb_items_json,
+            "project_history": history_items_json,
+            "selected_skills": [],
+            "active_instructions": active_inst_json,
             "relevant_conversations": [
                 {
                     "id": "pm:trigger_prompt",
@@ -4412,24 +4689,26 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     "title": if is_user_directive { "User directive + scoped project context" } else { "Background trigger + scoped project context" },
                     "source": "anvil-project-manager/trigger",
                     "chars": user_prompt_chars,
-                    "estimated_tokens": user_tok,
-                    "selection_reason": "Scoped target project plinth, inline builder state, and trigger delta"
+                    "estimated_tokens": trigger_only_tok.max(1),
+                    "selection_reason": "Scoped target project plinth, inline builder state, and trigger delta",
+                    "preview": truncate_str(&user_prompt, 240),
                 }
             ],
+            "excluded_context": excluded_items_json,
             "token_breakdown": {
-                "kb_tokens": 0,
-                "project_history_tokens": 0,
+                "kb_tokens": kb_tok_total,
+                "project_history_tokens": history_tok_total,
                 "skills_tokens": 0,
                 "instructions_tokens": stable_prefix_tok,
-                "conversations_tokens": user_tok,
+                "conversations_tokens": trigger_only_tok.max(1),
                 "total_estimated_tokens": stable_prefix_tok + user_tok,
-                "excluded_estimated_tokens": 0
+                "excluded_estimated_tokens": excluded_tok_total
             },
             "repeated_unchanged_blocks": repeated_blocks,
             "repeated_unchanged_estimated_tokens": repeated_tok,
             "stable_prefix_estimated_tokens": stable_prefix_tok,
             "tool_schema_estimated_tokens": tool_tok,
-            "composed_prompt_preview": truncate_str(&user_prompt, 600),
+            "composed_prompt_preview": truncate_str(&user_prompt, 1200),
             "generated_at": chrono::Utc::now().to_rfc3339(),
         }));
 
@@ -7532,7 +7811,7 @@ async fn dispatch_to_builder(
                 requested_model: tracked.requested_model.clone().or_else(|| Some(model.clone())),
                 mode: mode.as_str().to_string(),
                 work_ids: work_ids.clone(),
-                prompt_preview: truncate_str(&prompt, 180),
+                prompt_preview: truncate_str(&prompt, 4000),
                 disposition: disposition.clone(),
             });
 

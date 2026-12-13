@@ -271,13 +271,15 @@ function itemStatusLabel(status: QueueReceiptStatus): string {
 
 interface ReceiptCardProps {
   receipt: ProjectQueueReceiptWidget;
+  onOpenWorkItem?: (projectId: string, workItemId: string) => void;
 }
 
 /**
  * Strictly read-only, inert outbound receipt card tied to an app-verified ProjectStack.
  * Never submits input, triggers scheduling, or executes model-supplied UI.
  */
-const ProjectQueueReceiptCard: React.FC<ReceiptCardProps> = React.memo(({ receipt }) => {
+const ProjectQueueReceiptCard: React.FC<ReceiptCardProps> = React.memo(
+  ({ receipt, onOpenWorkItem }) => {
   const boardItems = receipt.items ?? [];
   const activeCount = boardItems.filter((it) => it.status === "in_progress").length;
   const headerStatusText =
@@ -427,6 +429,28 @@ const ProjectQueueReceiptCard: React.FC<ReceiptCardProps> = React.memo(({ receip
         <span className="queue-receipt-next">
           {receipt.status === "completed" ? "Status" : "Next"}: {receipt.next_step}
         </span>
+        {onOpenWorkItem &&
+          (receipt.active_work_item_id || (receipt.work_item_ids && receipt.work_item_ids.length > 0)) && (
+            <span style={{ display: "inline-flex", gap: 4, flexWrap: "wrap", marginLeft: "auto" }}>
+              {Array.from(
+                new Set([
+                  ...(receipt.active_work_item_id ? [receipt.active_work_item_id] : []),
+                  ...(receipt.work_item_ids ?? []),
+                ])
+              )
+                .slice(0, 3)
+                .map((wid) => (
+                  <button
+                    key={wid}
+                    type="button"
+                    className="btn-link-chip"
+                    onClick={() => onOpenWorkItem(receipt.project_id, wid)}
+                  >
+                    Inspect {wid} →
+                  </button>
+                ))}
+            </span>
+          )}
         {receipt.supersedes_key && (
           <span className="queue-receipt-supersedes">
             {receipt.status === "completed" ? "Completed earlier goal" : "Updates earlier goal"}
@@ -971,6 +995,7 @@ interface ChatWidgetListProps {
   onExecuteGoalDispatchNow?: (dispatchId: string) => Promise<void> | void;
   onAnswerQuestion?: (promptId: string, answers: QuestionAnswer[]) => Promise<void> | void;
   onDismissQuestion?: (promptId: string, reason?: string) => Promise<void> | void;
+  onOpenWorkItem?: (projectId: string, workItemId: string) => void;
 }
 
 export const ChatWidgetList: React.FC<ChatWidgetListProps> = React.memo(
@@ -982,6 +1007,7 @@ export const ChatWidgetList: React.FC<ChatWidgetListProps> = React.memo(
     onExecuteGoalDispatchNow,
     onAnswerQuestion,
     onDismissQuestion,
+    onOpenWorkItem,
   }) => {
     if (widgets.length === 0) return null;
     return (
@@ -989,7 +1015,13 @@ export const ChatWidgetList: React.FC<ChatWidgetListProps> = React.memo(
         {widgets.map((w) => {
           switch (w.kind) {
             case "project_queue_receipt":
-              return <ProjectQueueReceiptCard key={w.receipt_key} receipt={w} />;
+              return (
+                <ProjectQueueReceiptCard
+                  key={w.receipt_key}
+                  receipt={w}
+                  onOpenWorkItem={onOpenWorkItem}
+                />
+              );
             case "goal_dispatch_notice":
               return (
                 <GoalDispatchNoticeCard

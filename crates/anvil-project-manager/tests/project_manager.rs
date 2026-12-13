@@ -4348,9 +4348,9 @@ async fn cn8_and_anv31_pm_tool_scoping_tdd_filter_rw_suppression_incremental_del
         .iter()
         .filter(|&&t| PmToolScope::StackDispatch.includes(t))
         .count();
-    assert_eq!(full_count, 30);
-    assert!(checkpoint_count <= 20, "Checkpoint scope should cut unused tools, got {checkpoint_count}");
-    assert!(stack_count <= 18, "StackDispatch scope should cut unused tools, got {stack_count}");
+    assert_eq!(full_count, 31);
+    assert!(checkpoint_count <= 21, "Checkpoint scope should cut unused tools, got {checkpoint_count}");
+    assert!(stack_count <= 19, "StackDispatch scope should cut unused tools, got {stack_count}");
 
     // 2. Cross-Node #8: Routine mid-turn TDD compiler/test errors must NOT wake PM mid-turn,
     //    while genuine blockers / direct questions DO wake PM, and final settlement still flags failures!

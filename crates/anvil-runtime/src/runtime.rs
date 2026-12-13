@@ -2913,22 +2913,30 @@ impl AnvilRuntime {
     }
 
     /// Inspect live read-only remaining quota percentages across all configured AI subscriptions
-    /// on this node and all online cluster peers (short 25s TTL cache unless `refresh=true`).
-    pub async fn inspect_subscription_quotas(&self, refresh: bool) -> SubscriptionQuotasSnapshot {
-        const QUOTA_CACHE_TTL: Duration = Duration::from_secs(25);
-        if !refresh {
-            let guard = self.quota_cache.read().await;
-            if let Some((at, snap)) = guard.as_ref()
-                && at.elapsed() < QUOTA_CACHE_TTL
-            {
-                let mut cached = snap.clone();
-                cached.cached = true;
-                return cached;
-            }
-        }
-
-        let mut all_subs =
+    /// on this node and all online cluster peers, returning BOTH the cluster-merged summary AND
+    /// truthful per-node subscription probe results (`ANV-22`).
+    pub async fn inspect_subscription_quotas_with_per_node(
+        &self,
+        refresh: bool,
+    ) -> (
+        SubscriptionQuotasSnapshot,
+        std::collections::HashMap<String, Vec<anvil_protocol::SubscriptionQuotaDto>>,
+    ) {
+        let mut per_node: std::collections::HashMap<
+            String,
+            Vec<anvil_protocol::SubscriptionQuotaDto>,
+        > = std::collections::HashMap::new();
+        let local_subs =
             crate::telemetry::probe_local_subscription_quotas(&self.identity.label).await;
+        per_node.insert(
+            self.identity.node_id.as_str().to_ascii_lowercase(),
+            local_subs.clone(),
+        );
+        per_node.insert(
+            self.identity.label.to_ascii_lowercase(),
+            local_subs.clone(),
+        );
+        let mut all_subs = local_subs;
 
         if let Some(ops) = self.peer_ops() {
             let cluster = self.cluster_status().await;
@@ -2938,7 +2946,7 @@ impl AnvilRuntime {
                 let nid = peer.node_id.to_string();
                 let label = peer.label.clone();
                 peer_futs.push(async move {
-                    ops_c
+                    let resp = ops_c
                         .inspect_peer_telemetry(
                             &nid,
                             &label,
@@ -2949,11 +2957,14 @@ impl AnvilRuntime {
                                 include_operational_state: false,
                             },
                         )
-                        .await
+                        .await;
+                    (nid, label, resp)
                 });
             }
-            for resp in futures_util::future::join_all(peer_futs).await {
+            for (nid, label, resp) in futures_util::future::join_all(peer_futs).await {
                 if resp.ok {
+                    per_node.insert(nid.to_ascii_lowercase(), resp.subscriptions.clone());
+                    per_node.insert(label.to_ascii_lowercase(), resp.subscriptions.clone());
                     all_subs.extend(resp.subscriptions);
                 }
             }
@@ -2968,7 +2979,26 @@ impl AnvilRuntime {
         let retention = self.goal_director_config().daily_usage_retention_days;
         let _ = self.daemon_store.record_quota_snapshot(&snap, retention);
         *self.quota_cache.write().await = Some((std::time::Instant::now(), snap.clone()));
-        snap
+        (snap, per_node)
+    }
+
+    /// Inspect live read-only remaining quota percentages across all configured AI subscriptions
+    /// on this node and all online cluster peers (short 25s TTL cache unless `refresh=true`).
+    pub async fn inspect_subscription_quotas(&self, refresh: bool) -> SubscriptionQuotasSnapshot {
+        const QUOTA_CACHE_TTL: Duration = Duration::from_secs(25);
+        if !refresh {
+            let guard = self.quota_cache.read().await;
+            if let Some((at, snap)) = guard.as_ref()
+                && at.elapsed() < QUOTA_CACHE_TTL
+            {
+                let mut cached = snap.clone();
+                cached.cached = true;
+                return cached;
+            }
+        }
+        self.inspect_subscription_quotas_with_per_node(refresh)
+            .await
+            .0
     }
 
     /// Inspect live read-only CPU, load average, RAM, disk, and active builder counts across the
@@ -6701,11 +6731,19 @@ impl AnvilRuntime {
                     } else {
                         NodeId::new(wid.as_str())
                     };
+                    let is_now_offline = status.is_offline();
                     let _ = self.emit_event(DaemonEvent::WorkspaceHostStatusChanged {
                         project_id: proj.id.to_string(),
                         host_id,
                         status,
                     });
+                    // ANV-19: Automatically capture an execution checkpoint when an owning host
+                    // transitions offline so progress & outstanding work can be resumed elsewhere.
+                    if is_now_offline && self.leadership.is_writable_leader() {
+                        let _ = self
+                            .capture_execution_checkpoint(proj.id.as_str(), None, "host_offline")
+                            .await;
+                    }
                 }
             }
         }
@@ -7601,7 +7639,10 @@ impl AnvilRuntime {
                             idempotency_key,
                             source_surface,
                         });
-                        if is_user_msg {
+                        // Only record a placement decision on SendMessage when the caller explicitly
+                        // targeted a specific worker machine (real task/builder dispatches record
+                        // project- and work-item-linked placements in `FeederDispatched` / `ReassignMachine`).
+                        if is_user_msg && target_worker.is_some() {
                             let rt_place = self.clone();
                             let target_w = target_worker.clone();
                             tokio::spawn(async move {
@@ -8583,9 +8624,16 @@ impl AnvilRuntime {
                 priority,
             } => {
                 let pid = ProjectId::new(project_id);
+                let orig = prompt.clone();
                 match self
                     .registry()
-                    .enqueue(&pid, NewWorkItem::new(title, prompt).with_priority(priority))
+                    .enqueue(
+                        &pid,
+                        NewWorkItem::new(title, prompt)
+                            .with_priority(priority)
+                            .with_original_request(orig)
+                            .with_creation_reason("Enqueued directly by operator"),
+                    )
                     .await
                 {
                     Ok(wi) => {
@@ -12484,6 +12532,17 @@ impl AnvilRuntime {
                             } else {
                                 let _ = rt.registry().store().upsert_thread(&persisted_thread).await;
                             }
+                            // ANV-19: Automatically capture a checkpoint on provider quota/rate-limit
+                            // backoff so another supported agent/harness can continue seamlessly.
+                            if rt.leadership.is_writable_leader() {
+                                let _ = rt
+                                    .capture_execution_checkpoint(
+                                        project_id.as_str(),
+                                        Some(&thread_id),
+                                        "quota_exhausted",
+                                    )
+                                    .await;
+                            }
                             let _ = rt.emit_event(DaemonEvent::BuilderThreadChanged {
                                 project_id: project_id.to_string(),
                                 thread_id,
@@ -12853,6 +12912,19 @@ impl AnvilRuntime {
                                     } else {
                                         delta_text.as_str()
                                     };
+                                    // ANV-14: Finish the settled builder's execution span BEFORE
+                                    // `try_fast_dispatch_next_queued_item` emits a new `FeederDispatched`
+                                    // span, preventing the fast-dispatch race from overwriting & closing
+                                    // the follow-up builder's active span.
+                                    rt.finish_builder_span(
+                                        project_id.as_str(),
+                                        &harness.to_string(),
+                                        &settled_model,
+                                        settled_req_model.clone(),
+                                        if aborted { "aborted" } else { "completed" },
+                                        last_assistant_text.clone().unwrap_or_default(),
+                                        None,
+                                    );
                                     // AA-013: Deterministic zero-LLM post-settlement follow-up
                                     // dispatcher — immediately claims & dispatches the next
                                     // eligible queued item in <100ms while preserving strict
@@ -13022,6 +13094,7 @@ impl AnvilRuntime {
                                 }
                             }
 
+                            // Fallback: finish span if the fast-dispatch branch didn't run (e.g., aborted or skipped).
                             rt.finish_builder_span(
                                 project_id.as_str(),
                                 &harness.to_string(),
@@ -13315,7 +13388,16 @@ impl AnvilRuntime {
                                 .thread_snapshot(&proj.id, &binding.worker_id, harness)
                                 .await
                                 && snap.is_busy
-                                && let Ok(Some((delta, _))) = rt
+                            {
+                                // ANV-19: Capture periodic recovery checkpoint while builder is actively working.
+                                let _ = rt
+                                    .capture_execution_checkpoint(
+                                        proj.id.as_str(),
+                                        Some(&snap.thread_id),
+                                        "periodic",
+                                    )
+                                    .await;
+                                if let Ok(Some((delta, _))) = rt
                                     .workers()
                                     .take_delta_since_last_check(
                                         &proj.id,
@@ -13323,13 +13405,14 @@ impl AnvilRuntime {
                                         harness,
                                     )
                                     .await
-                                && anvil_project_manager::should_wake_pm_for_periodic_delta(&delta)
-                            {
-                                let _ = rt.floor_tx().send(ProjectFloorTrigger::ThreadCheckpoint {
-                                    project_id: proj.id.clone(),
-                                    reason: format!("scheduled_tick:{harness}"),
-                                    delta_text: delta,
-                                });
+                                    && anvil_project_manager::should_wake_pm_for_periodic_delta(&delta)
+                                {
+                                    let _ = rt.floor_tx().send(ProjectFloorTrigger::ThreadCheckpoint {
+                                        project_id: proj.id.clone(),
+                                        reason: format!("scheduled_tick:{harness}"),
+                                        delta_text: delta,
+                                    });
+                                }
                             }
                         }
                     }
@@ -13726,6 +13809,15 @@ impl AnvilRuntime {
                                 .unwrap_or_else(|| "result".to_string());
                             let project_id = delivery.project_id.clone();
                             let content = delivery.content.clone();
+                            rt.record_outbound_span_completed(
+                                &delivery.batch_id,
+                                &dest_key,
+                                project_id.as_deref(),
+                                delivery.model.as_deref(),
+                                &content,
+                                delivery.input_tokens,
+                                delivery.output_tokens,
+                            );
                             let stored_meta = rt
                                 .history()
                                 .get(&anvil_messages::MessageId::new(delivery.message_id.clone()))
@@ -13752,11 +13844,25 @@ impl AnvilRuntime {
                                 activity: ChatActivityState::Idle,
                             });
                         }
-                        OutboundBusEvent::ComposeStarted { items, .. } => {
+                        OutboundBusEvent::ComposeStarted { batch_id, items, .. } => {
                             let dest = items
                                 .first()
                                 .map(|i| i.destination.key())
                                 .unwrap_or_else(|| "local_chat".to_string());
+                            let project_id = items.iter().find_map(|i| i.project_id.clone());
+                            let burst_id = items.iter().find_map(|i| i.burst_id.as_ref().map(|b| b.to_string()));
+                            let summary = items
+                                .iter()
+                                .map(|i| format!("[{}] {}", i.kind.as_str(), i.content))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            rt.record_outbound_span_started(
+                                &batch_id,
+                                &dest,
+                                project_id,
+                                burst_id,
+                                &summary,
+                            );
                             let _ = rt.emit_event(DaemonEvent::ChatActivityChanged {
                                 destination: dest,
                                 project_id: None,
@@ -13772,6 +13878,7 @@ impl AnvilRuntime {
                             error,
                             ..
                         } => {
+                            rt.record_outbound_span_failed(&batch_id, &error);
                             let _ = rt.emit_event(DaemonEvent::VizTelemetry {
                                 kind: "outbound_compose_failed".to_string(),
                                 payload: json!({
@@ -14022,6 +14129,15 @@ impl AnvilRuntime {
                 .values()
                 .find(|s| s.building_id == building_id)
                 .cloned()
+                .map(|mut span| {
+                    if span.finished_at.is_none() {
+                        span.duration_ms = chrono::Utc::now()
+                            .signed_duration_since(span.started_at)
+                            .num_milliseconds()
+                            .max(0) as u64;
+                    }
+                    span
+                })
         })
     }
 

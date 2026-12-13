@@ -203,6 +203,15 @@ pub(crate) struct NodePlatformMeta {
     pub(crate) is_local: bool,
     pub(crate) capabilities: Vec<String>,
     pub(crate) harnesses: Vec<String>,
+    pub(crate) cpu_pct: Option<u32>,
+    pub(crate) mem_pct: Option<u32>,
+    pub(crate) disk_pct: Option<u32>,
+    pub(crate) active_builders: usize,
+    pub(crate) active_builders_known: bool,
+    pub(crate) waiting_agents: usize,
+    pub(crate) pressure_level: Option<String>,
+    pub(crate) availability_label: Option<String>,
+    pub(crate) quota_summary: Option<String>,
 }
 
 pub(crate) fn resolve_node_platform_meta(
@@ -230,6 +239,15 @@ pub(crate) fn resolve_node_platform_meta(
                 is_local: true,
                 capabilities: t.self_capabilities.clone(),
                 harnesses: t.self_harnesses.clone(),
+                cpu_pct: t.self_cpu_pct,
+                mem_pct: t.self_mem_pct,
+                disk_pct: t.self_disk_pct,
+                active_builders: t.self_active_builders,
+                active_builders_known: t.self_active_builders_known.unwrap_or(true),
+                waiting_agents: t.self_waiting_agents,
+                pressure_level: t.self_pressure_level.clone(),
+                availability_label: t.self_availability_label.clone(),
+                quota_summary: t.self_quota_summary.clone(),
             };
         }
         if let Some(peer) = t.peers.iter().find(|p| {
@@ -249,6 +267,15 @@ pub(crate) fn resolve_node_platform_meta(
                 is_local: false,
                 capabilities: peer.capabilities.clone(),
                 harnesses: peer.harnesses.clone(),
+                cpu_pct: peer.cpu_pct,
+                mem_pct: peer.mem_pct,
+                disk_pct: peer.disk_pct,
+                active_builders: peer.active_builders,
+                active_builders_known: peer.active_builders_known.unwrap_or(peer.online),
+                waiting_agents: peer.waiting_agents,
+                pressure_level: peer.pressure_level.clone(),
+                availability_label: peer.availability_label.clone(),
+                quota_summary: peer.quota_summary.clone(),
             };
         }
     }
@@ -271,6 +298,15 @@ pub(crate) fn resolve_node_platform_meta(
         is_local: w.is_empty() || w.eq_ignore_ascii_case("local"),
         capabilities: Vec::new(),
         harnesses: Vec::new(),
+        cpu_pct: None,
+        mem_pct: None,
+        disk_pct: None,
+        active_builders: 0,
+        active_builders_known: false,
+        waiting_agents: 0,
+        pressure_level: None,
+        availability_label: None,
+        quota_summary: None,
     }
 }
 
@@ -378,7 +414,7 @@ fn intent_sub_glyph(intent: &str) -> Option<&'static str> {
 fn project_tool_slot_origin(pcell: IsoCoord, row: usize, col: usize) -> (f64, f64) {
     (
         pcell.x + 0.85 + (col as f64) * 2.38,
-        pcell.y + 10.85 + (row as f64) * 1.56,
+        pcell.y + 10.78 + (row as f64) * 1.34,
     )
 }
 
@@ -4011,7 +4047,7 @@ impl IsoSceneEngine {
                     y: ty,
                     z: 0.52,
                     w: 2.02,
-                    d: 1.32,
+                    d: 1.14,
                     h: t_h,
                     palette: t_pal,
                     opacity: t_opacity,
@@ -4037,7 +4073,7 @@ impl IsoSceneEngine {
                     primitives.push(RenderPrimitive::Connector {
                         id: format!("conn_llm_to_tool_{}_{}", proj.id, def.name),
                         from: pcell.add(2.95, 6.1, 3.85),
-                        to: IsoCoord::new(tx + 1.01, ty + 0.66, 0.52 + t_h),
+                        to: IsoCoord::new(tx + 1.01, ty + 0.57, 0.52 + t_h),
                         color: "#ea580c".into(),
                         dashed: false,
                         animated: true,
@@ -8556,6 +8592,7 @@ impl IsoSceneEngine {
             waiting_agents: usize,
             pressure_level: Option<&'a str>,
             availability_label: Option<&'a str>,
+            quota_summary: Option<&'a str>,
         }
 
         let mut bays: Vec<ClusterBayEntry<'_>> = Vec::with_capacity(1 + topo.peers.len());
@@ -8583,6 +8620,7 @@ impl IsoSceneEngine {
             waiting_agents: topo.self_waiting_agents,
             pressure_level: topo.self_pressure_level.as_deref(),
             availability_label: topo.self_availability_label.as_deref(),
+            quota_summary: topo.self_quota_summary.as_deref(),
         });
 
         let mut sorted_peers: Vec<&crate::scene::DaemonPeerViz> = topo.peers.iter().collect();
@@ -8616,6 +8654,7 @@ impl IsoSceneEngine {
                 waiting_agents: p.waiting_agents,
                 pressure_level: p.pressure_level.as_deref(),
                 availability_label: p.availability_label.as_deref(),
+                quota_summary: p.quota_summary.as_deref(),
             });
         }
 
@@ -8875,6 +8914,11 @@ impl IsoSceneEngine {
             if let Some(avail) = bay.availability_label {
                 bay_fields.push(("Availability".into(), avail.to_string()));
             }
+            if let Some(qs) = bay.quota_summary
+                && !qs.trim().is_empty()
+            {
+                bay_fields.push(("Provider Quotas".into(), qs.to_string()));
+            }
             if let Some(last_place) = self
                 .placement_decisions
                 .iter()
@@ -9019,10 +9063,15 @@ impl IsoSceneEngine {
             } else {
                 "completed"
             };
+            let disk_str = bay
+                .disk_pct
+                .map(|d| format!(" DSK {d}%"))
+                .unwrap_or_default();
             let cap_suffix = match (bay.cpu_pct, bay.mem_pct) {
-                (Some(c), Some(m)) => format!(" · CPU {c}% RAM {m}%"),
-                (Some(c), None) => format!(" · CPU {c}%"),
-                (None, Some(m)) => format!(" · RAM {m}%"),
+                (Some(c), Some(m)) => format!(" · CPU {c}% RAM {m}%{disk_str}"),
+                (Some(c), None) => format!(" · CPU {c}%{disk_str}"),
+                (None, Some(m)) => format!(" · RAM {m}%{disk_str}"),
+                (None, None) if !disk_str.is_empty() => format!(" ·{}", disk_str),
                 (None, None) => String::new(),
             };
             let tag_detail = if !bay.online {

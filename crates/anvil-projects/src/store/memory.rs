@@ -600,10 +600,21 @@ impl ProjectStore for InMemoryProjectStore {
             return Ok(None);
         }
 
+        let completed_ids: std::collections::HashSet<&str> = list
+            .iter()
+            .filter(|w| w.status == WorkItemStatus::Completed)
+            .map(|w| w.id.as_str())
+            .collect();
+
         let best_idx = list
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.status == WorkItemStatus::Queued)
+            .filter(|(_, w)| {
+                w.status == WorkItemStatus::Queued
+                    && w.depends_on
+                        .iter()
+                        .all(|dep| completed_ids.contains(dep.as_str()))
+            })
             .min_by(|(_, a), (_, b)| compare_queue_order(a, b))
             .map(|(i, _)| i);
 

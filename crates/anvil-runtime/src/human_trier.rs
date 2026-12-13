@@ -38,6 +38,7 @@ use anvil_protocol::{
 };
 use anvil_tools::{CapabilityKind, CompositionRole, HarnessFactoryId, HumanTrierTool};
 use async_trait::async_trait;
+use base64::Engine as _;
 use harness::openai::{META_IMAGE_DATA_URL, response_model};
 use harness::prelude::*;
 use serde_json::{Value, json};
@@ -213,6 +214,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         dispatch_directive: String,
         observations: Arc<StdMutex<Vec<HumanTrierObservation>>>,
         steps_taken: Arc<StdMutex<Vec<HumanTrierStepRecord>>>,
+        captured_screenshots: Arc<StdMutex<Vec<String>>>,
+        session_slug: String,
         deployed_slot: Arc<StdMutex<Option<DeployedFeedbackState>>>,
         packet_sent: Arc<AtomicBool>,
         events: Option<broadcast::Sender<CategorizerEvent>>,
@@ -225,6 +228,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             let rt = rt.clone();
             let default_node = default_node.clone();
             let default_profile = browser_profile.clone();
+            let pid_opt = target_project.clone();
+            let shots_ref = Arc::clone(&captured_screenshots);
+            let slug = session_slug.clone();
             Arc::new(FnTool::new(
                 ToolSpec::new(
                     HumanTrierTool::OpenTargetApp.name(),
@@ -246,6 +252,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     let rt = rt.clone();
                     let default_node = default_node.clone();
                     let default_profile = default_profile.clone();
+                    let pid_opt = pid_opt.clone();
+                    let shots_ref = Arc::clone(&shots_ref);
+                    let slug = slug.clone();
                     async move {
                         let url = args["url"].as_str().unwrap_or("").trim().to_string();
                         if url.is_empty() {
@@ -354,6 +363,14 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
                                 );
                                 if !frame.image_base64.is_empty() {
+                                    persist_trier_screenshot(
+                                        &rt,
+                                        pid_opt.as_ref(),
+                                        &slug,
+                                        &frame.mime_type,
+                                        &frame.image_base64,
+                                        &shots_ref,
+                                    );
                                     out = out.with_metadata(
                                         META_IMAGE_DATA_URL,
                                         Value::String(format!(
@@ -383,6 +400,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             let rt = rt.clone();
             let default_node = default_node.clone();
             let default_profile = browser_profile.clone();
+            let pid_opt = target_project.clone();
+            let shots_ref = Arc::clone(&captured_screenshots);
+            let slug = session_slug.clone();
             Arc::new(FnTool::new(
                 ToolSpec::new(
                     HumanTrierTool::LookAtScreen.name(),
@@ -399,6 +419,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     let rt = rt.clone();
                     let default_node = default_node.clone();
                     let default_profile = default_profile.clone();
+                    let pid_opt = pid_opt.clone();
+                    let shots_ref = Arc::clone(&shots_ref);
+                    let slug = slug.clone();
                     async move {
                         let node_sel = args["target_node"]
                             .as_str()
@@ -436,6 +459,14 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                 "frame_title": frame.page_title,
                             });
                             if !frame.image_base64.is_empty() {
+                                persist_trier_screenshot(
+                                    &rt,
+                                    pid_opt.as_ref(),
+                                    &slug,
+                                    &frame.mime_type,
+                                    &frame.image_base64,
+                                    &shots_ref,
+                                );
                                 img_url = Some(format!(
                                     "data:{};base64,{}",
                                     frame.mime_type, frame.image_base64
@@ -487,6 +518,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             let rt = rt.clone();
             let default_node = default_node.clone();
             let default_profile = browser_profile.clone();
+            let pid_opt = target_project.clone();
+            let shots_ref = Arc::clone(&captured_screenshots);
+            let slug = session_slug.clone();
             Arc::new(FnTool::new(
                 ToolSpec::new(
                     HumanTrierTool::InteractUi.name(),
@@ -522,6 +556,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     let rt = rt.clone();
                     let default_node = default_node.clone();
                     let default_profile = default_profile.clone();
+                    let pid_opt = pid_opt.clone();
+                    let shots_ref = Arc::clone(&shots_ref);
+                    let slug = slug.clone();
                     async move {
                         let action = args["action"].as_str().unwrap_or("").trim();
                         let node_sel = args["target_node"]
@@ -556,6 +593,14 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                         .to_string(),
                                     );
                                     if !frame.image_base64.is_empty() {
+                                        persist_trier_screenshot(
+                                            &rt,
+                                            pid_opt.as_ref(),
+                                            &slug,
+                                            &frame.mime_type,
+                                            &frame.image_base64,
+                                            &shots_ref,
+                                        );
                                         out = out.with_metadata(
                                             META_IMAGE_DATA_URL,
                                             Value::String(format!(
@@ -646,6 +691,14 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                     .to_string(),
                                 );
                                 if !frame.image_base64.is_empty() {
+                                    persist_trier_screenshot(
+                                        &rt,
+                                        pid_opt.as_ref(),
+                                        &slug,
+                                        &frame.mime_type,
+                                        &frame.image_base64,
+                                        &shots_ref,
+                                    );
                                     out = out.with_metadata(
                                         META_IMAGE_DATA_URL,
                                         Value::String(format!(
@@ -1116,6 +1169,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             let pid_opt = target_project.clone();
             let obs_ref = Arc::clone(&observations);
             let steps_ref = Arc::clone(&steps_taken);
+            let shots_ref = Arc::clone(&captured_screenshots);
             let deployed_ref = Arc::clone(&deployed_slot);
             let sent_flag = Arc::clone(&packet_sent);
             Arc::new(FnTool::new(
@@ -1149,6 +1203,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     let dispatch_directive = dispatch_directive.clone();
                     let obs_ref = Arc::clone(&obs_ref);
                     let steps_ref = Arc::clone(&steps_ref);
+                    let shots_ref = Arc::clone(&shots_ref);
                     let deployed_ref = Arc::clone(&deployed_ref);
                     let sent_flag = Arc::clone(&sent_flag);
                     async move {
@@ -1216,7 +1271,11 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                         }
 
                         if let Some(pid) = target_pid {
-                            let completed_ids = record_trier_outcome_on_linked_work_items(
+                            let shots_snap = shots_ref
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let completed_ids = record_trier_outcome_on_linked_work_items_with_artifacts(
                                 &rt,
                                 &pid,
                                 &linked_work_ids,
@@ -1225,6 +1284,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                 &summary,
                                 &obs_snap,
                                 &steps_snap,
+                                &shots_snap,
                             )
                             .await;
                             let mut signal = ProjectSignalPacket::new(
@@ -1438,6 +1498,9 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             Arc::new(StdMutex::new(Vec::new()));
         let steps_taken: Arc<StdMutex<Vec<HumanTrierStepRecord>>> =
             Arc::new(StdMutex::new(Vec::new()));
+        let captured_screenshots: Arc<StdMutex<Vec<String>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let session_slug = format!("trier-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let deployed_slot: Arc<StdMutex<Option<DeployedFeedbackState>>> =
             Arc::new(StdMutex::new(None));
         let packet_sent = Arc::new(AtomicBool::new(false));
@@ -1483,6 +1546,8 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             req.directive.clone(),
             Arc::clone(&observations),
             Arc::clone(&steps_taken),
+            Arc::clone(&captured_screenshots),
+            session_slug,
             Arc::clone(&deployed_slot),
             Arc::clone(&packet_sent),
             events.cloned(),
@@ -1612,7 +1677,11 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 None,
                 Some(&req.directive),
             );
-            let completed_ids = record_trier_outcome_on_linked_work_items(
+            let shots_snap = captured_screenshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let completed_ids = record_trier_outcome_on_linked_work_items_with_artifacts(
                 &self.runtime,
                 pid,
                 &req.work_ids,
@@ -1621,6 +1690,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 &fallback_summary,
                 &obs_snap,
                 &steps_snap,
+                &shots_snap,
             )
             .await;
             let mut signal = ProjectSignalPacket::new(
@@ -1646,7 +1716,11 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             // Sync mode (`auto_deploy_feedback_packet = false`): record ANV-23 QA observation
             // evidence and ONLY close QA-only or already-delivered items (`ANV-31`).
             let sync_pkt_id = format!("trier-sync-{}", &Uuid::new_v4().simple().to_string()[..8]);
-            let _ = record_trier_outcome_on_linked_work_items(
+            let shots_snap = captured_screenshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let _ = record_trier_outcome_on_linked_work_items_with_artifacts(
                 &self.runtime,
                 pid,
                 &req.work_ids,
@@ -1655,6 +1729,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 out.final_message.content.trim(),
                 &obs_snap,
                 &steps_snap,
+                &shots_snap,
             )
             .await;
         }
@@ -1962,6 +2037,54 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
 /// - A transient QA run on an undelivered coding item leaves that coding item OPEN so the Project
 ///   Manager dispatches a builder to deliver the required change.
 /// - Non-passing verdicts (`issues_found`, `blocked`) never mark linked work items `Completed`.
+fn persist_trier_screenshot(
+    runtime: &AnvilRuntime,
+    project_id: Option<&ProjectId>,
+    session_slug: &str,
+    mime_type: &str,
+    image_base64: &str,
+    screenshots: &Arc<StdMutex<Vec<String>>>,
+) {
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image_base64.trim()) else {
+        return;
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    let ext = if mime_type.contains("jpeg") || mime_type.contains("jpg") {
+        "jpg"
+    } else if mime_type.contains("webp") {
+        "webp"
+    } else {
+        "png"
+    };
+    let proj_seg = sanitize_profile_slug(
+        project_id
+            .map(|p| p.as_str())
+            .unwrap_or("general"),
+    );
+    let base_dir = runtime
+        .data_dir()
+        .cloned()
+        .unwrap_or_else(|| std::env::temp_dir().join("anvil-agentd"))
+        .join("evidence")
+        .join(proj_seg)
+        .join(sanitize_profile_slug(session_slug));
+    if std::fs::create_dir_all(&base_dir).is_err() {
+        return;
+    }
+    let next_idx = screenshots
+        .lock()
+        .map(|g| g.len() + 1)
+        .unwrap_or(1);
+    let file_path = base_dir.join(format!("shot-{next_idx:02}.{ext}"));
+    if std::fs::write(&file_path, &bytes).is_ok()
+        && let Ok(mut guard) = screenshots.lock()
+    {
+        guard.push(file_path.to_string_lossy().to_string());
+    }
+}
+
 pub async fn record_trier_outcome_on_linked_work_items(
     runtime: &AnvilRuntime,
     project_id: &ProjectId,
@@ -1971,6 +2094,32 @@ pub async fn record_trier_outcome_on_linked_work_items(
     summary: &str,
     observations: &[HumanTrierObservation],
     steps_taken: &[HumanTrierStepRecord],
+) -> Vec<String> {
+    record_trier_outcome_on_linked_work_items_with_artifacts(
+        runtime,
+        project_id,
+        work_ids,
+        packet_id,
+        verdict,
+        summary,
+        observations,
+        steps_taken,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn record_trier_outcome_on_linked_work_items_with_artifacts(
+    runtime: &AnvilRuntime,
+    project_id: &ProjectId,
+    work_ids: &[String],
+    packet_id: &str,
+    verdict: &str,
+    summary: &str,
+    observations: &[HumanTrierObservation],
+    steps_taken: &[HumanTrierStepRecord],
+    screenshots: &[String],
 ) -> Vec<String> {
     let mut completed_ids = Vec::new();
     if work_ids.is_empty() {
@@ -1989,10 +2138,17 @@ pub async fn record_trier_outcome_on_linked_work_items(
     };
     let clean_summary = truncate_chars(summary.trim(), 320);
     let obs_detail = format!(
-        "Packet {packet_id}: verdict={verdict}, steps={}, observations={}",
+        "Packet {packet_id}: verdict={verdict}, steps={}, observations={}, screenshots={}",
         steps_taken.len(),
-        observations.len()
+        observations.len(),
+        screenshots.len()
     );
+    let before_shot = if screenshots.len() >= 2 {
+        screenshots.first().cloned()
+    } else {
+        None
+    };
+    let after_shot = screenshots.last().cloned();
 
     for wid in work_ids {
         let trimmed = wid.trim();
@@ -2010,16 +2166,43 @@ pub async fn record_trier_outcome_on_linked_work_items(
             },
             ev_status,
         );
+        ev.before_artifact = before_shot.clone();
+        ev.after_artifact = after_shot.clone();
         ev.observed_behavior = Some(obs_detail.clone());
         ev.recorded_by = Some("human_trier".to_string());
 
-        let updated_item = match reg.record_verification_evidence(project_id, &item_id, ev).await {
+        let mut updated_item = match reg.record_verification_evidence(project_id, &item_id, ev).await {
             Ok(it) => it,
             Err(_) => match reg.store().get_work_item(project_id, &item_id).await.ok().flatten() {
                 Some(it) => it,
                 None => continue,
             },
         };
+        if after_shot.is_some() {
+            let mut shot_ev = anvil_projects::WorkVerificationEvidence::new(
+                "screenshot_pair",
+                if before_shot.is_some() {
+                    "UI Before & After Screenshots (Human Trier)".to_string()
+                } else {
+                    "UI Verification Screenshot (Human Trier)".to_string()
+                },
+                format!(
+                    "Captured {} browser screenshot(s) during QA verification ({verdict}).",
+                    screenshots.len()
+                ),
+                ev_status,
+            );
+            shot_ev.before_artifact = before_shot.clone();
+            shot_ev.after_artifact = after_shot.clone();
+            shot_ev.observed_behavior = Some(obs_detail.clone());
+            shot_ev.recorded_by = Some("human_trier".to_string());
+            if let Ok(it2) = reg
+                .record_verification_evidence(project_id, &item_id, shot_ev)
+                .await
+            {
+                updated_item = it2;
+            }
+        }
 
         if passed {
             match updated_item.can_qa_close_as_completed() {

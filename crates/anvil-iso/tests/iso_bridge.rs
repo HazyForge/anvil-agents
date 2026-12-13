@@ -5278,6 +5278,7 @@ fn anv22_and_anv24_capacity_badges_and_time_travel_inspection() {
         self_waiting_agents: 2,
         self_pressure_level: Some("elevated".into()),
         self_availability_label: Some("Available (1 active)".into()),
+        self_quota_summary: Some("Claude 82% · Codex 94%".into()),
         peers: vec![anvil_iso::DaemonPeerViz {
             node_id: "node-arch".into(),
             label: "archlinux".into(),
@@ -5296,6 +5297,7 @@ fn anv22_and_anv24_capacity_badges_and_time_travel_inspection() {
             waiting_agents: 0,
             pressure_level: Some("healthy".into()),
             availability_label: Some("Idle · ready now".into()),
+            quota_summary: Some("Codex 94%".into()),
         }],
     }));
 
@@ -5371,4 +5373,138 @@ fn anv22_and_anv24_capacity_badges_and_time_travel_inspection() {
         .agents
         .iter()
         .any(|a| a.reasoning_summary.as_deref() == Some("Inspecting existing route handlers before adding /health")));
+}
+
+#[test]
+fn anv24_time_travel_tracks_contexts_responses_and_unbounded_completed_counts() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load assets");
+    engine.apply(anvil_iso::VizEvent::ProjectUpserted {
+        project_id: "alpha".into(),
+        name: "Alpha".into(),
+        summary: "Time travel target".into(),
+        default_agent: "pi".into(),
+    });
+
+    // Context enabled then disabled -> must reflect point-in-time state cleanly with zero live-state leak!
+    engine.apply(anvil_iso::VizEvent::ComposableContextUpdated {
+        context_id: "ctx-law-1".into(),
+        name: "Strict TDD".into(),
+        kind: "law".into(),
+        scope: "Global".into(),
+        enabled: true,
+        action: "upserted".into(),
+        directive_preview: "Always write tests first.".into(),
+    });
+    engine.apply(anvil_iso::VizEvent::ComposableContextUpdated {
+        context_id: "ctx-disabled".into(),
+        name: "Disabled SOP".into(),
+        kind: "sop".into(),
+        scope: "Global".into(),
+        enabled: false,
+        action: "upserted".into(),
+        directive_preview: "Not active.".into(),
+    });
+
+    // Complete 6 work items -> completed_count must be 6 (not capped at 4)!
+    for idx in 1..=6 {
+        let wid = format!("wi-{idx}");
+        engine.apply(anvil_iso::VizEvent::WorkQueued {
+            project_id: "alpha".into(),
+            work_id: wid.clone(),
+            title: format!("Task {idx}"),
+            priority: 10,
+            agent_name: "pi".into(),
+        });
+        engine.apply(anvil_iso::VizEvent::WorkCompleted {
+            project_id: "alpha".into(),
+            work_id: wid,
+            title: format!("Task {idx}"),
+            result_summary: format!("Done {idx}"),
+        });
+    }
+
+    // Reopen wi-6 -> completed_count drops to 5 and wi-6 is back in outstanding tasks
+    engine.apply(anvil_iso::VizEvent::WorkQueued {
+        project_id: "alpha".into(),
+        work_id: "wi-6".into(),
+        title: "Task 6 (Reopened)".into(),
+        priority: 20,
+        agent_name: "pi".into(),
+    });
+
+    // Model response emitted by responder -> must appear in time-travel snapshot `model_responses`!
+    engine.apply(anvil_iso::VizEvent::ResponderCompleted {
+        call_id: "resp-1".into(),
+        burst_id: "burst-1".into(),
+        lane: "project".into(),
+        project_id: Some("alpha".into()),
+        model: Some("gpt-6.2-sol".into()),
+        input_tokens: 120,
+        output_tokens: 45,
+        output_preview: "Queued follow-up task and verified tests.".into(),
+    });
+
+    let snap = engine.inspect_state_at_cursor(18, 18);
+    assert_eq!(snap.active_instructions.len(), 1);
+    assert_eq!(snap.active_instructions[0].id, "ctx-law-1");
+    assert_eq!(snap.projects[0].completed_count, 5);
+    assert!(snap.outstanding_tasks.iter().any(|t| t.work_id == "wi-6"));
+    assert!(
+        snap.model_responses
+            .iter()
+            .any(|r| r.preview.contains("Queued follow-up task"))
+    );
+
+    // Also confirm Per-Node Platform Islands render operational capacity badge when bound
+    engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
+        attached: true,
+        role: "leader".into(),
+        term: 1,
+        node_id: "node-ubuntu".into(),
+        node_label: "ubuntu-wsl".into(),
+        mesh_provider: "netbird".into(),
+        self_os: "linux".into(),
+        self_environment: "wsl".into(),
+        self_capabilities: vec!["rust".into()],
+        self_harnesses: vec!["pi".into(), "codex".into()],
+        self_cpu_pct: Some(28),
+        self_mem_pct: Some(44),
+        self_disk_pct: Some(52),
+        self_active_builders: 1,
+        self_active_builders_known: Some(true),
+        self_waiting_agents: 0,
+        self_pressure_level: Some("healthy".into()),
+        self_availability_label: Some("Available (1 active)".into()),
+        self_quota_summary: Some("Codex 90%".into()),
+        peers: Vec::new(),
+    }));
+    engine.apply(anvil_iso::VizEvent::ProjectPropertiesUpdated {
+        project_id: "alpha".into(),
+        git_repo_state: "acquired".into(),
+        worker_id: "node-ubuntu".into(),
+        workspace_path: Some("/tmp/alpha".into()),
+        verified_git: true,
+        preferred_harness: "pi".into(),
+        preferred_model: "gpt-6.2-sol".into(),
+        builder_paused: false,
+        desired_worktree_limit: 2,
+    });
+    let scene = engine.render_scene();
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::IsoBadge { id, text, .. }
+                if id.starts_with("node_plat_cap_badge_alpha") && text.contains("CPU 28%")
+        )),
+        "expected per-node island capacity badge for ubuntu-wsl"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, inspect: Some(info), .. }
+                if id.starts_with("pbuilder_cube_alpha")
+                    && info.fields.iter().any(|(k, v)| k == "Debug Building" && v == "builder:alpha:pi")
+        )),
+        "expected builder cube inspect metadata to carry exact Debug Building identifier"
+    );
 }

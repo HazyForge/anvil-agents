@@ -405,6 +405,8 @@ pub struct ProjectVizState {
     pub active_items: Vec<WorkItemViz>,
     pub queued: Vec<WorkItemViz>,
     pub recent_terminal: Vec<WorkItemViz>,
+    #[serde(default)]
+    pub completed_total_count: usize,
     pub kb_docs: Vec<String>,
     #[serde(default)]
     pub kb_contents: BTreeMap<String, (String, String)>,
@@ -1104,6 +1106,8 @@ pub struct DaemonPeerViz {
     pub pressure_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub availability_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_summary: Option<String>,
 }
 
 /// Live daemon role & mesh peer context injected from `/api/daemon/status` + `/api/daemon/cluster`.
@@ -1145,6 +1149,8 @@ pub struct DaemonTopologyViz {
     pub self_pressure_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_availability_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_quota_summary: Option<String>,
     #[serde(default)]
     pub peers: Vec<DaemonPeerViz>,
 }
@@ -1322,6 +1328,7 @@ pub struct IsoSceneEngine {
     pub(crate) last_event_kind: Option<VizEventKind>,
     pub(crate) daemon_topology: Option<DaemonTopologyViz>,
     pub(crate) composable_contexts: Vec<anvil_tools::ComposableContext>,
+    pub(crate) historical_contexts: Vec<TimeTravelInstructionState>,
     pub(crate) project_context_overrides: BTreeMap<String, ProjectContextOverrideViz>,
     pub(crate) building_models: BTreeMap<String, String>,
     pub(crate) default_llm_model: Option<String>,
@@ -1397,6 +1404,7 @@ impl IsoSceneEngine {
             last_event_kind: None,
             daemon_topology: None,
             composable_contexts: Vec::new(),
+            historical_contexts: Vec::new(),
             project_context_overrides: BTreeMap::new(),
             building_models: BTreeMap::new(),
             default_llm_model: None,
@@ -2416,6 +2424,7 @@ impl IsoSceneEngine {
         self.recent_replications.clear();
         self.placement_decisions.clear();
         self.model_responses.clear();
+        self.historical_contexts.clear();
         self.run_tokens.reset();
         self.last_event_kind = None;
         self.fs_folded_by_project.clear();
@@ -2703,6 +2712,15 @@ impl IsoSceneEngine {
                 self.categorizer_call.total_calls += 1;
                 self.categorizer_call.output_preview =
                     Some(format!("{clause_count} clause(s) extracted"));
+                self.model_responses.push(ModelResponseViz {
+                    tick,
+                    lane: "categorizer".to_string(),
+                    project_id: None,
+                    model: self.categorizer_call.model_label().to_string(),
+                    preview: format!("Cut {clause_count} clause(s) for burst {burst_id}"),
+                    input_tokens,
+                    output_tokens,
+                });
                 self.categorizer_call.error = None;
                 self.last_categorizer = Some(CategorizerRunViz {
                     burst_id,
@@ -2881,6 +2899,15 @@ impl IsoSceneEngine {
                 } else {
                     call_id
                 };
+                self.model_responses.push(ModelResponseViz {
+                    tick,
+                    lane: lane.clone(),
+                    project_id: project_id.clone(),
+                    model: resolved_model.clone(),
+                    preview: truncate(&output_preview, 320),
+                    input_tokens,
+                    output_tokens,
+                });
                 self.answer_flows.push(AnswerFlowViz {
                     call_id: cid,
                     burst_id,
@@ -3234,6 +3261,21 @@ impl IsoSceneEngine {
                     });
                 }
 
+                self.model_responses.push(ModelResponseViz {
+                    tick,
+                    lane: if lane.is_empty() {
+                        "outbound_composer".to_string()
+                    } else {
+                        format!("outbound:{lane}")
+                    },
+                    project_id: project_id.clone(),
+                    model: model
+                        .clone()
+                        .unwrap_or_else(|| "outbound_composer".to_string()),
+                    preview: truncate(&content, 320),
+                    input_tokens,
+                    output_tokens,
+                });
                 self.outbound_deliveries.push(OutboundDeliveryViz {
                     batch_id,
                     mode,
@@ -3306,6 +3348,7 @@ impl IsoSceneEngine {
                         active_items: Vec::new(),
                         queued: Vec::new(),
                         recent_terminal: Vec::new(),
+                        completed_total_count: 0,
                         kb_docs: vec!["overview".to_string()],
                         kb_contents: BTreeMap::new(),
                         last_event_note: None,
@@ -3370,6 +3413,15 @@ impl IsoSceneEngine {
                 agent_name,
             } => {
                 let proj = self.ensure_project(&project_id, tick);
+                // Reopening a previously terminal item clears it from `recent_terminal` cleanly.
+                let was_completed = proj
+                    .recent_terminal
+                    .iter()
+                    .any(|w| w.id == work_id && w.status == "completed");
+                if was_completed {
+                    proj.completed_total_count = proj.completed_total_count.saturating_sub(1);
+                }
+                proj.recent_terminal.retain(|w| w.id != work_id);
                 proj.queued.retain(|w| w.id != work_id);
                 proj.queued.push(WorkItemViz {
                     id: work_id.clone(),
@@ -3505,6 +3557,8 @@ impl IsoSceneEngine {
                     });
                 item.status = "completed".to_string();
                 item.result_summary = Some(result_summary);
+                proj.completed_total_count = proj.completed_total_count.saturating_add(1);
+                proj.recent_terminal.retain(|w| w.id != work_id);
                 proj.recent_terminal.insert(0, item);
                 proj.recent_terminal.truncate(4);
                 proj.last_event_note = Some(format!("completed {work_id}"));
@@ -5175,6 +5229,29 @@ impl IsoSceneEngine {
                 }
             }
             VizEvent::QuestionPromptUpdated { .. } => {}
+            VizEvent::ComposableContextUpdated {
+                context_id,
+                name,
+                kind,
+                scope,
+                enabled,
+                action,
+                directive_preview,
+            } => {
+                if action.eq_ignore_ascii_case("deleted") || action.eq_ignore_ascii_case("delete") {
+                    self.historical_contexts.retain(|c| c.id != context_id);
+                } else {
+                    self.historical_contexts.retain(|c| c.id != context_id);
+                    self.historical_contexts.push(TimeTravelInstructionState {
+                        id: context_id,
+                        name,
+                        kind: if kind.is_empty() { "Law".to_string() } else { kind },
+                        scope: if scope.is_empty() { "Global".to_string() } else { scope },
+                        enabled,
+                        directive_preview,
+                    });
+                }
+            }
         }
     }
 
@@ -5191,11 +5268,12 @@ impl IsoSceneEngine {
         let mut outstanding_tasks = Vec::new();
 
         for p in &self.projects {
-            let completed_count = p
+            let recent_completed = p
                 .recent_terminal
                 .iter()
                 .filter(|w| w.status == "completed")
                 .count();
+            let completed_count = p.completed_total_count.max(recent_completed);
             projects.push(TimeTravelProjectState {
                 project_id: p.id.clone(),
                 name: p.name.clone(),
@@ -5224,6 +5302,26 @@ impl IsoSceneEngine {
                     claimed_work_ids: slot.claimed_work_ids,
                     input_tokens: slot.input_tokens,
                     output_tokens: slot.output_tokens,
+                });
+            }
+
+            // Include Project Manager control-plane agent state at this historical cursor!
+            if let Some(pm_call) = self.project_calls.get(&p.id)
+                && (pm_call.total_calls > 0 || pm_call.is_calling())
+            {
+                agents.push(TimeTravelAgentState {
+                    project_id: p.id.clone(),
+                    harness: "project_manager".to_string(),
+                    model: pm_call.model_label().to_string(),
+                    worker_id: "control-plane".to_string(),
+                    status: pm_call.status.clone(),
+                    active_tool: None,
+                    reasoning_summary: pm_call.output_preview.clone(),
+                    rolling_summary: pm_call.input_preview.clone().unwrap_or_default(),
+                    lease_state: None,
+                    claimed_work_ids: Vec::new(),
+                    input_tokens: pm_call.total_input_tokens,
+                    output_tokens: pm_call.total_output_tokens,
                 });
             }
 
@@ -5269,11 +5367,12 @@ impl IsoSceneEngine {
                 }
             }
 
+            // Keep outstanding tasks genuinely open (active + queued), plus failed items requiring attention
             for wi in p
                 .active_items
                 .iter()
                 .chain(p.queued.iter())
-                .chain(p.recent_terminal.iter())
+                .chain(p.recent_terminal.iter().filter(|w| w.status == "failed"))
             {
                 outstanding_tasks.push(TimeTravelTaskState {
                     project_id: p.id.clone(),
@@ -5290,43 +5389,78 @@ impl IsoSceneEngine {
             }
         }
 
-        let active_instructions = self
-            .composable_contexts
-            .iter()
-            .map(|c| TimeTravelInstructionState {
-                id: c.id.clone(),
-                name: c.name.clone(),
-                kind: format!("{:?}", c.kind),
-                scope: format!("{:?}", c.scope),
-                enabled: c.enabled,
-                directive_preview: truncate(&c.directive, 220),
-            })
-            .collect();
+        // Include control-plane AI agents (Categorizer, System Ops, Goal Director, Human Trier, Specialists)
+        for (role_label, site) in [
+            ("categorizer", &self.categorizer_call),
+            ("system_ops", &self.ops_call),
+            ("goal_director", &self.goal_director_call),
+            ("human_trier", &self.human_trier_call),
+        ] {
+            if site.total_calls > 0 || site.is_calling() {
+                agents.push(TimeTravelAgentState {
+                    project_id: "control-plane".to_string(),
+                    harness: role_label.to_string(),
+                    model: site.model_label().to_string(),
+                    worker_id: "leader".to_string(),
+                    status: site.status.clone(),
+                    active_tool: None,
+                    reasoning_summary: site.output_preview.clone(),
+                    rolling_summary: site.input_preview.clone().unwrap_or_default(),
+                    lease_state: None,
+                    claimed_work_ids: Vec::new(),
+                    input_tokens: site.total_input_tokens,
+                    output_tokens: site.total_output_tokens,
+                });
+            }
+        }
+        for spec in self.global_agents.values() {
+            if spec.run_count > 0 || spec.status == "running" {
+                agents.push(TimeTravelAgentState {
+                    project_id: spec
+                        .active_project_id
+                        .clone()
+                        .unwrap_or_else(|| "global".to_string()),
+                    harness: format!("specialist:{}", spec.profile_id),
+                    model: spec.model.clone().unwrap_or_default(),
+                    worker_id: "agent_hall".to_string(),
+                    status: spec.status.clone(),
+                    active_tool: None,
+                    reasoning_summary: (!spec.summary.trim().is_empty()).then(|| spec.summary.clone()),
+                    rolling_summary: spec.profile_name.clone(),
+                    lease_state: None,
+                    claimed_work_ids: Vec::new(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                });
+            }
+        }
 
-        // Also synthesize model responses from outbound deliveries + last categorizer + responder calls
-        let mut responses = self.model_responses.clone();
-        for d in &self.outbound_deliveries {
-            responses.push(ModelResponseViz {
-                tick: d.seq,
-                lane: d.lane.clone(),
-                project_id: d.project_id.clone(),
-                model: d.model.clone().unwrap_or_else(|| "outbound_composer".to_string()),
-                preview: truncate(&d.content, 240),
-                input_tokens: d.input_tokens,
-                output_tokens: d.output_tokens,
-            });
-        }
-        if let Some(ref cat) = self.last_categorizer {
-            responses.push(ModelResponseViz {
-                tick: self.event_count,
-                lane: "categorizer".to_string(),
-                project_id: None,
-                model: cat.model.clone(),
-                preview: format!("Cut {} clause(s)", cat.clause_count),
-                input_tokens: cat.input_tokens,
-                output_tokens: cat.output_tokens,
-            });
-        }
+        // ANV-24: Point-in-time active instructions — prefer event-replayed `historical_contexts`
+        // (zero live-state leak; preserved in recordings!) and strictly filter `enabled == true`.
+        let active_instructions: Vec<TimeTravelInstructionState> = if !self.historical_contexts.is_empty() {
+            self.historical_contexts
+                .iter()
+                .filter(|c| c.enabled)
+                .cloned()
+                .collect()
+        } else {
+            self.composable_contexts
+                .iter()
+                .filter(|c| c.enabled)
+                .map(|c| TimeTravelInstructionState {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    kind: format!("{:?}", c.kind),
+                    scope: format!("{:?}", c.scope),
+                    enabled: c.enabled,
+                    directive_preview: truncate(&c.directive, 220),
+                })
+                .collect()
+        };
+
+        // ANV-24: All historical model responses captured in `self.model_responses` across
+        // Categorizer, Responders, PM, System Ops, Goal Director, Human Trier, and Outbound Bus!
+        let responses = self.model_responses.clone();
 
         TimeTravelStateSnapshot {
             cursor,
@@ -6728,6 +6862,7 @@ impl IsoSceneEngine {
                 active_items: Vec::new(),
                 queued: Vec::new(),
                 recent_terminal: Vec::new(),
+                completed_total_count: 0,
                 kb_docs: vec!["overview".to_string()],
                 kb_contents: BTreeMap::new(),
                 last_event_note: None,

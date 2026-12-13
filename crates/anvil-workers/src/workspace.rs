@@ -380,6 +380,42 @@ pub async fn compute_workspace_fingerprint(path: &str) -> Result<(Option<String>
     Ok((head, dirty, fp))
 }
 
+/// Inspect committed progress between `since_head` and current `HEAD` on a local workspace
+/// (`ANV-19`) so checkpoint recovery detects actions that were already committed (even when the
+/// working tree is now clean). Returns `(commit_summaries, committed_files)`.
+pub async fn inspect_committed_changes_since(
+    path: &str,
+    since_head: &str,
+) -> (Vec<String>, Vec<String>) {
+    let dir = PathBuf::from(path.trim());
+    let base = since_head.trim();
+    if base.is_empty() || !dir.is_dir() {
+        return (Vec::new(), Vec::new());
+    }
+    let range = format!("{base}..HEAD");
+    let commits = run_git(&dir, &["log", "--oneline", "-n", "12", &range])
+        .await
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let files = run_git(&dir, &["diff", "--name-only", &range])
+        .await
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    (commits, files)
+}
+
 /// Capture a non-destructive git checkpoint snapshot (HEAD, dirty files, fingerprint, and
 /// `refs/anvil/checkpoints/<id>` capturing BOTH tracked edits AND untracked non-ignored files,
 /// including unborn repos) without modifying `HEAD`, `.git/index`, or the working tree (`ANV-19` / Cross-Node #1).

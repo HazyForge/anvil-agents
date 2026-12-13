@@ -1929,7 +1929,9 @@ impl BurstPipeline {
                                 &project.id,
                                 NewWorkItem::new(&clause.title, &clause.directive)
                                     .with_priority(clause.priority)
-                                    .with_source_messages(clause.source_message_ids.clone()),
+                                    .with_source_messages(clause.source_message_ids.clone())
+                                    .with_original_request(clause.directive.clone())
+                                    .with_creation_reason("Routed new_work clause from categorizer"),
                             )
                             .await?;
                         Ok(vec![(
@@ -1951,7 +1953,11 @@ impl BurstPipeline {
                                     &project.id,
                                     NewWorkItem::new(&clause.title, &clause.directive)
                                         .with_priority(clause.priority)
-                                        .with_source_messages(clause.source_message_ids.clone()),
+                                        .with_source_messages(clause.source_message_ids.clone())
+                                        .with_original_request(clause.directive.clone())
+                                        .with_creation_reason(
+                                            "Routed steer clause onto idle project stack",
+                                        ),
                                 )
                                 .await?;
                             Ok(vec![(
@@ -2030,7 +2036,11 @@ impl BurstPipeline {
                                     &project.id,
                                     NewWorkItem::new(&clause.title, &clause.directive)
                                         .with_priority(clause.priority)
-                                        .with_source_messages(clause.source_message_ids.clone()),
+                                        .with_source_messages(clause.source_message_ids.clone())
+                                        .with_original_request(clause.directive.clone())
+                                        .with_creation_reason(
+                                            "Routed amend clause onto idle project stack",
+                                        ),
                                 )
                                 .await?;
                             Ok(vec![(

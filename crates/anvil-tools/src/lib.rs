@@ -573,6 +573,17 @@ pub enum ProjectManagerTool {
         desc = "Resolve a paused coding builder's mid-turn structured question (`request_id`): answer it directly from authoritative project KB/stack/user context (`action='answer'`), proxy the exact interactive multi-choice card to the user in Chat (`action='proxy_to_user'`), or cancel it (`action='cancel'`)."
     )]
     ResolveBuilderQuestion,
+    #[tool(
+        name = "record_work_evidence",
+        label = "evid",
+        group = Testing,
+        target = TodoStack,
+        row = 5,
+        col = 0,
+        mutates_stack = true,
+        desc = "Attach structured verification evidence (`test_output`, `command_check`, `screenshot_pair`, `deployment_check`, or `git_diff`) with command/exit_code, before/after artifact paths, running_version, and observed_behavior to a work item (`ANV-23`)."
+    )]
+    RecordWorkEvidence,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -1185,7 +1196,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 30);
+        assert_eq!(ProjectManagerTool::ALL.len(), 31);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {

@@ -310,6 +310,10 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/traces/messages", get(list_message_traces_api))
         .route("/api/traces/messages/{message_id}", get(get_message_trace_api))
         .route("/api/inbox", get(get_execution_inbox_api))
+        .route(
+            "/api/pending-replies/{message_id}/resolve",
+            post(resolve_pending_reply_api),
+        )
         .route("/api/work-items", get(list_all_work_items_api))
         .route(
             "/api/work-items/{project_id}/{work_item_id}",
@@ -319,6 +323,7 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
             "/api/work-items/{project_id}/{work_item_id}/evidence",
             post(record_work_evidence_api),
         )
+        .route("/api/evidence/artifact", get(get_evidence_artifact_api))
         .route(
             "/api/work-items/{project_id}/{work_item_id}/reopen",
             post(reopen_work_api),
@@ -3087,6 +3092,20 @@ async fn get_execution_inbox_api(State(bridge): State<LiveBridge>) -> impl IntoR
     }
 }
 
+async fn resolve_pending_reply_api(
+    State(bridge): State<LiveBridge>,
+    Path(message_id): Path<String>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.resolve_pending_reply(&message_id).await {
+        Ok(message) => (StatusCode::OK, Json(json!({ "ok": true, "message": message }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
 async fn list_all_work_items_api(
     State(bridge): State<LiveBridge>,
     Query(q): Query<OptionalProjectQuery>,
@@ -3113,6 +3132,99 @@ async fn get_work_item_detail_api(
         Ok(detail) => (StatusCode::OK, Json(json!({ "ok": true, "detail": detail }))),
         Err(err) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": err }))),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct EvidenceArtifactQuery {
+    path: String,
+}
+
+async fn get_evidence_artifact_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<EvidenceArtifactQuery>,
+) -> impl IntoResponse {
+    let raw = q.path.trim();
+    if raw.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "missing artifact path" })),
+        )
+            .into_response();
+    }
+    let candidate = PathBuf::from(raw);
+    let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "artifact file not found" })),
+        )
+            .into_response();
+    };
+    if !canonical.is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "artifact path is not a file" })),
+        )
+            .into_response();
+    }
+
+    // Security jail: only serve artifacts inside Anvil's evidence/data directories, `/tmp`, or
+    // a registered project's local workspace root!
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = PathBuf::from(home);
+        allowed_roots.push(h.join(".local/share/anvil-agentd/evidence"));
+        allowed_roots.push(h.join(".local/share/anvil-viz"));
+    }
+    allowed_roots.push(std::env::temp_dir());
+    allowed_roots.extend(bridge.allowed_workspace_roots().await);
+    let allowed = allowed_roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(|cr| canonical.starts_with(&cr))
+            .unwrap_or(false)
+    });
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "artifact path is outside allowed evidence & workspace roots" })),
+        )
+            .into_response();
+    }
+
+    let Ok(bytes) = tokio::fs::read(&canonical).await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": "failed to read artifact file" })),
+        )
+            .into_response();
+    };
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_type = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "md" | "txt" | "log" | "diff" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=300"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn record_work_evidence_api(

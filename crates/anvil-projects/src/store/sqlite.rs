@@ -1622,34 +1622,48 @@ impl ProjectStore for SqliteProjectStore {
                 return Ok(None);
             }
 
-            let next_id: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM work_items
-                     WHERE project_id = ?1 AND status = 'queued'
-                     ORDER BY priority DESC, seq ASC
-                     LIMIT 1",
-                    params![pid.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-
-            let Some(wi_id) = next_id else {
-                return Ok(None);
-            };
-
-            let now_str = format_ts(&Utc::now());
-            let mut item = tx
-                .query_row(
+            let mut queued_stmt = tx
+                .prepare(
                     "SELECT project_id, id, title, prompt, status, priority, agent_name,
                             source_message_ids_json, steering_notes_json, progress_note,
                             result_summary, created_at, updated_at, origin,
                             required_harness, required_model, metadata_json
-                     FROM work_items WHERE project_id = ?1 AND id = ?2",
-                    params![pid.as_str(), &wi_id],
-                    map_work_item_row,
+                     FROM work_items
+                     WHERE project_id = ?1 AND status = 'queued'
+                     ORDER BY priority DESC, seq ASC",
                 )
-                .map_err(sqlite_err)??;
+                .map_err(sqlite_err)?;
+            let queued_rows = queued_stmt
+                .query_map(params![pid.as_str()], map_work_item_row)
+                .map_err(sqlite_err)?;
+            let mut queued_items = Vec::new();
+            for row in queued_rows {
+                queued_items.push(row.map_err(sqlite_err)??);
+            }
+            drop(queued_stmt);
+
+            let mut completed_stmt = tx
+                .prepare(
+                    "SELECT id FROM work_items
+                     WHERE project_id = ?1 AND status = 'completed'",
+                )
+                .map_err(sqlite_err)?;
+            let completed_ids: std::collections::HashSet<String> = completed_stmt
+                .query_map(params![pid.as_str()], |row| row.get::<_, String>(0))
+                .map_err(sqlite_err)?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(completed_stmt);
+
+            let Some(mut item) = queued_items.into_iter().find(|cand| {
+                cand.depends_on
+                    .iter()
+                    .all(|dep| completed_ids.contains(dep.as_str()))
+            }) else {
+                return Ok(None);
+            };
+            let wi_id = item.id.as_str().to_string();
+            let now_str = format_ts(&Utc::now());
             item.status = WorkItemStatus::Active;
             item.updated_at = Utc::now();
             item.push_lifecycle("activated", "scheduler", "Claimed as active work item", None);

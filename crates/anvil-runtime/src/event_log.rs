@@ -82,6 +82,27 @@ fn parse_ts(raw: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+fn contains_exact_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let is_id_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !is_id_byte(bytes[idx - 1]);
+        let right_idx = idx + nlen;
+        let right_ok = right_idx >= bytes.len() || !is_id_byte(bytes[right_idx]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 fn format_ts(dt: &DateTime<Utc>) -> String {
     dt.to_rfc3339()
 }
@@ -134,6 +155,8 @@ impl DaemonStore {
                 ON daemon_events(topic, seq);
             CREATE INDEX IF NOT EXISTS idx_daemon_events_dest_seq
                 ON daemon_events(destination, seq);
+            CREATE INDEX IF NOT EXISTS idx_daemon_events_kind_seq
+                ON daemon_events(event_kind, seq);
 
             CREATE TABLE IF NOT EXISTS idempotency_keys (
                 key TEXT PRIMARY KEY,
@@ -312,6 +335,13 @@ impl DaemonStore {
             CREATE INDEX IF NOT EXISTS idx_placement_decisions_created
                 ON placement_decisions(created_at DESC);
 
+            CREATE TABLE IF NOT EXISTS burst_traces (
+                burst_id TEXT PRIMARY KEY,
+                clauses_json TEXT NOT NULL DEFAULT '[]',
+                routes_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS workspace_sync_conflicts (
                 conflict_id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
@@ -420,6 +450,7 @@ impl DaemonStore {
                  DELETE FROM execution_checkpoints;
                  DELETE FROM interventions;
                  DELETE FROM placement_decisions;
+                 DELETE FROM burst_traces;
                  DELETE FROM workspace_sync_conflicts;
                  DELETE FROM completion_notifications;",
             )
@@ -734,6 +765,183 @@ impl DaemonStore {
             }
             Ok(out)
         })
+    }
+
+    /// Query the most recent `limit` durable events, returned in ascending `seq` order.
+    pub fn recent_events(&self, limit: usize) -> Result<Vec<DaemonEventEnvelope>> {
+        let cap = limit.clamp(1, 50_000) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT envelope_json FROM daemon_events
+                     ORDER BY seq DESC
+                     LIMIT ?1",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![cap], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                let env = serde_json::from_str::<DaemonEventEnvelope>(&raw)?;
+                out.push(env);
+            }
+            out.reverse();
+            Ok(out)
+        })
+    }
+
+    /// Query the most recent `limit` durable events matching any of `kinds`, returned in
+    /// ascending `seq` order.
+    pub fn recent_events_by_kinds(
+        &self,
+        kinds: &[&str],
+        limit: usize,
+    ) -> Result<Vec<DaemonEventEnvelope>> {
+        if kinds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cap = limit.clamp(1, 50_000) as i64;
+        self.with_conn(|conn| {
+            let placeholders = (1..=kinds.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT envelope_json FROM daemon_events
+                 WHERE event_kind IN ({placeholders})
+                 ORDER BY seq DESC
+                 LIMIT ?{}",
+                kinds.len() + 1
+            );
+            let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+            let mut values: Vec<rusqlite::types::Value> = kinds
+                .iter()
+                .map(|k| rusqlite::types::Value::Text((*k).to_string()))
+                .collect();
+            values.push(rusqlite::types::Value::Integer(cap));
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(values.iter()), |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                let env = serde_json::from_str::<DaemonEventEnvelope>(&raw)?;
+                out.push(env);
+            }
+            out.reverse();
+            Ok(out)
+        })
+    }
+
+    /// Query durable events in an inclusive sequence range `[from_seq, to_seq]`, ascending.
+    pub fn events_in_range(
+        &self,
+        from_seq_inclusive: u64,
+        to_seq_inclusive: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<DaemonEventEnvelope>> {
+        let cap = limit.clamp(1, 50_000) as i64;
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            if let Some(to_seq) = to_seq_inclusive {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT envelope_json FROM daemon_events
+                         WHERE seq >= ?1 AND seq <= ?2
+                         ORDER BY seq ASC
+                         LIMIT ?3",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![from_seq_inclusive as i64, to_seq as i64, cap],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    let raw = row.map_err(sqlite_err)?;
+                    out.push(serde_json::from_str::<DaemonEventEnvelope>(&raw)?);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT envelope_json FROM daemon_events
+                         WHERE seq >= ?1
+                         ORDER BY seq ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![from_seq_inclusive as i64, cap], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    let raw = row.map_err(sqlite_err)?;
+                    out.push(serde_json::from_str::<DaemonEventEnvelope>(&raw)?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Locate a specific `UserMessageAccepted` event by `message_id` regardless of event log size.
+    pub fn find_user_message_event(&self, message_id: &str) -> Result<Option<DaemonEventEnvelope>> {
+        let needle = format!("\"{}\"", message_id.replace('"', ""));
+        let like_pat = format!("%{needle}%");
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT envelope_json FROM daemon_events
+                     WHERE event_kind = 'user_message_accepted'
+                       AND envelope_json LIKE ?1
+                     ORDER BY seq DESC
+                     LIMIT 32",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![like_pat], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                let env = serde_json::from_str::<DaemonEventEnvelope>(&raw)?;
+                if let DaemonEvent::UserMessageAccepted {
+                    message_id: ref mid,
+                    ..
+                } = env.event
+                    && mid == message_id
+                {
+                    return Ok(Some(env));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// Resolve a batch of `UserMessageAccepted` events by exact `message_id`, ascending by `seq`.
+    pub fn find_user_message_events_by_ids(
+        &self,
+        message_ids: &[String],
+    ) -> Result<Vec<DaemonEventEnvelope>> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for mid in message_ids {
+            if !seen.insert(mid.as_str()) {
+                continue;
+            }
+            if let Some(env) = self.find_user_message_event(mid)? {
+                found.push(env);
+            }
+        }
+        found.sort_by_key(|e| e.cursor.seq);
+        Ok(found)
     }
 
     /// Paginated durable chat timeline for mobile/TUI clients (user messages + composed assistant
@@ -2510,7 +2718,8 @@ impl DaemonStore {
         work_item_id: &str,
         limit: usize,
     ) -> Result<Vec<ExecutionSpanDto>> {
-        let cap = limit.clamp(1, 100) as i64;
+        let cap = limit.clamp(1, 100);
+        let scan_cap = (cap * 6).clamp(100, 600) as i64;
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -2521,15 +2730,20 @@ impl DaemonStore {
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![project_id, work_item_id, cap], |r| r.get::<_, String>(0))
+                .query_map(params![project_id, work_item_id, scan_cap], |r| {
+                    r.get::<_, String>(0)
+                })
                 .map_err(sqlite_err)?;
             let mut out = Vec::new();
             for row in rows {
+                if out.len() >= cap {
+                    break;
+                }
                 let raw = row.map_err(sqlite_err)?;
                 if let Ok(parsed) = serde_json::from_str::<ExecutionSpanDto>(&raw) {
                     if parsed.work_item_id.as_deref() == Some(work_item_id)
-                        || parsed.input_text.contains(work_item_id)
-                        || parsed.actual_prompt.contains(work_item_id)
+                        || contains_exact_token(&parsed.input_text, work_item_id)
+                        || contains_exact_token(&parsed.actual_prompt, work_item_id)
                     {
                         out.push(parsed);
                     }
@@ -3055,6 +3269,85 @@ impl DaemonStore {
                 }
             }
             Ok(out)
+        })
+    }
+
+    pub fn upsert_burst_clauses(
+        &self,
+        burst_id: &str,
+        clauses: &[serde_json::Value],
+    ) -> Result<()> {
+        let json = serde_json::to_string(clauses)?;
+        let now = format_ts(&Utc::now());
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO burst_traces (burst_id, clauses_json, routes_json, updated_at)
+                 VALUES (?1, ?2, '[]', ?3)
+                 ON CONFLICT(burst_id) DO UPDATE SET
+                    clauses_json = excluded.clauses_json,
+                    updated_at = excluded.updated_at",
+                params![burst_id, json, now],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn append_burst_route(
+        &self,
+        burst_id: &str,
+        route: &serde_json::Value,
+    ) -> Result<()> {
+        let now = format_ts(&Utc::now());
+        self.with_conn(|conn| {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT routes_json FROM burst_traces WHERE burst_id = ?1",
+                    params![burst_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let mut routes: Vec<serde_json::Value> = existing
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            if let Some(route_id) = route.get("route_id").and_then(|v| v.as_str()) {
+                routes.retain(|r| r.get("route_id").and_then(|v| v.as_str()) != Some(route_id));
+            }
+            routes.push(route.clone());
+            let json = serde_json::to_string(&routes)?;
+            conn.execute(
+                "INSERT INTO burst_traces (burst_id, clauses_json, routes_json, updated_at)
+                 VALUES (?1, '[]', ?2, ?3)
+                 ON CONFLICT(burst_id) DO UPDATE SET
+                    routes_json = excluded.routes_json,
+                    updated_at = excluded.updated_at",
+                params![burst_id, json, now],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn get_burst_trace(
+        &self,
+        burst_id: &str,
+    ) -> Result<Option<(Vec<serde_json::Value>, Vec<serde_json::Value>)>> {
+        self.with_conn(|conn| {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT clauses_json, routes_json FROM burst_traces WHERE burst_id = ?1",
+                    params![burst_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Ok(row.map(|(c_raw, r_raw)| {
+                let clauses = serde_json::from_str(&c_raw).unwrap_or_default();
+                let routes = serde_json::from_str(&r_raw).unwrap_or_default();
+                (clauses, routes)
+            }))
         })
     }
 }

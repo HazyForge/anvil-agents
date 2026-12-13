@@ -1026,9 +1026,9 @@ fn sample_local_node_resources_blocking(
         .map(|n| n.get())
         .unwrap_or(1);
 
-    let cpu_usage_percent = sample_linux_cpu_percent();
-    let (load_avg_1m, load_avg_5m, load_avg_15m) = read_linux_loadavg();
-    let (mem_total_mib, mem_available_mib, swap_total_mib, swap_used_mib) = read_linux_meminfo();
+    let cpu_usage_percent = sample_host_cpu_percent();
+    let (load_avg_1m, load_avg_5m, load_avg_15m) = read_host_loadavg();
+    let (mem_total_mib, mem_available_mib, swap_total_mib, swap_used_mib) = read_host_meminfo();
     let mem_used_mib = mem_total_mib.saturating_sub(mem_available_mib);
     let mem_used_percent = if mem_total_mib > 0 {
         clamp_pct((mem_used_mib as f64 / mem_total_mib as f64) * 100.0)
@@ -1112,6 +1112,164 @@ pub(crate) fn parse_proc_stat_cpu_totals(contents: &str) -> Option<(u64, u64)> {
     let idle = nums[3].saturating_add(*nums.get(4).unwrap_or(&0));
     let total: u64 = nums.iter().copied().sum();
     Some((idle, total))
+}
+
+fn sample_host_cpu_percent() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(pct) = sample_macos_cpu_percent() {
+            return Some(pct);
+        }
+    }
+    sample_linux_cpu_percent()
+}
+
+fn read_host_loadavg() -> (Option<f64>, Option<f64>, Option<f64>) {
+    #[cfg(target_os = "macos")]
+    {
+        let mac = read_macos_loadavg();
+        if mac.0.is_some() {
+            return mac;
+        }
+    }
+    read_linux_loadavg()
+}
+
+fn read_host_meminfo() -> (u64, u64, u64, u64) {
+    #[cfg(target_os = "macos")]
+    {
+        let mac = read_macos_meminfo();
+        if mac.0 > 0 {
+            return mac;
+        }
+    }
+    read_linux_meminfo()
+}
+
+#[cfg(target_os = "macos")]
+fn sample_macos_cpu_percent() -> Option<f64> {
+    let out = std::process::Command::new("top")
+        .args(["-l", "1", "-n", "0", "-s", "0"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_macos_top_cpu_usage(&text)
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_loadavg() -> (Option<f64>, Option<f64>, Option<f64>) {
+    let Ok(out) = std::process::Command::new("sysctl")
+        .args(["-n", "vm.loadavg"])
+        .output()
+    else {
+        return (None, None, None);
+    };
+    if !out.status.success() {
+        return (None, None, None);
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let cleaned = raw.trim().trim_matches(|c| c == '{' || c == '}');
+    let mut parts = cleaned.split_whitespace();
+    let parse_one = |p: Option<&str>| {
+        p.and_then(|s| s.parse::<f64>().ok())
+            .map(|v| (v * 100.0).round() / 100.0)
+    };
+    (parse_one(parts.next()), parse_one(parts.next()), parse_one(parts.next()))
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_meminfo() -> (u64, u64, u64, u64) {
+    let total_bytes: u64 = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if total_bytes == 0 {
+        return (0, 0, 0, 0);
+    }
+    let total_mib = total_bytes / (1024 * 1024);
+    let vm_out = std::process::Command::new("vm_stat")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let avail_mib = parse_macos_vm_stat_available_mib(&vm_out).unwrap_or(total_mib / 2);
+    (total_mib, avail_mib.min(total_mib), 0, 0)
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_macos_top_cpu_usage(contents: &str) -> Option<f64> {
+    let line = contents.lines().find(|l| l.contains("CPU usage:"))?;
+    let mut idle_pct: Option<f64> = None;
+    for part in line.split(',') {
+        let low = part.to_ascii_lowercase();
+        if low.contains("idle") {
+            let num_str = part
+                .split_whitespace()
+                .find_map(|tok| tok.strip_suffix('%'))?;
+            if let Ok(v) = num_str.parse::<f64>() {
+                idle_pct = Some(v);
+            }
+        }
+    }
+    idle_pct.map(|idle| clamp_pct(100.0 - idle))
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_macos_vm_stat_available_mib(contents: &str) -> Option<u64> {
+    let mut page_size: u64 = 4096;
+    let mut free_pages: u64 = 0;
+    let mut inactive_pages: u64 = 0;
+    let mut speculative_pages: u64 = 0;
+    let mut purgeable_pages: u64 = 0;
+    let mut saw_any = false;
+    for line in contents.lines() {
+        if let Some(rest) = line.split("page size of ").nth(1) {
+            if let Some(sz) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                page_size = sz;
+            }
+            continue;
+        }
+        let Some((label, val_part)) = line.split_once(':') else {
+            continue;
+        };
+        let pages = val_part
+            .trim()
+            .trim_end_matches('.')
+            .parse::<u64>()
+            .unwrap_or(0);
+        match label.trim() {
+            "Pages free" => {
+                free_pages = pages;
+                saw_any = true;
+            }
+            "Pages inactive" => {
+                inactive_pages = pages;
+                saw_any = true;
+            }
+            "Pages speculative" => {
+                speculative_pages = pages;
+                saw_any = true;
+            }
+            "Pages purgeable" => {
+                purgeable_pages = pages;
+                saw_any = true;
+            }
+            _ => {}
+        }
+    }
+    if !saw_any {
+        return None;
+    }
+    let avail_bytes = (free_pages + inactive_pages + speculative_pages + purgeable_pages)
+        .saturating_mul(page_size);
+    Some(avail_bytes / (1024 * 1024))
 }
 
 fn sample_linux_cpu_percent() -> Option<f64> {

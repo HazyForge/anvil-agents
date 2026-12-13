@@ -83,6 +83,7 @@ pub enum VizEventKind {
     PlacementDecisionRecorded,
     GoalDirectorStatus,
     QuestionPromptUpdated,
+    ComposableContextUpdated,
 }
 
 impl VizEventKind {
@@ -143,6 +144,7 @@ impl VizEventKind {
             Self::PlacementDecisionRecorded => "placement_decision_recorded",
             Self::GoalDirectorStatus => "goal_director_status",
             Self::QuestionPromptUpdated => "question_prompt_updated",
+            Self::ComposableContextUpdated => "composable_context_updated",
         }
     }
 }
@@ -1132,6 +1134,21 @@ pub enum VizEvent {
         destination: String,
         prompt: QuestionPromptViz,
     },
+    /// Point-in-time ComposableContext mutation for accurate ANV-24 time-travel `active_instructions`.
+    ComposableContextUpdated {
+        context_id: String,
+        name: String,
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        scope: String,
+        #[serde(default)]
+        enabled: bool,
+        #[serde(default)]
+        action: String,
+        #[serde(default)]
+        directive_preview: String,
+    },
 }
 
 impl VizEvent {
@@ -1192,6 +1209,7 @@ impl VizEvent {
             Self::PlacementDecisionRecorded { .. } => VizEventKind::PlacementDecisionRecorded,
             Self::GoalDirectorStatus { .. } => VizEventKind::GoalDirectorStatus,
             Self::QuestionPromptUpdated { .. } => VizEventKind::QuestionPromptUpdated,
+            Self::ComposableContextUpdated { .. } => VizEventKind::ComposableContextUpdated,
         }
     }
 }

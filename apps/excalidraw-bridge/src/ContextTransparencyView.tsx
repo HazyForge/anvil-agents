@@ -16,6 +16,11 @@ const ROLES = [
   { id: "system_ops", label: "System Ops" },
   { id: "readonly_pm", label: "Read-Only PM" },
   { id: "human_trier", label: "Human Trier" },
+  { id: "categorizer", label: "Categorizer / Cutter" },
+  { id: "general_q", label: "General Q&A Responder" },
+  { id: "lookback", label: "Unsure / Lookback Responder" },
+  { id: "goal_director", label: "Goal Director" },
+  { id: "outbound_composer", label: "Outbound Chat Composer" },
 ];
 
 export const ContextTransparencyView: React.FC<ContextTransparencyViewProps> = ({

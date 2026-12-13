@@ -580,6 +580,8 @@ pub struct WorkItemDetailDto {
     pub reopen_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reopen_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_decision: Option<PlacementDecisionRecordDto>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -5,8 +5,23 @@ import type {
   InboxActionDto,
   InboxCategory,
   InboxEntryDto,
+  ReconciliationStrategy,
   WorkspaceSyncResolution,
 } from "./types";
+
+interface StructuredInboxQuestion {
+  id: string;
+  header?: string;
+  question?: string;
+  options?: Array<{ id?: string; label?: string; description?: string }>;
+  allow_multiple?: boolean;
+  is_secret?: boolean;
+}
+
+interface QuestionDraftAnswer {
+  selected: string[];
+  other_text: string;
+}
 
 interface ExecutionInboxViewProps {
   inbox: ExecutionInboxDto | null;
@@ -15,10 +30,11 @@ interface ExecutionInboxViewProps {
   onFocusIsoNode: (nodeId: string) => void;
   onOpenWorkItem: (projectId: string, workItemId: string) => void;
   onInspectBuilding: (buildingId: string, initialTab?: "debug" | "context" | "intervene") => void;
-  onOpenChat: () => void;
+  onOpenChat: (destination?: string) => void;
+  onOpenResources?: () => void;
   onOpenBrowserHandoff: (sessionId?: string) => void;
   onOpenSyncConflicts: () => void;
-  onOpenClusterReconcile: () => void;
+  onOpenClusterReconcile: (strategy?: ReconciliationStrategy) => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -52,6 +68,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   onOpenWorkItem,
   onInspectBuilding,
   onOpenChat,
+  onOpenResources,
   onOpenBrowserHandoff,
   onOpenSyncConflicts,
   onOpenClusterReconcile,
@@ -59,9 +76,55 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
 }) => {
   const [filter, setFilter] = useState<"all" | InboxCategory>("all");
   const [busyEntryId, setBusyEntryId] = useState<string | null>(null);
-  const [answerDrafts, setAnswerDrafts] = useState<Record<string, string>>({});
+  const [questionDrafts, setQuestionDrafts] = useState<
+    Record<string, Record<string, QuestionDraftAnswer>>
+  >({});
   const [reopenDrafts, setReopenDrafts] = useState<Record<string, string>>({});
   const [reopenOpenId, setReopenOpenId] = useState<string | null>(null);
+
+  const parseEntryQuestions = (entry: InboxEntryDto): StructuredInboxQuestion[] => {
+    const md = (entry.metadata ?? {}) as Record<string, unknown>;
+    if (Array.isArray(md.questions) && md.questions.length > 0) {
+      return md.questions.map((raw, idx) => {
+        const q = (raw ?? {}) as Record<string, unknown>;
+        return {
+          id: typeof q.id === "string" && q.id.trim() ? q.id : `q${idx + 1}`,
+          header: typeof q.header === "string" ? q.header : undefined,
+          question: typeof q.question === "string" ? q.question : undefined,
+          options: Array.isArray(q.options)
+            ? (q.options as Array<{ id?: string; label?: string; description?: string }>)
+            : [],
+          allow_multiple: Boolean(q.allow_multiple),
+          is_secret: Boolean(q.is_secret),
+        };
+      });
+    }
+    const choices = Array.isArray(md.choices) ? md.choices.map(String) : [];
+    return [
+      {
+        id: "q1",
+        options: choices.map((c) => ({ id: c, label: c })),
+      },
+    ];
+  };
+
+  const updateQuestionDraft = (
+    entryId: string,
+    qId: string,
+    updater: (cur: QuestionDraftAnswer) => QuestionDraftAnswer
+  ) => {
+    setQuestionDrafts((prev) => {
+      const entryMap = prev[entryId] ?? {};
+      const cur = entryMap[qId] ?? { selected: [], other_text: "" };
+      return {
+        ...prev,
+        [entryId]: {
+          ...entryMap,
+          [qId]: updater(cur),
+        },
+      };
+    });
+  };
 
   const filteredEntries = useMemo(() => {
     const entries = inbox?.entries ?? [];
@@ -77,21 +140,30 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
         case "answer_question": {
           const promptId = String(p.prompt_id ?? "");
           const destination = p.destination ? String(p.destination) : undefined;
-          const draft = (answerDrafts[entry.id] ?? "").trim();
-          const questionsRaw = Array.isArray((entry.metadata as Record<string, unknown>)?.questions)
-            ? ((entry.metadata as Record<string, unknown>).questions as Array<{ id?: string }>)
-            : [];
-          const qId = questionsRaw[0]?.id ?? "q1";
-          if (!draft) {
+          const questions = parseEntryQuestions(entry);
+          const entryDraft = questionDrafts[entry.id] ?? {};
+          const answers = questions.map((q) => {
+            const d = entryDraft[q.id] ?? { selected: [], other_text: "" };
+            const trimmed = d.other_text.trim();
+            return {
+              question_id: q.id,
+              selected: d.selected,
+              other_text: trimmed ? trimmed : undefined,
+            };
+          });
+          const hasAnyAnswer = answers.some(
+            (a) => a.selected.length > 0 || (a.other_text && a.other_text.length > 0)
+          );
+          if (!hasAnyAnswer) {
             onNotify("Type or pick an answer first.", true);
             return;
           }
-          await bridgeApi.answerQuestion(
-            promptId,
-            [{ question_id: qId, selected: [], other_text: draft }],
-            destination
-          );
-          setAnswerDrafts((prev) => ({ ...prev, [entry.id]: "" }));
+          await bridgeApi.answerQuestion(promptId, answers, destination);
+          setQuestionDrafts((prev) => {
+            const next = { ...prev };
+            delete next[entry.id];
+            return next;
+          });
           onNotify("Answer submitted.");
           break;
         }
@@ -101,20 +173,44 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           break;
         }
         case "open_chat_reply": {
-          onOpenChat();
+          onOpenChat(p.destination ? String(p.destination) : undefined);
           return;
         }
         case "resolve_pending_reply": {
-          const dest = p.destination ? String(p.destination) : undefined;
-          await bridgeApi.sendMessage(
-            "Acknowledged and resolved from Execution Inbox.",
-            "user",
-            "studio",
-            undefined,
-            null,
-            dest ?? null
-          );
-          onNotify("Reply sent to resolve pending prompt.");
+          const msgId = String(p.message_id ?? "");
+          if (!msgId) {
+            onNotify("Missing pending reply message ID.", true);
+            return;
+          }
+          await bridgeApi.resolvePendingReply(msgId);
+          onNotify("Pending reply resolved.");
+          break;
+        }
+        case "open_resources_view": {
+          if (onOpenResources) {
+            onOpenResources();
+          } else {
+            onFocusIsoNode("cluster_mesh");
+          }
+          return;
+        }
+        case "reassign_machine": {
+          const projId = String(p.project_id ?? entry.project_id ?? "");
+          const targetWorker = String(p.target_worker_id ?? "");
+          if (!projId || !targetWorker) {
+            if (projId) {
+              onInspectBuilding(`project:${projId}`, "intervene");
+            }
+            return;
+          }
+          const res = await bridgeApi.executeIntervention({
+            action: "reassign_machine",
+            project_id: projId,
+            work_item_id: entry.work_item_id ?? undefined,
+            target_worker_id: targetWorker,
+            harness: p.harness ? String(p.harness) : undefined,
+          });
+          onNotify(res.intervention.ack_detail || `Reassigned ${projId} to ${targetWorker}.`);
           break;
         }
         case "open_browser_handoff": {
@@ -147,7 +243,12 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           return;
         }
         case "reconcile_cluster": {
-          onOpenClusterReconcile();
+          const rawStrategy = p.strategy ? String(p.strategy) : undefined;
+          const strategy =
+            rawStrategy === "acknowledge_local"
+              ? ("acknowledge" as ReconciliationStrategy)
+              : (rawStrategy as ReconciliationStrategy | undefined);
+          onOpenClusterReconcile(strategy);
           return;
         }
         case "approve_goal_dispatch": {
@@ -302,19 +403,8 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
               const busy = busyEntryId === entry.id;
               const isQuestion = entry.category === "question_awaiting_answer" &&
                 entry.actions.some((a) => a.kind === "answer_question");
-              const choices: string[] = (() => {
-                const md = entry.metadata as Record<string, unknown>;
-                if (Array.isArray(md?.choices)) {
-                  return md.choices.map(String);
-                }
-                if (Array.isArray(md?.questions)) {
-                  const first = md.questions[0] as { options?: Array<{ label?: string }> } | undefined;
-                  if (Array.isArray(first?.options)) {
-                    return first.options.map((o) => o.label ?? "").filter(Boolean);
-                  }
-                }
-                return [];
-              })();
+              const parsedQuestions = isQuestion ? parseEntryQuestions(entry) : [];
+              const entryDraft = questionDrafts[entry.id] ?? {};
 
               return (
                 <article
@@ -342,34 +432,82 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
 
                   {isQuestion && (
                     <div className="wb-inline-reply-box">
-                      {choices.length > 0 && (
-                        <div className="wb-chip-wrap">
-                          {choices.map((ch) => (
-                            <button
-                              key={ch}
-                              type="button"
-                              className="btn-link-chip"
-                              onClick={() =>
-                                setAnswerDrafts((prev) => ({ ...prev, [entry.id]: ch }))
+                      {parsedQuestions.map((q, qIdx) => {
+                        const qDraft = entryDraft[q.id] ?? { selected: [], other_text: "" };
+                        const opts = (q.options ?? []).filter((o) => o.label || o.id);
+                        return (
+                          <div
+                            key={q.id}
+                            style={{
+                              display: "grid",
+                              gap: 6,
+                              paddingTop: qIdx > 0 ? 8 : 0,
+                              borderTop: qIdx > 0 ? "1px solid #e2e8f0" : undefined,
+                            }}
+                          >
+                            {(parsedQuestions.length > 1 || q.header || q.question) && (
+                              <div className="wb-meta-xs" style={{ fontWeight: 600, color: "#0f172a" }}>
+                                {q.header ? `${q.header}: ` : ""}
+                                {q.question || `Question ${qIdx + 1}`}
+                                {q.allow_multiple ? " (select multiple)" : ""}
+                                {q.is_secret ? " (secret)" : ""}
+                              </div>
+                            )}
+                            {opts.length > 0 && (
+                              <div className="wb-chip-wrap">
+                                {opts.map((opt) => {
+                                  const optVal = opt.label || opt.id || "";
+                                  const isPicked = qDraft.selected.includes(optVal);
+                                  return (
+                                    <button
+                                      key={opt.id || optVal}
+                                      type="button"
+                                      className={isPicked ? "btn-primary-sm" : "btn-link-chip"}
+                                      title={opt.description || optVal}
+                                      onClick={() =>
+                                        updateQuestionDraft(entry.id, q.id, (cur) => {
+                                          if (q.allow_multiple) {
+                                            const nextSel = cur.selected.includes(optVal)
+                                              ? cur.selected.filter((x) => x !== optVal)
+                                              : [...cur.selected, optVal];
+                                            return { ...cur, selected: nextSel };
+                                          }
+                                          return {
+                                            ...cur,
+                                            selected: cur.selected.includes(optVal) ? [] : [optVal],
+                                          };
+                                        })
+                                      }
+                                    >
+                                      {isPicked ? "✓ " : ""}
+                                      {optVal}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                            <input
+                              type={q.is_secret ? "password" : "text"}
+                              className="wb-input"
+                              autoComplete={q.is_secret ? "off" : undefined}
+                              value={qDraft.other_text}
+                              onChange={(e) =>
+                                updateQuestionDraft(entry.id, q.id, (cur) => ({
+                                  ...cur,
+                                  other_text: e.target.value,
+                                }))
                               }
-                            >
-                              {ch}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      <input
-                        type="text"
-                        className="wb-input"
-                        value={answerDrafts[entry.id] ?? ""}
-                        onChange={(e) =>
-                          setAnswerDrafts((prev) => ({
-                            ...prev,
-                            [entry.id]: e.target.value,
-                          }))
-                        }
-                        placeholder="Type your answer directly..."
-                      />
+                              placeholder={
+                                q.is_secret
+                                  ? "Enter secret value (masked)..."
+                                  : opts.length > 0
+                                    ? "Or type a custom answer..."
+                                    : "Type your answer directly..."
+                              }
+                            />
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 

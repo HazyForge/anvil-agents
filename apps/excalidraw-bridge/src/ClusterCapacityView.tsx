@@ -7,6 +7,7 @@ interface ClusterCapacityViewProps {
   onRefresh: (force?: boolean) => void;
   onFocusIsoNode: (nodeId: string) => void;
   onInspectBuilding: (buildingId: string) => void;
+  onOpenWorkItem?: (projectId: string, workItemId: string) => void;
 }
 
 function pct(val?: number | null): number {
@@ -42,6 +43,7 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
   onRefresh,
   onFocusIsoNode,
   onInspectBuilding,
+  onOpenWorkItem,
 }) => {
   const [expandedPlacement, setExpandedPlacement] = useState<string | null>(null);
   const machines = report?.machines ?? [];
@@ -256,9 +258,9 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                       <span>
                         Active Agents:{" "}
                         <strong>
-                          {m.active_builders_known === false
+                          {m.active_builders_known === false && m.active_agents.length === 0
                             ? "unavailable"
-                            : (m.active_builders ?? m.active_agents.length)}
+                            : Math.max(m.active_agents.length, m.active_builders ?? 0)}
                         </strong>
                       </span>
                       <span>
@@ -281,32 +283,53 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                             ? `next retry ${new Date(b.next_retry_at).toLocaleTimeString()}`
                             : "next retry unknown";
                           return (
-                            <button
+                            <div
                               key={`${ag.project_id}:${ag.harness}:${idx}`}
-                              type="button"
                               className="wb-clickable-row"
+                              role="button"
+                              tabIndex={0}
                               onClick={() =>
                                 onInspectBuilding(`builder:${ag.project_id}:${ag.harness}`)
                               }
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  onInspectBuilding(`builder:${ag.project_id}:${ag.harness}`);
+                                }
+                              }}
                             >
                               <div className="wb-iv-head">
                                 <strong>
                                   {ag.project_id} ({ag.harness})
                                 </strong>
-                                <span
-                                  className="wb-pill-muted"
-                                  style={
-                                    isWaiting
-                                      ? {
-                                          background: "#fef3c7",
-                                          color: "#92400e",
-                                          border: "1px solid #f59e0b",
-                                        }
-                                      : undefined
-                                  }
-                                >
-                                  {isWaiting ? (att ? `WAIT ${att}` : "WAIT") : ag.status}
-                                </span>
+                                <div className="wb-chip-wrap">
+                                  {ag.work_item_id && onOpenWorkItem && (
+                                    <button
+                                      type="button"
+                                      className="btn-link-chip"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onOpenWorkItem(ag.project_id, ag.work_item_id!);
+                                      }}
+                                    >
+                                      Work {ag.work_item_id}
+                                    </button>
+                                  )}
+                                  <span
+                                    className="wb-pill-muted"
+                                    style={
+                                      isWaiting
+                                        ? {
+                                            background: "#fef3c7",
+                                            color: "#92400e",
+                                            border: "1px solid #f59e0b",
+                                          }
+                                        : undefined
+                                    }
+                                  >
+                                    {isWaiting ? (att ? `WAIT ${att}` : "WAIT") : ag.status}
+                                  </span>
+                                </div>
                               </div>
                               <div className="wb-meta-xs">
                                 {ag.model}
@@ -321,9 +344,44 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                                   Backoff: {b.reason} · {retryLabel}
                                 </div>
                               )}
-                            </button>
+                            </div>
                           );
                         })}
+                      </div>
+                    )}
+
+                    {/* ANV-22: Per-machine remaining provider quotas */}
+                    {m.provider_quotas && m.provider_quotas.length > 0 && (
+                      <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px dashed #e2e8f0" }}>
+                        <div className="wb-meta-xs" style={{ fontWeight: 600, marginBottom: 4 }}>
+                          Node Provider Quotas
+                        </div>
+                        <div className="wb-chip-wrap">
+                          {m.provider_quotas.map((q) => {
+                            const lowest = q.windows.reduce(
+                              (acc, w) => Math.min(acc, w.remaining_percent),
+                              100
+                            );
+                            return (
+                              <span
+                                key={`${m.node_id}:${q.provider}`}
+                                className={
+                                  q.windows.length > 0 && lowest < 15
+                                    ? "wb-pill-danger"
+                                    : q.windows.length > 0 && lowest < 35
+                                      ? "wb-pill-warn"
+                                      : "wb-pill-ok"
+                                }
+                                title={q.windows
+                                  .map((w) => `${w.label}: ${Math.round(w.remaining_percent)}% left`)
+                                  .join(" · ")}
+                              >
+                                {q.display_name}:{" "}
+                                {q.windows.length > 0 ? `${Math.round(lowest)}% left` : q.status}
+                              </span>
+                            );
+                          })}
+                        </div>
                       </div>
                     )}
 
@@ -453,9 +511,21 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                             <strong>{c.node_label}</strong>
                             <span>Score: {c.score}</span>
                             <span>
-                              CPU {c.cpu_usage_percent ?? "—"}% · RAM {c.mem_used_percent ?? "—"}%
+                              CPU {c.cpu_usage_percent != null ? `${Math.round(c.cpu_usage_percent)}%` : "—"} · RAM{" "}
+                              {c.mem_used_percent != null ? `${Math.round(c.mem_used_percent)}%` : "—"}
+                              {c.disk_available_gib != null
+                                ? ` · Disk ${c.disk_available_gib.toFixed(1)} GiB${c.disk_available_percent != null ? ` (${c.disk_available_percent.toFixed(0)}%)` : ""}`
+                                : ""}
                             </span>
-                            <span>Builders: {c.active_builders}</span>
+                            <span>
+                              Builders: {c.active_builders_known === false ? "?" : c.active_builders}
+                              {c.combined_host_active_builders != null &&
+                              c.combined_host_active_builders !== c.active_builders
+                                ? ` (host ${c.combined_host_active_builders})`
+                                : ""}
+                              {c.has_existing_repo ? " · repo✓" : ""}
+                              {c.has_warm_build_cache ? " · cache✓" : ""}
+                            </span>
                             <span className="wb-meta-xs">
                               {c.rejection_reason || (c.eligible ? "eligible" : "ineligible")}
                             </span>

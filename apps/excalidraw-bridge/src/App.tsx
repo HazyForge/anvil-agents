@@ -41,8 +41,11 @@ import { TimeTravelView } from "./TimeTravelView";
 import { FloatingWindow } from "./FloatingWindow";
 import {
   clampDockWidth,
+  clampSplitFactoryWidth,
+  defaultStudioLayoutPrefs,
   loadStudioLayoutPrefs,
   saveStudioLayoutPrefs,
+  type AutomationSubTab,
   type DetachedPanelId,
   type FloatingPanelRect,
   type StudioLayoutPrefs,
@@ -1647,36 +1650,68 @@ export default function App() {
   // Showcase renders as if connected so the chat composer and status chips look live.
   const liveUi = connectedToRustServer || showcaseMode;
 
+  const initialUrlParams = useMemo(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const rawView = sp.get("view");
+      const validViews: StudioWorkspaceView[] = [
+        "factory",
+        "inbox",
+        "work",
+        "resources",
+        "context",
+        "automation",
+        "time_travel",
+      ];
+      const view =
+        rawView && validViews.includes(rawView as StudioWorkspaceView)
+          ? (rawView as StudioWorkspaceView)
+          : null;
+      const project = sp.get("project");
+      const work = sp.get("work");
+      return {
+        view,
+        workSelection: project && work ? { projectId: project, workItemId: work } : null,
+      };
+    } catch {
+      return { view: null, workSelection: null };
+    }
+  }, []);
+
   const initialLayoutPrefs = useMemo<StudioLayoutPrefs>(
-    () => (showcaseMode || initialLiveIso ? loadStudioLayoutPrefs("__volatile__") : loadStudioLayoutPrefs("default")),
+    () =>
+      showcaseMode || initialLiveIso
+        ? defaultStudioLayoutPrefs()
+        : loadStudioLayoutPrefs("default"),
     [showcaseMode, initialLiveIso]
   );
 
   const [activeView, setActiveView] = useState<StudioWorkspaceView>(
-    showcaseMode || initialLiveIso ? "factory" : initialLayoutPrefs.activeView
+    showcaseMode || initialLiveIso
+      ? "factory"
+      : initialUrlParams.view ?? initialLayoutPrefs.activeView
   );
   const [dockWidth, setDockWidth] = useState<number>(initialLayoutPrefs.dockWidth);
   const [factorySplitMode, setFactorySplitMode] = useState<boolean>(
     showcaseMode || initialLiveIso ? false : initialLayoutPrefs.factorySplitMode
   );
+  const [splitFactoryWidth, setSplitFactoryWidth] = useState<number>(
+    initialLayoutPrefs.splitFactoryWidth
+  );
   const [detachedPanels, setDetachedPanels] = useState<Record<DetachedPanelId, FloatingPanelRect>>(
     showcaseMode || initialLiveIso
-      ? {
-          chat: { open: false, x: 24, y: 64, w: 420, h: 560 },
-          debugger: { open: false, x: 64, y: 80, w: 480, h: 580 },
-          trace: { open: false, x: 96, y: 92, w: 460, h: 560 },
-          time_travel: { open: false, x: 120, y: 84, w: 540, h: 520 },
-        }
+      ? defaultStudioLayoutPrefs().detachedPanels
       : initialLayoutPrefs.detachedPanels
   );
-  const [floatingZOrder, setFloatingZOrder] = useState<DetachedPanelId[]>([
-    "chat",
-    "debugger",
-    "trace",
-    "time_travel",
-  ]);
+  const [floatingZOrder, setFloatingZOrder] = useState<DetachedPanelId[]>(
+    initialLayoutPrefs.floatingZOrder
+  );
   const [adminMenuOpen, setAdminMenuOpen] = useState(false);
-  const [automationSubTab, setAutomationSubTab] = useState<"schedules" | "goals">("goals");
+  const adminMenuRef = useRef<HTMLDivElement | null>(null);
+  const [devToolsModalOpen, setDevToolsModalOpen] = useState(false);
+  const [automationSubTab, setAutomationSubTab] = useState<"schedules" | "goals">(
+    initialLayoutPrefs.automationSubTab === "schedules" ? "schedules" : "goals"
+  );
 
   const [renderScene, setRenderScene] = useState<RenderScene | null>(null);
   const [showGrid, setShowGrid] = useState(initialLayoutPrefs.showGrid);
@@ -1725,7 +1760,7 @@ export default function App() {
   const [selectedWorkItem, setSelectedWorkItem] = useState<{
     projectId: string;
     workItemId: string;
-  } | null>(null);
+  } | null>(initialUrlParams.workSelection);
   const [timeTravelSnapshot, setTimeTravelSnapshot] = useState<TimeTravelStateSnapshot | null>(
     null
   );
@@ -1745,9 +1780,13 @@ export default function App() {
     initialLiveIso ? "live" : "medium"
   );
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
-  const [stackBuilderEvents, setStackBuilderEvents] = useState<boolean>(true);
+  const [stackBuilderEvents, setStackBuilderEvents] = useState<boolean>(
+    initialLayoutPrefs.stackBuilderEvents
+  );
   const [expandedBuilderStacks, setExpandedBuilderStacks] = useState<Record<string, boolean>>({});
-  const [showParallelTracks, setShowParallelTracks] = useState<boolean>(true);
+  const [showParallelTracks, setShowParallelTracks] = useState<boolean>(
+    initialLayoutPrefs.showParallelTracks
+  );
   const [eventProjectFilter, setEventProjectFilter] = useState<string>("all");
   const [builderRefreshNonce, setBuilderRefreshNonce] = useState<number>(0);
   const [contextsRefreshNonce, setContextsRefreshNonce] = useState<number>(0);
@@ -1943,51 +1982,24 @@ export default function App() {
     [connectedToRustServer, showcaseMode]
   );
 
-  // Persist user's Studio layout preferences (ANV-17)
+  // Close Admin dropdown on outside pointerdown or Escape key (ANV-17)
   useEffect(() => {
-    if (showcaseMode || liveIsoMode) return;
-    const dockTabSafe: StudioLayoutPrefs["dockTab"] =
-      tab === "chat" ||
-      tab === "debugger" ||
-      tab === "trace" ||
-      tab === "stacks" ||
-      tab === "builder" ||
-      tab === "ops" ||
-      tab === "events" ||
-      tab === "behaviors"
-        ? tab
-        : "chat";
-    saveStudioLayoutPrefs(
-      {
-        activeView,
-        dockOpen: studioOpen,
-        dockWidth,
-        dockTab: dockTabSafe,
-        factorySplitMode,
-        detachedPanels,
-        showGrid,
-        showFsTree,
-        conveyorMotion,
-        stackBuilderEvents,
-        showParallelTracks,
-      },
-      "default"
-    );
-  }, [
-    showcaseMode,
-    liveIsoMode,
-    activeView,
-    studioOpen,
-    dockWidth,
-    tab,
-    factorySplitMode,
-    detachedPanels,
-    showGrid,
-    showFsTree,
-    conveyorMotion,
-    stackBuilderEvents,
-    showParallelTracks,
-  ]);
+    if (!adminMenuOpen) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (adminMenuRef.current && !adminMenuRef.current.contains(ev.target as Node)) {
+        setAdminMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setAdminMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [adminMenuOpen]);
 
   // Refresh Inbox & Cluster Capacity on connect, workbench updates, and periodic 20s cadence
   useEffect(() => {
@@ -2065,6 +2077,26 @@ export default function App() {
     [dockWidth]
   );
 
+  const startSplitFactoryResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = splitFactoryWidth;
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        setSplitFactoryWidth(clampSplitFactoryWidth(startW + dx));
+      };
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    },
+    [splitFactoryWidth]
+  );
+
   // Keep Time-Travel snapshot synced with WASM cursor when Time-Travel view or floating panel is visible
   useEffect(() => {
     const b = bridgeRef.current;
@@ -2092,6 +2124,7 @@ export default function App() {
   const [runningReceiptDemo, setRunningReceiptDemo] = useState(false);
 
   const [snapToast, setSnapToast] = useState<string | null>(null);
+  const [snapToastIsError, setSnapToastIsError] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [sendingPromptId, setSendingPromptId] = useState<string | null>(null);
   const [seedingAction, setSeedingAction] = useState<
@@ -2186,6 +2219,91 @@ export default function App() {
   const [daemonHealth, setDaemonHealth] = useState<DaemonHealthSnapshot | null>(null);
   const [daemonCluster, setDaemonCluster] = useState<DaemonClusterSnapshot | null>(null);
   const [selectedTargetWorker, setSelectedTargetWorker] = useState<string | null>(null);
+
+  // Persist per-user/node Studio layout preferences (ANV-17)
+  const layoutUserScope = useMemo(() => {
+    const node = daemonHealth?.node?.node_id?.trim() || "local";
+    return `${node}`;
+  }, [daemonHealth?.node?.node_id]);
+
+  const hydratedLayoutScopeRef = useRef<string>("default");
+  useEffect(() => {
+    if (showcaseMode || liveIsoMode) return;
+    if (layoutUserScope === hydratedLayoutScopeRef.current) return;
+    hydratedLayoutScopeRef.current = layoutUserScope;
+    const loaded = loadStudioLayoutPrefs(layoutUserScope);
+    if (!initialUrlParams.view) {
+      setActiveView(loaded.activeView);
+    }
+    setStudioOpen(loaded.dockOpen);
+    setDockWidth(loaded.dockWidth);
+    setTab(loaded.dockTab as StudioTab);
+    setFactorySplitMode(loaded.factorySplitMode);
+    setSplitFactoryWidth(loaded.splitFactoryWidth);
+    setDetachedPanels(loaded.detachedPanels);
+    setFloatingZOrder(loaded.floatingZOrder);
+    setShowGrid(loaded.showGrid);
+    setShowFsTree(loaded.showFsTree);
+    setConveyorMotion(loaded.conveyorMotion);
+    setStackBuilderEvents(loaded.stackBuilderEvents);
+    setShowParallelTracks(loaded.showParallelTracks);
+    if (loaded.automationSubTab === "schedules" || loaded.automationSubTab === "goals") {
+      setAutomationSubTab(loaded.automationSubTab);
+    }
+  }, [layoutUserScope, showcaseMode, liveIsoMode, initialUrlParams.view]);
+
+  useEffect(() => {
+    if (showcaseMode || liveIsoMode) return;
+    const dockTabSafe: StudioLayoutPrefs["dockTab"] =
+      tab === "chat" ||
+      tab === "debugger" ||
+      tab === "trace" ||
+      tab === "stacks" ||
+      tab === "builder" ||
+      tab === "ops" ||
+      tab === "events" ||
+      tab === "behaviors"
+        ? tab
+        : "chat";
+    const payload: StudioLayoutPrefs = {
+      activeView,
+      automationSubTab: automationSubTab as AutomationSubTab,
+      dockOpen: studioOpen,
+      dockWidth,
+      dockTab: dockTabSafe,
+      factorySplitMode,
+      splitFactoryWidth,
+      detachedPanels,
+      floatingZOrder,
+      showGrid,
+      showFsTree,
+      conveyorMotion,
+      stackBuilderEvents,
+      showParallelTracks,
+    };
+    saveStudioLayoutPrefs(payload, layoutUserScope);
+    if (layoutUserScope !== "default") {
+      saveStudioLayoutPrefs(payload, "default");
+    }
+  }, [
+    showcaseMode,
+    liveIsoMode,
+    layoutUserScope,
+    activeView,
+    automationSubTab,
+    studioOpen,
+    dockWidth,
+    tab,
+    factorySplitMode,
+    splitFactoryWidth,
+    detachedPanels,
+    floatingZOrder,
+    showGrid,
+    showFsTree,
+    conveyorMotion,
+    stackBuilderEvents,
+    showParallelTracks,
+  ]);
 
   const availableChatNodes = useMemo(() => {
     const shortBadge = (plat?: { os?: string; environment?: string; capabilities?: string[] }) => {
@@ -2392,11 +2510,12 @@ export default function App() {
     void refreshPiProtocol(activePiProjectId);
   }, [tab, connectedToRustServer, activePiProjectId, refreshPiProtocol]);
 
-  const showToast = useCallback((msg: string) => {
+  const showToast = useCallback((msg: string, isError = false) => {
     setSnapToast(msg);
+    setSnapToastIsError(Boolean(isError));
     window.setTimeout(() => {
       setSnapToast((curr) => (curr === msg ? null : curr));
-    }, 2400);
+    }, isError ? 4200 : 2600);
   }, []);
 
   const applyBundleJson = useCallback((bundleJson: string) => {
@@ -2423,6 +2542,24 @@ export default function App() {
       ? machineByKey.get(daemonHealth.node.node_id.toLowerCase()) ??
         machineByKey.get(daemonHealth.node.label.toLowerCase())
       : undefined;
+    const formatNodeQuotaSummary = (
+      cap?: NonNullable<typeof capacityReport>["machines"][number]
+    ): string | null => {
+      const qs = cap?.provider_quotas ?? [];
+      if (qs.length === 0) return null;
+      const parts = qs
+        .map((q) => {
+          if (q.windows.length === 0) return null;
+          const lowest = Math.round(
+            q.windows.reduce((acc, w) => Math.min(acc, w.remaining_percent), 100)
+          );
+          const short = q.display_name.split(" ")[0] || q.provider;
+          return `${short} ${lowest}%`;
+        })
+        .filter((s): s is string => Boolean(s));
+      return parts.length > 0 ? parts.slice(0, 3).join(" · ") : null;
+    };
+
     const payload = activeRecording
       ? activeRecording.daemonTopology ?? null
       : daemonAttached && daemonHealth
@@ -2451,11 +2588,14 @@ export default function App() {
               typeof selfCap?.disk_used_percent === "number"
                 ? Math.round(selfCap.disk_used_percent)
                 : null,
-            self_active_builders: selfCap?.active_builders ?? selfCap?.active_agents.length ?? 0,
+            self_active_builders: selfCap
+              ? Math.max(selfCap.active_agents.length, selfCap.active_builders ?? 0)
+              : 0,
             self_active_builders_known: selfCap?.active_builders_known ?? true,
             self_waiting_agents: selfCap?.waiting_agents_count ?? 0,
             self_pressure_level: selfCap?.pressure_level ?? null,
             self_availability_label: selfCap?.estimated_availability ?? null,
+            self_quota_summary: formatNodeQuotaSummary(selfCap),
             peers: (daemonCluster?.peers ?? []).map((p) => {
               const pCap =
                 machineByKey.get(p.node_id.toLowerCase()) ??
@@ -2482,11 +2622,14 @@ export default function App() {
                   typeof pCap?.disk_used_percent === "number"
                     ? Math.round(pCap.disk_used_percent)
                     : null,
-                active_builders: pCap?.active_builders ?? pCap?.active_agents.length ?? 0,
+                active_builders: pCap
+                  ? Math.max(pCap.active_agents.length, pCap.active_builders ?? 0)
+                  : 0,
                 active_builders_known: pCap?.active_builders_known ?? p.online,
                 waiting_agents: pCap?.waiting_agents_count ?? 0,
                 pressure_level: pCap?.pressure_level ?? null,
                 availability_label: pCap?.estimated_availability ?? null,
+                quota_summary: formatNodeQuotaSummary(pCap),
               };
             }),
           }
@@ -2778,7 +2921,20 @@ export default function App() {
         ev.type === "work_amended" ||
         ev.type === "work_progress_updated" ||
         ev.type === "question_prompt_updated" ||
-        ev.type === "builder_tool_activity"
+        ev.type === "builder_tool_activity" ||
+        ev.type === "responder_started" ||
+        ev.type === "responder_completed" ||
+        ev.type === "categorization_started" ||
+        ev.type === "burst_categorized" ||
+        ev.type === "clause_routed" ||
+        ev.type === "project_tool_call_started" ||
+        ev.type === "project_tool_call_completed" ||
+        ev.type === "factory_capability_started" ||
+        ev.type === "factory_capability_completed" ||
+        ev.type === "builder_reasoning_updated" ||
+        ev.type === "builder_token_usage" ||
+        ev.type === "placement_decision_recorded" ||
+        ev.type === "composable_context_updated"
       ) {
         setBuilderRefreshNonce((n) => n + 1);
         setWorkbenchEpoch((n) => n + 1);
@@ -3135,24 +3291,30 @@ export default function App() {
             if (msg.session.status === "waiting_for_user") {
               setActiveHandoffId((cur) => cur ?? msg.session.session_id);
             }
+            setWorkbenchEpoch((n) => n + 1);
           } else if (msg.kind === "browser_handoffs_synced") {
             const nextSessions = Array.isArray(msg.sessions) ? msg.sessions : [];
             setBrowserHandoffs(nextSessions);
             setActiveHandoffId((cur) =>
               cur && nextSessions.some((s) => s.session_id === cur) ? cur : null
             );
+            setWorkbenchEpoch((n) => n + 1);
           } else if (msg.kind === "config_updated") {
             setBurstConfig(msg.burst_config);
           } else if (msg.kind === "runtime_mode_updated") {
             setRuntimeMode(msg.runtime_mode);
           } else if (msg.kind === "workspace_sync_conflicts_updated") {
             setWorkspaceSyncConflicts(Array.isArray(msg.conflicts) ? msg.conflicts : []);
+            setWorkbenchEpoch((n) => n + 1);
           } else if (msg.kind === "chat_processing_updated") {
             setChatProcessingFailures(Array.isArray(msg.failures) ? msg.failures : []);
+            setWorkbenchEpoch((n) => n + 1);
           } else if (msg.kind === "cluster_updated") {
             setDaemonCluster(msg.cluster ?? null);
+            setWorkbenchEpoch((n) => n + 1);
           } else if (msg.kind === "contexts_updated") {
             setContextsRefreshNonce((n) => n + 1);
+            setWorkbenchEpoch((n) => n + 1);
             void bridgeApi
               .listProcessContexts()
               .then((res) => {
@@ -4689,12 +4851,31 @@ export default function App() {
 
   const commandPaletteItems = useMemo<CommandPaletteItem[]>(() => {
     const openStudioTab = (targetTab: StudioTab) => {
+      if (targetTab === "contexts") {
+        setActiveView("context");
+        setContextsRefreshNonce((n) => n + 1);
+        return;
+      }
+      if (targetTab === "schedules") {
+        setActiveView("automation");
+        setAutomationSubTab("schedules");
+        setSchedulesRefreshNonce((n) => n + 1);
+        return;
+      }
+      if (targetTab === "goals") {
+        setActiveView("automation");
+        setAutomationSubTab("goals");
+        setGoalsRefreshNonce((n) => n + 1);
+        return;
+      }
+      if (targetTab === "recordings") {
+        setActiveView("time_travel");
+        void refreshSavedRecordings();
+        return;
+      }
+      setActiveView("factory");
       setStudioOpen(true);
       setTab(targetTab);
-      if (targetTab === "contexts") setContextsRefreshNonce((n) => n + 1);
-      if (targetTab === "schedules") setSchedulesRefreshNonce((n) => n + 1);
-      if (targetTab === "goals") setGoalsRefreshNonce((n) => n + 1);
-      if (targetTab === "recordings") void refreshSavedRecordings();
     };
 
     const navItems: CommandPaletteItem[] = [
@@ -4820,6 +5001,7 @@ export default function App() {
         ],
         onSelect: () => {
           setPiSelectedProject(project.id);
+          setActiveView("factory");
           setStudioOpen(true);
           setTab("builder");
           setBuilderRefreshNonce((n) => n + 1);
@@ -5138,15 +5320,19 @@ export default function App() {
       if (inspectHint !== undefined) setDebuggerInspectHint(inspectHint);
       if (detachedPanels.debugger.open) {
         focusFloatingPanel("debugger");
+      } else if (activeView !== "factory" && factorySplitMode) {
+        // ANV-17: In Split Factory mode, open the floating Execution Debugger window directly
+        // instead of writing to a hidden factory dock!
+        detachPanel("debugger");
       } else {
-        if (activeView !== "factory" && !factorySplitMode) {
+        if (activeView !== "factory") {
           setActiveView("factory");
         }
         setStudioOpen(true);
         setTab("debugger");
       }
     },
-    [activeView, factorySplitMode, detachedPanels.debugger.open, focusFloatingPanel]
+    [activeView, factorySplitMode, detachedPanels.debugger.open, focusFloatingPanel, detachPanel]
   );
 
   const openMessageTrace = useCallback(
@@ -5154,15 +5340,17 @@ export default function App() {
       setTraceMessageId(messageId);
       if (detachedPanels.trace.open) {
         focusFloatingPanel("trace");
+      } else if (activeView !== "factory" && factorySplitMode) {
+        detachPanel("trace");
       } else {
-        if (activeView !== "factory" && !factorySplitMode) {
+        if (activeView !== "factory") {
           setActiveView("factory");
         }
         setStudioOpen(true);
         setTab("trace");
       }
     },
-    [activeView, factorySplitMode, detachedPanels.trace.open, focusFloatingPanel]
+    [activeView, factorySplitMode, detachedPanels.trace.open, focusFloatingPanel, detachPanel]
   );
 
   const openWorkItemView = useCallback((projectId: string, workItemId: string) => {
@@ -5202,6 +5390,87 @@ export default function App() {
             if (Array.isArray(res?.contexts)) setComposableContexts(res.contexts);
           })
           .catch(() => {});
+      }}
+    />
+  );
+
+  const renderDetachedPlaceholder = (id: DetachedPanelId, label: string) => (
+    <div className="wb-detached-placeholder">
+      <strong>{label} is detached in a floating window.</strong>
+      <p className="wb-muted">
+        Drag or resize it anywhere on screen, or bring it back into the dock below.
+      </p>
+      <div className="wb-btn-row">
+        <button
+          type="button"
+          className="btn-primary-sm"
+          onClick={() => focusFloatingPanel(id)}
+        >
+          Bring to Front
+        </button>
+        <button
+          type="button"
+          className="btn-secondary-sm"
+          onClick={() => dockPanelBack(id)}
+        >
+          Dock Back Here
+        </button>
+      </div>
+    </div>
+  );
+
+  const opsPanelElement = (
+    <OpsCodeTabView
+      runs={opsRuns}
+      handoffs={browserHandoffs}
+      nodes={availableChatNodes.map((n) => ({
+        label: n.label,
+        online: n.online,
+        role: n.role,
+      }))}
+      connected={connectedToRustServer}
+      onRun={async (opts) => {
+        await bridgeApi.runOpsCode(opts);
+      }}
+      onCancel={(execId) => {
+        void bridgeApi.cancelOpsCode(execId).catch(() => {});
+      }}
+      onClearLocal={() => setOpsRuns([])}
+      onInstallBrowserStack={async (node) => {
+        const targetDesc =
+          node === "all"
+            ? "all online cluster nodes"
+            : node === "local"
+              ? "the local leader node"
+              : node;
+        await bridgeApi.sendMessage(
+          `Install Chromium, Xvfb, and cua-driver on ${targetDesc} using install_browser_stack and report the verified paths and refreshed node capabilities.`,
+          "user",
+          "studio",
+          undefined,
+          node === "all" || node === "local" ? undefined : node
+        );
+      }}
+      onOpenHandoff={(sid) => setActiveHandoffId(sid)}
+      onCompleteHandoff={(sid) => {
+        void bridgeApi
+          .completeBrowserHandoff(sid, "Completed by user in Studio Ops")
+          .then((r) => setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, r.session)))
+          .catch((err) => {
+            if (String(err).includes("unknown browser handoff session")) {
+              setBrowserHandoffs((prev) => prev.filter((s) => s.session_id !== sid));
+            }
+          });
+      }}
+      onCloseHandoff={(sid) => {
+        void bridgeApi
+          .closeBrowserHandoff(sid)
+          .then((r) => setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, r.session)))
+          .catch((err) => {
+            if (String(err).includes("unknown browser handoff session")) {
+              setBrowserHandoffs((prev) => prev.filter((s) => s.session_id !== sid));
+            }
+          });
       }}
     />
   );
@@ -5497,7 +5766,7 @@ export default function App() {
             </button>
           )}
           {!showcaseMode && (
-            <div className="admin-menu-wrap">
+            <div className="admin-menu-wrap" ref={adminMenuRef}>
               <button
                 type="button"
                 className={`pill-btn ${adminMenuOpen ? "active" : ""}`}
@@ -5576,6 +5845,12 @@ export default function App() {
                   </button>
 
                   <div className="admin-dropdown-section">Data &amp; Diagnostics</div>
+                  <button
+                    type="button"
+                    onClick={() => setDevToolsModalOpen(true)}
+                  >
+                    Dev &amp; Scenario Runner ({acceptedCount}/{VERIFICATION_SCENARIOS.length})
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -5682,7 +5957,7 @@ export default function App() {
                 <button
                   className="mini-btn"
                   disabled={reconcilingCluster}
-                  onClick={() => void handleReconcileCluster("acknowledge_local")}
+                  onClick={() => void handleReconcileCluster("acknowledge")}
                 >
                   Acknowledge
                 </button>
@@ -5693,7 +5968,21 @@ export default function App() {
 
       <div className={`workspace-row ${!showcaseMode && !liveIsoMode && activeView !== "factory" ? "view-mode" : ""}`}>
         {showFactoryCanvas && (
-        <div className={`canvas-pane ${!showcaseMode && !liveIsoMode && activeView !== "factory" ? "split-factory-pane" : ""}`}>
+        <div
+          className={`canvas-pane ${!showcaseMode && !liveIsoMode && activeView !== "factory" ? "split-factory-pane" : ""}`}
+          style={
+            !showcaseMode && !liveIsoMode && activeView !== "factory"
+              ? { width: splitFactoryWidth, flex: `0 0 ${splitFactoryWidth}px`, maxWidth: "62%" }
+              : undefined
+          }
+        >
+          {!showcaseMode && !liveIsoMode && activeView !== "factory" && (
+            <div
+              className="split-resize-handle"
+              onPointerDown={startSplitFactoryResize}
+              title="Drag to resize split Factory canvas"
+            />
+          )}
           {wasmError ? (
             <div style={{ padding: 32 }}>
               <h3>Failed to load Rust WASM engine</h3>
@@ -6364,7 +6653,6 @@ export default function App() {
           </div>
           )}
 
-          {snapToast && !showcaseMode && <div className="snap-toast">{snapToast}</div>}
         </div>
         )}
 
@@ -6380,18 +6668,23 @@ export default function App() {
                 onInspectBuilding={(bid, initialTab) =>
                   openBuildingDebugger(bid, initialTab ?? "debug")
                 }
-                onOpenChat={() => {
+                onOpenChat={(dest) => {
+                  if (dest) setActiveChatDestination(dest);
                   setActiveView("factory");
                   openChatWindow();
+                }}
+                onOpenResources={() => {
+                  setActiveView("resources");
+                  void refreshCapacityReport(true);
                 }}
                 onOpenBrowserHandoff={(sid) => {
                   if (sid) setActiveHandoffId(sid);
                 }}
                 onOpenSyncConflicts={() => setSyncConflictsModalOpen(true)}
-                onOpenClusterReconcile={() =>
-                  void handleReconcileCluster("backup_and_adopt_leader")
+                onOpenClusterReconcile={(strategy) =>
+                  void handleReconcileCluster(strategy ?? "backup_and_adopt_leader")
                 }
-                onNotify={(msg) => showToast(msg)}
+                onNotify={(msg, isErr) => showToast(msg, isErr)}
               />
             )}
 
@@ -6403,7 +6696,7 @@ export default function App() {
                 onOpenFileDiff={(pid, p) => void openFileVisualDiff(pid, p)}
                 onTraceMessage={openMessageTrace}
                 onFocusIsoNode={focusIsoFromAnywhere}
-                onNotify={(msg) => showToast(msg)}
+                onNotify={(msg, isErr) => showToast(msg, isErr)}
               />
             )}
 
@@ -6414,6 +6707,7 @@ export default function App() {
                 onRefresh={(force) => void refreshCapacityReport(Boolean(force))}
                 onFocusIsoNode={focusIsoFromAnywhere}
                 onInspectBuilding={(bid) => openBuildingDebugger(bid, "debug")}
+                onOpenWorkItem={openWorkItemView}
               />
             )}
 
@@ -6487,6 +6781,9 @@ export default function App() {
                 snapshot={timeTravelSnapshot}
                 cursor={timelineCursor}
                 totalEvents={timelineEvents.length}
+                isRecordingReplay={Boolean(activeRecording)}
+                recordingName={activeRecording?.name ?? null}
+                savedSnapshots={profilesCatalog?.snapshots ?? []}
                 onSeekCursor={scrubTo}
                 onRefreshProfiles={() => {
                   void bridgeApi
@@ -6494,7 +6791,7 @@ export default function App() {
                     .then((res) => setProfilesCatalog(res.catalog))
                     .catch(() => {});
                 }}
-                onNotify={(msg) => showToast(msg)}
+                onNotify={(msg, isErr) => showToast(msg, isErr)}
                 onDetach={() => detachPanel("time_travel")}
                 recordingsNode={
                   <div className="wb-recordings-embedded">
@@ -6596,7 +6893,13 @@ export default function App() {
               </h2>
               <div className="row" style={{ gap: 4 }}>
                 {!showcaseMode &&
-                  (tab === "chat" || tab === "debugger" || tab === "trace") && (
+                  (tab === "chat" ||
+                    tab === "debugger" ||
+                    tab === "trace" ||
+                    tab === "stacks" ||
+                    tab === "builder" ||
+                    tab === "ops" ||
+                    tab === "events") && (
                     <button
                       type="button"
                       className="pill-btn"
@@ -6663,6 +6966,11 @@ export default function App() {
             </div>
 
             {tab === "chat" ? (
+              detachedPanels.chat.open && !showcaseMode ? (
+                <div className="studio-body">
+                  {renderDetachedPlaceholder("chat", "Chat")}
+                </div>
+              ) : (
               <div className="chat-shell">
                 {!liveUi && (
                   <div style={{ padding: 10 }}>
@@ -6688,403 +6996,7 @@ export default function App() {
                   </div>
                 )}
 
-                {!showcaseMode && (
-                  <div className="receipt-demo-bar">
-                    <button
-                      className="btn primary"
-                      disabled={!connectedToRustServer || runningReceiptDemo}
-                      onClick={() => void handleRunQueueReceiptsDemo()}
-                      title="Runs 5 real turns through the mandatory Output Bus AI composer (polished solo update, grouped receipt, amend dedup, structured worker blocker, and multi-project attribution)"
-                    >
-                      {runningReceiptDemo ? "Running Demo…" : "▶ Run Queue Receipts Demo"}
-                    </button>
-                    <label
-                      className="receipt-demo-toggle"
-                      title="Hide typed receipt cards to inspect the standalone plain-text fallback"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={textFallbackPreview}
-                        onChange={(e) => setTextFallbackPreview(e.target.checked)}
-                      />
-                      <span>Text fallback only</span>
-                    </label>
-                  </div>
-                )}
-
-                <details
-                  className="chat-quick-bar"
-                  style={showcaseMode ? { display: "none" } : undefined}
-                  open={promptsOpen}
-                  onToggle={(e) => setPromptsOpen(e.currentTarget.open)}
-                >
-                  <summary>
-                    Profiles, Fixtures &amp; Scenario Runner · ({acceptedCount}/
-                    {VERIFICATION_SCENARIOS.length} accepted)
-                  </summary>
-
-                  {/* ZONE 1: ACTIVE PROFILE & FIXTURES (Profiles supersede legacy one-off Seeding) */}
-                  <div className={`seed-panel ${activeProfileIsMain ? "" : "alt-profile"}`}>
-                    <div className="seed-panel-head">
-                      <div className="seed-panel-title">
-                        <span className="seed-kicker">
-                          {activeProfileIsMain ? "PROFILE · MAIN" : "PROFILE · DEBUG"}
-                        </span>
-                        <strong>{activeProfileName}</strong>
-                      </div>
-                      <span
-                        className={`seed-status-pill ${
-                          allSeededPresent
-                            ? "ready"
-                            : isCleanSlate
-                              ? "clean"
-                              : "custom"
-                        }`}
-                      >
-                        {allSeededPresent
-                          ? `Fixtures (${seededPresentCount}/3)`
-                          : isCleanSlate
-                            ? "Clean Slate (0)"
-                            : `${globalContext.projects.length} tracked`}
-                      </span>
-                    </div>
-                    {activeProfileIsMain && daemonAttached && (
-                      <div className="profile-main-guard">
-                        On <strong>Main</strong> building profile — snapshot first or jump to an
-                        isolated profile before debugging scenarios.
-                      </div>
-                    )}
-                    {daemonAttached && (
-                      <div className="seed-actions-row">
-                        <button
-                          className="btn seed-btn"
-                          disabled={!connectedToRustServer || seedingAction !== null}
-                          onClick={() => setProfilesModalOpen(true)}
-                          title="Open Profiles & Snapshots to switch profiles, take snapshots, or revisit/fork saved situations"
-                        >
-                          Profiles &amp; Snapshots ({savedSnapshotsCount})
-                        </button>
-                        <button
-                          className="btn"
-                          disabled={!connectedToRustServer || seedingAction !== null}
-                          onClick={() => void handleQuickSnapshotActive()}
-                          title={`Capture an immutable snapshot of "${activeProfileName}" right now`}
-                        >
-                          {seedingAction === "snapshot" ? "Saving…" : "Snapshot"}
-                        </button>
-                      </div>
-                    )}
-                    {activeProfileIsMain && daemonAttached && (
-                      <div className="seed-actions-row">
-                        <button
-                          className="btn"
-                          disabled={!connectedToRustServer || seedingAction !== null}
-                          onClick={() => void handleUseFixtureProfile()}
-                          title="Switch into an isolated 3-project fixture profile without touching Main"
-                        >
-                          {seedingAction === "fixture_profile"
-                            ? "Switching…"
-                            : "Use Fixture Profile"}
-                        </button>
-                        <button
-                          className="btn"
-                          disabled={!connectedToRustServer || seedingAction !== null}
-                          onClick={() => void handleCreateCleanDebugProfile()}
-                          title="Spin up a brand-new blank debug profile without touching Main"
-                        >
-                          {seedingAction === "clean_profile" ? "Creating…" : "+ Clean Profile"}
-                        </button>
-                      </div>
-                    )}
-                    <div className="seed-fixture-chips">
-                      {SEEDED_FIXTURE_PROJECTS.map((pid) => {
-                        const present = trackedProjectIdSet.has(pid);
-                        return (
-                          <span
-                            key={pid}
-                            className={`seed-chip ${present ? "present" : "missing"}`}
-                            title={
-                              present
-                                ? `${pid} is currently registered in GlobalProjectContext`
-                                : `${pid} is not registered yet`
-                            }
-                          >
-                            {present ? "✓" : "○"} {pid}
-                          </span>
-                        );
-                      })}
-                    </div>
-                    <div className="seed-actions-row">
-                      <button
-                        className="btn"
-                        disabled={!connectedToRustServer || seedingAction !== null}
-                        onClick={() => void handleSeedFixtureWorkspace()}
-                        title={`Add the 3 empty fixture projects (hazy-trade, hazy-chat, scout) into "${activeProfileName}"`}
-                      >
-                        {seedingAction === "seed"
-                          ? "Seeding…"
-                          : allSeededPresent
-                            ? "Re-Seed Fixtures Here"
-                            : "+ Seed 3 Fixtures Here"}
-                      </button>
-                      <button
-                        className="btn"
-                        disabled={!connectedToRustServer || seedingAction !== null}
-                        onClick={() => void handleResetCleanSlate()}
-                        title={`Wipe "${activeProfileName}" back to a 0-project clean slate (never touches git repos on disk)`}
-                      >
-                        {seedingAction === "reset" ? "Clearing…" : "Clean Slate"}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="scenario-section-divider" aria-hidden="true">
-                    <span>Scenario Runner · 1-by-1</span>
-                  </div>
-
-                  {/* ZONE 2: SCENARIO RUNNER (Strictly Real Verification Scenarios — No Seeding Mixed In) */}
-                  <div className="scenario-card">
-                    <div className="scenario-nav-row">
-                      <button
-                        className="mini-btn"
-                        disabled={scenarioIdx <= 0}
-                        onClick={() => setScenarioIdx((i) => Math.max(0, i - 1))}
-                        title="Previous scenario"
-                      >
-                        ◀
-                      </button>
-                      <select
-                        className="scenario-select"
-                        value={scenarioIdx}
-                        onChange={(e) => setScenarioIdx(Number(e.target.value))}
-                        aria-label="Choose verification scenario"
-                      >
-                        {VERIFICATION_SCENARIOS.map((sc, idx) => (
-                          <option key={sc.id} value={idx}>
-                            {acceptedScenarios[sc.id] ? "✓ " : ""}
-                            {idx + 1}/{VERIFICATION_SCENARIOS.length} · {sc.label}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        className="mini-btn"
-                        disabled={scenarioIdx >= VERIFICATION_SCENARIOS.length - 1}
-                        onClick={() =>
-                          setScenarioIdx((i) =>
-                            Math.min(VERIFICATION_SCENARIOS.length - 1, i + 1)
-                          )
-                        }
-                        title="Next scenario"
-                      >
-                        ▶
-                      </button>
-                    </div>
-
-                    <div className="scenario-head">
-                      <strong>{activeScenario.label}</strong>
-                      <div className="scenario-badges">
-                        <span className={`scenario-fixture-pill mode-${activeScenario.fixture}`}>
-                          {activeScenario.fixture === "clean_slate"
-                            ? "Clean Slate"
-                            : activeScenario.fixture === "seeded_workspace"
-                              ? "Uses Seeded"
-                              : activeScenario.fixture === "local_repo"
-                                ? "Local Repo"
-                                : "Any State"}
-                        </span>
-                        <span className="badge">{activeScenario.tag}</span>
-                      </div>
-                    </div>
-                    {activeScenario.fixture === "seeded_workspace" && !allSeededPresent && (
-                      <div className="scenario-prereq-hint">
-                        Expects seeded projects (<code>hazy-trade</code>, <code>hazy-chat</code>,{" "}
-                        <code>scout</code>) — click <strong>Use Fixture Profile</strong> or{" "}
-                        <strong>+ Seed 3 Fixtures Here</strong> in the Profile &amp; Fixtures box
-                        above first.
-                      </div>
-                    )}
-                    {activeScenario.realRepoNotice && (
-                      <div
-                        className="scenario-prereq-hint"
-                        style={{
-                          background: "#fef3c7",
-                          borderColor: "#f59e0b",
-                          color: "#92400e",
-                        }}
-                      >
-                        <strong>Real Local Repo:</strong> {activeScenario.realRepoNotice}
-                      </div>
-                    )}
-                    <div className="scenario-expect">{activeScenario.expectation}</div>
-                    <div className="prompt-btn-quote">{activeScenario.preview}</div>
-
-                    {simStatus && simStatus.state !== "idle" && (
-                      <div
-                        style={{
-                          fontSize: 11,
-                          padding: "8px 10px",
-                          borderRadius: 6,
-                          background: simStatus.running
-                            ? "#eff6ff"
-                            : simStatus.state === "completed"
-                              ? "#f0fdf4"
-                              : simStatus.state === "partial"
-                                ? "#fffbeb"
-                                : "#fef2f2",
-                          border: `1px solid ${
-                            simStatus.running
-                              ? "#bfdbfe"
-                              : simStatus.state === "completed"
-                                ? "#bbf7d0"
-                                : simStatus.state === "partial"
-                                  ? "#fde68a"
-                                  : "#fecaca"
-                          }`,
-                          color: "#1e293b",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 6,
-                        }}
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                          }}
-                        >
-                          <span>
-                            <strong>
-                              {simStatus.running
-                                ? `ISOLATED SIM · Act ${simStatus.act}/${simStatus.total_acts}`
-                                : `SIM · ${simStatus.state.toUpperCase()}`}
-                            </strong>{" "}
-                            — {simStatus.phase}
-                          </span>
-                          <div style={{ display: "flex", gap: 4 }}>
-                            {simStatus.running && (
-                              <button className="mini-btn" onClick={() => void handleStopLiveSim()}>
-                                Stop
-                              </button>
-                            )}
-                            {!simStatus.running && simStatus.recording_id && (
-                              <button
-                                className="mini-btn"
-                                onClick={() => void loadSavedRecordingById(simStatus.recording_id!)}
-                                title="Open saved simulation recording in read-only Replay mode"
-                              >
-                                Inspect Recording
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                        {Array.isArray(simStatus.failed_expectations) &&
-                          simStatus.failed_expectations.length > 0 && (
-                            <div
-                              style={{
-                                fontSize: 10.5,
-                                color: "#991b1b",
-                                background: "rgba(255,255,255,0.7)",
-                                borderRadius: 4,
-                                padding: "4px 6px",
-                              }}
-                            >
-                              <strong>Failed expectations:</strong>
-                              <ul style={{ margin: "3px 0 0 16px", padding: 0 }}>
-                                {simStatus.failed_expectations.map((fe, idx) => (
-                                  <li key={idx}>{fe}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                      </div>
-                    )}
-
-                    <div className="scenario-actions">
-                      {activeScenario.recordingUrl ? (
-                        <>
-                          <button
-                            className="btn primary"
-                            style={{ flex: 1 }}
-                            disabled={sendingPromptId !== null}
-                            onClick={() => void handleReplayRecordedScenario(activeScenario)}
-                            title="Play back the genuine end-to-end recorded run immediately on the timeline"
-                          >
-                            {sendingPromptId === `${activeScenario.id}:replay`
-                              ? "Loading…"
-                              : "▶ Replay Recording"}
-                          </button>
-                          <button
-                            className="btn"
-                            disabled={
-                              !connectedToRustServer ||
-                              sendingPromptId !== null ||
-                              Boolean(simStatus?.running)
-                            }
-                            onClick={() => void handleRunScenario(activeScenario, true)}
-                            title="Reset to 0 projects / 0 history and run live against the active LLM & Codex builder"
-                          >
-                            {simStatus?.running ? "Running Live…" : "⚡ Run Live"}
-                          </button>
-                        </>
-                      ) : activeScenario.isServerLiveSim ? (
-                        <>
-                          <button
-                            className="btn primary"
-                            style={{ flex: 1 }}
-                            disabled={
-                              !connectedToRustServer ||
-                              sendingPromptId !== null ||
-                              Boolean(simStatus?.running)
-                            }
-                            onClick={() => void handleRunScenario(activeScenario, true)}
-                            title="Reset to a clean slate and run this multi-turn live chat simulation in real time"
-                          >
-                            {simStatus?.running
-                              ? `Running Live (Act ${simStatus.act}/${simStatus.total_acts})…`
-                              : sendingPromptId === activeScenario.id
-                                ? "Starting…"
-                                : "⚡ Run Live Chat Sim"}
-                          </button>
-                          {simStatus?.running && (
-                            <button className="btn" onClick={() => void handleStopLiveSim()}>
-                              Stop
-                            </button>
-                          )}
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            className="btn primary"
-                            style={{ flex: 1 }}
-                            disabled={!connectedToRustServer || sendingPromptId !== null}
-                            onClick={() => void handleRunScenario(activeScenario, false)}
-                          >
-                            {sendingPromptId === activeScenario.id ? "Running…" : "▶ Run Scenario"}
-                          </button>
-                          <button
-                            className="btn"
-                            disabled={!connectedToRustServer || sendingPromptId !== null}
-                            onClick={() => void handleRunScenario(activeScenario, true)}
-                            title="Reset live state to clean slate, then run this scenario"
-                          >
-                            Reset &amp; Run
-                          </button>
-                        </>
-                      )}
-                      <button
-                        className={`btn ${acceptedScenarios[activeScenario.id] ? "green" : ""}`}
-                        onClick={() => toggleAcceptScenario(activeScenario.id)}
-                        title="Mark this scenario verified & accepted"
-                      >
-                        {acceptedScenarios[activeScenario.id] ? "✓ Accepted" : "Accept"}
-                      </button>
-                    </div>
-                  </div>
-                </details>
-
-                {simStatus?.running && !promptsOpen && (
+                {simStatus?.running && (
                   <div className="live-sim-banner">
                     <span>
                       <strong>
@@ -7404,6 +7316,7 @@ export default function App() {
                                       }
                                       showToast("Question dismissed");
                                     }}
+                                    onOpenWorkItem={openWorkItemView}
                                   />
                                 )}
                               </>
@@ -7604,6 +7517,7 @@ export default function App() {
                   </div>
                 </form>
               </div>
+              )
             ) : (
               <div className="studio-body">
                 {!connectedToRustServer && (
@@ -7625,46 +7539,55 @@ export default function App() {
 
                 {actionError && <div className="error-banner">{actionError}</div>}
 
-                {tab === "debugger" && (
-                  <BuildingDebuggerPanel
-                    buildingId={debuggerBuildingId}
-                    initialTab={debuggerInitialTab}
-                    inspectHint={debuggerInspectHint}
-                    availableBuildings={availableDebugBuildings}
-                    clusterMachines={capacityReport?.machines ?? []}
-                    workbenchEpoch={workbenchEpoch}
-                    onSelectBuilding={(bid) => {
-                      setDebuggerBuildingId(bid);
-                      setDebuggerInspectHint(null);
-                    }}
-                    onFocusIsoNode={focusIsoFromAnywhere}
-                    onOpenWorkItem={openWorkItemView}
-                    onTraceMessage={openMessageTrace}
-                    onNotify={(msg) => showToast(msg)}
-                    onDetach={() => detachPanel("debugger")}
-                  />
-                )}
+                {tab === "debugger" &&
+                  (detachedPanels.debugger.open && !showcaseMode ? (
+                    renderDetachedPlaceholder("debugger", "Execution Debugger")
+                  ) : (
+                    <BuildingDebuggerPanel
+                      buildingId={debuggerBuildingId}
+                      initialTab={debuggerInitialTab}
+                      inspectHint={debuggerInspectHint}
+                      availableBuildings={availableDebugBuildings}
+                      clusterMachines={capacityReport?.machines ?? []}
+                      workbenchEpoch={workbenchEpoch}
+                      onSelectBuilding={(bid) => {
+                        setDebuggerBuildingId(bid);
+                        setDebuggerInspectHint(null);
+                      }}
+                      onFocusIsoNode={focusIsoFromAnywhere}
+                      onOpenWorkItem={openWorkItemView}
+                      onTraceMessage={openMessageTrace}
+                      onNotify={(msg, isErr) => showToast(msg, isErr)}
+                      onDetach={() => detachPanel("debugger")}
+                    />
+                  ))}
 
-                {tab === "trace" && (
-                  <MessageTracePanel
-                    selectedMessageId={traceMessageId}
-                    onSelectMessageId={setTraceMessageId}
-                    onApplyTraceHighlight={setTraceHighlight}
-                    activeHighlight={traceHighlight}
-                    onFocusIsoNode={focusIsoFromAnywhere}
-                    onInspectBuilding={(bid) => openBuildingDebugger(bid, "debug")}
-                    onOpenWorkItem={openWorkItemView}
-                    onOpenFileDiff={(pid, p, wid) =>
-                      void openFileVisualDiff(pid, p, undefined, wid)
-                    }
-                    onNotify={(msg) => showToast(msg)}
-                    timelineEvents={timelineEvents}
-                    workbenchEpoch={workbenchEpoch}
-                    onDetach={() => detachPanel("trace")}
-                  />
-                )}
+                {tab === "trace" &&
+                  (detachedPanels.trace.open && !showcaseMode ? (
+                    renderDetachedPlaceholder("trace", "Message Trace")
+                  ) : (
+                    <MessageTracePanel
+                      selectedMessageId={traceMessageId}
+                      onSelectMessageId={setTraceMessageId}
+                      onApplyTraceHighlight={setTraceHighlight}
+                      activeHighlight={traceHighlight}
+                      onFocusIsoNode={focusIsoFromAnywhere}
+                      onInspectBuilding={(bid) => openBuildingDebugger(bid, "debug")}
+                      onOpenWorkItem={openWorkItemView}
+                      onOpenFileDiff={(pid, p, wid) =>
+                        void openFileVisualDiff(pid, p, undefined, wid)
+                      }
+                      onNotify={(msg, isErr) => showToast(msg, isErr)}
+                      timelineEvents={timelineEvents}
+                      workbenchEpoch={workbenchEpoch}
+                      onDetach={() => detachPanel("trace")}
+                    />
+                  ))}
 
-                {tab === "stacks" && (
+                {tab === "stacks" &&
+                  (detachedPanels.stacks.open && !showcaseMode ? (
+                    renderDetachedPlaceholder("stacks", "Project Todo Stacks")
+                  ) : (
                   <>
                     {!llmInflight && lastCat && (
                       <div
@@ -8083,6 +8006,14 @@ export default function App() {
                                     </div>
                                     <div className="stack-todo-actions">
                                       <button
+                                        type="button"
+                                        className="mini-btn"
+                                        onClick={() => openWorkItemView(project.id, stack.active!.id)}
+                                        title="Inspect complete work item lifecycle, evidence & checkpoints"
+                                      >
+                                        Inspect →
+                                      </button>
+                                      <button
                                         className="mini-btn green"
                                         disabled={!connectedToRustServer}
                                         onClick={() =>
@@ -8137,6 +8068,14 @@ export default function App() {
                                     </div>
                                     <div className="stack-todo-actions">
                                       <button
+                                        type="button"
+                                        className="mini-btn"
+                                        onClick={() => openWorkItemView(project.id, item.id)}
+                                        title="Inspect complete work item lifecycle, dependencies & scope"
+                                      >
+                                        Inspect →
+                                      </button>
+                                      <button
                                         className="mini-btn red"
                                         disabled={!connectedToRustServer}
                                         onClick={() =>
@@ -8178,6 +8117,15 @@ export default function App() {
                                         <span>{item.id}</span>
                                       </div>
                                     </div>
+                                    <div className="stack-todo-actions">
+                                      <button
+                                        type="button"
+                                        className="mini-btn"
+                                        onClick={() => openWorkItemView(project.id, item.id)}
+                                      >
+                                        Inspect →
+                                      </button>
+                                    </div>
                                   </div>
                                 ))}
                               </div>
@@ -8185,27 +8133,6 @@ export default function App() {
                           );
                         })
                       )}
-
-                      <div className="seed-panel compact">
-                        <div className="seed-panel-head">
-                          <div className="seed-panel-title">
-                            <span className="seed-kicker">SEEDING</span>
-                            <strong>Empty Workspace Fixtures</strong>
-                          </div>
-                          <span className={`seed-status-pill ${allSeededPresent ? "ready" : "clean"}`}>
-                            {seededPresentCount}/3 present
-                          </span>
-                        </div>
-                        <button
-                          className="btn seed-btn"
-                          disabled={!connectedToRustServer || seedingAction !== null}
-                          onClick={() => void handleSeedFixtureWorkspace()}
-                        >
-                          {seedingAction === "seed"
-                            ? "Seeding…"
-                            : "+ Seed Empty Tracked Projects (hazy-trade, hazy-chat, scout)"}
-                        </button>
-                      </div>
                     </div>
 
                     {/* COLLAPSIBLE BURST CONFIG & DIRECT CRATE CONTROLS */}
@@ -8416,7 +8343,7 @@ export default function App() {
                       </div>
                     </details>
                   </>
-                )}
+                  ))}
 
                 {tab === "contexts" && (
                   <ContextsPanel
@@ -8554,7 +8481,10 @@ export default function App() {
                   </>
                 )}
 
-                {tab === "builder" && (() => {
+                {tab === "builder" &&
+                  (detachedPanels.builder.open && !showcaseMode
+                    ? renderDetachedPlaceholder("builder", "Builders")
+                    : (() => {
                   const builderEventTypes = new Set([
                     "project_properties_updated",
                     "feeder_dispatched",
@@ -9744,9 +9674,12 @@ export default function App() {
                       </div>
                     </>
                   );
-                })()}
+                })())}
 
-                {tab === "events" && (
+                {tab === "events" &&
+                  (detachedPanels.events.open && !showcaseMode ? (
+                    renderDetachedPlaceholder("events", "Event Stream")
+                  ) : (
                   <>
                     <div className="card">
                       <div className="card-title">
@@ -9890,67 +9823,12 @@ export default function App() {
                       )}
                     </div>
                   </>
-                )}
+                  ))}
 
-                {tab === "ops" && (
-                  <OpsCodeTabView
-                    runs={opsRuns}
-                    handoffs={browserHandoffs}
-                    nodes={availableChatNodes.map((n) => ({
-                      label: n.label,
-                      online: n.online,
-                      role: n.role,
-                    }))}
-                    connected={connectedToRustServer}
-                    onRun={async (opts) => {
-                      await bridgeApi.runOpsCode(opts);
-                    }}
-                    onCancel={(execId) => {
-                      void bridgeApi.cancelOpsCode(execId).catch(() => {});
-                    }}
-                    onClearLocal={() => setOpsRuns([])}
-                    onInstallBrowserStack={async (node) => {
-                      const targetDesc =
-                        node === "all"
-                          ? "all online cluster nodes"
-                          : node === "local"
-                            ? "the local leader node"
-                            : node;
-                      await bridgeApi.sendMessage(
-                        `Install Chromium, Xvfb, and cua-driver on ${targetDesc} using install_browser_stack and report the verified paths and refreshed node capabilities.`,
-                        "user",
-                        "studio",
-                        undefined,
-                        node === "all" || node === "local" ? undefined : node
-                      );
-                    }}
-                    onOpenHandoff={(sid) => setActiveHandoffId(sid)}
-                    onCompleteHandoff={(sid) => {
-                      void bridgeApi
-                        .completeBrowserHandoff(sid, "Completed by user in Studio Ops")
-                        .then((r) =>
-                          setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, r.session))
-                        )
-                        .catch((err) => {
-                          if (String(err).includes("unknown browser handoff session")) {
-                            setBrowserHandoffs((prev) => prev.filter((s) => s.session_id !== sid));
-                          }
-                        });
-                    }}
-                    onCloseHandoff={(sid) => {
-                      void bridgeApi
-                        .closeBrowserHandoff(sid)
-                        .then((r) =>
-                          setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, r.session))
-                        )
-                        .catch((err) => {
-                          if (String(err).includes("unknown browser handoff session")) {
-                            setBrowserHandoffs((prev) => prev.filter((s) => s.session_id !== sid));
-                          }
-                        });
-                    }}
-                  />
-                )}
+                {tab === "ops" &&
+                  (detachedPanels.ops.open && !showcaseMode
+                    ? renderDetachedPlaceholder("ops", "Ops Code Streams")
+                    : opsPanelElement)}
 
                 {tab === "recordings" && (
                   <>
@@ -10512,11 +10390,319 @@ export default function App() {
           </div>
         );
       })()}
+      {snapToast && !showcaseMode && (
+        <div className={`snap-toast ${snapToastIsError ? "error" : ""}`}>{snapToast}</div>
+      )}
+
+      {!showcaseMode && devToolsModalOpen && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setDevToolsModalOpen(false)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(15, 23, 42, 0.56)",
+            zIndex: 95,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 20,
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: "#ffffff",
+              borderRadius: 12,
+              width: "min(680px, 92vw)",
+              maxHeight: "86vh",
+              overflowY: "auto",
+              padding: 18,
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+              boxShadow: "0 20px 48px rgba(15, 23, 42, 0.25)",
+            }}
+          >
+            <div className="wb-iv-head">
+              <div>
+                <h3 style={{ margin: 0 }}>Dev Tools, Fixtures &amp; Scenario Runner</h3>
+                <div className="wb-meta-xs">
+                  Administrative test fixtures, Queue Receipts demo, and 1-by-1 verification scenarios
+                  ({acceptedCount}/{VERIFICATION_SCENARIOS.length} accepted).
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn-ghost-xs"
+                onClick={() => setDevToolsModalOpen(false)}
+              >
+                ✕ Close
+              </button>
+            </div>
+
+            <div className="receipt-demo-bar">
+              <button
+                className="btn primary"
+                disabled={!connectedToRustServer || runningReceiptDemo}
+                onClick={() => void handleRunQueueReceiptsDemo()}
+              >
+                {runningReceiptDemo ? "Running Demo…" : "▶ Run Queue Receipts Demo"}
+              </button>
+              <label className="receipt-demo-toggle">
+                <input
+                  type="checkbox"
+                  checked={textFallbackPreview}
+                  onChange={(e) => setTextFallbackPreview(e.target.checked)}
+                />
+                <span>Text fallback only</span>
+              </label>
+            </div>
+
+            <div className={`seed-panel ${activeProfileIsMain ? "" : "alt-profile"}`}>
+              <div className="seed-panel-head">
+                <div className="seed-panel-title">
+                  <span className="seed-kicker">
+                    {activeProfileIsMain ? "PROFILE · MAIN" : "PROFILE · DEBUG"}
+                  </span>
+                  <strong>{activeProfileName}</strong>
+                </div>
+                <span
+                  className={`seed-status-pill ${
+                    allSeededPresent ? "ready" : isCleanSlate ? "clean" : "custom"
+                  }`}
+                >
+                  {allSeededPresent
+                    ? `Fixtures (${seededPresentCount}/3)`
+                    : isCleanSlate
+                      ? "Clean Slate (0)"
+                      : `${globalContext.projects.length} tracked`}
+                </span>
+              </div>
+              {daemonAttached && (
+                <div className="seed-actions-row">
+                  <button
+                    className="btn seed-btn"
+                    disabled={!connectedToRustServer || seedingAction !== null}
+                    onClick={() => {
+                      setDevToolsModalOpen(false);
+                      setProfilesModalOpen(true);
+                    }}
+                  >
+                    Profiles &amp; Snapshots ({savedSnapshotsCount})
+                  </button>
+                  <button
+                    className="btn"
+                    disabled={!connectedToRustServer || seedingAction !== null}
+                    onClick={() => void handleQuickSnapshotActive()}
+                  >
+                    {seedingAction === "snapshot" ? "Saving…" : "Snapshot"}
+                  </button>
+                  {activeProfileIsMain && (
+                    <>
+                      <button
+                        className="btn"
+                        disabled={!connectedToRustServer || seedingAction !== null}
+                        onClick={() => void handleUseFixtureProfile()}
+                      >
+                        {seedingAction === "fixture_profile" ? "Switching…" : "Use Fixture Profile"}
+                      </button>
+                      <button
+                        className="btn"
+                        disabled={!connectedToRustServer || seedingAction !== null}
+                        onClick={() => void handleCreateCleanDebugProfile()}
+                      >
+                        {seedingAction === "clean_profile" ? "Creating…" : "+ Clean Profile"}
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+              <div className="seed-actions-row">
+                <button
+                  className="btn"
+                  disabled={!connectedToRustServer || seedingAction !== null}
+                  onClick={() => void handleSeedFixtureWorkspace()}
+                >
+                  {seedingAction === "seed"
+                    ? "Seeding…"
+                    : allSeededPresent
+                      ? "Re-Seed Fixtures Here"
+                      : "+ Seed 3 Fixtures Here"}
+                </button>
+                <button
+                  className="btn"
+                  disabled={!connectedToRustServer || seedingAction !== null}
+                  onClick={() => void handleResetCleanSlate()}
+                >
+                  {seedingAction === "reset" ? "Clearing…" : "Clean Slate"}
+                </button>
+              </div>
+            </div>
+
+            <div className="scenario-card">
+              <div className="scenario-nav-row">
+                <button
+                  className="mini-btn"
+                  disabled={scenarioIdx <= 0}
+                  onClick={() => setScenarioIdx((i) => Math.max(0, i - 1))}
+                >
+                  ◀
+                </button>
+                <select
+                  className="scenario-select"
+                  value={scenarioIdx}
+                  onChange={(e) => setScenarioIdx(Number(e.target.value))}
+                >
+                  {VERIFICATION_SCENARIOS.map((sc, idx) => (
+                    <option key={sc.id} value={idx}>
+                      {acceptedScenarios[sc.id] ? "✓ " : ""}
+                      {idx + 1}/{VERIFICATION_SCENARIOS.length} · {sc.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  className="mini-btn"
+                  disabled={scenarioIdx >= VERIFICATION_SCENARIOS.length - 1}
+                  onClick={() =>
+                    setScenarioIdx((i) => Math.min(VERIFICATION_SCENARIOS.length - 1, i + 1))
+                  }
+                >
+                  ▶
+                </button>
+              </div>
+              <div className="scenario-head">
+                <strong>{activeScenario.label}</strong>
+                <span className="badge">{activeScenario.tag}</span>
+              </div>
+              <div className="scenario-expect">{activeScenario.expectation}</div>
+              <div className="prompt-btn-quote">{activeScenario.preview}</div>
+              {simStatus && simStatus.state !== "idle" && (
+                <div className="wb-section-box" style={{ fontSize: 11.5 }}>
+                  <div className="wb-iv-head">
+                    <span>
+                      <strong>
+                        {simStatus.running
+                          ? `ISOLATED SIM · Act ${simStatus.act}/${simStatus.total_acts}`
+                          : `SIM · ${simStatus.state.toUpperCase()}`}
+                      </strong>{" "}
+                      — {simStatus.phase}
+                    </span>
+                    <div style={{ display: "flex", gap: 4 }}>
+                      {simStatus.running && (
+                        <button className="mini-btn" onClick={() => void handleStopLiveSim()}>
+                          Stop
+                        </button>
+                      )}
+                      {!simStatus.running && simStatus.recording_id && (
+                        <button
+                          className="mini-btn"
+                          onClick={() => {
+                            setDevToolsModalOpen(false);
+                            void loadSavedRecordingById(simStatus.recording_id!);
+                          }}
+                        >
+                          Inspect Recording
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {Array.isArray(simStatus.failed_expectations) &&
+                    simStatus.failed_expectations.length > 0 && (
+                      <ul style={{ margin: "4px 0 0 16px", color: "#991b1b" }}>
+                        {simStatus.failed_expectations.map((fe, idx) => (
+                          <li key={idx}>{fe}</li>
+                        ))}
+                      </ul>
+                    )}
+                </div>
+              )}
+              <div className="scenario-actions">
+                {activeScenario.recordingUrl ? (
+                  <>
+                    <button
+                      className="btn primary"
+                      style={{ flex: 1 }}
+                      disabled={sendingPromptId !== null}
+                      onClick={() => {
+                        setDevToolsModalOpen(false);
+                        void handleReplayRecordedScenario(activeScenario);
+                      }}
+                    >
+                      {sendingPromptId === `${activeScenario.id}:replay`
+                        ? "Loading…"
+                        : "▶ Replay Recording"}
+                    </button>
+                    <button
+                      className="btn"
+                      disabled={
+                        !connectedToRustServer ||
+                        sendingPromptId !== null ||
+                        Boolean(simStatus?.running)
+                      }
+                      onClick={() => void handleRunScenario(activeScenario, true)}
+                    >
+                      {simStatus?.running ? "Running Live…" : "⚡ Run Live"}
+                    </button>
+                  </>
+                ) : activeScenario.isServerLiveSim ? (
+                  <>
+                    <button
+                      className="btn primary"
+                      style={{ flex: 1 }}
+                      disabled={
+                        !connectedToRustServer ||
+                        sendingPromptId !== null ||
+                        Boolean(simStatus?.running)
+                      }
+                      onClick={() => void handleRunScenario(activeScenario, true)}
+                    >
+                      {simStatus?.running
+                        ? `Running Live (Act ${simStatus.act}/${simStatus.total_acts})…`
+                        : "⚡ Run Live Chat Sim"}
+                    </button>
+                    {simStatus?.running && (
+                      <button className="btn" onClick={() => void handleStopLiveSim()}>
+                        Stop
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <button
+                      className="btn primary"
+                      style={{ flex: 1 }}
+                      disabled={!connectedToRustServer || sendingPromptId !== null}
+                      onClick={() => void handleRunScenario(activeScenario, false)}
+                    >
+                      {sendingPromptId === activeScenario.id ? "Running…" : "▶ Run Scenario"}
+                    </button>
+                    <button
+                      className="btn"
+                      disabled={!connectedToRustServer || sendingPromptId !== null}
+                      onClick={() => void handleRunScenario(activeScenario, true)}
+                    >
+                      Reset &amp; Run
+                    </button>
+                  </>
+                )}
+                <button
+                  className={`btn ${acceptedScenarios[activeScenario.id] ? "green" : ""}`}
+                  onClick={() => toggleAcceptScenario(activeScenario.id)}
+                >
+                  {acceptedScenarios[activeScenario.id] ? "✓ Accepted" : "Accept"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {!showcaseMode && (
         <>
           <FloatingWindow
             title="Detached Chat"
-            subtitle={`${chatMessages.length} messages`}
+            subtitle={`${chatMessages.length} messages · ${activeChatDestination}`}
             rect={detachedPanels.chat}
             zIndex={38 + floatingZOrder.indexOf("chat")}
             onChangeRect={(r) => updateDetachedRect("chat", r)}
@@ -10524,43 +10710,163 @@ export default function App() {
             onClose={() => closeDetachedPanel("chat")}
             onFocus={() => focusFloatingPanel("chat")}
           >
-            <div className="wb-detached-chat">
-              <div className="wb-detached-chat-list">
-                {visibleChatMessages.slice(-40).map((m) => (
-                  <div
-                    key={`det-${m.id}-${m.seq}`}
-                    className={`wb-detached-msg ${m.sender === "assistant" ? "assistant" : "user"}`}
+            <div className="chat-shell" style={{ height: "100%" }}>
+              <div className="chat-stack-bar">
+                <div className="chat-stack-bar-row">
+                  <select
+                    className="chat-stack-select"
+                    value={activeChatDestination}
+                    onChange={(e) => setActiveChatDestination(e.target.value)}
+                    aria-label="Active chat stack"
                   >
-                    <div className="wb-iv-head">
-                      <span className="wb-meta-xs">
-                        {m.sender === "assistant" ? `assistant · a${m.seq}` : `you · m${m.seq}`}
-                      </span>
-                      {m.sender !== "assistant" && (
-                        <button
-                          type="button"
-                          className="chat-route-link"
-                          onClick={() => openMessageTrace(m.id)}
-                        >
-                          trace →
-                        </button>
-                      )}
-                    </div>
-                    <div className="wb-detached-msg-body">{m.content}</div>
-                  </div>
-                ))}
+                    {availableChatStacks.map((st) => (
+                      <option key={st.destination} value={st.destination}>
+                        {st.title} ({st.messageCount})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="mini-btn chat-new-btn"
+                    disabled={!connectedToRustServer || creatingChat}
+                    onClick={() => void handleCreateNewChat()}
+                  >
+                    {creatingChat ? "…" : "+ New"}
+                  </button>
+                </div>
               </div>
-              <form className="wb-detached-chat-form" onSubmit={handleSendMessage}>
-                <input
-                  type="text"
-                  className="wb-input"
-                  value={msgInput}
-                  onChange={(e) => setMsgInput(e.target.value)}
-                  placeholder="Message Anvil from detached chat…"
-                  disabled={!liveUi}
+              <div className="chat-messages">
+                {visibleChatMessages.map((m) => {
+                  const isAssistant = m.sender === "assistant";
+                  return (
+                    <div
+                      key={`det-${m.id}-${m.seq}`}
+                      className={`chat-row ${isAssistant ? "assistant" : "user"}`}
+                    >
+                      <div className="chat-meta">
+                        {isAssistant ? (
+                          <>
+                            <span className={`chat-lane-tag ${m.lane ?? ""}`}>
+                              {formatLaneTag(m)}
+                            </span>
+                            <span>a{m.seq}</span>
+                          </>
+                        ) : (
+                          <>
+                            <span>you · m{m.seq}</span>
+                            <button
+                              type="button"
+                              className={`chat-route-link ${
+                                traceHighlight?.messageId === m.id ? "active" : ""
+                              }`}
+                              onClick={() => openMessageTrace(m.id)}
+                            >
+                              {traceHighlight?.messageId === m.id ? "★ tracing" : "trace →"}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                      <div className="chat-bubble">
+                        {isAssistant ? (
+                          <>
+                            <ChatMarkdown content={m.content} />
+                            {!textFallbackPreview && m.widgets && m.widgets.length > 0 && (
+                              <ChatWidgetList
+                                widgets={m.widgets}
+                                liveGoalDispatchStatuses={liveGoalDispatchStatuses}
+                                liveQuestionPrompts={liveQuestionPrompts}
+                                onOpenWorkItem={openWorkItemView}
+                                onVetoGoalDispatch={async (dispatchId) => {
+                                  await bridgeApi.vetoGoalDispatch(dispatchId, "Stopped from chat");
+                                  setGoalsRefreshNonce((n) => n + 1);
+                                  showToast("Stopped Goal Director run before dispatch");
+                                }}
+                                onExecuteGoalDispatchNow={async (dispatchId) => {
+                                  await bridgeApi.executeGoalDispatchNow(dispatchId);
+                                  setGoalsRefreshNonce((n) => n + 1);
+                                  showToast("Started Goal Director run immediately");
+                                }}
+                                onAnswerQuestion={async (promptId, answers) => {
+                                  const res = await bridgeApi.answerQuestion(
+                                    promptId,
+                                    answers,
+                                    m.destination ?? activeChatDestination
+                                  );
+                                  if (res?.prompt) {
+                                    const parsed = parseQuestionPromptObject(res.prompt);
+                                    if (parsed) {
+                                      setLocalQuestionPromptOverrides((prev) => ({
+                                        ...prev,
+                                        [parsed.prompt_id]: parsed,
+                                      }));
+                                    }
+                                  }
+                                  showToast("Answer submitted");
+                                }}
+                                onDismissQuestion={async (promptId, reason) => {
+                                  const res = await bridgeApi.dismissQuestion(promptId, reason);
+                                  if (res?.prompt) {
+                                    const parsed = parseQuestionPromptObject(res.prompt);
+                                    if (parsed) {
+                                      setLocalQuestionPromptOverrides((prev) => ({
+                                        ...prev,
+                                        [parsed.prompt_id]: parsed,
+                                      }));
+                                    }
+                                  }
+                                  showToast("Question dismissed");
+                                }}
+                              />
+                            )}
+                          </>
+                        ) : (
+                          m.content
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                <BrowserHandoffChatBanner
+                  sessions={browserHandoffs}
+                  onOpenSession={(sid) => setActiveHandoffId(sid)}
+                  onCompleteSession={(sid) => {
+                    void bridgeApi
+                      .completeBrowserHandoff(sid, "Completed from Detached Chat")
+                      .then((r) =>
+                        setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, r.session))
+                      )
+                      .catch(() => {});
+                  }}
                 />
-                <button type="submit" className="btn-primary-sm" disabled={!liveUi}>
-                  Send
-                </button>
+                <OpsCodeInlineChatStream
+                  runs={opsRuns}
+                  onCancel={(execId) => {
+                    void bridgeApi.cancelOpsCode(execId).catch(() => {});
+                  }}
+                  onOpenOpsTab={() => detachPanel("ops")}
+                />
+              </div>
+              <form className="chat-composer" onSubmit={handleSendMessage}>
+                <div className="row">
+                  <input
+                    type="text"
+                    placeholder="Message Anvil from detached chat…"
+                    value={msgInput}
+                    onChange={(e) => setMsgInput(e.target.value)}
+                    disabled={!liveUi}
+                  />
+                  <button type="submit" className="btn primary" disabled={!liveUi}>
+                    Send
+                  </button>
+                  <button
+                    type="button"
+                    className="btn orange"
+                    onClick={() => runServerAction(() => bridgeApi.flushBurst())}
+                    disabled={!liveUi}
+                  >
+                    Flush
+                  </button>
+                </div>
               </form>
             </div>
           </FloatingWindow>
@@ -10589,7 +10895,7 @@ export default function App() {
               onFocusIsoNode={focusIsoFromAnywhere}
               onOpenWorkItem={openWorkItemView}
               onTraceMessage={openMessageTrace}
-              onNotify={(msg) => showToast(msg)}
+              onNotify={(msg, isErr) => showToast(msg, isErr)}
               isDetached
             />
           </FloatingWindow>
@@ -10615,11 +10921,168 @@ export default function App() {
               onOpenFileDiff={(pid, p, wid) =>
                 void openFileVisualDiff(pid, p, undefined, wid)
               }
-              onNotify={(msg) => showToast(msg)}
+              onNotify={(msg, isErr) => showToast(msg, isErr)}
               timelineEvents={timelineEvents}
               workbenchEpoch={workbenchEpoch}
               isDetached
             />
+          </FloatingWindow>
+
+          <FloatingWindow
+            title="Project Todo Stacks"
+            subtitle={`${globalContext.projects.length} projects · ${totalOpenTodos} open`}
+            rect={detachedPanels.stacks}
+            zIndex={38 + floatingZOrder.indexOf("stacks")}
+            onChangeRect={(r) => updateDetachedRect("stacks", r)}
+            onDock={() => dockPanelBack("stacks")}
+            onClose={() => closeDetachedPanel("stacks")}
+            onFocus={() => focusFloatingPanel("stacks")}
+          >
+            <div className="studio-body" style={{ height: "100%" }}>
+              {globalContext.projects.length === 0 ? (
+                <div className="wb-empty-card">No tracked projects yet.</div>
+              ) : (
+                globalContext.projects.map(({ project, stack }) => (
+                  <div className="wb-section-box" key={`det-stack-${project.id}`}>
+                    <div className="wb-iv-head">
+                      <strong>{project.name}</strong>
+                      <button
+                        type="button"
+                        className="btn-ghost-xs"
+                        onClick={() => focusIsoFromAnywhere(`project:${project.id}`)}
+                      >
+                        Locate
+                      </button>
+                    </div>
+                    <div className="wb-list-compact" style={{ marginTop: 6 }}>
+                      {stack.active && (
+                        <button
+                          type="button"
+                          className="wb-clickable-row"
+                          onClick={() => openWorkItemView(project.id, stack.active!.id)}
+                        >
+                          <strong>▶ {stack.active.title}</strong>
+                          <span className="wb-meta-xs">
+                            {stack.active.id} · ACTIVE · {stack.active.agent_name}
+                          </span>
+                        </button>
+                      )}
+                      {stack.queued.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className="wb-clickable-row"
+                          onClick={() => openWorkItemView(project.id, item.id)}
+                        >
+                          <span>{item.title}</span>
+                          <span className="wb-meta-xs">
+                            {item.id} · QUEUED · p={item.priority}
+                          </span>
+                        </button>
+                      ))}
+                      {!stack.active && stack.queued.length === 0 && (
+                        <div className="wb-empty-xs">Queue idle.</div>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </FloatingWindow>
+
+          <FloatingWindow
+            title="Builders Overview"
+            subtitle={`${builderEventCountAtCursor} events`}
+            rect={detachedPanels.builder}
+            zIndex={38 + floatingZOrder.indexOf("builder")}
+            onChangeRect={(r) => updateDetachedRect("builder", r)}
+            onDock={() => dockPanelBack("builder")}
+            onClose={() => closeDetachedPanel("builder")}
+            onFocus={() => focusFloatingPanel("builder")}
+          >
+            <div className="studio-body" style={{ height: "100%" }}>
+              {globalContext.projects.map(({ project }) => {
+                const harness = project.properties?.preferred_harness ?? project.default_agent ?? "pi";
+                return (
+                  <div className="wb-section-box" key={`det-bld-${project.id}`}>
+                    <div className="wb-iv-head">
+                      <strong>
+                        {project.name} ({harness})
+                      </strong>
+                      <div className="wb-btn-row">
+                        <button
+                          type="button"
+                          className="btn-primary-sm"
+                          onClick={() => openBuildingDebugger(`builder:${project.id}:${harness}`, "debug")}
+                        >
+                          Debug Bay
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary-sm"
+                          onClick={() => openBuildingDebugger(`builder:${project.id}:${harness}`, "intervene")}
+                        >
+                          Intervene
+                        </button>
+                      </div>
+                    </div>
+                    <div className="wb-meta-xs">
+                      {project.properties?.preferred_model || "default model"} ·{" "}
+                      {project.properties?.builder_paused ? "PAUSED" : "running"}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </FloatingWindow>
+
+          <FloatingWindow
+            title="Ops Code Streams"
+            subtitle={`${opsRuns.length} runs`}
+            rect={detachedPanels.ops}
+            zIndex={38 + floatingZOrder.indexOf("ops")}
+            onChangeRect={(r) => updateDetachedRect("ops", r)}
+            onDock={() => dockPanelBack("ops")}
+            onClose={() => closeDetachedPanel("ops")}
+            onFocus={() => focusFloatingPanel("ops")}
+          >
+            <div className="studio-body" style={{ height: "100%" }}>
+              {opsPanelElement}
+            </div>
+          </FloatingWindow>
+
+          <FloatingWindow
+            title="Live Event Stream"
+            subtitle={`${timelineCursor}/${timelineEvents.length} events`}
+            rect={detachedPanels.events}
+            zIndex={38 + floatingZOrder.indexOf("events")}
+            onChangeRect={(r) => updateDetachedRect("events", r)}
+            onDock={() => dockPanelBack("events")}
+            onClose={() => closeDetachedPanel("events")}
+            onFocus={() => focusFloatingPanel("events")}
+          >
+            <div className="studio-body" style={{ height: "100%" }}>
+              <div className="wb-list-compact">
+                {[...filteredEventTimeline].reverse().slice(0, 80).map((item) => (
+                  <button
+                    key={`det-ev-${item.key}`}
+                    type="button"
+                    className={`wb-clickable-row ${
+                      timelineCursor >= item.startStep && timelineCursor <= item.endStep
+                        ? "selected"
+                        : ""
+                    }`}
+                    onClick={() => scrubTo(item.endStep)}
+                  >
+                    <div className="wb-iv-head">
+                      <strong>#{item.endStep} {item.event.type}</strong>
+                      {item.projectId && <span className="wb-pill-muted">{item.projectId}</span>}
+                    </div>
+                    <div className="wb-meta-xs">{item.detail}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
           </FloatingWindow>
 
           <FloatingWindow
@@ -10636,6 +11099,9 @@ export default function App() {
               snapshot={timeTravelSnapshot}
               cursor={timelineCursor}
               totalEvents={timelineEvents.length}
+              isRecordingReplay={Boolean(activeRecording)}
+              recordingName={activeRecording?.name ?? null}
+              savedSnapshots={profilesCatalog?.snapshots ?? []}
               onSeekCursor={scrubTo}
               onRefreshProfiles={() => {
                 void bridgeApi
@@ -10643,7 +11109,7 @@ export default function App() {
                   .then((res) => setProfilesCatalog(res.catalog))
                   .catch(() => {});
               }}
-              onNotify={(msg) => showToast(msg)}
+              onNotify={(msg, isErr) => showToast(msg, isErr)}
               isDetached
             />
           </FloatingWindow>

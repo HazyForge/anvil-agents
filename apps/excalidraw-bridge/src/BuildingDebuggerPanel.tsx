@@ -231,6 +231,8 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
   const [ivQuestion, setIvQuestion] = useState("");
   const [ivStopMessageId, setIvStopMessageId] = useState("");
   const [lastIntervention, setLastIntervention] = useState<InterventionRecordDto | null>(null);
+  const [contextSource, setContextSource] = useState<"auto" | "span" | "live">("auto");
+  const [cpBusy, setCpBusy] = useState(false);
 
   useEffect(() => {
     setSubTab(initialTab);
@@ -313,6 +315,60 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
   };
 
   const resolvedProjectId = snapshot?.project_id ?? null;
+
+  const recentStopMessageCandidates = useMemo(() => {
+    const ids = new Set<string>();
+    for (const sp of allSpans) {
+      for (const mid of sp.source_message_ids ?? []) {
+        if (mid) ids.add(mid);
+      }
+    }
+    return Array.from(ids).slice(0, 6);
+  }, [allSpans]);
+
+  const spanContextIsSubstantive = useMemo(() => {
+    const r = activeSpan?.context_report;
+    if (!r) return false;
+    return (
+      (r.included_kb_docs?.length ?? 0) > 0 ||
+      (r.project_history?.length ?? 0) > 0 ||
+      (r.selected_skills?.length ?? 0) > 0 ||
+      (r.active_instructions?.length ?? 0) > 0 ||
+      (r.relevant_conversations?.length ?? 0) > 0 ||
+      (r.token_breakdown?.total_estimated_tokens ?? 0) > 0
+    );
+  }, [activeSpan]);
+
+  const effectiveContextReport = useMemo(() => {
+    const spanRep = activeSpan?.context_report ?? null;
+    const liveRep = snapshot?.live_context ?? null;
+    if (contextSource === "live") return liveRep ?? spanRep;
+    if (contextSource === "span") return spanRep ?? liveRep;
+    return spanContextIsSubstantive ? spanRep : liveRep ?? spanRep;
+  }, [activeSpan, snapshot, contextSource, spanContextIsSubstantive]);
+
+  const captureQuickCheckpoint = async () => {
+    if (!resolvedProjectId) return;
+    setCpBusy(true);
+    try {
+      const res = await bridgeApi.captureExecutionCheckpoint(
+        resolvedProjectId,
+        undefined,
+        "Captured from Iso Live Intervention"
+      );
+      onNotify?.(
+        `Checkpoint ${res.checkpoint.checkpoint_id.slice(0, 8)} saved (${res.checkpoint.outstanding_actions.length} outstanding action(s)).`
+      );
+      void loadSnapshot();
+    } catch (err) {
+      onNotify?.(
+        `Checkpoint failed: ${err instanceof Error ? err.message : String(err)}`,
+        true
+      );
+    } finally {
+      setCpBusy(false);
+    }
+  };
 
   return (
     <div className="wb-panel">
@@ -638,10 +694,34 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
 
       {subTab === "context" && (
         <div className="wb-scroll-body">
-          {snapshot?.live_context || activeSpan?.context_report ? (
-            <ContextBreakdownCard
-              report={(activeSpan?.context_report ?? snapshot!.live_context)!}
-            />
+          {snapshot?.live_context && activeSpan?.context_report && (
+            <div className="wb-chip-wrap" style={{ marginBottom: 8 }}>
+              <button
+                type="button"
+                className={
+                  effectiveContextReport === activeSpan.context_report
+                    ? "btn-primary-sm"
+                    : "btn-ghost-xs"
+                }
+                onClick={() => setContextSource("span")}
+              >
+                Captured Span Context
+              </button>
+              <button
+                type="button"
+                className={
+                  effectiveContextReport === snapshot.live_context
+                    ? "btn-primary-sm"
+                    : "btn-ghost-xs"
+                }
+                onClick={() => setContextSource("live")}
+              >
+                Live Pre-Execution Context
+              </button>
+            </div>
+          )}
+          {effectiveContextReport ? (
+            <ContextBreakdownCard report={effectiveContextReport} />
           ) : (
             <div className="wb-empty-card">
               Context composition report is not available for this building.
@@ -712,6 +792,15 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
                     }
                   >
                     ▶ Resume Agent
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    disabled={cpBusy || ivBusy}
+                    onClick={() => void captureQuickCheckpoint()}
+                    title="Capture execution checkpoint & git workspace state for cross-agent recovery"
+                  >
+                    {cpBusy ? "Saving…" : "💾 Checkpoint"}
                   </button>
                 </div>
               </div>
@@ -912,6 +1001,20 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
 
           <div className="wb-section-box" style={{ marginTop: 10 }}>
             <div className="wb-section-label">Stop All Work For Message</div>
+            {recentStopMessageCandidates.length > 0 && (
+              <div className="wb-chip-wrap" style={{ marginBottom: 6 }}>
+                {recentStopMessageCandidates.map((mid) => (
+                  <button
+                    key={mid}
+                    type="button"
+                    className={ivStopMessageId === mid ? "btn-primary-sm" : "btn-link-chip"}
+                    onClick={() => setIvStopMessageId(mid)}
+                  >
+                    {mid.slice(0, 12)}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="wb-form-row">
               <input
                 type="text"

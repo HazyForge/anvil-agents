@@ -419,3 +419,214 @@ async fn p1_workbench_end_to_end_anv14_through_anv24() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn p1_regression_suite_dependencies_branch_rewind_exact_ids_and_all_roles() {
+    let dir = temp_dir("regressions");
+    let rt = AnvilRuntime::start(test_config(dir.clone(), "node-ubuntu"))
+        .await
+        .expect("start runtime");
+
+    let pid = ProjectId::new("anvil-core");
+    rt.registry()
+        .register_project(
+            Project::new("anvil-core", "Anvil Core")
+                .with_summary("Core harness")
+                .with_default_agent("codex"),
+        )
+        .await
+        .expect("register project");
+
+    // 1. ANV-18: `activate_next_work` MUST respect `depends_on`!
+    let w1 = rt
+        .registry()
+        .enqueue(&pid, NewWorkItem::new("Base migration", "Create schema").with_priority(10))
+        .await
+        .expect("enqueue w1");
+    let mut w2_new = NewWorkItem::new("Dependent UI", "Depends on base migration").with_priority(99);
+    w2_new.depends_on = vec![w1.id.clone()];
+    let w2 = rt
+        .registry()
+        .enqueue(&pid, w2_new)
+        .await
+        .expect("enqueue w2");
+
+    // Even though w2 has priority 99 > 10, w1 MUST be claimed first because w2 depends on w1!
+    let first_claimed = rt
+        .registry()
+        .claim_next(&pid)
+        .await
+        .expect("claim first")
+        .expect("item claimed");
+    assert_eq!(first_claimed.id, w1.id, "dependent item must not bypass unfinished dependency");
+
+    // While w1 is in_progress (not completed), claiming next must NOT claim w2!
+    let blocked_claim = rt.registry().claim_next(&pid).await.expect("claim while blocked");
+    assert!(blocked_claim.is_none(), "dependent item w2 must remain blocked until w1 completes");
+
+    // Complete w1 -> now w2 becomes claimable!
+    rt.registry()
+        .complete(&pid, &w1.id, "Schema created", None)
+        .await
+        .expect("complete w1");
+    let second_claimed = rt
+        .registry()
+        .claim_next(&pid)
+        .await
+        .expect("claim second")
+        .expect("w2 now unblocked");
+    assert_eq!(second_claimed.id, w2.id);
+
+    // 2. ANV-20: Inspect context composition across ALL 11 AI roles cleanly
+    for role in [
+        "project_manager",
+        "builder",
+        "specialist",
+        "system_ops",
+        "readonly_pm",
+        "human_trier",
+        "categorizer",
+        "general_q",
+        "lookback",
+        "goal_director",
+        "outbound_composer",
+    ] {
+        match req(
+            &rt,
+            ClientRequest::InspectContextComposition {
+                project_id: Some("anvil-core".into()),
+                target_role: role.into(),
+                harness: None,
+            },
+        )
+        .await
+        {
+            ClientResponsePayload::ContextComposition(report) => {
+                assert_eq!(report.target_role, role);
+                assert!(
+                    !report.composed_prompt_preview.trim().is_empty(),
+                    "role `{role}` should expose a composed prompt preview"
+                );
+                assert!(
+                    report.token_breakdown.total_estimated_tokens > 0,
+                    "role `{role}` should estimate positive token usage"
+                );
+            }
+            other => panic!("expected ContextComposition for `{role}`, got {other:?}"),
+        }
+    }
+
+    // 3. ANV-21: ModifyScope defaults to active item when work_item_id is omitted
+    match req(
+        &rt,
+        ClientRequest::ExecuteIntervention {
+            action: InterventionActionDto::ModifyScope {
+                project_id: "anvil-core".into(),
+                work_item_id: None,
+                owned_paths: Some(vec!["src/ui/**".into()]),
+                access: Some("read_write".into()),
+                prompt_override: Some("Scoped to src/ui/** only".into()),
+                priority: Some(77),
+            },
+        },
+    )
+    .await
+    {
+        ClientResponsePayload::Intervention(iv) => {
+            assert_eq!(iv.ack_status, InterventionAckStatus::Delivered);
+        }
+        other => panic!("expected Intervention for ModifyScope, got {other:?}"),
+    }
+    let w2_detail = match req(
+        &rt,
+        ClientRequest::GetWorkItemDetail {
+            project_id: "anvil-core".into(),
+            work_item_id: w2.id.to_string(),
+        },
+    )
+    .await
+    {
+        ClientResponsePayload::WorkItemDetail(d) => d,
+        other => panic!("expected WorkItemDetail, got {other:?}"),
+    };
+    assert_eq!(w2_detail.priority, 77);
+    assert!(w2_detail.prompt.contains("Scoped to src/ui/** only"));
+
+    // 4. ANV-14: Builder bay without builder spans must NOT leak PM spans
+    match req(
+        &rt,
+        ClientRequest::InspectBuildingExecution {
+            building_id: "builder:anvil-core:codex".into(),
+            limit: 10,
+        },
+    )
+    .await
+    {
+        ClientResponsePayload::BuildingDebugSnapshot(snap) => {
+            assert_eq!(snap.project_id.as_deref(), Some("anvil-core"));
+            assert!(
+                snap.recent_spans.iter().all(|s| s.kind == "builder"),
+                "builder bay inspector must never mix non-builder spans"
+            );
+        }
+        other => panic!("expected BuildingDebugSnapshot, got {other:?}"),
+    }
+
+    // 5. ANV-24: Branch from historical point BEFORE a second project existed & verify genuine rewind!
+    let events_before = match req(
+        &rt,
+        ClientRequest::FetchEventsPage {
+            after_seq: 0,
+            limit: 500,
+            destination: None,
+            topics: Vec::new(),
+        },
+    )
+    .await
+    {
+        ClientResponsePayload::EventsPage { events, .. } => {
+            events.last().map(|e| e.cursor.seq).unwrap_or(0)
+        }
+        other => panic!("expected EventsPage, got {other:?}"),
+    };
+    rt.registry()
+        .register_project(
+            Project::new("later-proj", "Later Project")
+                .with_summary("Created AFTER branch point")
+                .with_default_agent("codex"),
+        )
+        .await
+        .expect("register later-proj");
+
+    match req(
+        &rt,
+        ClientRequest::BranchFromHistory {
+            name: "rewind-verify".into(),
+            source_snapshot_id: None,
+            up_to_seq: Some(events_before),
+            description: Some("Rewind before later-proj existed".into()),
+            switch_immediately: true,
+        },
+    )
+    .await
+    {
+        ClientResponsePayload::HistoricalBranch(branch) => {
+            assert_eq!(branch.profile_name, "rewind-verify");
+            assert_eq!(branch.branched_at_seq, Some(events_before));
+            assert!(branch.switched, "switch_immediately=true must switch cleanly after rewind");
+        }
+        other => panic!("expected HistoricalBranch with switch_immediately=true, got {other:?}"),
+    }
+
+    let projects_after_switch = rt.registry().list_projects().await.expect("list projects");
+    assert!(
+        projects_after_switch.iter().any(|p| p.id.as_str() == "anvil-core"),
+        "historical branch must preserve projects existing at branch point"
+    );
+    assert!(
+        !projects_after_switch.iter().any(|p| p.id.as_str() == "later-proj"),
+        "historical branch MUST rewind away projects created after `up_to_seq`"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

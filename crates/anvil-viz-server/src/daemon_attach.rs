@@ -462,17 +462,38 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             project_id,
             work_item_id,
             assigned_machine,
+            agent_name,
             files_modified,
             ..
-        } => vec![VizEvent::WorkProgressUpdated {
-            project_id: project_id.clone(),
-            work_id: work_item_id.clone(),
-            progress: format!(
-                "Assigned: {} ({} file(s) modified)",
-                assigned_machine.as_deref().unwrap_or("unassigned"),
-                files_modified.len()
-            ),
-        }],
+        } => {
+            let mut out = vec![VizEvent::WorkProgressUpdated {
+                project_id: project_id.clone(),
+                work_id: work_item_id.clone(),
+                progress: format!(
+                    "Assigned: {} ({} file(s) modified)",
+                    assigned_machine.as_deref().unwrap_or("unassigned"),
+                    files_modified.len()
+                ),
+            }];
+            // ANV-24: Emit durable WorkspaceFileEdited events from persisted WorkAssignmentChanged
+            // so time-travel workspace changes survive restarts and appear in saved recordings!
+            if !files_modified.is_empty() {
+                let wid = resolve_wid(assigned_machine.as_deref().unwrap_or("local"));
+                let harness = agent_name.clone().unwrap_or_else(|| "builder".to_string());
+                out.push(VizEvent::WorkspaceFileEdited {
+                    project_id: project_id.clone(),
+                    worker_id: Some(wid),
+                    harness,
+                    tool_name: "git_settlement".to_string(),
+                    paths: files_modified.clone(),
+                    statuses: vec!["modified".to_string(); files_modified.len()],
+                    added_lines: 0,
+                    removed_lines: 0,
+                    diff_previews: Vec::new(),
+                });
+            }
+            out
+        }
         DaemonEvent::LeaseChanged {
             project_id,
             lease_id,
@@ -719,6 +740,30 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             summary: summary.clone(),
             is_final: *is_final,
         }],
+        DaemonEvent::ComposableContextChanged {
+            context_id,
+            name,
+            kind,
+            scope,
+            enabled,
+            action,
+            context_json,
+        } => {
+            let directive_preview = context_json
+                .as_ref()
+                .and_then(|v| v.get("directive").and_then(|d| d.as_str()))
+                .map(|s| s.chars().take(220).collect::<String>())
+                .unwrap_or_default();
+            vec![VizEvent::ComposableContextUpdated {
+                context_id: context_id.clone(),
+                name: name.clone(),
+                kind: kind.clone(),
+                scope: scope.clone(),
+                enabled: *enabled && action != "deleted",
+                action: action.clone(),
+                directive_preview,
+            }]
+        }
         DaemonEvent::PlacementDecisionRecorded { decision } => {
             vec![VizEvent::PlacementDecisionRecorded {
                 project_id: decision.project_id.clone(),
@@ -1308,6 +1353,9 @@ where
                                 DaemonEvent::ComposableContextChanged { .. } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                    }
+                                    for viz in map_daemon_event_to_viz(&envelope) {
+                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
                                     }
                                     on_update(DaemonPumpUpdate::ContextsChanged).await;
                                 }

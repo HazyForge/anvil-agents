@@ -591,6 +591,23 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       activeBuildingModelTarget?.current_model,
     ]);
 
+    const projectSlotToIdMap = useMemo(() => {
+      const m = new Map<string, string>();
+      if (!scene) return m;
+      for (const prim of scene.primitives) {
+        if (prim.kind === "box" && prim.node_id.startsWith("project:")) {
+          if (prim.id.startsWith("pbadge_")) {
+            m.set(prim.node_id, prim.id.slice("pbadge_".length));
+          } else if (prim.id.startsWith("pprop_git_") && !m.has(prim.node_id)) {
+            m.set(prim.node_id, prim.id.slice("pprop_git_".length));
+          }
+        }
+      }
+      return m;
+    }, [scene]);
+    const projectSlotToIdRef = useRef(projectSlotToIdMap);
+    projectSlotToIdRef.current = projectSlotToIdMap;
+
     const pinHitInspect = useCallback(
       (hit: HitRegion | null) => {
         if (!hit?.inspect) {
@@ -605,8 +622,18 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         setPinnedPrimId(hit.id || null);
         const bm = buildingModelIndexRef.current.byPrim.get(hit.id) ?? null;
         setPinnedModelTargetId(bm ? bm.id : null);
-        if (onInspectBuilding && hit.nodeId) {
-          onInspectBuilding(hit.nodeId, hit.id, hit.inspect);
+        if (onInspectBuilding) {
+          const explicitBuilding = hit.inspect.fields?.find(
+            ([k]) => k === "Debug Building"
+          )?.[1];
+          let resolvedTarget = explicitBuilding || hit.nodeId;
+          if (!explicitBuilding && resolvedTarget && resolvedTarget.startsWith("project:")) {
+            const realPid = projectSlotToIdRef.current.get(resolvedTarget);
+            if (realPid) resolvedTarget = `project:${realPid}`;
+          }
+          if (resolvedTarget) {
+            onInspectBuilding(resolvedTarget, hit.id, hit.inspect);
+          }
         }
       },
       [onInspectBuilding]
@@ -1081,6 +1108,20 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         const traceRouteSet = activeTrace ? new Set(activeTrace.routeIds) : null;
         const traceBeltSet = activeTrace ? new Set(activeTrace.beltKeys) : null;
         const traceProjectSet = activeTrace ? new Set(activeTrace.projectIds) : null;
+        const traceFilePaths = activeTrace?.filePaths ?? [];
+        const slotMap = projectSlotToIdRef.current;
+
+        const isTraceFileHighlighted = (projectId: string, relPath: string): boolean => {
+          if (!activeTrace || traceFilePaths.length === 0) return false;
+          if (traceProjectSet && traceProjectSet.size > 0 && !traceProjectSet.has(projectId)) {
+            return false;
+          }
+          const norm = relPath.replace(/^\/+/, "");
+          return traceFilePaths.some((fp) => {
+            const clean = fp.replace(/^\/+/, "");
+            return clean === norm || clean.endsWith(`/${norm}`) || norm.endsWith(`/${clean}`);
+          });
+        };
 
         const isTraceNodeHighlighted = (nodeId: string): boolean => {
           if (!activeTrace || !traceNodeSet) return true;
@@ -1088,15 +1129,19 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           if (traceNodeSet.has(nodeId)) return true;
           if (nodeId.startsWith("proj:")) {
             const pid = nodeId.slice("proj:".length);
-            if (traceProjectSet?.has(pid)) return true;
+            if (traceProjectSet?.has(pid) || traceNodeSet.has(`project:${pid}`)) return true;
           }
           if (nodeId.startsWith("project:")) {
             const rest = nodeId.slice("project:".length);
-            if (traceProjectSet?.has(rest)) return true;
+            if (traceProjectSet?.has(rest) || traceNodeSet.has(`project:${rest}`)) return true;
+            const mappedPid = slotMap.get(nodeId);
+            if (mappedPid && (traceProjectSet?.has(mappedPid) || traceNodeSet.has(`project:${mappedPid}`))) {
+              return true;
+            }
           }
           if (nodeId.startsWith("fs:")) {
             const pid = nodeId.slice("fs:".length).split("@")[0];
-            if (traceProjectSet?.has(pid)) return true;
+            if (traceProjectSet?.has(pid) || traceNodeSet.has(`project:${pid}`)) return true;
           }
           return false;
         };
@@ -1105,8 +1150,12 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           if (!activeTrace || !traceBeltSet) return true;
           if (traceBeltSet.has(routeKey)) return true;
           if (routeKey.startsWith("project:")) {
-            const pid = routeKey.slice("project:".length);
-            if (traceProjectSet?.has(pid)) return true;
+            const rest = routeKey.slice("project:".length);
+            if (traceProjectSet?.has(rest)) return true;
+            const mappedPid = slotMap.get(routeKey);
+            if (mappedPid && (traceProjectSet?.has(mappedPid) || traceBeltSet.has(`project:${mappedPid}`))) {
+              return true;
+            }
           }
           return false;
         };
@@ -1652,6 +1701,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             const prevPulse = fsEditPulseAtRef.current.get(pulseKey);
             const editAge =
               prim.last_edit_seq > 0 && prevPulse ? now - prevPulse.at : Infinity;
+            const traceTouched = !prim.is_dir && isTraceFileHighlighted(prim.project_id, prim.path);
             const poly = drawFsNode(
               pctx,
               toScreen,
@@ -1662,7 +1712,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               isHovered,
               now,
               editAge,
-              cam.zoom
+              cam.zoom,
+              traceTouched
             );
             outHits.push({
               id: prim.id,
@@ -1877,6 +1928,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           cable: Extract<RenderPrimitive, { kind: "external_cable" }>,
           outHits: HitRegion[]
         ) => {
+          const dimmedByTrace = activeTrace !== null && !isTraceNodeHighlighted(cable.node_id);
+          if (dimmedByTrace) {
+            ectx.save();
+            ectx.globalAlpha = 0.17;
+          }
           const isDragged = activeDrag?.nodeId === cable.node_id;
           const ox = isDragged ? dragIsoDelta.x : 0;
           const oy = isDragged ? dragIsoDelta.y : 0;
@@ -1895,6 +1951,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           const p3 = toScreen(cable.to.x + ox, cable.to.y + oy, cable.to.z + zLift);
           const isHovered = hoveredIdRef.current === cable.id;
           const pillPoly = drawExternalCable(ectx, [p0, p1, p2, p3], cable, now, cam.zoom, isHovered);
+          if (dimmedByTrace) {
+            ectx.restore();
+          }
           outHits.push({
             id: cable.id,
             nodeId: cable.node_id,
@@ -1943,6 +2002,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
         const renderActionChips = (actx: CanvasRenderingContext2D, outHits: HitRegion[]) => {
           for (const chip of actionChips) {
+            const dimmedByTrace = activeTrace !== null && !isTraceNodeHighlighted(chip.node_id);
+            if (dimmedByTrace) {
+              actx.save();
+              actx.globalAlpha = 0.17;
+            }
             const isDragged = activeDrag?.nodeId === chip.node_id;
             const ox = isDragged ? dragIsoDelta.x : 0;
             const oy = isDragged ? dragIsoDelta.y : 0;
@@ -1953,6 +2017,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             );
             const isHovered = hoveredIdRef.current === chip.id;
             const poly = drawIsoActionChip(actx, pt, chip, isHovered, cam.zoom);
+            if (dimmedByTrace) {
+              actx.restore();
+            }
             outHits.push({
               id: chip.id,
               nodeId: chip.node_id,
@@ -2022,6 +2089,15 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             const p = ev.parcel;
             const isHovered = hoveredIdRef.current === p.id;
             const isSelected = p.route_id === activeRouteId;
+            const parcelHighlighted =
+              !activeTrace ||
+              (p.route_id ? traceRouteSet?.has(p.route_id) ?? false : false) ||
+              isTraceNodeHighlighted(p.target_node_id) ||
+              isTraceBeltHighlighted(p.exit_id) ||
+              isTraceBeltHighlighted(p.lane) ||
+              (p.lane === "burst_in" && isTraceBeltHighlighted("burst_in")) ||
+              (p.lane === "outbound_chat" && isTraceBeltHighlighted("outbound_chat"));
+            const effectiveOpacity = parcelHighlighted ? ev.opacity : ev.opacity * 0.18;
             const poly = drawConveyorParcel(
               pctx,
               toScreen,
@@ -2029,7 +2105,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               PALETTES[p.palette],
               ev.pos,
               ev.scale,
-              ev.opacity,
+              effectiveOpacity,
               cam.zoom,
               isHovered,
               isSelected
@@ -2165,8 +2241,16 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               // Non-pulsing badges
               for (const badge of badges) {
                 if (badge.pulse) continue;
+                const badgeDimmed = activeTrace !== null && !isTraceNodeHighlighted(badge.node_id);
+                if (badgeDimmed) {
+                  sctx.save();
+                  sctx.globalAlpha = 0.17;
+                }
                 const pt = toScreen(badge.at.x, badge.at.y, badge.at.z);
                 drawIsoBadge(sctx, pt, badge, now, cam.zoom);
+                if (badgeDimmed) {
+                  sctx.restore();
+                }
               }
 
               renderActionChips(sctx, staticHits);
@@ -2205,7 +2289,14 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             if (!conn.animated) continue;
             const a = toScreen(conn.from.x, conn.from.y, conn.from.z);
             const b = toScreen(conn.to.x, conn.to.y, conn.to.z);
-            drawConnectorArrow(ctx, a, b, conn.color, conn.dashed, true, now);
+            if (activeTrace) {
+              ctx.save();
+              ctx.globalAlpha = 0.2;
+              drawConnectorArrow(ctx, a, b, conn.color, conn.dashed, true, now);
+              ctx.restore();
+            } else {
+              drawConnectorArrow(ctx, a, b, conn.color, conn.dashed, true, now);
+            }
           }
 
           if (activeRoute) {
@@ -2372,7 +2463,14 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           for (const conn of connectors) {
             const a = toScreen(conn.from.x, conn.from.y, conn.from.z);
             const b = toScreen(conn.to.x, conn.to.y, conn.to.z);
-            drawConnectorArrow(ctx, a, b, conn.color, conn.dashed, conn.animated, now);
+            if (activeTrace) {
+              ctx.save();
+              ctx.globalAlpha = 0.2;
+              drawConnectorArrow(ctx, a, b, conn.color, conn.dashed, conn.animated, now);
+              ctx.restore();
+            } else {
+              drawConnectorArrow(ctx, a, b, conn.color, conn.dashed, conn.animated, now);
+            }
           }
 
           for (const cable of externalCables) {
@@ -2489,6 +2587,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
           for (const badge of badges) {
             if (badge.pulse) continue;
+            const badgeDimmed = activeTrace !== null && !isTraceNodeHighlighted(badge.node_id);
+            if (badgeDimmed) {
+              ctx.save();
+              ctx.globalAlpha = 0.17;
+            }
             const isDragged = activeDrag?.nodeId === badge.node_id;
             const ox = isDragged ? dragIsoDelta.x : 0;
             const oy = isDragged ? dragIsoDelta.y : 0;
@@ -2498,6 +2601,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               badge.at.z + (isDragged ? 0.5 : 0)
             );
             drawIsoBadge(ctx, pt, badge, now, cam.zoom);
+            if (badgeDimmed) {
+              ctx.restore();
+            }
           }
 
           renderActionChips(ctx, hitRegions);
@@ -2559,7 +2665,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
             const isWireHovered = hoveredIdRef.current === wire.id;
             const isSpotlighted = activeContextId !== null && wire.context_id === activeContextId;
-            const isDimmed = activeContextId !== null && wire.context_id !== activeContextId;
+            const isDimmed =
+              (activeContextId !== null && wire.context_id !== activeContextId) ||
+              (activeTrace !== null && !isTraceNodeHighlighted(wire.to_node_id));
 
             const wireHits = drawContextWire(
               ctx,
@@ -2608,7 +2716,18 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           const midY = (beam.from.y + fromDy + beam.to.y + toDy) * 0.5;
           const midZ = Math.max(beam.from.z, beam.to.z) + 6.4;
           const p1 = toScreen(midX, midY, midZ);
+          const beamDimmed =
+            activeTrace !== null &&
+            !isTraceNodeHighlighted(beam.from_node_id) &&
+            !isTraceNodeHighlighted(beam.to_node_id);
+          if (beamDimmed) {
+            ctx.save();
+            ctx.globalAlpha = 0.14;
+          }
           drawFileEditBeam(ctx, p0, p1, p2, beam, now, beamAge, cam.zoom);
+          if (beamDimmed) {
+            ctx.restore();
+          }
         }
         for (const id of Array.from(beamLaunchAtRef.current.keys())) {
           if (!activeBeamIds.has(id)) {
@@ -2634,7 +2753,20 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             if (evaluated.activeMotion) {
               anyCourierAnimating = true;
             }
+            const courierDimmed =
+              activeTrace !== null &&
+              !isTraceNodeHighlighted(`project:${mission.project_id}`) &&
+              !isTraceNodeHighlighted(
+                mission.source_kind === "scheduler" ? "scheduler" : "agent_hall"
+              );
+            if (courierDimmed) {
+              ctx.save();
+              ctx.globalAlpha = 0.16;
+            }
             drawLiveCourierSprite(ctx, toScreen, evaluated, courierAtlas, cam.zoom);
+            if (courierDimmed) {
+              ctx.restore();
+            }
           }
           for (const key of Array.from(courierLaunchAtRef.current.keys())) {
             if (!liveMissionKeys.has(key)) {
@@ -2646,6 +2778,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         // Pulsing notification badges on top
         for (const badge of badges) {
           if (!badge.pulse) continue;
+          const badgeDimmed = activeTrace !== null && !isTraceNodeHighlighted(badge.node_id);
+          if (badgeDimmed) {
+            ctx.save();
+            ctx.globalAlpha = 0.17;
+          }
           const isDragged = activeDrag?.nodeId === badge.node_id;
           const ox = isDragged ? dragIsoDelta.x : 0;
           const oy = isDragged ? dragIsoDelta.y : 0;
@@ -2655,6 +2792,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             badge.at.z + (isDragged ? 0.5 : 0)
           );
           drawIsoBadge(ctx, pt, badge, now, cam.zoom);
+          if (badgeDimmed) {
+            ctx.restore();
+          }
         }
 
         hitRegionsRef.current = hitRegions;
@@ -2685,7 +2825,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       };
     }, []);
 
-    // Hit-test helper (top-most drawn region first)
+    // Hit-test helper (prefer top-most interactive/inspectable region so decorative trims never swallow clicks!)
     const hitTest = useCallback((clientX: number, clientY: number): HitRegion | null => {
       const el = containerRef.current;
       if (!el) return null;
@@ -2693,12 +2833,18 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       const px = clientX - rect.left;
       const py = clientY - rect.top;
       const regions = hitRegionsRef.current;
+      let fallbackDecorative: HitRegion | null = null;
       for (let i = regions.length - 1; i >= 0; i--) {
-        if (pointInPoly(px, py, regions[i].polygon)) {
-          return regions[i];
+        const reg = regions[i];
+        if (!pointInPoly(px, py, reg.polygon)) continue;
+        if (reg.inspect || reg.isoAction || reg.routeId || reg.contextId) {
+          return reg;
+        }
+        if (!fallbackDecorative) {
+          fallbackDecorative = reg;
         }
       }
-      return null;
+      return fallbackDecorative;
     }, []);
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -2960,16 +3106,6 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             if (hit.inspect) {
               pinHitInspect(hit);
             }
-          } else if (hit?.nodeId === "scheduler") {
-            onOpenScheduler?.();
-            if (hit.inspect) {
-              pinHitInspect(hit);
-            }
-          } else if (hit?.nodeId === "goal_director") {
-            onOpenGoals?.();
-            if (hit.inspect) {
-              pinHitInspect(hit);
-            }
           } else if (hit?.inspect) {
             pinHitInspect(hit);
           }
@@ -2997,16 +3133,6 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               highlightedContextIdRef.current === hit.contextId ? null : hit.contextId
             );
           }
-          if (hit.inspect) {
-            pinHitInspect(hit);
-          }
-        } else if (hit?.nodeId === "scheduler") {
-          onOpenScheduler?.();
-          if (hit.inspect) {
-            pinHitInspect(hit);
-          }
-        } else if (hit?.nodeId === "goal_director") {
-          onOpenGoals?.();
           if (hit.inspect) {
             pinHitInspect(hit);
           }
@@ -3709,7 +3835,7 @@ function drawIsoBox(
   const p011 = toScreen(x, y + d, z + h);
 
   ctx.save();
-  ctx.globalAlpha = opacity;
+  ctx.globalAlpha *= opacity;
   const lw = isHovered ? 2.1 : 1.25;
   const stroke = isHovered ? "#0f172a" : pal.stroke;
 
@@ -3831,7 +3957,7 @@ function drawConnectorArrow(
   ctx.strokeStyle = color;
   ctx.fillStyle = color;
   ctx.lineWidth = 1.8;
-  ctx.globalAlpha = 0.72;
+  ctx.globalAlpha *= 0.72;
   if (dashed) {
     ctx.setLineDash([6, 4]);
     if (animated) ctx.lineDashOffset = -(now * 0.025);
@@ -4119,6 +4245,7 @@ function drawRoutingArc(
   zoom: number
 ): Pt[] | null {
   ctx.save();
+  const baseAlpha = ctx.globalAlpha;
 
   if (isActive) {
     // 1. Soft outer luminous ribbon
@@ -4126,7 +4253,7 @@ function drawRoutingArc(
     ctx.moveTo(p0.x, p0.y);
     ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
     ctx.strokeStyle = route.color;
-    ctx.globalAlpha = 0.22;
+    ctx.globalAlpha = baseAlpha * 0.22;
     ctx.lineWidth = 8.5;
     ctx.lineCap = "round";
     ctx.stroke();
@@ -4135,7 +4262,7 @@ function drawRoutingArc(
     ctx.beginPath();
     ctx.moveTo(p0.x, p0.y);
     ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
-    ctx.globalAlpha = 0.96;
+    ctx.globalAlpha = baseAlpha * 0.96;
     ctx.strokeStyle = route.color;
     ctx.lineWidth = 2.7;
     ctx.setLineDash([7, 5]);
@@ -4159,7 +4286,7 @@ function drawRoutingArc(
     ctx.beginPath();
     ctx.arc(p2.x, p2.y, 4 + ringPhase * 12, 0, Math.PI * 2);
     ctx.strokeStyle = route.color;
-    ctx.globalAlpha = (1 - ringPhase) * 0.65;
+    ctx.globalAlpha = baseAlpha * (1 - ringPhase) * 0.65;
     ctx.lineWidth = 2;
     ctx.stroke();
 
@@ -4179,14 +4306,14 @@ function drawRoutingArc(
       ctx.beginPath();
       ctx.arc(tp.x, tp.y, orbR * (1 - k * 0.22), 0, Math.PI * 2);
       ctx.fillStyle = route.color;
-      ctx.globalAlpha = 0.45 - k * 0.11;
+      ctx.globalAlpha = baseAlpha * (0.45 - k * 0.11);
       ctx.fill();
     }
 
     ctx.beginPath();
     ctx.arc(orb.x, orb.y, orbR, 0, Math.PI * 2);
     ctx.fillStyle = "#ffffff";
-    ctx.globalAlpha = 1;
+    ctx.globalAlpha = baseAlpha;
     ctx.fill();
     ctx.strokeStyle = route.color;
     ctx.lineWidth = 2.6;
@@ -4231,7 +4358,7 @@ function drawRoutingArc(
     ctx.moveTo(p0.x, p0.y);
     ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
     ctx.strokeStyle = "#94a3b8";
-    ctx.globalAlpha = hasAnySelection ? 0.16 : 0.28;
+    ctx.globalAlpha = baseAlpha * (hasAnySelection ? 0.16 : 0.28);
     ctx.lineWidth = 1.25;
     ctx.setLineDash([4, 5]);
     ctx.stroke();
@@ -4242,7 +4369,7 @@ function drawRoutingArc(
     ctx.beginPath();
     ctx.arc(apex.x, apex.y, r, 0, Math.PI * 2);
     ctx.fillStyle = "#f8fafc";
-    ctx.globalAlpha = hasAnySelection ? 0.45 : 0.72;
+    ctx.globalAlpha = baseAlpha * (hasAnySelection ? 0.45 : 0.72);
     ctx.fill();
     ctx.strokeStyle = "#94a3b8";
     ctx.lineWidth = 1.2;
@@ -4386,7 +4513,8 @@ function drawFsNode(
   isHovered: boolean,
   now: number,
   editAge: number,
-  zoom: number
+  zoom: number,
+  traceHighlighted = false
 ): Pt[] {
   const pal = PALETTES[prim.palette];
   const isFreshEdit = editAge < 1800;
@@ -4419,7 +4547,7 @@ function drawFsNode(
         : prim.status === "deleted"
           ? "#dc2626"
           : "#ea580c";
-    ctx.globalAlpha = alpha;
+    ctx.globalAlpha *= alpha;
     ctx.lineWidth = 2.6;
     ctx.stroke();
     ctx.restore();
@@ -4488,13 +4616,13 @@ function drawFsNode(
     ctx.lineTo(s3.x, s3.y);
     ctx.closePath();
     ctx.fillStyle = stripeColor;
-    ctx.globalAlpha = isFreshEdit ? 0.95 : 0.78;
+    ctx.globalAlpha *= isFreshEdit ? 0.95 : 0.78;
     ctx.fill();
     ctx.restore();
   }
 
-  // Subtle luminous pulse rim on freshly edited files
-  if (isFreshEdit) {
+  // Subtle luminous pulse rim on freshly edited files OR files touched by active message trace (ANV-15)
+  if (isFreshEdit || traceHighlighted) {
     const glowPulse = 0.55 + 0.45 * Math.sin(now * 0.012);
     const t0 = toScreen(x, y, z + prim.h);
     const t1 = toScreen(x + prim.w, y, z + prim.h);
@@ -4507,14 +4635,15 @@ function drawFsNode(
     ctx.lineTo(t2.x, t2.y);
     ctx.lineTo(t3.x, t3.y);
     ctx.closePath();
-    ctx.strokeStyle =
-      prim.status === "added"
+    ctx.strokeStyle = traceHighlighted
+      ? "#d97706"
+      : prim.status === "added"
         ? "#16a34a"
         : prim.status === "deleted"
           ? "#dc2626"
           : "#ea580c";
-    ctx.globalAlpha = glowPulse;
-    ctx.lineWidth = 2.4;
+    ctx.globalAlpha *= traceHighlighted ? 0.85 + 0.15 * glowPulse : glowPulse;
+    ctx.lineWidth = traceHighlighted ? 2.8 : 2.4;
     ctx.shadowColor = ctx.strokeStyle;
     ctx.shadowBlur = 10;
     ctx.stroke();
@@ -4589,7 +4718,7 @@ function drawWorktreeNode(
   ctx.lineTo(s3.x, s3.y);
   ctx.closePath();
   ctx.fillStyle = stripeColor;
-  ctx.globalAlpha = 0.92;
+  ctx.globalAlpha *= 0.92;
   ctx.fill();
   ctx.restore();
 
@@ -4663,7 +4792,7 @@ function drawIsoActionChip(
   const left = anchor.x - pw * 0.5;
   const top = anchor.y - ph * 0.5;
 
-  ctx.globalAlpha = chip.disabled ? 0.38 : 1;
+  ctx.globalAlpha *= chip.disabled ? 0.38 : 1;
   ctx.fillStyle = isHovered && !chip.disabled ? chip.accent : "rgba(255, 255, 255, 0.96)";
   ctx.strokeStyle = chip.disabled ? "#cbd5e1" : chip.accent;
   ctx.lineWidth = isHovered && !chip.disabled ? 1.9 : 1.3;
@@ -4709,16 +4838,17 @@ function drawIsoBadge(
   const top = anchor.y - ph * 0.5;
 
   // Live pulsing halo ring for notification badges on folded folders!
+  const baseBadgeAlpha = ctx.globalAlpha;
   if (badge.pulse) {
     const p = (now % 1300) / 1300;
     const expand = p * 8;
     ctx.beginPath();
     roundRect(ctx, left - expand, top - expand * 0.65, pw + expand * 2, ph + expand * 1.3, 99);
     ctx.strokeStyle = badge.bg;
-    ctx.globalAlpha = Math.max(0, 1 - p) * 0.72;
+    ctx.globalAlpha = baseBadgeAlpha * Math.max(0, 1 - p) * 0.72;
     ctx.lineWidth = 2;
     ctx.stroke();
-    ctx.globalAlpha = 1;
+    ctx.globalAlpha = baseBadgeAlpha;
   }
 
   ctx.fillStyle = badge.bg;
@@ -4750,13 +4880,14 @@ function drawFileEditBeam(
 ) {
   const isFresh = ageMs < 2400;
   ctx.save();
+  const baseBeamAlpha = ctx.globalAlpha;
 
   // Base glowing curved tether
   ctx.beginPath();
   ctx.moveTo(p0.x, p0.y);
   ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
   ctx.strokeStyle = beam.color;
-  ctx.globalAlpha = isFresh ? 0.88 : 0.24;
+  ctx.globalAlpha = baseBeamAlpha * (isFresh ? 0.88 : 0.24);
   ctx.lineWidth = isFresh ? 2.6 : 1.25;
   ctx.setLineDash(isFresh ? [8, 5] : [4, 5]);
   ctx.lineDashOffset = isFresh ? -(now * 0.06) : 0;
@@ -4786,7 +4917,7 @@ function drawFileEditBeam(
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, rad * Math.max(0.75, Math.min(1.2, zoom)), 0, Math.PI * 2);
       ctx.fillStyle = offset === 0 ? "#ffffff" : beam.color;
-      ctx.globalAlpha = a * (ageMs > 1800 ? Math.max(0, 1 - (ageMs - 1800) / 600) : 1);
+      ctx.globalAlpha = baseBeamAlpha * a * (ageMs > 1800 ? Math.max(0, 1 - (ageMs - 1800) / 600) : 1);
       ctx.shadowColor = beam.color;
       ctx.shadowBlur = 12;
       ctx.fill();
@@ -4797,7 +4928,7 @@ function drawFileEditBeam(
     const mid = evalQuad(0.54);
     const pillFade = ageMs > 1800 ? Math.max(0, 1 - (ageMs - 1800) / 600) : 1;
     const fs = Math.max(8.5, Math.min(10.5, 9.2 * zoom));
-    ctx.globalAlpha = pillFade;
+    ctx.globalAlpha = baseBeamAlpha * pillFade;
     ctx.font = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
     const tw = ctx.measureText(beam.label).width;
     const pw = tw + 12;
@@ -4957,11 +5088,12 @@ function drawExternalCable(
         ctx.fill();
       }
 
+      const baseCableAlpha = ctx.globalAlpha;
       const hp = evalPolylineAt(pts, uHead);
       ctx.beginPath();
       ctx.arc(hp.x, hp.y, Math.max(2.8, 4.1 * zoom), 0, Math.PI * 2);
       ctx.fillStyle = "#ffffff";
-      ctx.globalAlpha = edgeFade;
+      ctx.globalAlpha = baseCableAlpha * edgeFade;
       ctx.shadowColor = beadColor;
       ctx.shadowBlur = 9;
       ctx.fill();
@@ -4969,7 +5101,7 @@ function drawExternalCable(
       ctx.strokeStyle = beadColor;
       ctx.lineWidth = Math.max(1.5, 2.0 * zoom);
       ctx.stroke();
-      ctx.globalAlpha = 1;
+      ctx.globalAlpha = baseCableAlpha;
     }
   }
 

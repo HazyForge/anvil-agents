@@ -1,7 +1,8 @@
 /**
  * Persistent per-user Studio workspace layout preferences (ANV-17).
  * Remembers active workspace view, resizable side dock width, open state,
- * factory split/mini-view mode, detached floating windows, and canvas toggles.
+ * factory split/mini-view mode & split pane width, detached floating windows + z-order,
+ * automation sub-tab, and canvas toggles.
  */
 
 export type StudioWorkspaceView =
@@ -23,7 +24,17 @@ export type StudioDockTab =
   | "events"
   | "behaviors";
 
-export type DetachedPanelId = "chat" | "debugger" | "trace" | "time_travel";
+export type DetachedPanelId =
+  | "chat"
+  | "debugger"
+  | "trace"
+  | "stacks"
+  | "builder"
+  | "ops"
+  | "events"
+  | "time_travel";
+
+export type AutomationSubTab = "contexts" | "schedules" | "goals";
 
 export interface FloatingPanelRect {
   open: boolean;
@@ -35,11 +46,14 @@ export interface FloatingPanelRect {
 
 export interface StudioLayoutPrefs {
   activeView: StudioWorkspaceView;
+  automationSubTab: AutomationSubTab;
   dockOpen: boolean;
   dockWidth: number;
   dockTab: StudioDockTab;
   factorySplitMode: boolean;
+  splitFactoryWidth: number;
   detachedPanels: Record<DetachedPanelId, FloatingPanelRect>;
+  floatingZOrder: DetachedPanelId[];
   showGrid: boolean;
   showFsTree: boolean;
   conveyorMotion: "on" | "fast" | "off";
@@ -52,16 +66,23 @@ const STORAGE_PREFIX = "anvil_studio_layout_v2:";
 export function defaultStudioLayoutPrefs(): StudioLayoutPrefs {
   return {
     activeView: "factory",
+    automationSubTab: "contexts",
     dockOpen: true,
     dockWidth: 440,
     dockTab: "chat",
     factorySplitMode: false,
+    splitFactoryWidth: 460,
     detachedPanels: {
-      chat: { open: false, x: 24, y: 64, w: 420, h: 560 },
-      debugger: { open: false, x: 64, y: 80, w: 480, h: 580 },
-      trace: { open: false, x: 96, y: 92, w: 460, h: 560 },
-      time_travel: { open: false, x: 120, y: 84, w: 540, h: 520 },
+      chat: { open: false, x: 24, y: 64, w: 430, h: 580 },
+      debugger: { open: false, x: 64, y: 80, w: 500, h: 600 },
+      trace: { open: false, x: 96, y: 92, w: 480, h: 580 },
+      stacks: { open: false, x: 112, y: 76, w: 460, h: 560 },
+      builder: { open: false, x: 132, y: 88, w: 480, h: 560 },
+      ops: { open: false, x: 148, y: 96, w: 460, h: 540 },
+      events: { open: false, x: 164, y: 104, w: 480, h: 540 },
+      time_travel: { open: false, x: 120, y: 84, w: 560, h: 540 },
     },
+    floatingZOrder: ["chat", "debugger", "trace", "stacks", "builder", "ops", "events", "time_travel"],
     showGrid: true,
     showFsTree: true,
     conveyorMotion: "on",
@@ -70,27 +91,62 @@ export function defaultStudioLayoutPrefs(): StudioLayoutPrefs {
   };
 }
 
+function clampFloatingRect(rect: FloatingPanelRect): FloatingPanelRect {
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1680;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 960;
+  const w = Math.max(320, Math.min(Math.max(340, vw - 24), Math.round(rect.w)));
+  const h = Math.max(260, Math.min(Math.max(300, vh - 64), Math.round(rect.h)));
+  const x = Math.max(8, Math.min(Math.max(8, vw - 160), Math.round(rect.x)));
+  const y = Math.max(48, Math.min(Math.max(48, vh - 96), Math.round(rect.y)));
+  return { open: Boolean(rect.open), x, y, w, h };
+}
+
 export function loadStudioLayoutPrefs(userScope = "default"): StudioLayoutPrefs {
   const base = defaultStudioLayoutPrefs();
   try {
-    const raw = window.localStorage.getItem(`${STORAGE_PREFIX}${userScope}`);
+    const raw =
+      window.localStorage.getItem(`${STORAGE_PREFIX}${userScope}`) ??
+      (userScope !== "default" ? window.localStorage.getItem(`${STORAGE_PREFIX}default`) : null);
     if (!raw) return base;
     const parsed = JSON.parse(raw) as Partial<StudioLayoutPrefs>;
+    const panelIds: DetachedPanelId[] = [
+      "chat",
+      "debugger",
+      "trace",
+      "stacks",
+      "builder",
+      "ops",
+      "events",
+      "time_travel",
+    ];
+    const mergedPanels = {} as Record<DetachedPanelId, FloatingPanelRect>;
+    for (const id of panelIds) {
+      mergedPanels[id] = clampFloatingRect({
+        ...base.detachedPanels[id],
+        ...(parsed.detachedPanels?.[id] ?? {}),
+      });
+    }
+    const zOrder = Array.isArray(parsed.floatingZOrder)
+      ? ([
+          ...parsed.floatingZOrder.filter((x): x is DetachedPanelId =>
+            panelIds.includes(x as DetachedPanelId)
+          ),
+          ...panelIds.filter((x) => !parsed.floatingZOrder?.includes(x)),
+        ] as DetachedPanelId[])
+      : base.floatingZOrder;
     return {
       ...base,
       ...parsed,
       dockWidth: clampDockWidth(
         typeof parsed.dockWidth === "number" ? parsed.dockWidth : base.dockWidth
       ),
-      detachedPanels: {
-        chat: { ...base.detachedPanels.chat, ...(parsed.detachedPanels?.chat ?? {}) },
-        debugger: { ...base.detachedPanels.debugger, ...(parsed.detachedPanels?.debugger ?? {}) },
-        trace: { ...base.detachedPanels.trace, ...(parsed.detachedPanels?.trace ?? {}) },
-        time_travel: {
-          ...base.detachedPanels.time_travel,
-          ...(parsed.detachedPanels?.time_travel ?? {}),
-        },
-      },
+      splitFactoryWidth: clampSplitFactoryWidth(
+        typeof parsed.splitFactoryWidth === "number"
+          ? parsed.splitFactoryWidth
+          : base.splitFactoryWidth
+      ),
+      detachedPanels: mergedPanels,
+      floatingZOrder: zOrder,
     };
   } catch {
     return base;
@@ -106,6 +162,13 @@ export function saveStudioLayoutPrefs(prefs: StudioLayoutPrefs, userScope = "def
 }
 
 export function clampDockWidth(px: number): number {
-  const max = Math.min(820, Math.max(460, Math.floor(window.innerWidth * 0.52)));
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1680;
+  const max = Math.min(820, Math.max(460, Math.floor(vw * 0.52)));
   return Math.max(320, Math.min(max, Math.round(px)));
+}
+
+export function clampSplitFactoryWidth(px: number): number {
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1680;
+  const max = Math.min(920, Math.max(420, Math.floor(vw * 0.62)));
+  return Math.max(300, Math.min(max, Math.round(px)));
 }

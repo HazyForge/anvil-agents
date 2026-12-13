@@ -2660,6 +2660,28 @@ impl DaemonClient {
         }
     }
 
+    pub async fn resolve_pending_reply(&self, message_id: &str) -> Result<String, String> {
+        match self
+            .call(
+                ClientRequest::ResolvePendingReply {
+                    message_id: message_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Ack { message }),
+                ..
+            } => Ok(message),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected resolve_pending_reply response: {other:?}")),
+        }
+    }
+
     pub async fn collect_next_event(
         stream: &mut EventStreamHandle,
         timeout: Duration,

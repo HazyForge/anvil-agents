@@ -1,11 +1,15 @@
 import React, { useState } from "react";
 import { bridgeApi } from "./client";
-import type { TimeTravelStateSnapshot } from "./types";
+import type { RuntimeSnapshotDto, TimeTravelStateSnapshot } from "./types";
 
 interface TimeTravelViewProps {
   snapshot: TimeTravelStateSnapshot | null;
   cursor: number;
   totalEvents: number;
+  isRecordingReplay?: boolean;
+  recordingName?: string | null;
+  resolvedDaemonSeq?: number | null;
+  savedSnapshots?: RuntimeSnapshotDto[];
   onSeekCursor: (cursor: number) => void;
   onRefreshProfiles?: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -28,6 +32,10 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
   snapshot,
   cursor,
   totalEvents,
+  isRecordingReplay = false,
+  recordingName = null,
+  resolvedDaemonSeq = null,
+  savedSnapshots = [],
   onSeekCursor,
   onRefreshProfiles,
   onNotify,
@@ -38,20 +46,37 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
   const [tab, setTab] = useState<TimeTravelTab>("projects");
   const [branchName, setBranchName] = useState("");
   const [branchDesc, setBranchDesc] = useState("");
+  const [selectedSnapshotId, setSelectedSnapshotId] = useState("");
   const [branchSwitch, setBranchSwitch] = useState(true);
   const [branching, setBranching] = useState(false);
 
+  const effectiveSeq = resolvedDaemonSeq != null && resolvedDaemonSeq > 0 ? resolvedDaemonSeq : cursor;
+
   const handleBranch = async (e: React.FormEvent) => {
     e.preventDefault();
-    const name = branchName.trim() || `branch-at-event-${cursor}`;
+    if (isRecordingReplay && !selectedSnapshotId) {
+      onNotify(
+        "Branching from an offline saved recording cursor is disabled. Exit replay to branch the live timeline, or pick a saved profile snapshot.",
+        true
+      );
+      return;
+    }
+    const name =
+      branchName.trim() ||
+      (selectedSnapshotId
+        ? `branch-${selectedSnapshotId.slice(0, 12)}`
+        : `branch-at-seq-${effectiveSeq}`);
     setBranching(true);
     try {
       const res = await bridgeApi.branchFromHistory({
         name,
-        up_to_seq: cursor > 0 ? cursor : undefined,
+        source_snapshot_id: selectedSnapshotId || undefined,
+        up_to_seq: selectedSnapshotId ? undefined : effectiveSeq > 0 ? effectiveSeq : undefined,
         description:
           branchDesc.trim() ||
-          `Isolated alternative execution branched from event cursor ${cursor}/${totalEvents}`,
+          (selectedSnapshotId
+            ? `Isolated alternative execution branched from saved snapshot ${selectedSnapshotId}`
+            : `Isolated alternative execution branched at daemon seq ${effectiveSeq} (event ${cursor}/${totalEvents})`),
         switch_immediately: branchSwitch,
       });
       setBranchName("");
@@ -129,30 +154,70 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
 
       {/* Historical Branch Form */}
       <form className="wb-branch-bar" onSubmit={(e) => void handleBranch(e)}>
-        <strong>Branch from cursor #{cursor}:</strong>
+        <strong>
+          {selectedSnapshotId
+            ? `Branch from snapshot:`
+            : isRecordingReplay
+              ? `Offline recording${recordingName ? ` (${recordingName})` : ""}:`
+              : `Branch at ${resolvedDaemonSeq ? `seq #${resolvedDaemonSeq}` : `cursor #${cursor}`}:`}
+        </strong>
+        {savedSnapshots.length > 0 && (
+          <select
+            className="wb-select"
+            style={{ maxWidth: 210 }}
+            value={selectedSnapshotId}
+            onChange={(e) => setSelectedSnapshotId(e.target.value)}
+            aria-label="Branch source"
+          >
+            <option value="">
+              {isRecordingReplay ? "Pick saved snapshot..." : `Live cursor #${effectiveSeq}`}
+            </option>
+            {savedSnapshots.map((sn) => (
+              <option key={sn.id} value={sn.id}>
+                {sn.name || sn.id} ({sn.summary?.event_count ?? 0} ev)
+              </option>
+            ))}
+          </select>
+        )}
         <input
           type="text"
           className="wb-input"
           value={branchName}
           onChange={(e) => setBranchName(e.target.value)}
-          placeholder={`branch-at-${cursor}`}
+          placeholder={`branch-at-${effectiveSeq}`}
+          disabled={isRecordingReplay && !selectedSnapshotId}
         />
         <input
           type="text"
           className="wb-input"
           value={branchDesc}
           onChange={(e) => setBranchDesc(e.target.value)}
-          placeholder="What alternative path will you test? (optional)"
+          placeholder={
+            isRecordingReplay && !selectedSnapshotId
+              ? "Exit recording replay or pick a snapshot to branch live state"
+              : "What alternative path will you test? (optional)"
+          }
+          disabled={isRecordingReplay && !selectedSnapshotId}
         />
         <label className="wb-check-inline">
           <input
             type="checkbox"
             checked={branchSwitch}
             onChange={(e) => setBranchSwitch(e.target.checked)}
+            disabled={isRecordingReplay && !selectedSnapshotId}
           />
           Switch immediately
         </label>
-        <button type="submit" className="btn-primary-sm" disabled={branching}>
+        <button
+          type="submit"
+          className="btn-primary-sm"
+          disabled={branching || (isRecordingReplay && !selectedSnapshotId)}
+          title={
+            isRecordingReplay && !selectedSnapshotId
+              ? "Offline saved recordings cannot rewind the live daemon log directly. Exit replay or choose a saved profile snapshot."
+              : "Clone state at this historical point into an isolated profile & git worktree"
+          }
+        >
           {branching ? "Branching…" : "⑂ Branch Execution"}
         </button>
       </form>

@@ -219,6 +219,10 @@ impl IsoSceneEngine {
                         slot.claimed_work_ids.join(", ")
                     },
                 ),
+                (
+                    "Debug Building".into(),
+                    format!("builder:{}:{}", proj.id, slot.harness),
+                ),
             ],
         };
         let bay_d = if builder_bound { 4.95 } else { 2.05 };
@@ -369,7 +373,7 @@ impl IsoSceneEngine {
             } else {
                 AnimHint::Static
             },
-            inspect: None,
+            inspect: Some(bay_inspect.clone()),
         });
 
         // C. 3-Tier Sculpted Harness Reactor Tower (Pedestal Collar + Core Cube + Signature Crown)
@@ -392,7 +396,7 @@ impl IsoSceneEngine {
             struck: false,
             face_label: None,
             anim: AnimHint::Static,
-            inspect: None,
+            inspect: Some(bay_inspect.clone()),
         });
         let core_face = if slot_offline {
             "OFFLINE".to_string()
@@ -432,7 +436,7 @@ impl IsoSceneEngine {
             } else {
                 AnimHint::Static
             },
-            inspect: None,
+            inspect: Some(bay_inspect.clone()),
         });
 
         // Tier 3: Signature-Colored Harness Crown Cap
@@ -455,7 +459,7 @@ impl IsoSceneEngine {
             struck: false,
             face_label: Some(slot.harness.clone()),
             anim: AnimHint::Static,
-            inspect: None,
+            inspect: Some(bay_inspect.clone()),
         });
 
         // Floating Claimed Work Ticket Cube directly atop the Bay Reactor when actively leased
@@ -494,7 +498,7 @@ impl IsoSceneEngine {
                 } else {
                     AnimHint::DropIn
                 },
-                inspect: None,
+                inspect: Some(bay_inspect.clone()),
             });
         }
 
@@ -841,6 +845,93 @@ impl IsoSceneEngine {
             meta.harnesses.join(", ")
         };
 
+        let mut plat_fields = vec![
+            ("Machine".into(), meta.display_label.clone()),
+            ("Node ID".into(), wkey.clone()),
+            ("Environment".into(), plat_badge.clone()),
+            (
+                "Status".into(),
+                if meta.online {
+                    "ONLINE".into()
+                } else {
+                    "HOST OFFLINE".into()
+                },
+            ),
+            ("Workspace Path".into(), path_display.to_string()),
+            (
+                "Mounted Workers".into(),
+                if node_slots.is_empty() {
+                    "Standby (0 active)".into()
+                } else {
+                    node_slots
+                        .iter()
+                        .map(|s| format!("{} ({})", s.harness, s.status))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                },
+            ),
+            ("Available Harnesses".into(), harnesses_summary.clone()),
+            ("Files".into(), format!("{total_files} ({total_changed_files} Δ)")),
+        ];
+        if meta.cpu_pct.is_some() || meta.mem_pct.is_some() || meta.disk_pct.is_some() {
+            let cap_parts: Vec<String> = [
+                meta.cpu_pct.map(|c| format!("CPU {c}%")),
+                meta.mem_pct.map(|m| format!("RAM {m}%")),
+                meta.disk_pct.map(|d| format!("Disk {d}%")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            plat_fields.push(("Operational Capacity".into(), cap_parts.join(" · ")));
+        }
+        plat_fields.push((
+            "Machine Load".into(),
+            if meta.active_builders_known {
+                format!("{} active · {} waiting", meta.active_builders, meta.waiting_agents)
+            } else {
+                format!("telemetry unavailable · {} waiting", meta.waiting_agents)
+            },
+        ));
+        if let Some(ref avail) = meta.availability_label {
+            plat_fields.push(("Availability".into(), avail.clone()));
+        }
+        if let Some(ref qs) = meta.quota_summary
+            && !qs.trim().is_empty()
+        {
+            plat_fields.push(("Provider Quotas".into(), qs.clone()));
+        }
+        if let Some(last_place) = self.placement_decisions.iter().rev().find(|d| {
+            d.project_id.as_deref() == Some(proj.id.as_str())
+                || d.chosen_node_id
+                    .as_deref()
+                    .is_some_and(|cid| cid.eq_ignore_ascii_case(&wkey))
+                || d.chosen_node_label
+                    .as_deref()
+                    .is_some_and(|cl| cl.eq_ignore_ascii_case(&meta.display_label))
+        }) && !last_place.reasons.is_empty()
+        {
+            plat_fields.push((
+                "Placement Rationale".into(),
+                last_place.reasons.join("; "),
+            ));
+        }
+
+        let node_plat_inspect = InspectInfo {
+            title: format!(
+                "Node Platform · {} — {}",
+                meta.display_label.to_ascii_uppercase(),
+                proj.name
+            ),
+            badge: format!("{role_pill} · {plat_badge}"),
+            accent: plat_accent.into(),
+            subtitle: Some(path_display.to_string()),
+            body: Some(
+                "Equivalent per-node execution platform hosting this machine's mounted coding worker(s), git worktrees, live capacity telemetry, and filesystem checkout."
+                    .into(),
+            ),
+            fields: plat_fields,
+        };
+
         primitives.push(RenderPrimitive::Box {
             id: format!("node_plat_base_{id_suffix}"),
             node_id: fs_node_id.clone(),
@@ -856,48 +947,7 @@ impl IsoSceneEngine {
             struck: false,
             face_label: None,
             anim: AnimHint::Static,
-            inspect: Some(InspectInfo {
-                title: format!(
-                    "Node Platform · {} — {}",
-                    meta.display_label.to_ascii_uppercase(),
-                    proj.name
-                ),
-                badge: format!("{role_pill} · {plat_badge}"),
-                accent: plat_accent.into(),
-                subtitle: Some(path_display.to_string()),
-                body: Some(
-                    "Equivalent per-node execution platform hosting this machine's mounted coding worker(s), git worktrees, and live filesystem checkout."
-                        .into(),
-                ),
-                fields: vec![
-                    ("Machine".into(), meta.display_label.clone()),
-                    ("Node ID".into(), wkey.clone()),
-                    ("Environment".into(), plat_badge.clone()),
-                    (
-                        "Status".into(),
-                        if meta.online {
-                            "ONLINE".into()
-                        } else {
-                            "HOST OFFLINE".into()
-                        },
-                    ),
-                    ("Workspace Path".into(), path_display.to_string()),
-                    (
-                        "Mounted Workers".into(),
-                        if node_slots.is_empty() {
-                            "Standby (0 active)".into()
-                        } else {
-                            node_slots
-                                .iter()
-                                .map(|s| format!("{} ({})", s.harness, s.status))
-                                .collect::<Vec<_>>()
-                                .join(" · ")
-                        },
-                    ),
-                    ("Available Harnesses".into(), harnesses_summary.clone()),
-                    ("Files".into(), format!("{total_files} ({total_changed_files} Δ)")),
-                ],
-            }),
+            inspect: Some(node_plat_inspect.clone()),
         });
 
         primitives.push(RenderPrimitive::Box {
@@ -923,8 +973,42 @@ impl IsoSceneEngine {
                 plat_badge
             )),
             anim: AnimHint::Static,
-            inspect: None,
+            inspect: Some(node_plat_inspect.clone()),
         });
+
+        // ANV-22: Surface operational capacity (CPU/RAM/Disk + active/waiting + pressure) directly
+        // on every Per-Node Platform Island!
+        if meta.online && (meta.cpu_pct.is_some() || meta.mem_pct.is_some() || meta.disk_pct.is_some() || meta.active_builders > 0 || meta.waiting_agents > 0) {
+            let (cap_bg, cap_fg) = match meta.pressure_level.as_deref() {
+                Some("critical") => ("#fee2e2", "#991b1b"),
+                Some("high") => ("#ffedd5", "#9a3412"),
+                Some("elevated") => ("#fef3c7", "#92400e"),
+                _ => ("#dcfce7", "#166534"),
+            };
+            let mut parts = Vec::new();
+            if let Some(c) = meta.cpu_pct {
+                parts.push(format!("CPU {c}%"));
+            }
+            if let Some(m) = meta.mem_pct {
+                parts.push(format!("RAM {m}%"));
+            }
+            if let Some(d) = meta.disk_pct {
+                parts.push(format!("DSK {d}%"));
+            }
+            if meta.active_builders_known {
+                parts.push(format!("{}a/{}w", meta.active_builders, meta.waiting_agents));
+            }
+            primitives.push(RenderPrimitive::IsoBadge {
+                id: format!("node_plat_cap_badge_{id_suffix}"),
+                node_id: fs_node_id.clone(),
+                at: IsoCoord::new(island_cell.x + total_w * 0.42, island_cell.y + 1.15, 1.32),
+                text: parts.join(" · "),
+                bg: cap_bg.into(),
+                fg: cap_fg.into(),
+                pulse: matches!(meta.pressure_level.as_deref(), Some("critical" | "high")),
+                inspect: Some(node_plat_inspect.clone()),
+            });
+        }
 
         let badge_bg = if !meta.online {
             "#dc2626"

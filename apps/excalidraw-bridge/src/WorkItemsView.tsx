@@ -32,6 +32,24 @@ function fmtDateTime(iso?: string | null): string {
   }
 }
 
+function isImageArtifact(pathOrUrl?: string | null): boolean {
+  if (!pathOrUrl) return false;
+  return /\.(png|jpe?g|webp|gif|svg|bmp)(\?.*)?$/i.test(pathOrUrl.trim());
+}
+
+function artifactSrc(pathOrUrl: string): string {
+  const trimmed = pathOrUrl.trim();
+  if (/^(https?:\/\/|data:image\/|\/api\/)/i.test(trimmed)) return trimmed;
+  return bridgeApi.evidenceArtifactUrl(trimmed);
+}
+
+interface CheckpointResumeDraft {
+  harness: string;
+  machine: string;
+  model: string;
+  note: string;
+}
+
 export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
   initialSelection,
   clusterMachines,
@@ -55,6 +73,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
   // Evidence form (ANV-23 / ANV-31 canonical backend kinds)
   const [evOpen, setEvOpen] = useState(false);
   const [evKind, setEvKind] = useState("test_output");
+  const [evStatus, setEvStatus] = useState("passed");
   const [evTitle, setEvTitle] = useState("");
   const [evSummary, setEvSummary] = useState("");
   const [evBefore, setEvBefore] = useState("");
@@ -62,26 +81,72 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
   const [evVersion, setEvVersion] = useState("");
   const [evBehavior, setEvBehavior] = useState("");
   const [evCommand, setEvCommand] = useState("");
+  const [evExitCode, setEvExitCode] = useState("");
+  const [lightboxImage, setLightboxImage] = useState<{ title: string; src: string } | null>(null);
+
+  // Scope & dependencies editor (ANV-18)
+  const [scopeOpen, setScopeOpen] = useState(false);
+  const [scopeTitle, setScopeTitle] = useState("");
+  const [scopePrompt, setScopePrompt] = useState("");
+  const [scopePriority, setScopePriority] = useState("");
+  const [scopeDependsOn, setScopeDependsOn] = useState("");
 
   // Reopen form (ANV-23)
   const [reopenReason, setReopenReason] = useState("");
   const [showReopen, setShowReopen] = useState(false);
 
-  // Checkpoint recovery state (ANV-19)
+  // Checkpoint recovery state — isolated per checkpoint card (ANV-19)
   const [assessments, setAssessments] = useState<
     Record<string, CheckpointRecoveryAssessmentDto>
   >({});
-  const [resumeTargetHarness, setResumeTargetHarness] = useState<string>("codex");
-  const [resumeTargetMachine, setResumeTargetMachine] = useState<string>("");
-  const [resumeTargetModel, setResumeTargetModel] = useState<string>("");
-  const [resumeNote, setResumeNote] = useState<string>("");
+  const [resumeDrafts, setResumeDrafts] = useState<Record<string, CheckpointResumeDraft>>({});
   const [busy, setBusy] = useState(false);
+
+  const getResumeDraft = (cp: ExecutionCheckpointDto): CheckpointResumeDraft =>
+    resumeDrafts[cp.checkpoint_id] ?? {
+      harness: cp.harness_kind || "codex",
+      machine: "",
+      model: "",
+      note: "",
+    };
+
+  const setResumeDraft = (
+    cp: ExecutionCheckpointDto,
+    patch: Partial<CheckpointResumeDraft>
+  ) => {
+    setResumeDrafts((prev) => ({
+      ...prev,
+      [cp.checkpoint_id]: {
+        ...(prev[cp.checkpoint_id] ?? {
+          harness: cp.harness_kind || "codex",
+          machine: "",
+          model: "",
+          note: "",
+        }),
+        ...patch,
+      },
+    }));
+  };
 
   useEffect(() => {
     if (initialSelection) {
       setSelected(initialSelection);
     }
   }, [initialSelection]);
+
+  // ANV-18: Reflect selected permanent work item identity in URL query params for deep-linking
+  useEffect(() => {
+    if (!selected) return;
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set("view", "work");
+      url.searchParams.set("project", selected.projectId);
+      url.searchParams.set("work", selected.workItemId);
+      window.history.replaceState(null, "", url.toString());
+    } catch {
+      // Ignore history errors in restricted origins
+    }
+  }, [selected]);
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -163,16 +228,18 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
     if (!detail || !evTitle.trim()) return;
     setBusy(true);
     try {
+      const parsedExit = evExitCode.trim() !== "" ? Number(evExitCode.trim()) : null;
       const res = await bridgeApi.recordWorkEvidence(detail.project_id, detail.work_item_id, {
         kind: evKind,
         title: evTitle.trim(),
         summary: evSummary.trim() || evTitle.trim(),
-        status: "passed",
+        status: evStatus || "passed",
         before_artifact: evBefore.trim() || null,
         after_artifact: evAfter.trim() || null,
         running_version: evVersion.trim() || null,
         observed_behavior: evBehavior.trim() || null,
         command: evCommand.trim() || null,
+        exit_code: parsedExit !== null && Number.isFinite(parsedExit) ? parsedExit : null,
       });
       setDetail(res.detail);
       setEvTitle("");
@@ -182,12 +249,53 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
       setEvVersion("");
       setEvBehavior("");
       setEvCommand("");
+      setEvExitCode("");
+      setEvStatus("passed");
       setEvOpen(false);
       onNotify("Verification evidence recorded.");
       void loadList();
     } catch (err) {
       onNotify(
         `Record evidence failed: ${err instanceof Error ? err.message : String(err)}`,
+        true
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openScopeEditor = () => {
+    if (!detail) return;
+    setScopeTitle(detail.title);
+    setScopePrompt(detail.prompt);
+    setScopePriority(String(detail.priority));
+    setScopeDependsOn(detail.dependencies.map((d) => d.work_item_id).join(", "));
+    setScopeOpen((v) => !v);
+  };
+
+  const handleSaveScope = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detail) return;
+    setBusy(true);
+    try {
+      const prio = scopePriority.trim() !== "" ? Number(scopePriority.trim()) : undefined;
+      const deps = scopeDependsOn
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await bridgeApi.updateWorkScope(detail.project_id, detail.work_item_id, {
+        title: scopeTitle.trim() || undefined,
+        prompt: scopePrompt.trim() || undefined,
+        priority: prio !== undefined && Number.isFinite(prio) ? prio : undefined,
+        depends_on: deps,
+      });
+      setDetail(res.detail);
+      setScopeOpen(false);
+      onNotify("Work item scope & dependencies updated.");
+      void loadList();
+    } catch (err) {
+      onNotify(
+        `Scope update failed: ${err instanceof Error ? err.message : String(err)}`,
         true
       );
     } finally {
@@ -279,16 +387,17 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
     }
   };
 
-  const handleResumeCheckpoint = async (cpId: string) => {
+  const handleResumeCheckpoint = async (cp: ExecutionCheckpointDto) => {
+    const draft = getResumeDraft(cp);
     setBusy(true);
     try {
-      const res = await bridgeApi.resumeFromCheckpoint(cpId, {
-        target_harness: resumeTargetHarness || undefined,
-        target_worker_id: resumeTargetMachine || undefined,
-        target_model: resumeTargetModel.trim() || undefined,
-        extra_instructions: resumeNote.trim() || undefined,
+      const res = await bridgeApi.resumeFromCheckpoint(cp.checkpoint_id, {
+        target_harness: draft.harness || undefined,
+        target_worker_id: draft.machine || undefined,
+        target_model: draft.model.trim() || undefined,
+        extra_instructions: draft.note.trim() || undefined,
       });
-      setAssessments((prev) => ({ ...prev, [cpId]: res.result.assessment }));
+      setAssessments((prev) => ({ ...prev, [cp.checkpoint_id]: res.result.assessment }));
       onNotify(res.result.message);
       void loadList();
       if (selected) void loadDetail(selected);
@@ -429,7 +538,19 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
             <div className="wb-detail-scroll">
               <div className="wb-detail-head">
                 <div>
-                  <code className="wb-uri-pill">{detail.permanent_uri}</code>
+                  <div className="wb-chip-wrap" style={{ alignItems: "center", marginBottom: 4 }}>
+                    <code className="wb-uri-pill">{detail.permanent_uri}</code>
+                    <button
+                      type="button"
+                      className="btn-ghost-xs"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(detail.permanent_uri);
+                        onNotify(`Copied ${detail.permanent_uri}`);
+                      }}
+                    >
+                      Copy URI
+                    </button>
+                  </div>
                   <h3>{detail.title}</h3>
                   <div className="wb-chip-wrap">
                     <span className={`wb-pill-muted status-${detail.status}`}>
@@ -440,8 +561,19 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                     </span>
                     <span className="wb-pill-muted">Priority {detail.priority}</span>
                     <span className="wb-pill-muted">Agent: {detail.assigned_agent}</span>
+                    {detail.required_harness && (
+                      <span className="wb-pill-muted">Req Harness: {detail.required_harness}</span>
+                    )}
+                    {detail.required_model && (
+                      <span className="wb-pill-muted">Req Model: {detail.required_model}</span>
+                    )}
                     {detail.assigned_machine && (
                       <span className="wb-pill-muted">Machine: {detail.assigned_machine}</span>
+                    )}
+                    {detail.assigned_thread_id && (
+                      <span className="wb-pill-muted" title={detail.assigned_thread_id}>
+                        Thread: {detail.assigned_thread_id.slice(0, 12)}
+                      </span>
                     )}
                     {detail.reopen_count > 0 && (
                       <span className="wb-pill-warn">Reopened ×{detail.reopen_count}</span>
@@ -449,6 +581,14 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                   </div>
                 </div>
                 <div className="wb-btn-row">
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    onClick={openScopeEditor}
+                    disabled={busy}
+                  >
+                    {scopeOpen ? "Close Scope" : "Edit Scope & Deps"}
+                  </button>
                   <button
                     type="button"
                     className="btn-secondary-sm"
@@ -467,11 +607,74 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                 </div>
               </div>
 
+              {scopeOpen && (
+                <form
+                  className="wb-section-box wb-form-stack"
+                  style={{ marginBottom: 10 }}
+                  onSubmit={(e) => void handleSaveScope(e)}
+                >
+                  <div className="wb-section-label">Edit Scope, Priority &amp; Dependencies</div>
+                  <div className="wb-form-row">
+                    <input
+                      type="text"
+                      className="wb-input"
+                      value={scopeTitle}
+                      onChange={(e) => setScopeTitle(e.target.value)}
+                      placeholder="Work item title"
+                    />
+                    <input
+                      type="number"
+                      className="wb-input"
+                      style={{ maxWidth: 130 }}
+                      value={scopePriority}
+                      onChange={(e) => setScopePriority(e.target.value)}
+                      placeholder="Priority"
+                    />
+                  </div>
+                  <textarea
+                    className="wb-textarea"
+                    rows={3}
+                    value={scopePrompt}
+                    onChange={(e) => setScopePrompt(e.target.value)}
+                    placeholder="Execution prompt / scope instructions"
+                  />
+                  <input
+                    type="text"
+                    className="wb-input"
+                    value={scopeDependsOn}
+                    onChange={(e) => setScopeDependsOn(e.target.value)}
+                    placeholder="Upstream dependency work item IDs (comma-separated, e.g. wi-1, wi-2)"
+                  />
+                  <div className="wb-btn-row">
+                    <button type="submit" className="btn-primary-sm" disabled={busy}>
+                      Save Scope Changes
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost-xs"
+                      onClick={() => setScopeOpen(false)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+
               {/* Original Request & Creation Reason */}
               <div className="wb-card-grid-2">
                 <div className="wb-section-box">
                   <div className="wb-section-label">Original User Request</div>
                   <p>{detail.original_request || detail.prompt}</p>
+                  {detail.original_request &&
+                    detail.prompt &&
+                    detail.original_request.trim() !== detail.prompt.trim() && (
+                      <details className="wb-collapsible" style={{ marginTop: 6 }}>
+                        <summary>
+                          <span>Execution Prompt</span>
+                        </summary>
+                        <pre className="wb-code-preview">{detail.prompt}</pre>
+                      </details>
+                    )}
                   {detail.source_messages.length > 0 && (
                     <div className="wb-chip-wrap" style={{ marginTop: 6 }}>
                       {detail.source_messages.map((m) => (
@@ -488,19 +691,59 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                   )}
                 </div>
                 <div className="wb-section-box">
-                  <div className="wb-section-label">Why It Was Created &amp; Completion Summary</div>
+                  <div className="wb-section-label">Why It Was Created &amp; Progress / Summary</div>
                   <p>
                     <strong>Origin ({detail.origin}):</strong>{" "}
                     {detail.creation_reason || "Queued for project execution."}
                   </p>
+                  {detail.progress_note && (
+                    <div className="wb-meta-xs" style={{ marginTop: 6 }}>
+                      <strong>Latest Progress:</strong> {detail.progress_note}
+                    </div>
+                  )}
                   {detail.completion_summary && (
-                    <div className="wb-callout-ok" style={{ marginTop: 8 }}>
-                      <strong>Completion Summary:</strong> {detail.completion_summary}
+                    <div
+                      className={
+                        detail.status === "failed"
+                          ? "wb-alert-error"
+                          : detail.status === "cancelled"
+                            ? "wb-alert-warn"
+                            : "wb-callout-ok"
+                      }
+                      style={{ marginTop: 8 }}
+                    >
+                      <strong>
+                        {detail.status === "failed"
+                          ? "Failure Summary:"
+                          : detail.status === "cancelled"
+                            ? "Cancellation Summary:"
+                            : "Completion Summary:"}
+                      </strong>{" "}
+                      {detail.completion_summary}
                     </div>
                   )}
                   {detail.last_reopen_reason && (
                     <div className="wb-alert-warn" style={{ marginTop: 8 }}>
                       <strong>Last Reopen Reason:</strong> {detail.last_reopen_reason}
+                    </div>
+                  )}
+                  {detail.placement_decision && (
+                    <div
+                      style={{
+                        marginTop: 8,
+                        paddingTop: 6,
+                        borderTop: "1px dashed #cbd5e1",
+                        fontSize: 12,
+                      }}
+                    >
+                      <strong>
+                        Machine Placement ({detail.placement_decision.chosen_node_label || detail.placement_decision.chosen_node_id || "auto"} · {detail.placement_decision.strategy}):
+                      </strong>
+                      <ul className="wb-reason-list" style={{ marginTop: 4 }}>
+                        {detail.placement_decision.reasons.map((r, i) => (
+                          <li key={i}>{r}</li>
+                        ))}
+                      </ul>
                     </div>
                   )}
                 </div>
@@ -554,13 +797,25 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          className="btn-danger-sm"
-                          disabled={busy}
-                          onClick={() => setShowReopen((v) => !v)}
+                          className="btn-secondary-sm"
+                          disabled={busy || detail.review_status === "rejected"}
+                          onClick={() => void handleReview(false)}
                         >
-                          ↺ Reopen Work
+                          ✗ Request Changes
                         </button>
                       </>
+                    )}
+                    {(detail.status === "completed" ||
+                      detail.status === "failed" ||
+                      detail.status === "cancelled") && (
+                      <button
+                        type="button"
+                        className="btn-danger-sm"
+                        disabled={busy}
+                        onClick={() => setShowReopen((v) => !v)}
+                      >
+                        ↺ Reopen Work
+                      </button>
                     )}
                   </div>
                 </div>
@@ -600,6 +855,17 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                         <option value="deployment_check">Deployment Version &amp; Behavior</option>
                         <option value="human_trier">QA Observation (Human Trier)</option>
                         <option value="note">Note</option>
+                      </select>
+                      <select
+                        className="wb-select"
+                        style={{ maxWidth: 130 }}
+                        value={evStatus}
+                        onChange={(e) => setEvStatus(e.target.value)}
+                        aria-label="Evidence status"
+                      >
+                        <option value="passed">passed</option>
+                        <option value="failed">failed</option>
+                        <option value="info">info</option>
                       </select>
                       <input
                         type="text"
@@ -649,13 +915,23 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                         placeholder="Observed live behavior (optional)"
                       />
                     </div>
-                    <input
-                      type="text"
-                      className="wb-input"
-                      value={evCommand}
-                      onChange={(e) => setEvCommand(e.target.value)}
-                      placeholder="Verification command run (optional)"
-                    />
+                    <div className="wb-form-row">
+                      <input
+                        type="text"
+                        className="wb-input"
+                        value={evCommand}
+                        onChange={(e) => setEvCommand(e.target.value)}
+                        placeholder="Verification command run (optional)"
+                      />
+                      <input
+                        type="number"
+                        className="wb-input"
+                        style={{ maxWidth: 120 }}
+                        value={evExitCode}
+                        onChange={(e) => setEvExitCode(e.target.value)}
+                        placeholder="Exit code"
+                      />
+                    </div>
                     <button type="submit" className="btn-primary-sm" disabled={busy}>
                       Save Verification Evidence
                     </button>
@@ -682,13 +958,67 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                             {ev.before_artifact && (
                               <div>
                                 <span className="wb-section-label">Before</span>
-                                <code>{ev.before_artifact}</code>
+                                {isImageArtifact(ev.before_artifact) ? (
+                                  <button
+                                    type="button"
+                                    className="wb-artifact-img-btn"
+                                    onClick={() =>
+                                      setLightboxImage({
+                                        title: `${ev.title} — Before`,
+                                        src: artifactSrc(ev.before_artifact!),
+                                      })
+                                    }
+                                  >
+                                    <img
+                                      src={artifactSrc(ev.before_artifact)}
+                                      alt={`${ev.title} before`}
+                                      style={{
+                                        width: "100%",
+                                        maxHeight: 220,
+                                        objectFit: "contain",
+                                        borderRadius: 8,
+                                        border: "1px solid #cbd5e1",
+                                        background: "#f8fafc",
+                                      }}
+                                    />
+                                  </button>
+                                ) : null}
+                                <code style={{ display: "block", marginTop: 4 }}>
+                                  {ev.before_artifact}
+                                </code>
                               </div>
                             )}
                             {ev.after_artifact && (
                               <div>
                                 <span className="wb-section-label">After</span>
-                                <code>{ev.after_artifact}</code>
+                                {isImageArtifact(ev.after_artifact) ? (
+                                  <button
+                                    type="button"
+                                    className="wb-artifact-img-btn"
+                                    onClick={() =>
+                                      setLightboxImage({
+                                        title: `${ev.title} — After`,
+                                        src: artifactSrc(ev.after_artifact!),
+                                      })
+                                    }
+                                  >
+                                    <img
+                                      src={artifactSrc(ev.after_artifact)}
+                                      alt={`${ev.title} after`}
+                                      style={{
+                                        width: "100%",
+                                        maxHeight: 220,
+                                        objectFit: "contain",
+                                        borderRadius: 8,
+                                        border: "1px solid #cbd5e1",
+                                        background: "#f8fafc",
+                                      }}
+                                    />
+                                  </button>
+                                ) : null}
+                                <code style={{ display: "block", marginTop: 4 }}>
+                                  {ev.after_artifact}
+                                </code>
                               </div>
                             )}
                           </div>
@@ -788,6 +1118,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                   <div className="wb-list-compact">
                     {detail.checkpoints.map((cp) => {
                       const assess = assessments[cp.checkpoint_id];
+                      const draft = getResumeDraft(cp);
                       return (
                         <div key={cp.checkpoint_id} className="wb-checkpoint-card">
                           <div className="wb-iv-head">
@@ -802,10 +1133,23 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                             Captured {fmtDateTime(cp.created_at)} · Ref{" "}
                             <code>{cp.git_checkpoint_ref || cp.git_head || "workspace"}</code> ·{" "}
                             {cp.dirty_files.length} dirty file(s)
+                            {cp.resumed_by_harness
+                              ? ` · Resumed by ${cp.resumed_by_harness}@${cp.resumed_by_worker_id || "auto"}`
+                              : ""}
                           </div>
                           <p style={{ margin: "6px 0" }}>
                             <strong>Objective:</strong> {cp.objective}
                           </p>
+                          {cp.progress_summary && (
+                            <div className="wb-meta-xs" style={{ marginBottom: 4 }}>
+                              <strong>Progress:</strong> {cp.progress_summary}
+                            </div>
+                          )}
+                          {cp.completed_actions.length > 0 && (
+                            <div className="wb-meta-xs" style={{ color: "#166534" }}>
+                              Completed before checkpoint: {cp.completed_actions.join(" • ")}
+                            </div>
+                          )}
                           {cp.outstanding_actions.length > 0 && (
                             <div className="wb-meta-xs">
                               Outstanding: {cp.outstanding_actions.join(" • ")}
@@ -814,10 +1158,21 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
 
                           {assess && (
                             <div className="wb-assess-box">
-                              <div>
-                                <strong>Workspace drift:</strong>{" "}
-                                {assess.workspace_drifted ? "Yes (changed since capture)" : "Clean"}
-                              </div>
+                              {assess.workspace_available === false ? (
+                                <div className="wb-alert-warn" style={{ marginBottom: 6 }}>
+                                  <strong>Workspace unavailable:</strong>{" "}
+                                  {assess.workspace_unavailable_reason ||
+                                    "Owning host is offline or repository path is unreachable."}
+                                </div>
+                              ) : (
+                                <div>
+                                  <strong>Workspace drift:</strong>{" "}
+                                  {assess.workspace_drifted ? "Yes (changed since capture)" : "Clean"}
+                                  {assess.current_git_head
+                                    ? ` · HEAD ${assess.current_git_head.slice(0, 10)}`
+                                    : ""}
+                                </div>
+                              )}
                               <div>
                                 <strong>Already succeeded:</strong>{" "}
                                 {assess.already_succeeded_actions.length > 0
@@ -830,14 +1185,24 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                                   ? assess.still_outstanding_actions.join(" • ")
                                   : "All actions appear satisfied"}
                               </div>
+                              {assess.recommended_resume_prompt && (
+                                <details className="wb-collapsible" style={{ marginTop: 6 }}>
+                                  <summary>
+                                    <span>Recommended Resume Prompt</span>
+                                  </summary>
+                                  <pre className="wb-code-preview">
+                                    {assess.recommended_resume_prompt}
+                                  </pre>
+                                </details>
+                              )}
                             </div>
                           )}
 
                           <div className="wb-resume-bar">
                             <select
                               className="wb-select"
-                              value={resumeTargetHarness}
-                              onChange={(e) => setResumeTargetHarness(e.target.value)}
+                              value={draft.harness}
+                              onChange={(e) => setResumeDraft(cp, { harness: e.target.value })}
                               aria-label="Target harness"
                             >
                               <option value="pi">pi</option>
@@ -847,29 +1212,29 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                             </select>
                             <select
                               className="wb-select"
-                              value={resumeTargetMachine}
-                              onChange={(e) => setResumeTargetMachine(e.target.value)}
+                              value={draft.machine}
+                              onChange={(e) => setResumeDraft(cp, { machine: e.target.value })}
                               aria-label="Target machine"
                             >
                               <option value="">Same / Auto machine</option>
                               {clusterMachines.map((m) => (
                                 <option key={m.node_id} value={m.node_id}>
-                                  {m.node_label}
+                                  {m.node_label} ({m.online ? m.estimated_availability : "offline"})
                                 </option>
                               ))}
                             </select>
                             <input
                               type="text"
                               className="wb-input"
-                              value={resumeTargetModel}
-                              onChange={(e) => setResumeTargetModel(e.target.value)}
+                              value={draft.model}
+                              onChange={(e) => setResumeDraft(cp, { model: e.target.value })}
                               placeholder="Model override (optional)"
                             />
                             <input
                               type="text"
                               className="wb-input"
-                              value={resumeNote}
-                              onChange={(e) => setResumeNote(e.target.value)}
+                              value={draft.note}
+                              onChange={(e) => setResumeDraft(cp, { note: e.target.value })}
                               placeholder="Extra recovery instructions (optional)"
                             />
                             <button
@@ -884,7 +1249,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                               type="button"
                               className="btn-primary-sm"
                               disabled={busy}
-                              onClick={() => void handleResumeCheckpoint(cp.checkpoint_id)}
+                              onClick={() => void handleResumeCheckpoint(cp)}
                             >
                               Resume Here
                             </button>
@@ -892,6 +1257,43 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                         </div>
                       );
                     })}
+                  </div>
+                )}
+              </div>
+
+              {/* ANV-18 Execution Spans History */}
+              <div className="wb-section-box">
+                <div className="wb-section-label">
+                  Execution Spans History ({detail.execution_spans.length})
+                </div>
+                {detail.execution_spans.length === 0 ? (
+                  <div className="wb-empty-xs">No execution spans linked to this work item yet.</div>
+                ) : (
+                  <div className="wb-list-compact">
+                    {detail.execution_spans.map((sp) => (
+                      <details key={sp.span_id} className="wb-collapsible">
+                        <summary>
+                          <span>
+                            <strong>{sp.building_label || sp.kind}</strong> · {sp.model || "—"}
+                          </span>
+                          <span className="wb-mono-xs">
+                            {sp.status} · {sp.duration_ms}ms · {sp.tool_calls.length} tools ·{" "}
+                            {sp.input_tokens}/{sp.output_tokens} tok
+                          </span>
+                        </summary>
+                        <div style={{ display: "grid", gap: 6, marginTop: 6 }}>
+                          {sp.reasoning_summary && (
+                            <div className="wb-callout-reasoning">{sp.reasoning_summary}</div>
+                          )}
+                          {sp.failure_detail && (
+                            <div className="wb-alert-error">{sp.failure_detail}</div>
+                          )}
+                          {sp.output_text && (
+                            <pre className="wb-code-preview">{sp.output_text}</pre>
+                          )}
+                        </div>
+                      </details>
+                    ))}
                   </div>
                 )}
               </div>
@@ -925,12 +1327,25 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                   ) : (
                     <div className="wb-list-compact">
                       {detail.lifecycle_history.map((le) => (
-                        <div key={`${le.seq}-${le.timestamp}`} className="wb-mini-row">
-                          <span className="wb-pill-muted">{le.kind}</span>
-                          <span>{le.summary}</span>
-                          <span className="wb-meta-xs">
-                            {le.actor} · {fmtDateTime(le.timestamp)}
-                          </span>
+                        <div
+                          key={`${le.seq}-${le.timestamp}`}
+                          className="wb-mini-row"
+                          style={{ flexDirection: "column", alignItems: "stretch", gap: 3 }}
+                        >
+                          <div className="wb-iv-head">
+                            <div className="wb-chip-wrap">
+                              <span className="wb-pill-muted">{le.kind}</span>
+                              <span>{le.summary}</span>
+                            </div>
+                            <span className="wb-meta-xs">
+                              {le.actor} · {fmtDateTime(le.timestamp)}
+                            </span>
+                          </div>
+                          {le.detail && (
+                            <div className="wb-meta-xs" style={{ paddingLeft: 4 }}>
+                              {le.detail}
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -941,6 +1356,53 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
           )}
         </section>
       </div>
+
+      {lightboxImage && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setLightboxImage(null)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(15, 23, 42, 0.78)",
+            zIndex: 120,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: "#fff",
+              borderRadius: 12,
+              padding: 16,
+              maxWidth: "92vw",
+              maxHeight: "90vh",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div className="wb-iv-head">
+              <strong>{lightboxImage.title}</strong>
+              <button
+                type="button"
+                className="btn-ghost-xs"
+                onClick={() => setLightboxImage(null)}
+              >
+                ✕ Close
+              </button>
+            </div>
+            <img
+              src={lightboxImage.src}
+              alt={lightboxImage.title}
+              style={{ maxWidth: "86vw", maxHeight: "78vh", objectFit: "contain", borderRadius: 8 }}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

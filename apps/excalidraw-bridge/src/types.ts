@@ -1171,7 +1171,7 @@ export type ClusterHealthState =
 export type ReconciliationStrategy =
   | "backup_and_adopt_leader"
   | "adopt_leader"
-  | "acknowledge_local";
+  | "acknowledge";
 
 export interface DaemonClusterSnapshot {
   self_node: {
@@ -1618,6 +1618,7 @@ export interface DaemonPeerViz {
   waiting_agents?: number;
   pressure_level?: string | null;
   availability_label?: string | null;
+  quota_summary?: string | null;
 }
 
 export interface DaemonTopologyViz {
@@ -1639,6 +1640,7 @@ export interface DaemonTopologyViz {
   self_waiting_agents?: number;
   self_pressure_level?: string | null;
   self_availability_label?: string | null;
+  self_quota_summary?: string | null;
   peers: DaemonPeerViz[];
 }
 
@@ -2387,6 +2389,8 @@ export interface ExecutionCheckpointDto {
 
 export interface CheckpointRecoveryAssessmentDto {
   checkpoint_id: string;
+  workspace_available?: boolean;
+  workspace_unavailable_reason?: string | null;
   workspace_drifted: boolean;
   current_git_head?: string | null;
   current_dirty_files: string[];
@@ -2432,6 +2436,7 @@ export interface WorkItemDetailDto {
   execution_spans: ExecutionSpanDto[];
   verification_evidence: WorkVerificationEvidenceDto[];
   checkpoints: ExecutionCheckpointDto[];
+  placement_decision?: PlacementDecisionRecordDto | null;
   review_status: string;
   delivery_kind?: string;
   has_implementation_evidence?: boolean;

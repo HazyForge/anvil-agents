@@ -83,7 +83,7 @@ pub use types::{
 pub use workspace::{
     UNBORN_BASELINE_MARKER, WorkspaceCheckpointSnapshot, capture_local_workspace_checkpoint,
     compute_workspace_fingerprint, compute_workspace_fingerprint_detailed, create_local_git_worktree,
-    init_local_git_workspace, inspect_local_workspace_diff,
+    init_local_git_workspace, inspect_committed_changes_since, inspect_local_workspace_diff,
     inspect_local_workspace_diff_with_baseline, inspect_local_worktrees,
     parse_git_status_changed_files, remove_local_git_worktree, resolve_cli_binary,
     sanitize_worktree_slug, summarize_touched_areas, validate_git_branch_name,

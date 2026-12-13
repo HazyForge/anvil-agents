@@ -814,6 +814,13 @@ export const bridgeApi = {
     ),
   getExecutionInbox: () =>
     getJson<{ ok: boolean; inbox: ExecutionInboxDto }>("/api/inbox"),
+  resolvePendingReply: (messageId: string) =>
+    postJson<{ ok: boolean; message_id: string }>(
+      `/api/pending-replies/${encodeURIComponent(messageId)}/resolve`,
+      {}
+    ),
+  evidenceArtifactUrl: (artifactPath: string) =>
+    `/api/evidence/artifact?path=${encodeURIComponent(artifactPath)}`,
   listAllWorkItems: (projectId?: string) => {
     const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
     return getJson<{ ok: boolean; items: WorkItemSummaryRow[] }>(`/api/work-items${qs}`);

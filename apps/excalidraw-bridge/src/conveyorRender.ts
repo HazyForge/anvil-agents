@@ -1448,15 +1448,16 @@ export function drawPortDock(
 
   // Dock-capture pulse ring when a parcel arrives or enters
   if (arrivingPulse) {
+    const baseAlpha = ctx.globalAlpha;
     const p = (now * 0.004) % 1;
     const c = toScreen(x + dock.w * 0.5, y + dock.d * 0.5, topZ + 0.1);
     ctx.beginPath();
     ctx.ellipse(c.x, c.y, (10 + p * 14) * zoom, (6 + p * 8) * zoom, 0, 0, Math.PI * 2);
     ctx.strokeStyle = pal.stroke;
-    ctx.globalAlpha = (1 - p) * 0.85;
+    ctx.globalAlpha = baseAlpha * (1 - p) * 0.85;
     ctx.lineWidth = 2.2;
     ctx.stroke();
-    ctx.globalAlpha = 1;
+    ctx.globalAlpha = baseAlpha;
   }
 
   // Crisp stencil tag centered on dock
@@ -1675,7 +1676,7 @@ export function drawConveyorParcel(
   const z = pos.z;
 
   ctx.save();
-  ctx.globalAlpha = opacity;
+  ctx.globalAlpha *= opacity;
 
   // Grounded contact shadow on the belt directly under the block
   const sh0 = toScreen(x + 0.08, y + 0.08, Math.max(0.46, z - 0.1));

@@ -929,6 +929,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             self_waiting_agents: 0,
             self_pressure_level: Some("healthy".into()),
             self_availability_label: Some("Available now".into()),
+            self_quota_summary: Some("Claude 88% · Codex 91%".into()),
             peers: vec![DaemonPeerViz {
                 node_id: remote_node_id,
                 label: "archlinux-wsl".into(),
@@ -947,6 +948,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
                 waiting_agents: 0,
                 pressure_level: Some("healthy".into()),
                 availability_label: Some("Available now".into()),
+                quota_summary: Some("Pi ready".into()),
             }],
         }),
         events,

@@ -1931,6 +1931,43 @@ impl LiveBridge {
         }
     }
 
+    pub async fn allowed_workspace_roots(&self) -> Vec<std::path::PathBuf> {
+        let mut roots = Vec::new();
+        if let Some(ref cli) = self.daemon_client {
+            if let Ok(projects) = cli.list_projects().await {
+                for proj in projects {
+                    if let Some(ws) = proj.workspace_path
+                        && !ws.trim().is_empty()
+                    {
+                        roots.push(std::path::PathBuf::from(ws));
+                    }
+                    for rep in proj.replicas {
+                        if !rep.path.trim().is_empty() {
+                            roots.push(std::path::PathBuf::from(rep.path));
+                        }
+                    }
+                }
+            }
+        } else {
+            let registry = self.inner.read().await.registry.clone();
+            if let Ok(projects) = registry.list_projects().await {
+                for proj in projects {
+                    if let Some(b) = proj.properties.git_repo.as_acquired()
+                        && !b.path.trim().is_empty()
+                    {
+                        roots.push(std::path::PathBuf::from(&b.path));
+                    }
+                    for rep in &proj.properties.workspace_replicas {
+                        if !rep.path.trim().is_empty() {
+                            roots.push(std::path::PathBuf::from(&rep.path));
+                        }
+                    }
+                }
+            }
+        }
+        roots
+    }
+
     pub async fn list_profiles(&self) -> Result<anvil_protocol::ProfileCatalogDto, String> {
         if let Some(ref cli) = self.daemon_client {
             return cli.list_profiles().await;
@@ -2602,6 +2639,30 @@ impl LiveBridge {
                     .find(|m| m.node_id == nid || m.node_label.eq_ignore_ascii_case(lbl))
             })
         };
+        let summarize_quotas = |cap: Option<&anvil_protocol::MachineCapacityDto>| -> Option<String> {
+            let parts: Vec<String> = cap?
+                .provider_quotas
+                .iter()
+                .filter_map(|q| {
+                    if q.status == "ok" {
+                        let min_pct = q
+                            .windows
+                            .iter()
+                            .map(|w| w.remaining_percent)
+                            .fold(f64::INFINITY, f64::min);
+                        if min_pct.is_finite() {
+                            Some(format!("{} {:.0}%", q.display_name, min_pct))
+                        } else {
+                            Some(format!("{} ok", q.display_name))
+                        }
+                    } else {
+                        Some(format!("{} ({})", q.display_name, q.status))
+                    }
+                })
+                .take(3)
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(" · "))
+        };
         let peers = cluster
             .as_ref()
             .map(|c| {
@@ -2629,6 +2690,7 @@ impl LiveBridge {
                             waiting_agents: cap.map(|m| m.waiting_agents_count).unwrap_or(0),
                             pressure_level: cap.map(|m| format!("{:?}", m.pressure_level).to_lowercase()),
                             availability_label: cap.map(|m| m.estimated_availability.clone()),
+                            quota_summary: summarize_quotas(cap),
                         }
                     })
                     .collect()
@@ -2662,6 +2724,7 @@ impl LiveBridge {
             self_waiting_agents: self_cap.map(|m| m.waiting_agents_count).unwrap_or(0),
             self_pressure_level: self_cap.map(|m| format!("{:?}", m.pressure_level).to_lowercase()),
             self_availability_label: self_cap.map(|m| m.estimated_availability.clone()),
+            self_quota_summary: summarize_quotas(self_cap),
             peers,
         })
     }
@@ -10362,7 +10425,17 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> Option<VizEvent> {
 
 fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
     let mapped = match ev {
-        ProjectEvent::ComposableContextChanged { .. } => return None,
+        ProjectEvent::ComposableContextChanged { context, action } => {
+            VizEvent::ComposableContextUpdated {
+                context_id: context.id,
+                name: context.name,
+                kind: format!("{:?}", context.kind).to_ascii_lowercase(),
+                scope: format!("{:?}", context.scope),
+                enabled: context.enabled && action != "deleted",
+                action,
+                directive_preview: context.directive.chars().take(220).collect(),
+            }
+        }
         ProjectEvent::ProjectUpserted { project } => VizEvent::ProjectUpserted {
             project_id: project.id.to_string(),
             name: project.name,
