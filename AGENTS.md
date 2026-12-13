@@ -14,13 +14,6 @@ This repository was reset to a clean slate from the legacy Go/Kubernetes operato
 - **No unsolicited PRs or tickets:** Do not open pull requests or create issues/tickets unless explicitly requested.
 - **Linear, safe Git hygiene:** Check whether `master` moved before starting and stay current. Preserve unrelated work. Use ordinary linear commits and pushes—never force-push or weaken remote protections.
 - **Side work only when explicitly requested:** Keep `master` as the sole local branch by default and never let branches or worktrees pile up. Only spin up a temporary linked worktree when the user specifically asks to work on the side (or genuine parallel isolation is required); place temporary worktrees outside this checkout and outside `HAZYFORGE` (e.g. `~/CodingFiles/_worktrees/anvil-agents/<task>`—never feature-suffixed sibling clones inside `HAZYFORGE`). Fold accepted work back onto `master`, refresh prod, and remove the temporary worktree promptly after verification.
-- **Isolated Dev & Destructive-Test Lab (Lenovo / Omarchy Linux):**
-  - Never run destructive multi-node tests, `--fresh-start` wipes, or experimental chaos runs against the live WSL/Arch `Main` prod instance (`4177`/`4180`/`4181`).
-  - Use `./scripts/anvil-lab.sh` to build on fast WSL and run Bubblewrap-sandboxed (`bwrap`), btrfs-snapshottable multi-node Anvil clusters on `ssh lenovo` (`~/anvil-lab/`, ports `14177+`/`14180+`, isolated PID/UTS/filesystem with host `/home` unmounted):
-    - `./scripts/anvil-lab.sh sync [--debug|--release|--from-prod]` — build on WSL and push binaries + Studio UI to Lenovo without touching local prod.
-    - `./scripts/anvil-lab.sh up [env] [--nodes 2|3] [--with-llm|--no-llm] [--fresh]` — boot an isolated sandboxed cluster + Studio UI.
-    - `./scripts/anvil-lab.sh snapshot <env> <name>` / `restore <env> <name>` / `reset <env>` / `kill-node <env> <node>` / `destroy <env>` — instant btrfs CoW snapshots, chaos failover, and full destructive wipes.
-    - `./scripts/anvil-lab.sh tunnel [env] --bg` — forward Lab Studio (`http://127.0.0.1:14177`) and Leader (`http://127.0.0.1:14180`) locally alongside prod (`4177`/`4180`).
 
 ## Code & Verification
 
