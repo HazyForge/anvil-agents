@@ -311,6 +311,10 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
     };
     let config = GoalDirectorConfigDto {
         last_decision_summary: Some("Staged one task on hazy-trade.".into()),
+        project_quota_shares: std::collections::BTreeMap::from([
+            ("hazy-trade".into(), 45.0),
+            ("scout".into(), 25.0),
+        ]),
         ..GoalDirectorConfigDto::default()
     };
     let dispatch = GoalDispatchDto {
@@ -385,6 +389,20 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
         goals: vec![goal.clone()],
         dispatches: vec![dispatch.clone()],
         analytics: analytics.clone(),
+        project_allocations: vec![anvil_protocol::ProjectQuotaAllocationInsightDto {
+            project_id: "hazy-trade".into(),
+            project_name: "Hazy Trade".into(),
+            configured_share_percent: Some(45.0),
+            effective_target_percent: 64.3,
+            recent_goal_dispatches: 1,
+            actual_goal_share_percent: 100.0,
+            recent_project_runs: 2,
+            recent_project_tokens: 15_000,
+            actual_usage_share_percent: 100.0,
+            deficit_percent: -35.7,
+            hours_since_last_goal_dispatch: Some(0.5),
+            priority_rank: 2,
+        }],
         cluster_idle: true,
         idle_secs: 4200,
         active_builders_count: 0,

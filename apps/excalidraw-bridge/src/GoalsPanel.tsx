@@ -7,8 +7,20 @@ import type {
   GoalDirectorConfigDto,
   GoalDirectorOverviewDto,
   GoalDispatchDto,
+  ProjectQuotaAllocationInsightDto,
   ProjectSnapshot,
 } from "./types";
+
+const SHARE_PALETTE = [
+  "#2563eb",
+  "#059669",
+  "#d97706",
+  "#7c3aed",
+  "#0891b2",
+  "#db2777",
+  "#4f46e5",
+  "#65a30d",
+];
 
 interface GoalsPanelProps {
   connected: boolean;
@@ -100,6 +112,15 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
   const [policyDraft, setPolicyDraft] = useState<GoalDirectorConfigDto | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
 
+  // Soft project quota priority share editor draft (project_id -> editable percentage 0..100)
+  const [shareDraft, setShareDraft] = useState<Record<string, number>>({});
+  const [sharesDirty, setSharesDirty] = useState(false);
+  const [savingShares, setSavingShares] = useState(false);
+  const sharesDirtyRef = useRef(false);
+  useEffect(() => {
+    sharesDirtyRef.current = sharesDirty;
+  }, [sharesDirty]);
+
   // Keep callback refs stable so parent re-renders never trigger redundant GET /api/goals loops.
   const onToastRef = useRef(onToast);
   const onOverviewChangedRef = useRef(onOverviewChanged);
@@ -118,6 +139,15 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
       if (res?.overview) {
         setOverview(res.overview);
         setPolicyDraft(res.overview.config);
+        if (!sharesDirtyRef.current) {
+          const nextShares: Record<string, number> = {};
+          for (const alloc of res.overview.project_allocations ?? []) {
+            nextShares[alloc.project_id] = Number(
+              (alloc.configured_share_percent ?? alloc.effective_target_percent).toFixed(1)
+            );
+          }
+          setShareDraft(nextShares);
+        }
         onOverviewChangedRef.current?.(res.overview);
       }
     } catch (e) {
@@ -287,6 +317,83 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
       onToast(`Update policy failed: ${String(err)}`);
     } finally {
       setSavingPolicy(false);
+    }
+  };
+
+  const allocations: ProjectQuotaAllocationInsightDto[] = overview?.project_allocations ?? [];
+
+  const handleShareChange = (projectId: string, value: number) => {
+    const clamped = Math.max(0, Math.min(100, Number.isFinite(value) ? value : 0));
+    setShareDraft((prev) => ({ ...prev, [projectId]: Math.round(clamped * 10) / 10 }));
+    setSharesDirty(true);
+  };
+
+  const handleNormalizeShares = () => {
+    if (allocations.length === 0) return;
+    const vals = allocations.map((a) => Math.max(0, shareDraft[a.project_id] ?? a.effective_target_percent));
+    const sum = vals.reduce((acc, v) => acc + v, 0);
+    const next: Record<string, number> = {};
+    if (sum <= 0) {
+      const eq = Math.round((1000 / allocations.length)) / 10;
+      allocations.forEach((a) => {
+        next[a.project_id] = eq;
+      });
+    } else {
+      let running = 0;
+      allocations.forEach((a, idx) => {
+        if (idx === allocations.length - 1) {
+          next[a.project_id] = Math.max(0, Math.round((100 - running) * 10) / 10);
+        } else {
+          const norm = Math.round(((vals[idx] / sum) * 100) * 10) / 10;
+          next[a.project_id] = norm;
+          running += norm;
+        }
+      });
+    }
+    setShareDraft(next);
+    setSharesDirty(true);
+  };
+
+  const handleEqualSplitShares = async () => {
+    if (!overview) return;
+    setSavingShares(true);
+    try {
+      await bridgeApi.updateGoalDirectorConfig({
+        ...overview.config,
+        project_quota_shares: {},
+      });
+      setSharesDirty(false);
+      sharesDirtyRef.current = false;
+      onToast("Reset project quota priorities to equal soft split");
+      await loadOverview();
+    } catch (err) {
+      onToast(`Reset shares failed: ${String(err)}`);
+    } finally {
+      setSavingShares(false);
+    }
+  };
+
+  const handleSaveShares = async () => {
+    if (!overview) return;
+    setSavingShares(true);
+    try {
+      const cleaned: Record<string, number> = {};
+      for (const a of allocations) {
+        const raw = shareDraft[a.project_id] ?? a.effective_target_percent;
+        cleaned[a.project_id] = Math.max(0, Math.min(100, Math.round(raw * 10) / 10));
+      }
+      await bridgeApi.updateGoalDirectorConfig({
+        ...overview.config,
+        project_quota_shares: cleaned,
+      });
+      setSharesDirty(false);
+      sharesDirtyRef.current = false;
+      onToast("Saved soft project quota priorities");
+      await loadOverview();
+    } catch (err) {
+      onToast(`Save shares failed: ${String(err)}`);
+    } finally {
+      setSavingShares(false);
     }
   };
 
@@ -737,6 +844,237 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
           </div>
         )}
       </div>
+
+      {/* Soft Project Quota Priority Shares */}
+      {allocations.length > 0 && (() => {
+        const ordered = [...allocations].sort((a, b) => a.project_id.localeCompare(b.project_id));
+        const draftSum = ordered.reduce(
+          (acc, a) => acc + Math.max(0, shareDraft[a.project_id] ?? a.effective_target_percent),
+          0
+        );
+        const effectivePreview = (a: ProjectQuotaAllocationInsightDto) => {
+          const raw = Math.max(0, shareDraft[a.project_id] ?? a.effective_target_percent);
+          if (draftSum <= 0) return 100 / ordered.length;
+          return (raw / draftSum) * 100;
+        };
+        return (
+          <div className="card">
+            <div className="card-title">
+              <span>Project Quota Priorities (Soft)</span>
+              <span
+                className="badge"
+                style={{ background: "#ecfeff", color: "#155e75", fontWeight: 600 }}
+                title="Soft priority weights — guides autonomous quota-reset runs without hard-capping or starving projects"
+              >
+                Soft · Never Blocks
+              </span>
+            </div>
+            <p style={{ margin: "0 0 8px", fontSize: 11, color: "#475569" }}>
+              Editable priority share for quota-reset autonomous work. Higher-% projects get more
+              runs while smaller projects still rotate in — never a hard limit.
+            </p>
+
+            {/* Stacked visual share bar */}
+            <div
+              style={{
+                display: "flex",
+                height: 10,
+                borderRadius: 999,
+                overflow: "hidden",
+                background: "#e2e8f0",
+                marginBottom: 8,
+              }}
+              aria-label="Soft project quota priority distribution"
+            >
+              {ordered.map((a, idx) => {
+                const pct = effectivePreview(a);
+                if (pct <= 0) return null;
+                return (
+                  <div
+                    key={a.project_id}
+                    style={{
+                      width: `${pct}%`,
+                      background: SHARE_PALETTE[idx % SHARE_PALETTE.length],
+                      transition: "width 140ms ease",
+                    }}
+                    title={`${a.project_name}: ${pct.toFixed(1)}% soft target`}
+                  />
+                );
+              })}
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+              {ordered.map((a, idx) => {
+                const color = SHARE_PALETTE[idx % SHARE_PALETTE.length];
+                const rawVal = shareDraft[a.project_id] ?? a.effective_target_percent;
+                const normPct = effectivePreview(a);
+                const statusBadge =
+                  a.deficit_percent >= 5
+                    ? { bg: "#dcfce7", fg: "#166534", label: `+${a.deficit_percent.toFixed(0)}% due` }
+                    : a.deficit_percent <= -5
+                    ? { bg: "#fef3c7", fg: "#92400e", label: `${a.deficit_percent.toFixed(0)}% ahead` }
+                    : { bg: "#f1f5f9", fg: "#475569", label: "balanced" };
+                return (
+                  <div
+                    key={a.project_id}
+                    style={{
+                      border: "1px solid #e2e8f0",
+                      borderRadius: 7,
+                      padding: "6px 8px",
+                      background: "#f8fafc",
+                      fontSize: 11,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 6,
+                        marginBottom: 4,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <span
+                          style={{
+                            width: 8,
+                            height: 8,
+                            borderRadius: 999,
+                            background: color,
+                            flexShrink: 0,
+                          }}
+                        />
+                        <strong style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {a.project_name}
+                        </strong>
+                        <span className="badge" style={{ fontSize: 9.5 }}>
+                          #{a.priority_rank}
+                        </span>
+                      </div>
+                      <span
+                        className="badge"
+                        style={{
+                          background: statusBadge.bg,
+                          color: statusBadge.fg,
+                          fontSize: 9.5,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {statusBadge.label}
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        marginBottom: 3,
+                      }}
+                    >
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={rawVal}
+                        onChange={(e) => handleShareChange(a.project_id, Number(e.target.value))}
+                        aria-label={`${a.project_name} soft quota priority percentage`}
+                        style={{ flex: 1, accentColor: color }}
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={rawVal}
+                        onChange={(e) => handleShareChange(a.project_id, Number(e.target.value))}
+                        aria-label={`${a.project_name} priority percent input`}
+                        style={{ width: 52, textAlign: "right", fontSize: 11, padding: "2px 4px" }}
+                      />
+                      <span style={{ color: "#475569", fontSize: 11, width: 12 }}>%</span>
+                      {Math.abs(draftSum - 100) > 0.5 && (
+                        <span
+                          style={{
+                            fontSize: 10,
+                            color: "#64748b",
+                            whiteSpace: "nowrap",
+                            minWidth: 48,
+                            textAlign: "right",
+                          }}
+                          title="Effective normalized soft share"
+                        >
+                          → {normPct.toFixed(0)}%
+                        </span>
+                      )}
+                    </div>
+
+                    <div style={{ fontSize: 10, color: "#64748b", display: "flex", justifyContent: "space-between", gap: 6 }}>
+                      <span>
+                        7d goal share: <strong>{a.actual_goal_share_percent.toFixed(0)}%</strong> (
+                        {a.recent_goal_dispatches}{" "}
+                        {a.recent_goal_dispatches === 1 ? "run" : "runs"})
+                      </span>
+                      <span>
+                        {a.recent_project_tokens > 0
+                          ? `${fmtTokens(a.recent_project_tokens)} tok`
+                          : typeof a.hours_since_last_goal_dispatch === "number"
+                          ? `last ${a.hours_since_last_goal_dispatch.toFixed(1)}h ago`
+                          : "awaiting turn"}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                marginTop: 8,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ fontSize: 10.5, color: "#64748b" }}>
+                Total input: <strong>{draftSum.toFixed(0)}%</strong>
+                {Math.abs(draftSum - 100) > 0.5 ? " (auto-normalized to 100%)" : ""}
+              </div>
+              <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  disabled={!connected || savingShares}
+                  onClick={handleNormalizeShares}
+                  title="Scale current sliders cleanly to sum to 100%"
+                >
+                  Normalize 100%
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  disabled={!connected || savingShares}
+                  onClick={() => void handleEqualSplitShares()}
+                  title="Reset all projects to an equal soft share"
+                >
+                  Equal Split
+                </button>
+                <button
+                  type="button"
+                  className="primary-btn"
+                  style={{ fontSize: 11, padding: "4px 10px" }}
+                  disabled={!connected || savingShares || !sharesDirty}
+                  onClick={() => void handleSaveShares()}
+                >
+                  {savingShares ? "Saving…" : sharesDirty ? "Save Priorities" : "Saved ✓"}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Daily Quota Pace & Per-Model Usage */}
       <div className="card">

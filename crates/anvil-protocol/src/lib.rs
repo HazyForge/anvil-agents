@@ -40,7 +40,8 @@ pub use goals::{
     DailyModelUsageDto, DailyProviderUsageDto, DailyUsageAnalyticsDto, GlobalGoalDto,
     GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto,
     GoalDirectorOverviewDto, GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchStatus,
-    GoalProgressNoteDto, ProviderPaceInsightDto,
+    GoalProgressNoteDto, ProjectQuotaAllocationInput, ProjectQuotaAllocationInsightDto,
+    ProviderPaceInsightDto, compute_project_quota_allocations, sanitize_project_quota_shares,
 };
 pub use node::{
     ClusterHealthState, ClusterStatus, DiscoveredMeshPeer, FailoverPolicy, LOCAL_NODE_ALIAS,

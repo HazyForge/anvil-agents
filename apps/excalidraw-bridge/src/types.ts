@@ -1903,6 +1903,22 @@ export interface GoalDirectorConfigDto {
   next_evaluation_at?: string | null;
   last_evaluation_at?: string | null;
   last_decision_summary?: string | null;
+  project_quota_shares?: Record<string, number>;
+}
+
+export interface ProjectQuotaAllocationInsightDto {
+  project_id: string;
+  project_name: string;
+  configured_share_percent?: number | null;
+  effective_target_percent: number;
+  recent_goal_dispatches: number;
+  actual_goal_share_percent: number;
+  recent_project_runs: number;
+  recent_project_tokens: number;
+  actual_usage_share_percent: number;
+  deficit_percent: number;
+  hours_since_last_goal_dispatch?: number | null;
+  priority_rank: number;
 }
 
 export interface DailyProviderUsageDto {
@@ -1961,6 +1977,7 @@ export interface GoalDirectorOverviewDto {
   goals: GlobalGoalDto[];
   dispatches: GoalDispatchDto[];
   analytics: DailyUsageAnalyticsDto;
+  project_allocations?: ProjectQuotaAllocationInsightDto[];
   cluster_idle: boolean;
   idle_secs: number;
   active_builders_count: number;

@@ -4820,3 +4820,157 @@ async fn scheduled_system_ops_and_low_disk_auto_cleanup_guard() {
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn goal_director_project_quota_shares_track_usage_and_soft_rank_without_starvation() {
+    use std::collections::BTreeMap;
+    use anvil_projects::Project;
+    use anvil_protocol::{
+        DaemonEvent, GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode,
+        GoalDirectorConfigDto, GoalDispatchDto, GoalDispatchStatus,
+    };
+
+    let dir = temp_dir("gd-project-shares");
+    let rt = AnvilRuntime::start(test_config(Some(dir.clone()), "node-shares"))
+        .await
+        .expect("start runtime");
+
+    for (id, name) in [
+        ("hazy-trade", "Hazy Trade"),
+        ("anvil-agents", "Anvil Agents"),
+        ("scout", "Scout"),
+        ("wishlist", "Wishlist"),
+    ] {
+        rt.registry()
+            .register_project(Project::new(id, name))
+            .await
+            .unwrap();
+    }
+
+    // Configure soft target shares: 40 / 30 / 20 / 10.
+    let mut cfg = GoalDirectorConfigDto::default();
+    cfg.project_quota_shares = BTreeMap::from([
+        ("hazy-trade".into(), 40.0),
+        ("anvil-agents".into(), 30.0),
+        ("scout".into(), 20.0),
+        ("wishlist".into(), 10.0),
+    ]);
+    let saved = rt.update_goal_director_config(cfg);
+    assert_eq!(saved.project_quota_shares.get("hazy-trade"), Some(&40.0));
+
+    // Seed an active global goal and one completed Goal Director dispatch on hazy-trade + builder usage.
+    let goal = GlobalGoalDto {
+        id: "goal-shares-1".into(),
+        title: "Idle Reviews".into(),
+        description: "Review code".into(),
+        kind: GlobalGoalKind::Evergreen,
+        status: GlobalGoalStatus::Active,
+        priority: 20,
+        target_projects: vec!["*".into()],
+        excluded_projects: Vec::new(),
+        preferred_providers: Vec::new(),
+        preferred_harnesses: Vec::new(),
+        autonomy: GoalAutonomyMode::PreFlightVeto,
+        cooldown_secs: 1800,
+        last_dispatched_at: None,
+        dispatch_count: 1,
+        completed_count: 1,
+        vetoed_count: 0,
+        progress_notes: Vec::new(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    rt.upsert_global_goal(goal).unwrap();
+
+    // Record one completed dispatch on hazy-trade and one vetoed dispatch on wishlist (vetoed must not count).
+    let now = chrono::Utc::now();
+    rt.store()
+        .upsert_goal_dispatch(&GoalDispatchDto {
+            id: "gd-ht-1".into(),
+            goal_id: "goal-shares-1".into(),
+            goal_title: "Idle Reviews".into(),
+            project_id: "hazy-trade".into(),
+            title: "Audit parser".into(),
+            prompt: "Audit".into(),
+            provider: "openai-codex".into(),
+            window_id: None,
+            required_harness: "codex".into(),
+            required_model: None,
+            rationale: "test".into(),
+            status: GoalDispatchStatus::Completed,
+            created_at: now - chrono::Duration::hours(2),
+            execute_at: None,
+            dispatched_at: Some(now - chrono::Duration::hours(2)),
+            resolved_at: Some(now - chrono::Duration::hours(1)),
+            resolution_note: None,
+            signal_id: None,
+            work_item_id: None,
+            remaining_percent_at_plan: Some(85.0),
+            reset_after_secs_at_plan: Some(3600),
+        })
+        .unwrap();
+    rt.store()
+        .upsert_goal_dispatch(&GoalDispatchDto {
+            id: "gd-wl-vetoed".into(),
+            goal_id: "goal-shares-1".into(),
+            goal_title: "Idle Reviews".into(),
+            project_id: "wishlist".into(),
+            title: "Vetoed check".into(),
+            prompt: "Check".into(),
+            provider: "openai-codex".into(),
+            window_id: None,
+            required_harness: "codex".into(),
+            required_model: None,
+            rationale: "test".into(),
+            status: GoalDispatchStatus::Vetoed,
+            created_at: now - chrono::Duration::hours(1),
+            execute_at: None,
+            dispatched_at: None,
+            resolved_at: Some(now - chrono::Duration::minutes(55)),
+            resolution_note: Some("vetoed".into()),
+            signal_id: None,
+            work_item_id: None,
+            remaining_percent_at_plan: Some(85.0),
+            reset_after_secs_at_plan: Some(3600),
+        })
+        .unwrap();
+
+    // Emit token usage on hazy-trade so project_daily_usage rollup records it.
+    let _ = rt.emit_event(DaemonEvent::BuilderTokenUsage {
+        project_id: "hazy-trade".into(),
+        thread_id: "thr-1".into(),
+        worker_id: "node-shares".into(),
+        harness: "codex".into(),
+        model: "gpt-6.3-astra".into(),
+        input_tokens: 12_000,
+        output_tokens: 3_000,
+        cached_input_tokens: 0,
+    });
+
+    let ov = rt.goal_director_overview(7).await;
+    assert_eq!(ov.project_allocations.len(), 4);
+    assert_eq!(ov.project_allocations[0].project_id, "anvil-agents");
+    assert_eq!(ov.project_allocations[0].priority_rank, 1);
+
+    let ht = ov
+        .project_allocations
+        .iter()
+        .find(|p| p.project_id == "hazy-trade")
+        .unwrap();
+    assert_eq!(ht.recent_goal_dispatches, 1);
+    assert_eq!(ht.recent_project_runs, 1);
+    assert_eq!(ht.recent_project_tokens, 15_000);
+    assert!((ht.actual_goal_share_percent - 100.0).abs() < 0.01);
+    assert!(ht.deficit_percent < 0.0);
+
+    let wl = ov
+        .project_allocations
+        .iter()
+        .find(|p| p.project_id == "wishlist")
+        .unwrap();
+    assert_eq!(wl.recent_goal_dispatches, 0);
+    assert!((wl.effective_target_percent - 10.0).abs() < 0.01);
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

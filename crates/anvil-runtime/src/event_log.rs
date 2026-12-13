@@ -5,6 +5,7 @@
 //! - Device pairing codes, SHA-256 bearer token auth & revocation
 //! - Notification hook registry & persisted election `(term, voted_for)` metadata
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -290,6 +291,19 @@ impl DaemonStore {
             );
             CREATE INDEX IF NOT EXISTS idx_model_daily_usage_date
                 ON model_daily_usage(date_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS project_daily_usage (
+                date_utc TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                runs_count INTEGER NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                cached_input_tokens INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (date_utc, project_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_project_daily_usage_date
+                ON project_daily_usage(date_utc DESC);
 
             CREATE TABLE IF NOT EXISTS execution_spans (
                 span_id TEXT PRIMARY KEY,
@@ -2441,6 +2455,11 @@ impl DaemonStore {
                 params![cutoff_date],
             )
             .map_err(sqlite_err)?;
+            tx.execute(
+                "DELETE FROM project_daily_usage WHERE date_utc < ?1",
+                params![cutoff_date],
+            )
+            .map_err(sqlite_err)?;
 
             tx.commit().map_err(sqlite_err)?;
             Ok(())
@@ -2523,6 +2542,91 @@ impl DaemonStore {
             let mut out = Vec::new();
             for row in rows {
                 out.push(row.map_err(sqlite_err)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Aggregate per-project runs and total tokens `(runs_count, input_tokens + output_tokens)`
+    /// over the last `days` UTC days.
+    pub fn query_project_usage_summary(&self, days: u32) -> Result<BTreeMap<String, (u64, u64)>> {
+        let days = days.clamp(1, 90);
+        let cutoff = (Utc::now() - Duration::days((days as i64) - 1))
+            .format("%Y-%m-%d")
+            .to_string();
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT project_id, SUM(runs_count), SUM(input_tokens + output_tokens)
+                     FROM project_daily_usage
+                     WHERE date_utc >= ?1
+                     GROUP BY project_id",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![cutoff], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                })
+                .map_err(sqlite_err)?;
+            let mut out = BTreeMap::new();
+            for row in rows {
+                let (pid, runs, tokens) = row.map_err(sqlite_err)?;
+                let key = pid.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    let entry = out.entry(key).or_insert((0, 0));
+                    entry.0 += runs;
+                    entry.1 += tokens;
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Aggregate per-project non-vetoed/non-skipped Goal Director dispatches `(count, latest_ts)`
+    /// over the last `days` days for soft quota-allocation tracking.
+    pub fn query_project_goal_dispatch_summary(
+        &self,
+        days: u32,
+    ) -> Result<BTreeMap<String, (u64, Option<DateTime<Utc>>)>> {
+        let days = days.clamp(1, 90);
+        let cutoff = format_ts(&(Utc::now() - Duration::days(days as i64)));
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT dispatch_json FROM goal_dispatches
+                     WHERE created_at >= ?1
+                     ORDER BY created_at DESC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![cutoff], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out: BTreeMap<String, (u64, Option<DateTime<Utc>>)> = BTreeMap::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                let Ok(d) = serde_json::from_str::<GoalDispatchDto>(&raw) else {
+                    continue;
+                };
+                if matches!(
+                    d.status,
+                    GoalDispatchStatus::Vetoed | GoalDispatchStatus::Skipped
+                ) {
+                    continue;
+                }
+                let key = d.project_id.trim().to_ascii_lowercase();
+                if key.is_empty() {
+                    continue;
+                }
+                let ts = d.dispatched_at.unwrap_or(d.created_at);
+                let entry = out.entry(key).or_insert((0, None));
+                entry.0 += 1;
+                if entry.1.is_none_or(|prev| ts > prev) {
+                    entry.1 = Some(ts);
+                }
             }
             Ok(out)
         })
@@ -3587,6 +3691,7 @@ fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnve
             .map_err(sqlite_err)?;
         }
         DaemonEvent::BuilderTokenUsage {
+            project_id,
             harness,
             model,
             input_tokens,
@@ -3595,6 +3700,7 @@ fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnve
             ..
         } if *input_tokens > 0 || *output_tokens > 0 => {
             let date_utc = envelope.timestamp.format("%Y-%m-%d").to_string();
+            let ts_str = format_ts(&envelope.timestamp);
             let norm_model = if model.trim().is_empty() {
                 format!("{harness}:default")
             } else {
@@ -3610,11 +3716,21 @@ fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnve
                 *input_tokens,
                 *output_tokens,
                 *cached_input_tokens,
-                &format_ts(&envelope.timestamp),
+                &ts_str,
+            )?;
+            record_project_usage_tx(
+                tx,
+                &date_utc,
+                project_id,
+                *input_tokens,
+                *output_tokens,
+                *cached_input_tokens,
+                &ts_str,
             )?;
         }
         DaemonEvent::LlmUsageRecorded {
             lane,
+            project_id,
             model,
             input_tokens,
             output_tokens,
@@ -3622,6 +3738,7 @@ fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnve
             ..
         } if *input_tokens > 0 || *output_tokens > 0 => {
             let date_utc = envelope.timestamp.format("%Y-%m-%d").to_string();
+            let ts_str = format_ts(&envelope.timestamp);
             let norm_model = model
                 .as_deref()
                 .map(str::trim)
@@ -3638,8 +3755,19 @@ fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnve
                 *input_tokens,
                 *output_tokens,
                 *cached_input_tokens,
-                &format_ts(&envelope.timestamp),
+                &ts_str,
             )?;
+            if let Some(pid) = project_id.as_deref() {
+                record_project_usage_tx(
+                    tx,
+                    &date_utc,
+                    pid,
+                    *input_tokens,
+                    *output_tokens,
+                    *cached_input_tokens,
+                    &ts_str,
+                )?;
+            }
         }
         DaemonEvent::ExecutionSpanRecorded { span } => {
             let span_json = serde_json::to_string(span)?;
@@ -3762,6 +3890,43 @@ fn record_model_usage_tx(
             provider,
             harness,
             model,
+            input_tokens as i64,
+            output_tokens as i64,
+            cached_input_tokens as i64,
+            updated_at,
+        ],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn record_project_usage_tx(
+    tx: &rusqlite::Transaction<'_>,
+    date_utc: &str,
+    project_id: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_input_tokens: u64,
+    updated_at: &str,
+) -> Result<()> {
+    let pid = project_id.trim().to_ascii_lowercase();
+    if pid.is_empty() {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO project_daily_usage (
+            date_utc, project_id, runs_count,
+            input_tokens, output_tokens, cached_input_tokens, updated_at
+         ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)
+         ON CONFLICT(date_utc, project_id) DO UPDATE SET
+            runs_count = project_daily_usage.runs_count + 1,
+            input_tokens = project_daily_usage.input_tokens + excluded.input_tokens,
+            output_tokens = project_daily_usage.output_tokens + excluded.output_tokens,
+            cached_input_tokens = project_daily_usage.cached_input_tokens + excluded.cached_input_tokens,
+            updated_at = excluded.updated_at",
+        params![
+            date_utc,
+            pid,
             input_tokens as i64,
             output_tokens as i64,
             cached_input_tokens as i64,

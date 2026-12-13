@@ -71,11 +71,13 @@ use anvil_protocol::{
     PeerFsDiffRequest, PeerFsDiffResponse, PeerFsTreeRequest, PeerFsTreeResponse,
     PeerOpsWsServerFrame, PeerRuntimeSnapshot, PeerTelemetryRequest, PeerTelemetryResponse,
     PmInboxItemDto, ProfileCatalogDto, ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto,
-    ProviderBackoffDto, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto, QuestionPromptSource,
+    ProjectQuotaAllocationInput, ProjectQuotaAllocationInsightDto, ProviderBackoffDto,
+    QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto, QuestionPromptSource,
     QuestionPromptStatus, ReconciliationStrategy, ReconciliationSummaryDto, ReplicatedKbDoc,
     RuntimeProfileDto, RuntimeSnapshotDto, StructuredQuestionDto, SubscriptionQuotasSnapshot,
     TelemetryThresholdBreach, TelemetryWatchConfig, WireError, WireErrorCode, WorkspaceHostStatus,
     WorkspaceReplicaDto, WorkspaceSyncConflictDto, WorkspaceSyncResolution,
+    compute_project_quota_allocations,
 };
 use anvil_workers::{
     BuilderQuestionAnswer, BuilderQuestionItem, BuilderUserInputResolution, CanonicalThreadEvent,
@@ -3476,17 +3478,52 @@ impl AnvilRuntime {
             })
     }
 
+    pub async fn project_quota_allocations(
+        &self,
+        days: u32,
+    ) -> Vec<ProjectQuotaAllocationInsightDto> {
+        let cfg = self.goal_director_config();
+        let projects = self.list_project_overviews().await.unwrap_or_default();
+        let usage = self
+            .daemon_store
+            .query_project_usage_summary(days)
+            .unwrap_or_default();
+        let dispatches = self
+            .daemon_store
+            .query_project_goal_dispatch_summary(days)
+            .unwrap_or_default();
+        let inputs: Vec<ProjectQuotaAllocationInput> = projects
+            .into_iter()
+            .map(|p| {
+                let key = p.project_id.trim().to_ascii_lowercase();
+                let (runs, tokens) = usage.get(&key).copied().unwrap_or((0, 0));
+                let (goal_runs, last_dispatch_at) = dispatches.get(&key).copied().unwrap_or((0, None));
+                ProjectQuotaAllocationInput {
+                    project_id: p.project_id,
+                    project_name: p.name,
+                    recent_goal_dispatches: goal_runs,
+                    recent_project_runs: runs,
+                    recent_project_tokens: tokens,
+                    last_goal_dispatch_at: last_dispatch_at,
+                }
+            })
+            .collect();
+        compute_project_quota_allocations(&inputs, &cfg.project_quota_shares, Utc::now())
+    }
+
     pub async fn goal_director_overview(&self, days: u32) -> GoalDirectorOverviewDto {
         let config = self.goal_director_config();
         let goals = self.daemon_store.list_global_goals().unwrap_or_default();
         let dispatches = self.daemon_store.list_goal_dispatches(50).unwrap_or_default();
         let analytics = self.daily_usage_analytics(days, None).await;
+        let project_allocations = self.project_quota_allocations(days).await;
         let (cluster_idle, idle_secs, active_builders_count) = self.cluster_idle_snapshot().await;
         GoalDirectorOverviewDto {
             config,
             goals,
             dispatches,
             analytics,
+            project_allocations,
             cluster_idle,
             idle_secs,
             active_builders_count,

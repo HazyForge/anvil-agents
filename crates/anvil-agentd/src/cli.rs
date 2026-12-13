@@ -105,7 +105,7 @@ fn print_subcommand_help(cmd: &str, sub: Option<&str>) {
             "Usage:\n  anvil-agentd schedules <list|add|pause|resume|fire|delete> [options] [conn-opts]\n  anvil-agentd schedules add --title \"...\" --prompt \"...\" (--every 24h | --after 10m) [--ops [--node HOST|all]] [--project '*'|<slug>] [--exclude a,b] [--agent <profile_id>] [--skip-if-unchanged true|false]"
         ),
         ("goal" | "goals", _) => println!(
-            "Usage:\n  anvil-agentd goals <list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|config> [options] [conn-opts]"
+            "Usage:\n  anvil-agentd goals <list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|shares|config> [options] [conn-opts]"
         ),
         ("sync", _) => println!(
             "Usage:\n  anvil-agentd sync <project-id> --to <node> [--from <node>] [--path <dir>] [--promote] [conn-opts]"
@@ -165,7 +165,7 @@ MESSAGE & CLIENT COMMANDS:
                             Manage application-level Composable Contexts (laws, guardrails, skills)
   schedules <list|add|pause|resume|fire|delete> [options]
                             Manage Global Scheduler timers (single project or `*` all projects)
-  goals <list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|config> [options]
+  goals <list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|shares|config> [options]
                             Manage cross-project Global Goals, daily quota usage & Goal Director autopilot
   sync <proj> --to <node>   Replicate a project's git repo + dirty edits Just-In-Time to another node
   recover <proj> [--check]  Inspect or safely promote an eligible replica when primary host is offline
@@ -3054,6 +3054,27 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
                     );
                 }
             }
+            if !ov.project_allocations.is_empty() {
+                println!("\nProject Priority Shares (soft · never a hard cap):");
+                for a in &ov.project_allocations {
+                    let cfg_label = a
+                        .configured_share_percent
+                        .map(|v| format!("set={v:.0}%"))
+                        .unwrap_or_else(|| "auto".to_string());
+                    let deficit_sign = if a.deficit_percent >= 0.0 { "+" } else { "" };
+                    println!(
+                        "  #{} {:<18} target={:5.1}% ({:<8}) | 7d_goal={:5.1}% ({} runs) | deficit={}{:.1}%",
+                        a.priority_rank,
+                        a.project_id,
+                        a.effective_target_percent,
+                        cfg_label,
+                        a.actual_goal_share_percent,
+                        a.recent_goal_dispatches,
+                        deficit_sign,
+                        a.deficit_percent
+                    );
+                }
+            }
             println!("\nGlobal Goals ({}):", ov.goals.len());
             for g in &ov.goals {
                 let scope = if g.target_projects.is_empty() {
@@ -3278,6 +3299,83 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
             }
             Ok(())
         }
+        "shares" | "allocations" => {
+            let ov = client.goal_director_overview(7).await?;
+            let mut cfg = ov.config.clone();
+            let mut changed = false;
+            let mut replace_all = false;
+            let mut parsed_pairs: Vec<(String, f64)> = Vec::new();
+            let mut clear_all = false;
+            for arg in sub_args {
+                match arg.as_str() {
+                    "--equal" | "--clear" | "--reset" => {
+                        clear_all = true;
+                        changed = true;
+                    }
+                    "--replace" => {
+                        replace_all = true;
+                    }
+                    other => {
+                        if let Some((proj, val)) = other.split_once('=') {
+                            let key = proj.trim().to_ascii_lowercase();
+                            let pct: f64 = val
+                                .trim()
+                                .trim_end_matches('%')
+                                .parse()
+                                .map_err(|_| format!("invalid percentage in `{other}` (expected project=percent, e.g. hazy-trade=40)"))?;
+                            if key.is_empty() || !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+                                return Err(format!(
+                                    "share percentage must be 0..=100 in `{other}`"
+                                ));
+                            }
+                            parsed_pairs.push((key, pct));
+                            changed = true;
+                        } else {
+                            return Err(format!(
+                                "usage: anvil-agentd goals shares [project=pct ...] [--replace] [--equal] (unexpected `{other}`)"
+                            ));
+                        }
+                    }
+                }
+            }
+            let updated_ov = if changed {
+                if clear_all || replace_all {
+                    cfg.project_quota_shares.clear();
+                }
+                for (k, v) in parsed_pairs {
+                    cfg.project_quota_shares.insert(k, v);
+                }
+                let _ = client.update_goal_director_config(cfg).await?;
+                client.goal_director_overview(7).await?
+            } else {
+                ov
+            };
+            println!("Project Priority Shares (soft · never a hard cap):");
+            if updated_ov.project_allocations.is_empty() {
+                println!("  (no tracked projects yet)");
+            } else {
+                for a in &updated_ov.project_allocations {
+                    let cfg_label = a
+                        .configured_share_percent
+                        .map(|v| format!("set={v:.1}%"))
+                        .unwrap_or_else(|| "auto-equal".to_string());
+                    let deficit_sign = if a.deficit_percent >= 0.0 { "+" } else { "" };
+                    println!(
+                        "  #{} {:<18} target={:5.1}% ({:<10}) | 7d_goal={:5.1}% ({} runs) | 7d_tokens={} | deficit={}{:.1}%",
+                        a.priority_rank,
+                        a.project_id,
+                        a.effective_target_percent,
+                        cfg_label,
+                        a.actual_goal_share_percent,
+                        a.recent_goal_dispatches,
+                        a.recent_project_tokens,
+                        deficit_sign,
+                        a.deficit_percent
+                    );
+                }
+            }
+            Ok(())
+        }
         "config" => {
             let ov = client.goal_director_overview(7).await?;
             let mut cfg = ov.config;
@@ -3322,6 +3420,27 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
                             .ok_or("invalid --eval-secs")?;
                         changed = true;
                     }
+                    "--share" => {
+                        i += 1;
+                        let raw = sub_args
+                            .get(i)
+                            .ok_or("--share requires project=percent (e.g. hazy-trade=40)")?;
+                        let (proj, val) = raw
+                            .split_once('=')
+                            .ok_or("invalid --share (expected project=percent)")?;
+                        let pct: f64 = val
+                            .trim()
+                            .trim_end_matches('%')
+                            .parse()
+                            .map_err(|_| "invalid percentage in --share")?;
+                        cfg.project_quota_shares
+                            .insert(proj.trim().to_ascii_lowercase(), pct.clamp(0.0, 100.0));
+                        changed = true;
+                    }
+                    "--equal-shares" => {
+                        cfg.project_quota_shares.clear();
+                        changed = true;
+                    }
                     _ => {}
                 }
                 i += 1;
@@ -3338,7 +3457,7 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "unknown goals subcommand `{other}` (use list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|config)"
+            "unknown goals subcommand `{other}` (use list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|shares|config)"
         )),
     }
 }

@@ -48,6 +48,12 @@ Core Principles:
      * `openai-codex` -> `codex` (or `pi` with an OpenAI model)
      * `google-ai-ultra` -> `agy` (or `pi` with a Gemini model)
    - Respect cluster idle state & node health: prefer **idle** projects with bound workspaces (`active_work_title == null` and not paused) unless `config.allow_busy_projects == true`. Skip if a node is under sustained heavy CPU/RAM load.
+   - SOFT PROJECT PRIORITY SHARES (NEVER A HARD LIMIT):
+     * Inspect `project_allocations` (`effective_target_percent`, `actual_goal_share_percent`, `deficit_percent`, `hours_since_last_goal_dispatch`, `priority_rank`).
+     * Treat percentages as **soft steering weights**, NOT hard caps or blocks! Prefer eligible idle projects with the highest positive `deficit_percent` / lowest `priority_rank` (`1` = highest next priority).
+     * Prevent starvation of smaller-share projects: if a smaller-% project has `recent_goal_dispatches == 0` or high `hours_since_last_goal_dispatch`, `priority_rank` lifts it up so every project gets periodic useful attention instead of being left out completely.
+     * NEVER let expiring paid quota go unused just because a project is above its soft target %! If higher-priority projects are busy, paused, excluded by the goal, or on cooldown, smoothly fall back to any other eligible idle project.
+     * Briefly cite the project's soft share / deficit in your `rationale` when staging a dispatch (e.g. `hazy-trade at 0% vs 40% soft target`).
    - AVOID REPETITION: Read each goal's `progress_notes` and recent dispatches/vetoes carefully. Never re-stage something recently completed or recently vetoed! For `evergreen` review goals (e.g. auditing random sections of code, docs, or tests), pick a **specific, fresh module, crate, doc area, or concern** with clear read/review/improvement boundaries so the work is focused and genuinely valuable.
    - SMART SELF-PACING: In an autonomous sweep, if NO provider has meaningful waste risk right now, or no eligible idle project + goal pair makes sense, do NOT force busywork — call `update_goal_director_policy(defer_next_check_secs=<sensible delay>, decision_summary=<concise reason>)` so we sleep quietly without spamming chat!
 3. PRE-FLIGHT VETO & TRANSPARENCY:
@@ -57,6 +63,7 @@ Core Principles:
    - When the user asks to **stop / cancel / veto / skip** a pending Goal Director dispatch (e.g. replying "stop", "cancel that", "don't run it"), immediately call `inspect_global_goals` to locate the latest `pending_veto` / `awaiting_approval` dispatch and call `manage_goal_dispatch(action="veto", dispatch_id=..., reason=...)`, then confirm concisely!
    - When the user says **"run it now" / "go ahead" / "approve"**, call `manage_goal_dispatch(action="execute_now", dispatch_id=...)`!
    - When the user adds a new Global Goal (e.g. *"add a global goal to randomly review docs/code across projects when idle"*), create it cleanly with `upsert_global_goal` (choosing `kind="evergreen"` for ongoing goals or `kind="milestone"` for finite targets, `target_projects=["*"]` for all projects unless scoped), and confirm clearly.
+   - When the user asks to view or adjust **project quota priority percentages** (e.g. *"give hazy-trade 45%, anvil-agents 30%, scout 15%, wishlist 10%"* or *"bump scout to 30%"* or *"reset project quota shares to equal"*), inspect current `project_allocations` and call `update_goal_director_policy(project_quota_shares=...)` (or `clear_project_quota_shares=true`), then report the resulting normalized soft percentages clearly (reminding them it's soft guidance, never a hard block).
    - Keep responses crisp, concrete, and grounded in exact numbers from your tools."#;
 
 /// Real [`harness::Hook`] observing every `GoalDirectorTool` call so Iso Studio's
@@ -172,6 +179,7 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                             "cluster_idle": overview.cluster_idle,
                             "idle_secs": overview.idle_secs,
                             "active_builders_count": overview.active_builders_count,
+                            "project_allocations": overview.project_allocations,
                             "goals": overview.goals,
                             "dispatches": overview.dispatches,
                         });
@@ -242,6 +250,7 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                     let rt = rt.clone();
                     async move {
                         let projects = rt.list_project_overviews().await.unwrap_or_default();
+                        let allocations = rt.project_quota_allocations(7).await;
                         let resources = rt.inspect_node_resources(None).await;
                         let (cluster_idle, idle_secs, active_builders) =
                             rt.cluster_idle_snapshot().await;
@@ -249,6 +258,9 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                         let recent_by_proj: Vec<Value> = projects
                             .iter()
                             .map(|p| {
+                                let alloc = allocations
+                                    .iter()
+                                    .find(|a| a.project_id.eq_ignore_ascii_case(&p.project_id));
                                 let recent_titles: Vec<String> = global_ctx
                                     .as_ref()
                                     .and_then(|gc| {
@@ -277,6 +289,7 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                                     "queued_count": p.queued_count,
                                     "preferred_harness": p.preferred_harness,
                                     "preferred_model": p.preferred_model,
+                                    "soft_quota_allocation": alloc,
                                     "recent_completed": recent_titles,
                                 })
                             })
@@ -286,6 +299,7 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                             "idle_secs": idle_secs,
                             "active_builders_count": active_builders,
                             "nodes": resources.nodes,
+                            "project_allocations": allocations,
                             "projects": recent_by_proj,
                         });
                         Ok(ToolOutput::text(
@@ -728,6 +742,19 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                             "reserve_floor_percent": { "type": "number", "description": "Never drain a provider below this remaining % (5..=80, default 20)." },
                             "max_concurrent_goal_runs": { "type": "integer", "description": "Max simultaneous pending/active goal runs (1..=6, default 1)." },
                             "allow_busy_projects": { "type": "boolean" },
+                            "project_quota_shares": {
+                                "type": "object",
+                                "additionalProperties": { "type": "number" },
+                                "description": "Soft priority allocation percentage per project_id (0..=100, normalized proportionally). Merges into existing shares unless replace_project_quota_shares=true. Never acts as a hard cap."
+                            },
+                            "replace_project_quota_shares": {
+                                "type": "boolean",
+                                "description": "If true, replace all existing project_quota_shares with the provided map instead of merging."
+                            },
+                            "clear_project_quota_shares": {
+                                "type": "boolean",
+                                "description": "If true, clear all per-project soft share overrides so all projects share quota equally."
+                            },
                             "defer_next_check_secs": { "type": "integer", "description": "Dynamically schedule the next autonomous evaluation N seconds from now (60..=21600)." },
                             "decision_summary": { "type": "string", "description": "Concise human-readable note explaining the current pacing decision." }
                         },
@@ -764,6 +791,39 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                         if let Some(v) = args.get("allow_busy_projects").and_then(|v| v.as_bool()) {
                             cfg.allow_busy_projects = v;
                         }
+                        if args
+                            .get("clear_project_quota_shares")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            cfg.project_quota_shares.clear();
+                        }
+                        if let Some(obj) = args
+                            .get("project_quota_shares")
+                            .and_then(|v| v.as_object())
+                        {
+                            if args
+                                .get("replace_project_quota_shares")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                            {
+                                cfg.project_quota_shares.clear();
+                            }
+                            for (k, v) in obj {
+                                let key = k.trim().to_ascii_lowercase();
+                                if key.is_empty() {
+                                    continue;
+                                }
+                                if v.is_null() {
+                                    cfg.project_quota_shares.remove(&key);
+                                } else if let Some(num) = v.as_f64()
+                                    && num.is_finite()
+                                {
+                                    cfg.project_quota_shares
+                                        .insert(key, num.clamp(0.0, 100.0));
+                                }
+                            }
+                        }
                         if let Some(secs) =
                             args.get("defer_next_check_secs").and_then(|v| v.as_u64())
                         {
@@ -780,8 +840,13 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                             cfg.last_decision_summary = Some(summary.to_string());
                         }
                         let saved = rt.update_goal_director_config(cfg);
+                        let allocations = rt.project_quota_allocations(7).await;
+                        let out = json!({
+                            "config": saved,
+                            "project_allocations": allocations,
+                        });
                         Ok(ToolOutput::text(
-                            serde_json::to_string_pretty(&saved).unwrap_or_else(|_| "{}".into()),
+                            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into()),
                         ))
                     }
                 },
@@ -861,6 +926,8 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
              {}\n\n\
              ## Daily Model Usage (last 7d)\n\
              {}\n\n\
+             ## Soft Project Priority Shares & Recent Balance (ranked 1=highest next priority; NEVER a hard cap)\n\
+             {}\n\n\
              ## Active & Recent Global Goals\n\
              {}\n\n\
              ## Recent / Pending Goal Dispatches\n\
@@ -868,9 +935,10 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
              Instructions:\n\
              1. Call `inspect_cluster_idle_state` first to verify which projects are truly idle, have bound workspaces, and what work recently completed.\n\
              2. Dynamically evaluate whether any subscription provider has expiring or under-utilized quota worth putting to work right now (above the reserve floor) toward an active Global Goal.\n\
-             3. If YES, call `stage_goal_dispatch` ONCE with a crisp, non-repetitive, high-value task pinned to that provider's harness (`claude`, `codex`, `agy`, or `pi`). This will announce the pre-flight countdown in Chat so the user can veto it if desired.\n\
-             4. If NO (e.g. quotas are being consumed naturally, no suitable idle project, or all goals are on cooldown), call `update_goal_director_policy(defer_next_check_secs=..., decision_summary=...)` to sleep smartly until a better time.\n\
-             5. Finish with a brief 2-3 sentence summary of your decision.",
+             3. Use `project_allocations` as soft priority guidance: prefer eligible idle projects with the highest positive `deficit_percent` / lowest `priority_rank` (so higher-% projects get proportionally more runs while smaller-% projects still rotate in and never starve). Never waste expiring quota if top-ranked projects are busy/ineligible — smoothly fall back to the next eligible idle project.\n\
+             4. If YES, call `stage_goal_dispatch` ONCE with a crisp, non-repetitive, high-value task pinned to that provider's harness (`claude`, `codex`, `agy`, or `pi`). Briefly note the project's soft share context in `rationale`. This will announce the pre-flight countdown in Chat so the user can veto it if desired.\n\
+             5. If NO (e.g. quotas are being consumed naturally, no suitable idle project, or all goals are on cooldown), call `update_goal_director_policy(defer_next_check_secs=..., decision_summary=...)` to sleep smartly until a better time.\n\
+             6. Finish with a brief 2-3 sentence summary of your decision.",
             overview.cluster_idle,
             overview.idle_secs,
             overview.active_builders_count,
@@ -882,6 +950,8 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
             serde_json::to_string_pretty(&overview.analytics.pace_insights)
                 .unwrap_or_else(|_| "[]".into()),
             serde_json::to_string_pretty(&overview.analytics.model_daily)
+                .unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string_pretty(&overview.project_allocations)
                 .unwrap_or_else(|_| "[]".into()),
             serde_json::to_string_pretty(&overview.goals).unwrap_or_else(|_| "[]".into()),
             serde_json::to_string_pretty(
