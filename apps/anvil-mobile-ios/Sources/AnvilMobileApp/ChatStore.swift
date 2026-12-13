@@ -14,6 +14,8 @@ final class ChatStore {
     var pairingError: String? = nil
 
     var serverURL: String = ""
+    var savedEndpoints: [SavedEndpoint] = []
+    var endpointError: String? = nil
     var deviceLabel: String = "iPhone"
     var activeProfileId: String = "main"
     var activeProfileName: String = "Main"
@@ -48,6 +50,7 @@ final class ChatStore {
         if autoRestoreCredentials, let saved = KeychainStore.load() {
             self.isPaired = true
             self.serverURL = saved.baseURL
+            self.savedEndpoints = saved.savedEndpoints
             self.deviceLabel = saved.deviceLabel
             try? core.connect(
                 baseUrl: saved.baseURL,
@@ -57,11 +60,34 @@ final class ChatStore {
         }
     }
 
+    var activeEndpoint: SavedEndpoint? {
+        let normActive = SavedEndpoint.normalizedURL(serverURL).lowercased()
+        return savedEndpoints.first {
+            SavedEndpoint.normalizedURL($0.url).lowercased() == normActive
+        }
+    }
+
+    var alternateEndpoint: SavedEndpoint? {
+        guard savedEndpoints.count >= 2 else { return nil }
+        let normActive = SavedEndpoint.normalizedURL(serverURL).lowercased()
+        if let idx = savedEndpoints.firstIndex(where: {
+            SavedEndpoint.normalizedURL($0.url).lowercased() == normActive
+        }) {
+            return savedEndpoints[(idx + 1) % savedEndpoints.count]
+        }
+        return savedEndpoints.first
+    }
+
     deinit {
         core.clearObserver()
     }
 
-    func pairAndConnect(baseURL: String, code: String, deviceLabel: String) {
+    func pairAndConnect(
+        baseURL: String,
+        code: String,
+        deviceLabel: String,
+        initialEndpoints: [SavedEndpoint] = []
+    ) {
         isPairing = true
         pairingError = nil
         let coreRef = self.core
@@ -74,22 +100,24 @@ final class ChatStore {
                     deviceLabel: deviceLabel
                 )
                 await MainActor.run {
-                    KeychainStore.save(
-                        StoredCredentials(
-                            baseURL: creds.baseUrl,
-                            bearerToken: creds.bearerToken,
-                            deviceID: creds.deviceId,
-                            deviceLabel: creds.deviceLabel
-                        )
+                    let stored = StoredCredentials(
+                        baseURL: creds.baseUrl,
+                        bearerToken: creds.bearerToken,
+                        deviceID: creds.deviceId,
+                        deviceLabel: creds.deviceLabel,
+                        savedEndpoints: initialEndpoints
                     )
-                    self.serverURL = creds.baseUrl
-                    self.deviceLabel = creds.deviceLabel
+                    KeychainStore.save(stored)
+                    self.serverURL = stored.baseURL
+                    self.savedEndpoints = stored.savedEndpoints
+                    self.deviceLabel = stored.deviceLabel
+                    self.endpointError = nil
                     self.isPaired = true
                     self.isPairing = false
                     try? self.core.connect(
-                        baseUrl: creds.baseUrl,
-                        bearerToken: creds.bearerToken,
-                        deviceLabel: creds.deviceLabel
+                        baseUrl: stored.baseURL,
+                        bearerToken: stored.bearerToken,
+                        deviceLabel: stored.deviceLabel
                     )
                 }
             } catch {
@@ -101,8 +129,13 @@ final class ChatStore {
         }
     }
 
-    func connectWithToken(baseURL: String, bearerToken: String, deviceLabel: String) {
-        let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    func connectWithToken(
+        baseURL: String,
+        bearerToken: String,
+        deviceLabel: String,
+        initialEndpoints: [SavedEndpoint] = []
+    ) {
+        let trimmedURL = SavedEndpoint.normalizedURL(baseURL)
         let trimmedTok = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let label = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "iPhone"
@@ -111,20 +144,214 @@ final class ChatStore {
         pairingError = nil
         do {
             try core.connect(baseUrl: trimmedURL, bearerToken: trimmedTok, deviceLabel: label)
-            KeychainStore.save(
-                StoredCredentials(
-                    baseURL: trimmedURL,
-                    bearerToken: trimmedTok,
-                    deviceID: "manual-token",
-                    deviceLabel: label
-                )
+            let stored = StoredCredentials(
+                baseURL: trimmedURL,
+                bearerToken: trimmedTok,
+                deviceID: "manual-token",
+                deviceLabel: label,
+                savedEndpoints: initialEndpoints
             )
-            self.serverURL = trimmedURL
-            self.deviceLabel = label
+            KeychainStore.save(stored)
+            self.serverURL = stored.baseURL
+            self.savedEndpoints = stored.savedEndpoints
+            self.deviceLabel = stored.deviceLabel
+            self.endpointError = nil
             self.isPaired = true
         } catch {
             self.pairingError = Self.describe(error)
         }
+    }
+
+    /// Switch the active daemon endpoint while preserving the paired device bearer token in Keychain.
+    @discardableResult
+    func switchEndpoint(to rawURL: String) -> Bool {
+        let normalized = SavedEndpoint.normalizedURL(rawURL)
+        guard !normalized.isEmpty else {
+            endpointError = "Enter a valid daemon URL (e.g. http://host:4180)."
+            return false
+        }
+        guard let saved = KeychainStore.load() else {
+            endpointError = "No paired device credentials found."
+            return false
+        }
+        endpointError = nil
+        do {
+            try core.connect(
+                baseUrl: normalized,
+                bearerToken: saved.bearerToken,
+                deviceLabel: saved.deviceLabel
+            )
+            let updated = StoredCredentials(
+                baseURL: normalized,
+                bearerToken: saved.bearerToken,
+                deviceID: saved.deviceID,
+                deviceLabel: saved.deviceLabel,
+                savedEndpoints: savedEndpoints
+            )
+            KeychainStore.save(updated)
+            serverURL = updated.baseURL
+            savedEndpoints = updated.savedEndpoints
+            pairingError = nil
+            return true
+        } catch {
+            endpointError = Self.describe(error)
+            return false
+        }
+    }
+
+    /// Add or update a saved endpoint by normalized URL, optionally switching to it immediately.
+    @discardableResult
+    func saveEndpoint(label: String, url rawURL: String, connectImmediately: Bool = true) -> Bool {
+        let normalized = SavedEndpoint.normalizedURL(rawURL)
+        guard !normalized.isEmpty,
+              let components = URLComponents(string: normalized),
+              let scheme = components.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = components.host, !host.isEmpty else {
+            endpointError = "Enter a valid http:// or https:// daemon URL."
+            return false
+        }
+        guard let saved = KeychainStore.load() else {
+            endpointError = "No paired device credentials found."
+            return false
+        }
+
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedLabel = trimmedLabel.isEmpty ? SavedEndpoint.defaultLabel(for: normalized) : trimmedLabel
+        var next = savedEndpoints
+        if let idx = next.firstIndex(where: {
+            SavedEndpoint.normalizedURL($0.url).lowercased() == normalized.lowercased()
+        }) {
+            next[idx].label = resolvedLabel
+            next[idx].url = normalized
+        } else {
+            next.append(SavedEndpoint(label: resolvedLabel, url: normalized))
+        }
+
+        endpointError = nil
+        if connectImmediately {
+            do {
+                try core.connect(
+                    baseUrl: normalized,
+                    bearerToken: saved.bearerToken,
+                    deviceLabel: saved.deviceLabel
+                )
+            } catch {
+                endpointError = Self.describe(error)
+                return false
+            }
+        }
+
+        let targetBase = connectImmediately ? normalized : saved.baseURL
+        let updated = StoredCredentials(
+            baseURL: targetBase,
+            bearerToken: saved.bearerToken,
+            deviceID: saved.deviceID,
+            deviceLabel: saved.deviceLabel,
+            savedEndpoints: next
+        )
+        KeychainStore.save(updated)
+        savedEndpoints = updated.savedEndpoints
+        if connectImmediately {
+            serverURL = updated.baseURL
+            pairingError = nil
+        }
+        return true
+    }
+
+    /// Rename or update an existing saved endpoint in place; reconnects if it is currently active.
+    @discardableResult
+    func updateEndpoint(id: String, label: String, url rawURL: String) -> Bool {
+        let normalized = SavedEndpoint.normalizedURL(rawURL)
+        guard !normalized.isEmpty,
+              let components = URLComponents(string: normalized),
+              let scheme = components.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = components.host, !host.isEmpty else {
+            endpointError = "Enter a valid http:// or https:// daemon URL."
+            return false
+        }
+        guard let saved = KeychainStore.load(),
+              let idx = savedEndpoints.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+
+        let wasActive = SavedEndpoint.normalizedURL(savedEndpoints[idx].url).lowercased()
+            == SavedEndpoint.normalizedURL(serverURL).lowercased()
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedLabel = trimmedLabel.isEmpty ? SavedEndpoint.defaultLabel(for: normalized) : trimmedLabel
+
+        var next = savedEndpoints
+        next[idx].label = resolvedLabel
+        next[idx].url = normalized
+
+        endpointError = nil
+        if wasActive {
+            do {
+                try core.connect(
+                    baseUrl: normalized,
+                    bearerToken: saved.bearerToken,
+                    deviceLabel: saved.deviceLabel
+                )
+            } catch {
+                endpointError = Self.describe(error)
+                return false
+            }
+        }
+
+        let updated = StoredCredentials(
+            baseURL: wasActive ? normalized : saved.baseURL,
+            bearerToken: saved.bearerToken,
+            deviceID: saved.deviceID,
+            deviceLabel: saved.deviceLabel,
+            savedEndpoints: next
+        )
+        KeychainStore.save(updated)
+        savedEndpoints = updated.savedEndpoints
+        if wasActive {
+            serverURL = updated.baseURL
+            pairingError = nil
+        }
+        return true
+    }
+
+    func removeEndpoint(id: String) {
+        guard savedEndpoints.count > 1,
+              let saved = KeychainStore.load(),
+              let idx = savedEndpoints.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let removingActive = SavedEndpoint.normalizedURL(savedEndpoints[idx].url).lowercased()
+            == SavedEndpoint.normalizedURL(serverURL).lowercased()
+        var next = savedEndpoints
+        next.remove(at: idx)
+        guard let fallback = next.first else { return }
+
+        let targetBase = removingActive ? fallback.url : saved.baseURL
+        if removingActive {
+            try? core.connect(
+                baseUrl: targetBase,
+                bearerToken: saved.bearerToken,
+                deviceLabel: saved.deviceLabel
+            )
+        }
+        let updated = StoredCredentials(
+            baseURL: targetBase,
+            bearerToken: saved.bearerToken,
+            deviceID: saved.deviceID,
+            deviceLabel: saved.deviceLabel,
+            savedEndpoints: next
+        )
+        KeychainStore.save(updated)
+        savedEndpoints = updated.savedEndpoints
+        if removingActive {
+            serverURL = updated.baseURL
+        }
+    }
+
+    func toggleToNextEndpoint() {
+        guard let next = alternateEndpoint else { return }
+        switchEndpoint(to: next.url)
     }
 
     func selectWorker(_ label: String?) {
@@ -177,6 +404,8 @@ final class ChatStore {
         core.clearAndDisconnect()
         KeychainStore.delete()
         draftText = ""
+        savedEndpoints = []
+        endpointError = nil
         isPaired = false
         pairingError = nil
     }

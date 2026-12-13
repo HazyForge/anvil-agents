@@ -4,6 +4,7 @@ struct ChatView: View {
     let store: ChatStore
 
     @State private var showInfoSheet = false
+    @State private var openAddEndpointOnSheet = false
     @State private var showLiveIso = false
     @FocusState private var composerFocused: Bool
 
@@ -12,7 +13,7 @@ struct ChatView: View {
     private var liveIsoURL: URL? {
         guard let components = URLComponents(string: store.serverURL),
               let host = components.host, !host.isEmpty else {
-            return URL(string: "http://anvil-agents.hazyforge.private:4177/live")
+            return nil
         }
         var iso = URLComponents()
         iso.scheme = components.scheme ?? "http"
@@ -60,6 +61,20 @@ struct ChatView: View {
                     AuthErrorBanner(
                         message: store.lastError ?? "Device token revoked.",
                         onRepair: { store.unpair() }
+                    )
+                } else if store.connectionPhase != .connected {
+                    EndpointSwitchBanner(
+                        phase: store.connectionPhase,
+                        activeLabel: store.activeEndpoint?.label
+                            ?? SavedEndpoint.defaultLabel(for: store.serverURL),
+                        alternateEndpoint: store.alternateEndpoint,
+                        onSwitchAlternate: {
+                            store.toggleToNextEndpoint()
+                        },
+                        onManageEndpoints: {
+                            openAddEndpointOnSheet = store.savedEndpoints.count <= 1
+                            showInfoSheet = true
+                        }
                     )
                 }
 
@@ -154,14 +169,56 @@ struct ChatView: View {
                     .accessibilityLabel(showLiveIso ? "Switch to Chat" : "Open Live Isometric View")
                 }
                 ToolbarItem(placement: .principal) {
-                    TopologyHeaderView(
-                        phase: store.connectionPhase,
-                        cluster: store.cluster,
-                        activeProfileName: store.activeProfileName
-                    )
+                    Menu {
+                        if !store.savedEndpoints.isEmpty {
+                            Section("Daemon Endpoints") {
+                                ForEach(store.savedEndpoints) { endpoint in
+                                    let isCurrent = SavedEndpoint.normalizedURL(endpoint.url).lowercased()
+                                        == SavedEndpoint.normalizedURL(store.serverURL).lowercased()
+                                    Button {
+                                        if !isCurrent {
+                                            store.switchEndpoint(to: endpoint.url)
+                                        }
+                                    } label: {
+                                        if isCurrent {
+                                            Label(endpoint.label, systemImage: "checkmark")
+                                        } else {
+                                            Text(endpoint.label)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Divider()
+
+                        Button {
+                            openAddEndpointOnSheet = false
+                            store.refreshStatus()
+                            showInfoSheet = true
+                        } label: {
+                            Label("Manage Endpoints…", systemImage: "slider.horizontal.3")
+                        }
+
+                        Button {
+                            store.reconnect()
+                        } label: {
+                            Label("Reconnect & Sync", systemImage: "arrow.clockwise")
+                        }
+                    } label: {
+                        TopologyHeaderView(
+                            phase: store.connectionPhase,
+                            cluster: store.cluster,
+                            activeProfileName: store.activeProfileName,
+                            endpointLabel: store.savedEndpoints.count >= 2 ? store.activeEndpoint?.label : nil
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Switch daemon endpoint or view connection status")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
+                        openAddEndpointOnSheet = false
                         store.refreshStatus()
                         showInfoSheet = true
                     } label: {
@@ -173,14 +230,10 @@ struct ChatView: View {
             .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showInfoSheet) {
                 DaemonInfoSheet(
-                    serverURL: store.serverURL,
+                    store: store,
                     liveIsoURL: liveIsoURL?.absoluteString ?? "-",
-                    deviceLabel: store.deviceLabel,
-                    activeProfileName: store.activeProfileName,
-                    phase: store.connectionPhase,
-                    cluster: store.cluster,
+                    startAddingEndpoint: openAddEndpointOnSheet,
                     onReconnect: {
-                        showInfoSheet = false
                         store.reconnect()
                     },
                     onUnpair: {
@@ -197,16 +250,22 @@ private struct TopologyHeaderView: View {
     let phase: MobileConnectionPhase
     let cluster: MobileClusterSummary?
     let activeProfileName: String
+    let endpointLabel: String?
 
     var body: some View {
         VStack(spacing: 1) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Circle()
                     .fill(dotColor)
                     .frame(width: 8, height: 8)
                     .accessibilityHidden(true)
                 Text("Anvil Agents")
                     .font(.headline)
+                    .foregroundStyle(.primary)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
             Text(subtitle)
                 .font(.caption2)
@@ -241,6 +300,8 @@ private struct TopologyHeaderView: View {
             } else {
                 base = "\(prefix)\(c.nodeLabel) (\(c.role))"
             }
+        } else if let ep = endpointLabel, !ep.isEmpty {
+            base = "\(prefix)\(ep)"
         } else {
             base = prefix.isEmpty ? "Connected" : String(prefix.dropLast(3))
         }
@@ -249,6 +310,66 @@ private struct TopologyHeaderView: View {
             return "\(base) · \(trimmedProfile)"
         }
         return base
+    }
+}
+
+private struct EndpointSwitchBanner: View {
+    let phase: MobileConnectionPhase
+    let activeLabel: String
+    let alternateEndpoint: SavedEndpoint?
+    let onSwitchAlternate: () -> Void
+    let onManageEndpoints: () -> Void
+
+    private var statusText: String {
+        switch phase {
+        case .connecting: return "Connecting to \(activeLabel)…"
+        case .reconnecting: return "Reconnecting to \(activeLabel)…"
+        case .disconnected: return "Offline on \(activeLabel)"
+        case .connected, .authFailed: return activeLabel
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if phase == .connecting || phase == .reconnecting {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(.cyan)
+            } else {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+            }
+
+            Text(statusText)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
+            if let alt = alternateEndpoint {
+                Button {
+                    onSwitchAlternate()
+                } label: {
+                    Label("Switch to \(alt.label)", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+                .controlSize(.mini)
+            } else {
+                Button("Switch Endpoint…", action: onManageEndpoints)
+                    .font(.caption2.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .tint(.cyan)
+                    .controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color.cyan.opacity(0.11))
     }
 }
 
@@ -690,29 +811,167 @@ private struct AuthErrorBanner: View {
 }
 
 private struct DaemonInfoSheet: View {
-    let serverURL: String
+    let store: ChatStore
     let liveIsoURL: String
-    let deviceLabel: String
-    let activeProfileName: String
-    let phase: MobileConnectionPhase
-    let cluster: MobileClusterSummary?
+    let startAddingEndpoint: Bool
     let onReconnect: () -> Void
     let onUnpair: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var showAddForm = false
+    @State private var newLabel = ""
+    @State private var newURL = ""
+    @State private var editingEndpoint: SavedEndpoint? = nil
+    @State private var editLabel = ""
+    @State private var editURL = ""
+
+    private var selectedEndpointID: Binding<String> {
+        Binding(
+            get: { store.activeEndpoint?.id ?? store.savedEndpoints.first?.id ?? "" },
+            set: { nextID in
+                guard let match = store.savedEndpoints.first(where: { $0.id == nextID }) else { return }
+                let normTarget = SavedEndpoint.normalizedURL(match.url).lowercased()
+                let normCurrent = SavedEndpoint.normalizedURL(store.serverURL).lowercased()
+                if normTarget != normCurrent {
+                    store.switchEndpoint(to: match.url)
+                }
+            }
+        )
+    }
+
+    private var stateDotColor: Color {
+        switch store.connectionPhase {
+        case .connected: return .green
+        case .connecting, .reconnecting: return .orange
+        case .disconnected, .authFailed: return .red
+        }
+    }
+
+    private var stateDisplayText: String {
+        switch store.connectionPhase {
+        case .connected: return "Connected"
+        case .connecting: return "Connecting…"
+        case .reconnecting: return "Reconnecting…"
+        case .disconnected: return "Disconnected"
+        case .authFailed: return "Auth Failed"
+        }
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                Section("Connection") {
-                    LabeledContent("Target Daemon", value: serverURL.isEmpty ? "-" : serverURL)
-                    LabeledContent("Live Iso", value: liveIsoURL)
-                    LabeledContent("Device", value: deviceLabel)
-                    LabeledContent("Profile", value: activeProfileName.isEmpty ? "Main" : activeProfileName)
-                    LabeledContent("State", value: "\(phase)")
+                Section {
+                    if store.savedEndpoints.count >= 2 && store.savedEndpoints.count <= 3 {
+                        Picker("Active Endpoint", selection: selectedEndpointID) {
+                            ForEach(store.savedEndpoints) { endpoint in
+                                Text(endpoint.label).tag(endpoint.id)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                    }
+
+                    ForEach(store.savedEndpoints) { endpoint in
+                        let isActive = SavedEndpoint.normalizedURL(endpoint.url).lowercased()
+                            == SavedEndpoint.normalizedURL(store.serverURL).lowercased()
+                        Button {
+                            if !isActive {
+                                store.switchEndpoint(to: endpoint.url)
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(endpoint.label)
+                                        .font(.body.weight(isActive ? .semibold : .regular))
+                                        .foregroundStyle(.primary)
+                                    Text(endpoint.url)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 8)
+                                if isActive {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(stateDotColor)
+                                        .accessibilityLabel("Active endpoint")
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if store.savedEndpoints.count > 1 {
+                                Button(role: .destructive) {
+                                    store.removeEndpoint(id: endpoint.id)
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
+                            Button {
+                                editingEndpoint = endpoint
+                                editLabel = endpoint.label
+                                editURL = endpoint.url
+                            } label: {
+                                Label("Edit", systemImage: "pencil")
+                            }
+                            .tint(.blue)
+                        }
+                    }
+
+                    DisclosureGroup(
+                        store.savedEndpoints.count <= 1 ? "Add Alternate Endpoint" : "Add Endpoint",
+                        isExpanded: $showAddForm
+                    ) {
+                        TextField("Label (e.g. Home LAN, VPN)", text: $newLabel)
+                        TextField("Daemon URL (e.g. http://host:4180)", text: $newURL)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button {
+                            if store.saveEndpoint(label: newLabel, url: newURL, connectImmediately: true) {
+                                newLabel = ""
+                                newURL = ""
+                                showAddForm = false
+                            }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text("Save & Connect")
+                                    .fontWeight(.semibold)
+                                Spacer()
+                            }
+                        }
+                        .disabled(newURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if let err = store.endpointError, !err.isEmpty {
+                        Label(err, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("Daemon Endpoints")
+                } footer: {
+                    Text("Switch between saved local and remote endpoints while keeping your paired device token. Swipe any saved endpoint to edit or delete.")
                 }
 
-                if let c = cluster {
+                Section("Connection") {
+                    LabeledContent("Target Daemon", value: store.serverURL.isEmpty ? "-" : store.serverURL)
+                    LabeledContent("Live Iso", value: liveIsoURL)
+                    LabeledContent("Device", value: store.deviceLabel)
+                    LabeledContent("Profile", value: store.activeProfileName.isEmpty ? "Main" : store.activeProfileName)
+                    LabeledContent("State") {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(stateDotColor)
+                                .frame(width: 8, height: 8)
+                                .accessibilityHidden(true)
+                            Text(stateDisplayText)
+                        }
+                    }
+                }
+
+                if let c = store.cluster {
                     Section("Cluster Topology") {
                         LabeledContent("Connected Node", value: "\(c.nodeLabel) (\(c.role))")
                         LabeledContent(
@@ -738,6 +997,48 @@ private struct DaemonInfoSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .onAppear {
+                if startAddingEndpoint || (store.savedEndpoints.count <= 1 && store.connectionPhase != .connected) {
+                    showAddForm = true
+                }
+            }
+            .sheet(item: $editingEndpoint) { endpoint in
+                NavigationStack {
+                    Form {
+                        Section("Edit Endpoint") {
+                            TextField("Label", text: $editLabel)
+                            TextField("Daemon URL", text: $editURL)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
+                        if let err = store.endpointError, !err.isEmpty {
+                            Section {
+                                Label(err, systemImage: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
+                    .navigationTitle("Edit Endpoint")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Cancel") {
+                                editingEndpoint = nil
+                            }
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Save") {
+                                if store.updateEndpoint(id: endpoint.id, label: editLabel, url: editURL) {
+                                    editingEndpoint = nil
+                                }
+                            }
+                            .disabled(editURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                }
+                .presentationDetents([.medium])
             }
         }
     }

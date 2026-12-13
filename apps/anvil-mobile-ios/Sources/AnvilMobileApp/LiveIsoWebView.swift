@@ -2,7 +2,7 @@ import SwiftUI
 import WebKit
 
 /// Thin native SwiftUI wrapper displaying the always-on scrollable Rust WASM Live Iso view
-/// served by `anvil-viz-server` (e.g. `http://anvil-agents.hazyforge.private:4177/live`).
+/// served by `anvil-viz-server` (e.g. `http://<daemon-host>:4177/live`).
 struct LiveIsoWebView: View {
     let url: URL
     @State private var reloadNonce = 0
