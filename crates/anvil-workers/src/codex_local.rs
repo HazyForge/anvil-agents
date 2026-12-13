@@ -35,7 +35,7 @@ use crate::workspace::{
     verify_local_workspace,
 };
 
-pub const DEFAULT_CODEX_MODEL: &str = "gpt-6.2-sol";
+pub const DEFAULT_CODEX_MODEL: &str = "gpt-6.3-astra";
 
 #[derive(Debug, Clone)]
 enum PendingCodexInputKind {

@@ -753,7 +753,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
               <div className="wb-section-box">
                 <div className="wb-iv-head">
                   <div className="wb-section-label">
-                    Verification Evidence ({detail.verification_evidence.length})
+                    Verification Evidence ({detail.verification_evidence?.length ?? 0})
                     {detail.delivery_kind && (
                       <span
                         className="wb-pill-muted"
@@ -938,13 +938,13 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                   </form>
                 )}
 
-                {detail.verification_evidence.length === 0 ? (
+                {(detail.verification_evidence?.length ?? 0) === 0 ? (
                   <div className="wb-empty-xs" style={{ marginTop: 8 }}>
                     No supporting evidence attached yet.
                   </div>
                 ) : (
                   <div className="wb-list-compact" style={{ marginTop: 8 }}>
-                    {detail.verification_evidence.map((ev, idx) => (
+                    {(detail.verification_evidence ?? []).map((ev, idx) => (
                       <div key={ev.id ?? idx} className="wb-evidence-card">
                         <div className="wb-iv-head">
                           <strong>{ev.title}</strong>
@@ -1083,13 +1083,13 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
 
                 <div className="wb-section-box">
                   <div className="wb-section-label">
-                    Files Modified ({detail.files_modified.length})
+                    Files Modified ({detail.files_modified?.length ?? 0})
                   </div>
-                  {detail.files_modified.length === 0 ? (
+                  {(detail.files_modified?.length ?? 0) === 0 ? (
                     <div className="wb-empty-xs">No modified files recorded.</div>
                   ) : (
                     <div className="wb-list-compact">
-                      {detail.files_modified.map((f) => (
+                      {(detail.files_modified ?? []).map((f) => (
                         <button
                           key={f}
                           type="button"
@@ -1107,16 +1107,16 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
               {/* ANV-19 Checkpoints & Cross-Agent Recovery */}
               <div className="wb-section-box">
                 <div className="wb-section-label">
-                  Execution Checkpoints &amp; Recovery ({detail.checkpoints.length})
+                  Execution Checkpoints &amp; Recovery ({detail.checkpoints?.length ?? 0})
                 </div>
-                {detail.checkpoints.length === 0 ? (
+                {(detail.checkpoints?.length ?? 0) === 0 ? (
                   <div className="wb-empty-xs">
                     No checkpoints captured for this project yet. Click <em>Save Checkpoint</em>{" "}
                     above or let Anvil auto-checkpoint on disconnect/crash/quota exhaustion.
                   </div>
                 ) : (
                   <div className="wb-list-compact">
-                    {detail.checkpoints.map((cp) => {
+                    {(detail.checkpoints ?? []).map((cp) => {
                       const assess = assessments[cp.checkpoint_id];
                       const draft = getResumeDraft(cp);
                       return (
@@ -1264,20 +1264,20 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
               {/* ANV-18 Execution Spans History */}
               <div className="wb-section-box">
                 <div className="wb-section-label">
-                  Execution Spans History ({detail.execution_spans.length})
+                  Execution Spans History ({detail.execution_spans?.length ?? 0})
                 </div>
-                {detail.execution_spans.length === 0 ? (
+                {(detail.execution_spans?.length ?? 0) === 0 ? (
                   <div className="wb-empty-xs">No execution spans linked to this work item yet.</div>
                 ) : (
                   <div className="wb-list-compact">
-                    {detail.execution_spans.map((sp) => (
+                    {(detail.execution_spans ?? []).map((sp) => (
                       <details key={sp.span_id} className="wb-collapsible">
                         <summary>
                           <span>
                             <strong>{sp.building_label || sp.kind}</strong> · {sp.model || "—"}
                           </span>
                           <span className="wb-mono-xs">
-                            {sp.status} · {sp.duration_ms}ms · {sp.tool_calls.length} tools ·{" "}
+                            {sp.status} · {sp.duration_ms}ms · {sp.tool_calls?.length ?? 0} tools ·{" "}
                             {sp.input_tokens}/{sp.output_tokens} tok
                           </span>
                         </summary>
@@ -1302,13 +1302,13 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
               <div className="wb-card-grid-2">
                 <div className="wb-section-box">
                   <div className="wb-section-label">
-                    Conversation &amp; Steering History ({detail.steering_history.length})
+                    Conversation &amp; Steering History ({detail.steering_history?.length ?? 0})
                   </div>
-                  {detail.steering_history.length === 0 ? (
+                  {(detail.steering_history?.length ?? 0) === 0 ? (
                     <div className="wb-empty-xs">No steering directives recorded.</div>
                   ) : (
                     <div className="wb-list-compact">
-                      {detail.steering_history.map((s) => (
+                      {(detail.steering_history ?? []).map((s) => (
                         <div key={s.id} className="wb-mini-row">
                           <span>{s.directive}</span>
                           <span className="wb-meta-xs">{fmtDateTime(s.created_at)}</span>
@@ -1320,13 +1320,13 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
 
                 <div className="wb-section-box">
                   <div className="wb-section-label">
-                    Navigable Lifecycle History ({detail.lifecycle_history.length})
+                    Navigable Lifecycle History ({detail.lifecycle_history?.length ?? 0})
                   </div>
-                  {detail.lifecycle_history.length === 0 ? (
+                  {(detail.lifecycle_history?.length ?? 0) === 0 ? (
                     <div className="wb-empty-xs">No lifecycle events recorded.</div>
                   ) : (
                     <div className="wb-list-compact">
-                      {detail.lifecycle_history.map((le) => (
+                      {(detail.lifecycle_history ?? []).map((le) => (
                         <div
                           key={`${le.seq}-${le.timestamp}`}
                           className="wb-mini-row"

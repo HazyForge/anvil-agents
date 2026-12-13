@@ -27,6 +27,11 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
     };
     let rest: Vec<String> = iter.collect();
 
+    if !matches!(cmd.as_str(), "-h" | "--help" | "help") && has_help_flag(&rest) {
+        print_subcommand_help(cmd.as_str(), rest.first().map(String::as_str));
+        return Ok(());
+    }
+
     match cmd.as_str() {
         "-h" | "--help" | "help" => {
             print_help();
@@ -57,6 +62,76 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         other => Err(format!(
             "unknown subcommand '{other}'. Run `anvil-agentd --help` for usage."
         )),
+    }
+}
+
+fn has_help_flag(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "-h" || arg == "--help" {
+            return true;
+        }
+    }
+    false
+}
+
+fn print_subcommand_help(cmd: &str, sub: Option<&str>) {
+    match (cmd, sub) {
+        ("send", _) => println!(
+            "Usage:\n  anvil-agentd send \"<message>\" [--node HOST] [--destination CHAT] [--wait] [conn-opts]"
+        ),
+        ("watch", _) => println!(
+            "Usage:\n  anvil-agentd watch [--topics chat,projects,builder,cluster,viz] [--since-seq N] [conn-opts]"
+        ),
+        ("projects", _) => println!("Usage:\n  anvil-agentd projects [conn-opts]"),
+        ("doctor", _) => println!(
+            "Usage:\n  anvil-agentd doctor [--json] [conn-opts]\n\nExits non-zero when one or more critical checks fail."
+        ),
+        ("profile" | "profiles", _) => println!(
+            "Usage:\n  anvil-agentd profile <list|create|switch|delete|snapshot|snapshots|restore|delete-snapshot> [options] [conn-opts]\n  anvil-agentd profile create <NAME> [--description TEXT] [--tag TAG] [--seed blank|fixtures|clone|snapshot] [--from-profile ID] [--from-snapshot ID] [--switch]\n  anvil-agentd profile switch <PROFILE_ID>\n  anvil-agentd profile snapshot <NAME> [--description TEXT]"
+        ),
+        ("contexts", Some("add" | "upsert")) => println!(
+            "Usage:\n  anvil-agentd contexts add --name \"Name\" --directive \"Prompt text\" [--id slug] [--description TEXT] [--kind law|guardrail|guidance] [--scope global|projects|attached_only] [--project slug[,slug2]] [--targets auto,project_manager,builders] [--priority 70] [--skill slug] [--disabled] [conn-opts]"
+        ),
+        ("contexts", Some("preview")) => println!(
+            "Usage:\n  anvil-agentd contexts preview [--project slug] [--target|--role builders|project_manager|categorizer] [--harness pi|codex|claude|agy] [conn-opts]"
+        ),
+        ("contexts", _) => println!(
+            "Usage:\n  anvil-agentd contexts <list|templates|add|delete|preview|skills> [options] [conn-opts]"
+        ),
+        ("schedule" | "schedules", _) => println!(
+            "Usage:\n  anvil-agentd schedules <list|add|pause|resume|fire|delete> [options] [conn-opts]\n  anvil-agentd schedules add --title \"...\" --prompt \"...\" (--every 24h | --after 10m) [--ops [--node HOST|all]] [--project '*'|<slug>] [--exclude a,b] [--agent <profile_id>] [--skip-if-unchanged true|false]"
+        ),
+        ("goal" | "goals", _) => println!(
+            "Usage:\n  anvil-agentd goals <list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|config> [options] [conn-opts]"
+        ),
+        ("sync", _) => println!(
+            "Usage:\n  anvil-agentd sync <project-id> --to <node> [--from <node>] [--path <dir>] [--promote] [conn-opts]"
+        ),
+        ("recover", _) => println!(
+            "Usage:\n  anvil-agentd recover <project-id> [--check] [--target <node>] [--force] [conn-opts]"
+        ),
+        ("ops", Some("run")) => println!(
+            "Usage:\n  anvil-agentd ops run [--node HOST|all] [--lang python|bash|sh|node|ruby|powershell] (--code SRC | --file PATH) [--cwd DIR] [--timeout SECS] [conn-opts] [-- ARGS...]"
+        ),
+        ("ops", Some("watch")) => println!(
+            "Usage:\n  anvil-agentd ops watch [<exec-id>] [conn-opts]"
+        ),
+        ("ops", Some("cancel")) => println!(
+            "Usage:\n  anvil-agentd ops cancel <exec-id> [conn-opts]"
+        ),
+        ("ops", _) => println!(
+            "Usage:\n  anvil-agentd ops <run|watch|cancel|policy> [options] [conn-opts]\n  anvil-agentd ops run [--node HOST|all] [--lang python|bash|sh|node|ruby|powershell] (--code SRC | --file PATH) [--cwd DIR] [--timeout SECS] [-- ARGS...]\n  anvil-agentd ops watch [<exec-id>]\n  anvil-agentd ops cancel <exec-id>\n  anvil-agentd ops policy"
+        ),
+        ("pair", _) => println!(
+            "Usage:\n  anvil-agentd pair --label NAME [--surface mobile|desktop|tui|cli] [--ttl 300] [conn-opts]"
+        ),
+        ("devices", _) => println!(
+            "Usage:\n  anvil-agentd devices [list | revoke <device-id>] [conn-opts]"
+        ),
+        _ => print_help(),
     }
 }
 
@@ -450,9 +525,15 @@ async fn cmd_stop(args: Vec<String>) -> Result<(), String> {
         .trim()
         .parse()
         .map_err(|_| format!("invalid PID in {}", pid_path.display()))?;
+    if pid <= 1 {
+        return Err(format!(
+            "refusing to signal unsafe PID {pid} from {}",
+            pid_path.display()
+        ));
+    }
 
     let status = std::process::Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
+        .args(["-TERM", "--", &pid.to_string()])
         .status()
         .map_err(|e| format!("send SIGTERM to {pid}: {e}"))?;
     if !status.success() {
@@ -515,7 +596,10 @@ async fn cmd_send(args: Vec<String>) -> Result<(), String> {
     }
     let content = parts.join(" ");
     if content.trim().is_empty() {
-        return Err("usage: anvil-agentd send \"<message>\" [--wait]".to_string());
+        return Err(
+            "usage: anvil-agentd send \"<message>\" [--node HOST] [--destination CHAT] [--wait]"
+                .to_string(),
+        );
     }
 
     let mut sub = if wait {
@@ -942,16 +1026,25 @@ async fn cmd_projects(args: Vec<String>) -> Result<(), String> {
                 .collect();
             format!("  replicas=[{}]", names.join(","))
         };
+        let active_tag = if p.active_work_title.is_some() {
+            "yes"
+        } else {
+            "no "
+        };
         println!(
-            "{:<20} {:<18} queued={:<3} harness={:<8} paused={}  {}{}",
+            "{:<20} {:<18} active={} queued={:<3} harness={:<8} paused={}  {}{}",
             p.project_id,
             host,
+            active_tag,
             p.queued_count,
             p.preferred_harness,
             p.builder_paused,
             p.workspace_path.as_deref().unwrap_or("-"),
             replicas_tag
         );
+        if let Some(ref active_title) = p.active_work_title {
+            println!("    active: {active_title}");
+        }
         if let Some(ref rec) = p.recovery_assessment {
             println!("    recovery: {}", rec.summary);
         }
@@ -1149,6 +1242,10 @@ async fn cmd_ops(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "watch" => {
+            let filter_exec_id: Option<String> = tail
+                .first()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.starts_with('-'));
             let head = client.health().await?.head_cursor;
             let mut stream = client
                 .subscribe(
@@ -1158,7 +1255,15 @@ async fn cmd_ops(args: Vec<String>) -> Result<(), String> {
                     ClientSurface::Cli,
                 )
                 .await?;
-            println!("Watching live cluster ops streams (Ctrl-C to exit)...");
+            if let Some(ref fid) = filter_exec_id {
+                println!("Watching ops execution {fid} (exits when finished; Ctrl-C to stop)...");
+            } else {
+                println!("Watching live cluster ops streams (Ctrl-C to exit)...");
+            }
+            let mut started_nodes: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut finished_nodes: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             while let Some(frame) = stream.recv().await {
                 if let DaemonWireFrame::Event { envelope } = frame {
                     match envelope.event {
@@ -1170,16 +1275,24 @@ async fn cmd_ops(args: Vec<String>) -> Result<(), String> {
                             code_preview,
                             ..
                         } => {
+                            if filter_exec_id.as_deref().is_some_and(|f| f != exec_id) {
+                                continue;
+                            }
+                            started_nodes.insert(target_node_label.clone());
                             println!(
                                 "==> [{target_node_label}] start {exec_id} ({language}, caller={caller}): {code_preview}"
                             );
                         }
                         DaemonEvent::OpsCodeChunk {
+                            exec_id,
                             target_node_label,
                             stream: kind,
                             data,
                             ..
                         } => {
+                            if filter_exec_id.as_deref().is_some_and(|f| f != exec_id) {
+                                continue;
+                            }
                             for line in data.split_inclusive('\n') {
                                 match kind {
                                     OpsStreamKind::Stdout => {
@@ -1204,6 +1317,9 @@ async fn cmd_ops(args: Vec<String>) -> Result<(), String> {
                             error,
                             ..
                         } => {
+                            if filter_exec_id.as_deref().is_some_and(|f| f != exec_id) {
+                                continue;
+                            }
                             println!(
                                 "<== [{target_node_label}] done {exec_id} ok={ok} exit={exit_code} {duration_ms}ms{}{}{}",
                                 if timed_out { " TIMED_OUT" } else { "" },
@@ -1213,6 +1329,13 @@ async fn cmd_ops(args: Vec<String>) -> Result<(), String> {
                                     .map(|e| format!(" err={e}"))
                                     .unwrap_or_default()
                             );
+                            finished_nodes.insert(target_node_label);
+                            if filter_exec_id.is_some()
+                                && (started_nodes.is_empty()
+                                    || started_nodes.is_subset(&finished_nodes))
+                            {
+                                break;
+                            }
                         }
                         _ => {}
                     }
@@ -1223,6 +1346,7 @@ async fn cmd_ops(args: Vec<String>) -> Result<(), String> {
         "run" => {
             let mut target_node: Option<String> = None;
             let mut language = OpsCodeLanguage::Python;
+            let mut explicit_lang = false;
             let mut code: Option<String> = None;
             let mut cwd: Option<String> = None;
             let mut timeout_secs: Option<u64> = None;
@@ -1253,6 +1377,7 @@ async fn cmd_ops(args: Vec<String>) -> Result<(), String> {
                                 "unsupported --lang '{raw}' (use python|bash|sh|node|ruby|powershell)"
                             )
                         })?;
+                        explicit_lang = true;
                     }
                     "--code" | "-c" => {
                         i += 1;
@@ -1291,6 +1416,49 @@ async fn cmd_ops(args: Vec<String>) -> Result<(), String> {
             let code = code
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("`ops run` requires --code '<script>' or --file <path>")?;
+
+            // If `--lang` was not explicitly specified and any targeted node lacks `python`
+            // (for example `archlinux`), auto-select `bash` instead of failing with exit=127.
+            if !explicit_lang
+                && let Ok(cluster) = client.cluster_status().await
+            {
+                let target_lacks_python = match target_node.as_deref().map(str::trim) {
+                    Some(t) if t.eq_ignore_ascii_case("all") => {
+                        !cluster
+                            .self_platform
+                            .capabilities
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case("python"))
+                            || cluster.peers.iter().any(|p| {
+                                p.online
+                                    && !p
+                                        .platform
+                                        .capabilities
+                                        .iter()
+                                        .any(|c| c.eq_ignore_ascii_case("python"))
+                            })
+                    }
+                    Some(t) if !t.is_empty() && !t.eq_ignore_ascii_case("local") => {
+                        cluster.peers.iter().any(|p| {
+                            (p.label.eq_ignore_ascii_case(t)
+                                || p.node_id.as_str().eq_ignore_ascii_case(t))
+                                && !p
+                                    .platform
+                                    .capabilities
+                                    .iter()
+                                    .any(|c| c.eq_ignore_ascii_case("python"))
+                        })
+                    }
+                    _ => !cluster
+                        .self_platform
+                        .capabilities
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case("python")),
+                };
+                if target_lacks_python {
+                    language = OpsCodeLanguage::Bash;
+                }
+            }
 
             let exec_id = format!("ops-{}", uuid::Uuid::new_v4().simple());
             let multi_node = target_node
@@ -1398,11 +1566,17 @@ async fn cmd_ops(args: Vec<String>) -> Result<(), String> {
                             }
                         } else {
                             eprint!("{}", r.stderr);
+                            if !r.stderr.ends_with('\n') {
+                                eprintln!();
+                            }
                         }
                     }
                 }
                 if let Some(ref err) = r.error {
-                    eprintln!("[{}] error: {err}", r.node_label);
+                    let already_shown = !did_stream && r.stderr.contains(err.as_str());
+                    if !already_shown {
+                        eprintln!("[{}] error: {err}", r.node_label);
+                    }
                 }
                 if multi_node || !r.ok {
                     eprintln!(
@@ -1673,6 +1847,8 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
             let mut kind = "law".to_string();
             let mut responsibility = "general".to_string();
             let mut scope = "global".to_string();
+            let mut scope_explicit = false;
+            let mut bound_projects: Vec<String> = Vec::new();
             let mut targets: Vec<String> = vec!["auto".to_string()];
             let mut priority: Option<i64> = None;
             let mut directive = String::new();
@@ -1707,6 +1883,20 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                     "--scope" => {
                         i += 1;
                         scope = rest.get(i).ok_or("--scope requires a value")?.clone();
+                        scope_explicit = true;
+                    }
+                    "--project" | "--projects" | "--bound-project" | "--bound-projects" => {
+                        i += 1;
+                        let raw = rest.get(i).ok_or("--project requires a value")?;
+                        for p in raw
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !bound_projects.iter().any(|b| b == p) {
+                                bound_projects.push(p.to_string());
+                            }
+                        }
                     }
                     "--targets" => {
                         i += 1;
@@ -1745,13 +1935,20 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                     "--disabled" => {
                         enabled = false;
                     }
-                    _ => {}
+                    other => {
+                        return Err(format!(
+                            "unrecognized `contexts add` option '{other}'. Run `anvil-agentd contexts add --help` for usage."
+                        ));
+                    }
                 }
                 i += 1;
             }
+            if !bound_projects.is_empty() && !scope_explicit {
+                scope = "projects".to_string();
+            }
             if name.trim().is_empty() || directive.trim().is_empty() {
                 return Err(
-                    "usage: anvil-agentd contexts add --name \"Name\" --directive \"Prompt text\" [--id slug] [--kind law|guardrail|guidance] [--scope global|projects|attached_only] [--targets auto,project_manager,builders] [--priority 70] [--skill slug]"
+                    "usage: anvil-agentd contexts add --name \"Name\" --directive \"Prompt text\" [--id slug] [--kind law|guardrail|guidance] [--scope global|projects|attached_only] [--project slug[,slug2]] [--targets auto,project_manager,builders] [--priority 70] [--skill slug]"
                         .into(),
                 );
             }
@@ -1767,6 +1964,7 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                 "kind": kind,
                 "responsibility": responsibility,
                 "scope": scope,
+                "bound_projects": bound_projects,
                 "targets": targets,
                 "priority": prio,
                 "directive": directive,
@@ -1831,7 +2029,7 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                         i += 1;
                         project_id = Some(rest.get(i).ok_or("--project requires a value")?.clone());
                     }
-                    "--target" => {
+                    "--target" | "--role" => {
                         i += 1;
                         target = rest.get(i).ok_or("--target requires a value")?.clone();
                     }
@@ -1839,7 +2037,11 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                         i += 1;
                         harness = Some(rest.get(i).ok_or("--harness requires a value")?.clone());
                     }
-                    _ => {}
+                    other => {
+                        return Err(format!(
+                            "unrecognized `contexts preview` option '{other}'. Run `anvil-agentd contexts preview --help` for usage."
+                        ));
+                    }
                 }
                 i += 1;
             }
@@ -1983,7 +2185,13 @@ async fn cmd_schedules(args: Vec<String>) -> Result<(), String> {
                         "OFF"
                     };
                     let pid = t["project_id"].as_str().unwrap_or("");
-                    let scope = if pid == "*" { "ALL (*)" } else { pid };
+                    let scope = if pid == "*" {
+                        "ALL (*)"
+                    } else if pid == anvil_projects::SYSTEM_OPS_SCHEDULE_SCOPE {
+                        "SYSTEM OPS"
+                    } else {
+                        pid
+                    };
                     let cadence = match t["schedule"]["kind"].as_str() {
                         Some("interval") => {
                             let secs = t["schedule"]["interval_secs"].as_u64().unwrap_or(0);
@@ -2004,6 +2212,12 @@ async fn cmd_schedules(args: Vec<String>) -> Result<(), String> {
                             "agent:{}",
                             t["target"]["profile_id"].as_str().unwrap_or("?")
                         ),
+                        Some("run_human_trier") => "human_trier".to_string(),
+                        Some("ask_project_question") => "ask_question".to_string(),
+                        Some("run_system_ops") => match t["target"]["target_node"].as_str() {
+                            Some(node) if !node.trim().is_empty() => format!("ops:{node}"),
+                            _ => "ops:local".to_string(),
+                        },
                         _ => "ping_pm".to_string(),
                     };
                     let skip = if t["skip_if_unchanged"].as_bool().unwrap_or(false) {
@@ -2032,6 +2246,8 @@ async fn cmd_schedules(args: Vec<String>) -> Result<(), String> {
             let mut interval_secs: Option<u64> = None;
             let mut after_secs: Option<u64> = None;
             let mut agent_id: Option<String> = None;
+            let mut system_ops = false;
+            let mut target_node: Option<String> = None;
             let mut excluded: Vec<String> = Vec::new();
             let mut skip_if_unchanged: Option<bool> = None;
             let mut required_harness: Option<String> = None;
@@ -2069,6 +2285,27 @@ async fn cmd_schedules(args: Vec<String>) -> Result<(), String> {
                     "--agent" => {
                         i += 1;
                         agent_id = Some(rest.get(i).ok_or("--agent requires a profile_id")?.clone());
+                    }
+                    "--ops" | "--system-ops" => {
+                        system_ops = true;
+                    }
+                    "--target" => {
+                        i += 1;
+                        let raw = rest.get(i).ok_or("--target requires a value")?;
+                        if raw.eq_ignore_ascii_case("system_ops")
+                            || raw.eq_ignore_ascii_case("run_system_ops")
+                            || raw.eq_ignore_ascii_case("ops")
+                        {
+                            system_ops = true;
+                        } else if !raw.eq_ignore_ascii_case("ping_project") {
+                            return Err(format!(
+                                "unknown --target '{raw}' (use ping_project | system_ops, or --agent <profile_id>)"
+                            ));
+                        }
+                    }
+                    "--node" => {
+                        i += 1;
+                        target_node = Some(rest.get(i).ok_or("--node requires a node label or ID")?.clone());
                     }
                     "--exclude" => {
                         i += 1;
@@ -2109,21 +2346,35 @@ async fn cmd_schedules(args: Vec<String>) -> Result<(), String> {
             }
             if title.trim().is_empty() || prompt.trim().is_empty() {
                 return Err(
-                    "usage: anvil-agentd schedules add --title \"...\" --prompt \"...\" (--every 24h | --after 10m) [--project '*'|<slug>] [--exclude a,b] [--agent <profile_id>] [--skip-if-unchanged true|false]"
+                    "usage: anvil-agentd schedules add --title \"...\" --prompt \"...\" (--every 24h | --after 10m) [--ops [--node ubuntu-wsl|all]] [--project '*'|<slug>] [--exclude a,b] [--agent <profile_id>] [--skip-if-unchanged true|false]"
                         .into(),
                 );
             }
             if interval_secs.is_some() == after_secs.is_some() {
                 return Err("provide exactly one of --every <duration> or --after <duration>".into());
             }
-            let pid = if project_id.trim().eq_ignore_ascii_case("all") {
+            let pid = if system_ops
+                || project_id.trim() == anvil_projects::SYSTEM_OPS_SCHEDULE_SCOPE
+                || project_id.trim().eq_ignore_ascii_case("system_ops")
+            {
+                system_ops = true;
+                anvil_projects::SYSTEM_OPS_SCHEDULE_SCOPE.to_string()
+            } else if project_id.trim().eq_ignore_ascii_case("all") {
                 "*".to_string()
             } else {
                 project_id.trim().to_string()
             };
-            let target = match agent_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                Some(profile_id) => anvil_projects::ScheduleTarget::RunAgent { profile_id },
-                None => anvil_projects::ScheduleTarget::PingProject,
+            let target = if system_ops {
+                anvil_projects::ScheduleTarget::RunSystemOps {
+                    target_node: target_node
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                }
+            } else {
+                match agent_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    Some(profile_id) => anvil_projects::ScheduleTarget::RunAgent { profile_id },
+                    None => anvil_projects::ScheduleTarget::PingProject,
+                }
             };
             let mut task = if let Some(secs) = interval_secs {
                 anvil_projects::ScheduledTask::new_interval(pid, title, prompt, secs, target)
@@ -2551,6 +2802,12 @@ async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
             "{}",
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
+        if report.failures > 0 {
+            return Err(format!(
+                "cluster doctor reported {} failure(s)",
+                report.failures
+            ));
+        }
         return Ok(());
     }
     println!(
@@ -2573,6 +2830,12 @@ async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
         if let Some(hint) = check.remediation {
             println!("  Remediation: {hint}");
         }
+    }
+    if report.failures > 0 {
+        return Err(format!(
+            "cluster doctor reported {} failure(s)",
+            report.failures
+        ));
     }
     Ok(())
 }

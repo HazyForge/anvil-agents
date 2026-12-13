@@ -1232,7 +1232,7 @@ fn default_true() -> bool {
 }
 
 fn default_compose_timeout_ms() -> u64 {
-    6000
+    20_000
 }
 
 /// A typed outbound update published by any Anvil component onto the shared [`OutboundChatBus`].

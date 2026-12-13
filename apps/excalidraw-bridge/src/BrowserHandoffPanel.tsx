@@ -87,6 +87,16 @@ export function BrowserHandoffChatBanner({
   );
 }
 
+function formatSafeHandoffUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const base = `${u.origin}${u.pathname}`;
+    return base.length > 96 ? `${base.slice(0, 93)}…` : base;
+  } catch {
+    return raw.length > 96 ? `${raw.slice(0, 93)}…` : raw;
+  }
+}
+
 /** Studio Ops tab card showing active & recent Live Browser Handoff sessions. */
 export function BrowserHandoffOpsList({
   sessions,
@@ -99,27 +109,35 @@ export function BrowserHandoffOpsList({
   onCompleteSession: (sessionId: string) => void;
   onCloseSession: (sessionId: string) => void;
 }) {
-  if (sessions.length === 0) return null;
+  const activeSessions = sessions.filter((s) => s.status !== "closed");
+  const closedSessions = sessions.filter((s) => s.status === "closed");
+  if (activeSessions.length === 0 && closedSessions.length === 0) return null;
 
   return (
     <div className="card">
       <div className="card-title">
-        <span>Live Browser Handoffs ({sessions.length})</span>
+        <span>Live Browser Handoffs ({activeSessions.length})</span>
       </div>
-      <div className="brw-handoff-list">
-        {sessions.map((s) => (
-          <div key={s.session_id} className={`brw-handoff-row status-${s.status}`}>
-            <div className="brw-handoff-banner-head">
-              <span className={`brw-handoff-dot ${s.status}`} />
-              <span className="brw-handoff-title">{s.title}</span>
-              <span className="brw-handoff-badge node">{s.node_label}</span>
-              <span className="brw-handoff-badge backend">{s.backend}</span>
-              <span className={`brw-handoff-badge status-${s.status}`}>{s.status}</span>
-            </div>
-            <div className="brw-handoff-reason">{s.reason}</div>
-            {s.current_url && <div className="brw-handoff-url">{s.current_url}</div>}
-            <div className="brw-handoff-actions">
-              {s.status !== "closed" && (
+      {activeSessions.length === 0 ? (
+        <div className="wb-empty-xs">No active browser handoffs.</div>
+      ) : (
+        <div className="brw-handoff-list">
+          {activeSessions.map((s) => (
+            <div key={s.session_id} className={`brw-handoff-row status-${s.status}`}>
+              <div className="brw-handoff-banner-head">
+                <span className={`brw-handoff-dot ${s.status}`} />
+                <span className="brw-handoff-title">{s.title}</span>
+                <span className="brw-handoff-badge node">{s.node_label}</span>
+                <span className="brw-handoff-badge backend">{s.backend}</span>
+                <span className={`brw-handoff-badge status-${s.status}`}>{s.status}</span>
+              </div>
+              <div className="brw-handoff-reason">{s.reason}</div>
+              {s.current_url && (
+                <div className="brw-handoff-url" title="Query parameters redacted">
+                  {formatSafeHandoffUrl(s.current_url)}
+                </div>
+              )}
+              <div className="brw-handoff-actions">
                 <button
                   type="button"
                   className="primary-btn brw-sm-btn"
@@ -127,27 +145,25 @@ export function BrowserHandoffOpsList({
                 >
                   {s.interactive_stream ? "Open Live Browser" : "Open Controls"}
                 </button>
-              )}
-              {s.oauth_url && (
-                <a
-                  className="mini-btn brw-link-btn"
-                  href={s.oauth_url}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  OAuth URL ↗
-                </a>
-              )}
-              {s.status === "waiting_for_user" && (
-                <button
-                  type="button"
-                  className="mini-btn"
-                  onClick={() => onCompleteSession(s.session_id)}
-                >
-                  Done
-                </button>
-              )}
-              {s.status !== "closed" && (
+                {s.oauth_url && (
+                  <a
+                    className="mini-btn brw-link-btn"
+                    href={s.oauth_url}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    OAuth URL ↗
+                  </a>
+                )}
+                {s.status === "waiting_for_user" && (
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    onClick={() => onCompleteSession(s.session_id)}
+                  >
+                    Done
+                  </button>
+                )}
                 <button
                   type="button"
                   className="mini-btn"
@@ -155,11 +171,30 @@ export function BrowserHandoffOpsList({
                 >
                   Close
                 </button>
-              )}
+              </div>
             </div>
+          ))}
+        </div>
+      )}
+      {closedSessions.length > 0 && (
+        <details style={{ marginTop: 8 }}>
+          <summary className="wb-meta-xs" style={{ cursor: "pointer" }}>
+            Closed handoffs ({closedSessions.length})
+          </summary>
+          <div className="brw-handoff-list" style={{ marginTop: 6, opacity: 0.72 }}>
+            {closedSessions.slice(0, 5).map((s) => (
+              <div key={s.session_id} className="brw-handoff-row status-closed">
+                <div className="brw-handoff-banner-head">
+                  <span className="brw-handoff-dot closed" />
+                  <span className="brw-handoff-title">{s.title}</span>
+                  <span className="brw-handoff-badge node">{s.node_label}</span>
+                  <span className="brw-handoff-badge status-closed">closed</span>
+                </div>
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
+        </details>
+      )}
     </div>
   );
 }

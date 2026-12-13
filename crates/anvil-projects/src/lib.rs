@@ -31,7 +31,7 @@ pub use types::{
     NodePlacementDecision, NodePlacementTelemetry, Project, ProjectEvent, ProjectId,
     ProjectPlinthContext, ProjectProperties, ProjectSignalPacket, ProjectSignalSourceKind,
     ProjectSnapshot, ProjectStack, PropertyState, ProposedWorkItem, ProviderBackoffState,
-    ScheduleKind, ScheduleTarget,
+    SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind, ScheduleTarget,
     ScheduledTask, ScoredNodeCandidate, SpecialistAgentReport, SpecialistCommandOutcome,
     StackLease, SteeringNote, ThreadOwnership, ThreadStatus, TrackedThread, WorkDeliveryKind,
     WorkItem, WorkItemId, WorkItemStatus, WorkLifecycleEntry, WorkReviewStatus,

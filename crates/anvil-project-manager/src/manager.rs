@@ -264,6 +264,7 @@ impl PmToolScope {
                     | ProjectManagerTool::CancelTodo
                     | ProjectManagerTool::UpdateProjectSummary
                     | ProjectManagerTool::DismissProperty
+                    | ProjectManagerTool::WriteKbDoc
                     | ProjectManagerTool::InvokeAgent
                     | ProjectManagerTool::ResolveBuilderQuestion
                     | ProjectManagerTool::BindWorkspace
@@ -279,6 +280,7 @@ impl PmToolScope {
                     | ProjectManagerTool::CancelTodo
                     | ProjectManagerTool::UpdateProjectSummary
                     | ProjectManagerTool::DismissProperty
+                    | ProjectManagerTool::WriteKbDoc
                     | ProjectManagerTool::ReadThreadEntries
                     | ProjectManagerTool::InvokeAgent
                     | ProjectManagerTool::ScheduleTask
@@ -2184,6 +2186,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                                 ScheduleTarget::AskProjectQuestion { question, .. } => {
                                                     format!("ask_question:{}", truncate_str(question, 42))
                                                 }
+                                                ScheduleTarget::RunSystemOps { target_node } => {
+                                                    match target_node.as_deref() {
+                                                        Some(n) if !n.is_empty() => format!("system_ops:{n}"),
+                                                        _ => "system_ops".to_string(),
+                                                    }
+                                                }
                                             };
                                             let scope_tag = if t.is_global() {
                                                 " [GLOBAL *]"
@@ -2217,10 +2225,10 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     ));
                                 }
                                 if let Ok(Some(existing)) = reg.get_scheduled_task(&tid).await
-                                    && existing.is_global()
+                                    && (existing.is_global() || existing.is_system_ops())
                                 {
                                     return Ok(ToolOutput::error(format!(
-                                        "scheduled task `{tid}` is a global (*) fleet-wide schedule and cannot be cancelled from a single project (`{pid}`); manage it via System Ops or the Studio Global Scheduler panel."
+                                        "scheduled task `{tid}` is a global or System Ops cluster schedule and cannot be cancelled from a single project (`{pid}`); manage it via System Ops or the Studio Global Scheduler panel."
                                     )));
                                 }
                                 match reg.delete_scheduled_task(&tid).await {
@@ -2403,6 +2411,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                             ScheduleTarget::RunAgent { .. } => "run_agent",
                                             ScheduleTarget::RunHumanTrier { .. } => "run_human_trier",
                                             ScheduleTarget::AskProjectQuestion { .. } => "ask_question",
+                                            ScheduleTarget::RunSystemOps { .. } => "run_system_ops",
                                         },
                                         saved.required_harness.as_deref().unwrap_or("any"),
                                         saved.required_model.as_deref().unwrap_or("default"),
@@ -3166,14 +3175,66 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 .map(|p| p.properties.preferred_harness)
                                 .unwrap_or_default();
                             match w.init_git_workspace(&worker_id, harness, &path).await {
-                                Ok(binding) => match reg.bind_workspace(&pid, binding.clone()).await {
-                                    Ok(_) => Ok(ToolOutput::text(format!(
-                                        "Initialized and bound git workspace on {pid}: {}",
-                                        binding.compact_label()
-                                    ))),
-                                    Err(e) => Ok(ToolOutput::error(format!("bind failed: {e}"))),
-                                },
+                                Ok(mut binding) => {
+                                    if binding.worker_id.is_local() {
+                                        if let Some(local_host) =
+                                            w.list_worker_hosts().await.into_iter().find(|h| h.is_local)
+                                        {
+                                            binding.worker_id = local_host.worker_id;
+                                        }
+                                    }
+                                    match reg.bind_workspace(&pid, binding.clone()).await {
+                                        Ok(_) => Ok(ToolOutput::text(format!(
+                                            "Initialized and bound git workspace on {pid}: {}",
+                                            binding.compact_label()
+                                        ))),
+                                        Err(e) => Ok(ToolOutput::error(format!("bind failed: {e}"))),
+                                    }
+                                }
                                 Err(e) => Ok(ToolOutput::error(format!("init_git_workspace failed: {e}"))),
+                            }
+                        }
+                    },
+                );
+            }
+
+            if tool_scope.includes(ProjectManagerTool::WriteKbDoc) {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::WriteKbDoc,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "slug": { "type": "string", "description": "Document slug without .md extension (e.g. 'adr-001-persistence', 'api-events-sse')." },
+                                "title": { "type": "string", "description": "Human-readable document title." },
+                                "content": { "type": "string", "description": "Full Markdown document body to store in the project Knowledge Base." }
+                            },
+                            "required": ["slug", "title", "content"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        async move {
+                            let slug = args["slug"].as_str().unwrap_or("").trim();
+                            let title = args["title"].as_str().unwrap_or("").trim();
+                            let content = args["content"].as_str().unwrap_or("");
+                            if slug.is_empty() || title.is_empty() || content.trim().is_empty() {
+                                return Ok(ToolOutput::error(
+                                    "write_kb_doc requires non-empty `slug`, `title`, and `content`",
+                                ));
+                            }
+                            match reg.write_kb(&pid, slug, title, content).await {
+                                Ok(doc) => Ok(ToolOutput::text(format!(
+                                    "Saved KB document `{}` (`{}.md`, {} chars) for project `{pid}`.",
+                                    doc.title,
+                                    doc.slug,
+                                    doc.content.chars().count()
+                                ))),
+                                Err(e) => Ok(ToolOutput::error(format!("write_kb_doc failed: {e}"))),
                             }
                         }
                     },
@@ -3190,7 +3251,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "type": "object",
                             "properties": {
                                 "harness": { "type": "string", "enum": ["pi", "codex", "claude", "agy"] },
-                                "model": { "type": ["string", "null"], "description": "Optional model override; null uses harness default (e.g. google-ai-ultra/gemini-4-neon for pi, claude-opus-5-5 for claude, gpt-6.2-sol for codex, gemini-4-neon-high for agy)" }
+                                "model": { "type": ["string", "null"], "description": "Optional model override; null uses harness default (e.g. google-ai-ultra/gemini-4-neon for pi, claude-opus-5-5 for claude, gpt-6.3-astra for codex, gemini-4-neon-high for agy)" }
                             },
                             "required": ["harness"],
                             "additionalProperties": false
@@ -4512,8 +4573,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let mut used = 0usize;
             for doc in docs {
                 let chars = doc.content.chars().count();
-                if used < 2400 {
-                    let taken = chars.min(2400 - used);
+                if used < 8000 {
+                    let taken = chars.min(8000 - used);
                     used += taken;
                     let tok = est_tokens(taken);
                     kb_tok_total += tok;
@@ -4527,7 +4588,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "selection_reason": if doc.slug == "overview" {
                             "Primary project overview doc injected into PM plinth"
                         } else {
-                            "Fits within 2,400-char project KB summary budget"
+                            "Fits within 8,000-char project KB summary budget"
                         },
                         "preview": truncate_str(&doc.content, 200),
                     }));
@@ -5204,6 +5265,12 @@ pub(crate) async fn render_builder_context_snapshot(
                     }
                     ScheduleTarget::AskProjectQuestion { question, .. } => {
                         format!("ask_question:{}", truncate_str(question, 42))
+                    }
+                    ScheduleTarget::RunSystemOps { target_node } => {
+                        match target_node.as_deref() {
+                            Some(n) if !n.is_empty() => format!("system_ops:{n}"),
+                            _ => "system_ops".to_string(),
+                        }
                     }
                 };
                 let scope_note = if t.is_global() {
@@ -7790,6 +7857,23 @@ async fn dispatch_to_builder(
             tracked.active_work_ids = work_ids.iter().cloned().map(WorkItemId::new).collect();
             tracked.updated_at = chrono::Utc::now();
             let _ = reg.upsert_thread(tracked.clone()).await;
+            // Keep project `preferred_harness` / `preferred_model` aligned when a primary
+            // read-write implementation builder runs on a different harness so CLI/UI and
+            // cancellation paths always reflect the project's active primary harness.
+            let is_rw_dispatch = final_lease
+                .as_ref()
+                .is_none_or(|l| !l.access.is_read_only());
+            if is_rw_dispatch
+                && let Ok(Some(proj_now)) = reg.get_project(pid).await
+                && proj_now.properties.preferred_harness != harness
+            {
+                let mut next_props = proj_now.properties.clone();
+                next_props.preferred_harness = harness;
+                if !tracked.model.trim().is_empty() {
+                    next_props.preferred_model = tracked.model.clone();
+                }
+                let _ = reg.update_properties(pid, next_props).await;
+            }
             for wid_str in &work_ids {
                 let _ = reg
                     .update_work_assignment(
@@ -7925,7 +8009,7 @@ pub(crate) async fn render_completed_work_history(
 }
 
 pub(crate) async fn render_project_plinth(registry: &ProjectRegistry, project_id: &ProjectId) -> String {
-    match registry.project_plinth(project_id, 2400, 3).await {
+    match registry.project_plinth(project_id, 8000, 8).await {
         Ok(plinth) => {
             let mut s = plinth.snapshot.render_compact();
             if !plinth.kb_summary.trim().is_empty() {
@@ -7962,7 +8046,7 @@ pub async fn build_stack_contract_markdown_for_harness(
     project_id: &ProjectId,
     target_harness: HarnessKind,
 ) -> String {
-    let Ok(plinth) = registry.project_plinth(project_id, 2400, 5).await else {
+    let Ok(plinth) = registry.project_plinth(project_id, 8000, 8).await else {
         return String::new();
     };
     let active_leases = registry

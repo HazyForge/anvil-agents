@@ -10,11 +10,14 @@ pub struct ProjectId(String);
 
 impl ProjectId {
     /// Normalize an arbitrary human label into a canonical slug, returning `None` if it contains no alphanumerics.
-    /// Preserves the canonical global Agent Hall scope sentinel `"*"` verbatim.
+    /// Preserves the canonical global scope `"*"` and System Ops scope `"__system_ops__"` verbatim.
     pub fn try_normalize(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed == "*" {
             return Some(Self("*".to_string()));
+        }
+        if trimmed == crate::types::SYSTEM_OPS_SCHEDULE_SCOPE {
+            return Some(Self(crate::types::SYSTEM_OPS_SCHEDULE_SCOPE.to_string()));
         }
         let mut out = String::with_capacity(trimmed.len());
         let mut prev_dash = false;

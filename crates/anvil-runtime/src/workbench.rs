@@ -47,7 +47,7 @@ use uuid::Uuid;
 use crate::error::{Result, RuntimeError};
 use super::AnvilRuntime;
 
-const KB_BUDGET_CHARS: usize = 2400;
+const KB_BUDGET_CHARS: usize = 8000;
 const HISTORY_TAIL_WINDOW: usize = 6;
 const COMPLETED_WORK_HISTORY_WINDOW: usize = 10;
 
@@ -4008,7 +4008,7 @@ impl AnvilRuntime {
     /// Release open `StackLease` records on `pid` (optionally filtered to one harness or work item)
     /// so subsequent interventions, checkpoint resumes, or reopens are never blocked by stale
     /// exclusive `ReadWrite` leases (`ANV-19` / `ANV-21` / `ANV-23`).
-    async fn release_open_project_leases(
+    pub(crate) async fn release_open_project_leases(
         &self,
         pid: &ProjectId,
         harness_filter: Option<HarnessKind>,
@@ -6195,6 +6195,7 @@ impl AnvilRuntime {
             let (availability_score, estimated_availability) = compute_availability(
                 res.online,
                 pressure_level,
+                running_agents_count,
                 effective_busy,
                 waiting_count,
                 res.cpu_usage_percent,
@@ -7172,6 +7173,7 @@ fn compute_pressure_level(
 fn compute_availability(
     online: bool,
     pressure: MachinePressureLevel,
+    node_active_builders: usize,
     effective_active_builders: usize,
     waiting_count: usize,
     cpu: Option<f64>,
@@ -7213,19 +7215,24 @@ fn compute_availability(
         _ => {}
     }
     let clamped = score.clamp(5, 100) as u32;
+    let active_summary = if effective_active_builders > node_active_builders {
+        format!("{node_active_builders} local, {effective_active_builders} host pool")
+    } else {
+        format!("{node_active_builders} active")
+    };
     let label = if all_quotas_exhausted {
-        format!("Quota exhausted ({effective_active_builders} active)")
+        format!("Quota exhausted ({active_summary})")
     } else {
         match pressure {
             MachinePressureLevel::Critical => {
-                format!("Constrained (critical resource pressure; {effective_active_builders} active)")
+                format!("Constrained (critical resource pressure; {active_summary})")
             }
             MachinePressureLevel::High => {
-                format!("Busy / high pressure (~5m; {effective_active_builders} active, {waiting_count} waiting)")
+                format!("Busy / high pressure (~5m; {active_summary}, {waiting_count} waiting)")
             }
             _ if effective_active_builders == 0 => "Available now".to_string(),
             _ => format!(
-                "~{}m ({effective_active_builders} active, {waiting_count} waiting)",
+                "~{}m ({active_summary}, {waiting_count} waiting)",
                 (effective_active_builders * 2 + waiting_count).max(1)
             ),
         }

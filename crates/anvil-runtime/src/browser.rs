@@ -722,29 +722,38 @@ impl BrowserRuntimeManager {
         if let Some((cdp_port, browser_path, display)) = existing
             && self.find_cdp_page_ws_url(cdp_port).await.is_ok()
         {
-            if let Some(url) = start_url.map(str::trim).filter(|s| !s.is_empty()) {
-                let _ = self
-                    .cdp_dispatch_input_on_port(
-                        cdp_port,
-                        BrowserHandoffInput::Navigate {
-                            url: url.to_string(),
-                        },
-                    )
-                    .await;
-            }
-            let (current_url, page_title) = self
-                .cdp_read_url_and_title(cdp_port)
+            let nav_ok = if let Some(url) = start_url.map(str::trim).filter(|s| !s.is_empty()) {
+                self.cdp_dispatch_input_on_port(
+                    cdp_port,
+                    BrowserHandoffInput::Navigate {
+                        url: url.to_string(),
+                    },
+                )
                 .await
-                .unwrap_or((None, None));
-            return Ok(PeerBrowserRpcResponse::ManagedBrowserReady {
-                profile: slug,
-                cdp_port,
-                browser_path,
-                display,
-                current_url,
-                page_title,
-                reused_existing: true,
-            });
+                .is_ok()
+            } else {
+                true
+            };
+            // Verify the CDP renderer actually responds to `Runtime.evaluate` before reusing.
+            // If the page is wedged/timing out, stop the stale Chromium process and spawn a fresh
+            // browser on a new CDP port instead of endlessly handing back a hung port.
+            if nav_ok
+                && let Ok((current_url, page_title)) = self.cdp_read_url_and_title(cdp_port).await
+            {
+                return Ok(PeerBrowserRpcResponse::ManagedBrowserReady {
+                    profile: slug,
+                    cdp_port,
+                    browser_path,
+                    display,
+                    current_url,
+                    page_title,
+                    reused_existing: true,
+                });
+            }
+            let mut guard = self.managed.lock().await;
+            if let Some(mut wedged) = guard.remove(&slug) {
+                wedged.stop().await;
+            }
         }
 
         let browser_path = detect_local_browser_binary().ok_or_else(|| {

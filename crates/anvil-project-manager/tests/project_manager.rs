@@ -4348,7 +4348,7 @@ async fn cn8_and_anv31_pm_tool_scoping_tdd_filter_rw_suppression_incremental_del
         .iter()
         .filter(|&&t| PmToolScope::StackDispatch.includes(t))
         .count();
-    assert_eq!(full_count, 31);
+    assert_eq!(full_count, 32);
     assert!(checkpoint_count <= 21, "Checkpoint scope should cut unused tools, got {checkpoint_count}");
     assert!(stack_count <= 19, "StackDispatch scope should cut unused tools, got {stack_count}");
 

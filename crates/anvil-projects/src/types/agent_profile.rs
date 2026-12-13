@@ -14,6 +14,10 @@ pub const GLOBAL_AGENT_SCOPE: &str = "*";
 /// tracked projects (except any listed in `excluded_projects`).
 pub const GLOBAL_SCHEDULE_SCOPE: &str = GLOBAL_AGENT_SCOPE;
 
+/// Canonical `project_id` sentinel for host/cluster-level [`ScheduledTask`]s that wake System Ops
+/// (`lane_ops`) directly (independent of tracked projects).
+pub const SYSTEM_OPS_SCHEDULE_SCOPE: &str = "__system_ops__";
+
 /// When a specialized Floor Agent profile can be invoked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -124,6 +128,13 @@ pub enum ScheduleTarget {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         choices: Vec<String>,
     },
+    /// Wake the System Ops & Cluster Agent (`lane_ops`) directly on a host/cluster maintenance
+    /// schedule (e.g. periodic disk hygiene, cache cleanup, node diagnostics) — independent of
+    /// whether any projects are registered or active.
+    RunSystemOps {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_node: Option<String>,
+    },
 }
 
 /// Durable scheduled task managed by the Global Scheduler across one or all (`"*"`) tracked projects.
@@ -228,6 +239,7 @@ impl ScheduledTask {
         let now = Utc::now();
         let secs = interval_secs.max(5);
         let next_run_at = now + Duration::seconds(secs as i64);
+        let skip_if_unchanged = !matches!(target, ScheduleTarget::RunSystemOps { .. });
         Self {
             id: format!("sched-{}", &Uuid::new_v4().simple().to_string()[..8]),
             project_id: project_id.into(),
@@ -244,7 +256,7 @@ impl ScheduledTask {
             skills: Vec::new(),
             access: None,
             enabled: true,
-            skip_if_unchanged: true,
+            skip_if_unchanged,
             last_state_fingerprint: None,
             project_state_fingerprints: BTreeMap::new(),
             consecutive_noops: 0,
@@ -256,13 +268,22 @@ impl ScheduledTask {
         }
     }
 
+    /// Returns `true` if this schedule targets System Ops (`lane_ops`) directly for host/cluster ops.
+    pub fn is_system_ops(&self) -> bool {
+        matches!(self.target, ScheduleTarget::RunSystemOps { .. })
+            || self.project_id.as_str() == SYSTEM_OPS_SCHEDULE_SCOPE
+    }
+
     /// Returns `true` if this schedule targets all tracked projects (`project_id == "*"`).
     pub fn is_global(&self) -> bool {
-        self.project_id.as_str() == GLOBAL_SCHEDULE_SCOPE
+        !self.is_system_ops() && self.project_id.as_str() == GLOBAL_SCHEDULE_SCOPE
     }
 
     /// Returns `true` if this schedule applies to `project_id`.
     pub fn applies_to_project(&self, project_id: &str) -> bool {
+        if self.is_system_ops() {
+            return false;
+        }
         if !self.is_global() {
             return self.project_id.as_str().eq_ignore_ascii_case(project_id);
         }

@@ -10,7 +10,7 @@ use serde_json::json;
 fn codex_model_normalization_strips_provider_prefix() {
     assert_eq!(normalize_codex_model("openai-codex/gpt-6.2-sol"), "gpt-6.2-sol");
     assert_eq!(normalize_codex_model("gpt-6.2-sol"), "gpt-6.2-sol");
-    assert_eq!(normalize_codex_model("   "), "gpt-6.2-sol");
+    assert_eq!(normalize_codex_model("   "), "gpt-6.3-astra");
 }
 
 #[test]

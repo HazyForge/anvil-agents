@@ -233,7 +233,7 @@ const BUILDER_HARNESS_OPTIONS = ["pi", "codex", "claude", "agy"] as const;
 
 const BUILDER_DEFAULT_MODEL_BY_HARNESS: Record<string, string> = {
   pi: "google-ai-ultra/gemini-4-neon",
-  codex: "gpt-6.2-sol",
+  codex: "gpt-6.3-astra",
   claude: "claude-opus-5-5",
   agy: "gemini-4-neon-high",
 };
@@ -244,6 +244,7 @@ const BUILDER_MODEL_PRESETS: Record<string, BuildingModelPreset[]> = {
     { label: "Gemini 4 Hydrogen (Ultra)", model: "google-ai-ultra/gemini-4-hydrogen" },
     { label: "Gemini 4 Carbon (Ultra)", model: "google-ai-ultra/gemini-4-carbon" },
     { label: "Gemini 3.5 Flash-Lite", model: "google-ai-ultra/gemini-3.5-flash-lite" },
+    { label: "GPT-6.3 Astra", model: "openai-codex/gpt-6.3-astra" },
     { label: "GPT-6.2 Sol", model: "openai-codex/gpt-6.2-sol" },
     { label: "DeepSeek V4 Flash", model: "deepseek/deepseek-v4-flash" },
   ],
@@ -258,6 +259,7 @@ const BUILDER_MODEL_PRESETS: Record<string, BuildingModelPreset[]> = {
     { label: "Claude Sonnet 4.6", model: "claude-sonnet-4-6" },
   ],
   codex: [
+    { label: "GPT-6.3 Astra", model: "gpt-6.3-astra" },
     { label: "GPT-6.2 Sol", model: "gpt-6.2-sol" },
     { label: "GPT-5.4", model: "gpt-5.4" },
     { label: "GPT-5.4 Mini", model: "gpt-5.4-mini" },
@@ -266,6 +268,7 @@ const BUILDER_MODEL_PRESETS: Record<string, BuildingModelPreset[]> = {
 };
 
 const LLM_BUILDING_MODEL_PRESETS: BuildingModelPreset[] = [
+  { label: "gpt-6.3-astra", model: "gpt-6.3-astra" },
   { label: "gpt-6.2-sol", model: "gpt-6.2-sol" },
   { label: "gpt-5.4", model: "gpt-5.4" },
   { label: "gpt-5.4-mini", model: "gpt-5.4-mini" },

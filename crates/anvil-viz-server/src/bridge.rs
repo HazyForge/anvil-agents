@@ -7582,6 +7582,11 @@ impl LiveBridge {
         else {
             return Err(format!("scheduled task `{task_id}` not found"));
         };
+        if task.is_system_ops() {
+            return Err(
+                "System Ops scheduled tasks require an attached anvil-agentd daemon runtime".into(),
+            );
+        }
         let target_projects: Vec<ProjectId> = if task.is_global() {
             reg.list_projects()
                 .await
@@ -7633,6 +7638,9 @@ impl LiveBridge {
                 anvil_projects::ScheduleTarget::RunAgent { profile_id } => Some(profile_id.clone()),
                 anvil_projects::ScheduleTarget::RunHumanTrier { .. } => {
                     Some("human_trier".to_string())
+                }
+                anvil_projects::ScheduleTarget::RunSystemOps { target_node } => {
+                    target_node.clone().or_else(|| Some("system_ops".to_string()))
                 }
             };
             packet.required_harness = task.required_harness.clone();
@@ -10653,6 +10661,12 @@ fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
                 anvil_projects::ScheduleTarget::AskProjectQuestion { .. } => {
                     ("ask_question".to_string(), None)
                 }
+                anvil_projects::ScheduleTarget::RunSystemOps { target_node } => (
+                    "run_system_ops".to_string(),
+                    target_node
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| Some("system_ops".to_string())),
+                ),
             };
             VizEvent::ScheduledTaskChanged {
                 task_id: task.id,

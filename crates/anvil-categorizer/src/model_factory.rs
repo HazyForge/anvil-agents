@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::error::{CategorizerError, Result};
 
 pub const DEFAULT_MODEL: &str = "gpt-5.4-mini";
-pub const DEFAULT_CODEX_OAUTH_MODEL: &str = "gpt-6.2-sol";
+pub const DEFAULT_CODEX_OAUTH_MODEL: &str = "gpt-6.3-astra";
 pub const DEFAULT_SECRETS_REL_PATH: &str = ".config/anvil-agents/secrets.env";
 
 /// Canonical building slot keys for control-plane LLM buildings on the Anvil Studio map.

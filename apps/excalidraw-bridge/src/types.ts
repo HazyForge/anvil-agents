@@ -1494,6 +1494,10 @@ export type ScheduleTargetSnapshot =
       question: string;
       context_summary?: string | null;
       choices?: string[];
+    }
+  | {
+      kind: "run_system_ops";
+      target_node?: string | null;
     };
 
 export interface ScheduledTaskSnapshot {

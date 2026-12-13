@@ -1087,10 +1087,46 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         color: "#7c3aed",
       };
     }
+    case "composable_context_updated": {
+      const name = s("name") || s("context_id") || "context";
+      const kind = s("kind") || "law";
+      const scope = s("scope") || "global";
+      const action = s("action") || "updated";
+      return {
+        badge: "CONTEXT",
+        detail: `${action} ${kind} "${name}" (${scope})`,
+        color: "#0f766e",
+      };
+    }
+    case "placement_decision_recorded": {
+      const dec =
+        ev.decision && typeof ev.decision === "object"
+          ? (ev.decision as Record<string, unknown>)
+          : null;
+      const chosen =
+        (dec && typeof dec.chosen_label === "string" && dec.chosen_label) ||
+        (dec && typeof dec.chosen_node_id === "string" && dec.chosen_node_id) ||
+        s("chosen_label") ||
+        s("target_node") ||
+        "cluster";
+      const proj =
+        (dec && typeof dec.project_id === "string" && dec.project_id) ||
+        s("project_id") ||
+        "";
+      const reason =
+        (dec && typeof dec.task_summary === "string" && dec.task_summary) ||
+        s("reason") ||
+        "";
+      return {
+        badge: "PLACEMENT",
+        detail: `${proj ? `${proj} → ` : ""}${chosen}${reason ? ` · ${reason.slice(0, 64)}` : ""}`,
+        color: "#2563eb",
+      };
+    }
     default:
       return {
         badge: ev.type.toUpperCase(),
-        detail: s("project_id") || s("title") || "",
+        detail: s("project_id") || s("title") || s("summary") || "",
         color: "#64748b",
       };
   }
@@ -1788,6 +1824,7 @@ export default function App() {
     initialLayoutPrefs.showParallelTracks
   );
   const [eventProjectFilter, setEventProjectFilter] = useState<string>("all");
+  const [showAllDockEvents, setShowAllDockEvents] = useState<boolean>(false);
   const [builderRefreshNonce, setBuilderRefreshNonce] = useState<number>(0);
   const [contextsRefreshNonce, setContextsRefreshNonce] = useState<number>(0);
   const [composableContexts, setComposableContexts] = useState<ComposableContext[]>([]);
@@ -2284,6 +2321,20 @@ export default function App() {
     saveStudioLayoutPrefs(payload, layoutUserScope);
     if (layoutUserScope !== "default") {
       saveStudioLayoutPrefs(payload, "default");
+    }
+    try {
+      const url = new URL(window.location.href);
+      const currentUrlView = url.searchParams.get("view");
+      if (currentUrlView !== activeView) {
+        url.searchParams.set("view", activeView);
+        if (activeView !== "work") {
+          url.searchParams.delete("project");
+          url.searchParams.delete("work");
+        }
+        window.history.replaceState({}, "", url.toString());
+      }
+    } catch {
+      // ignore history errors in restricted environments
     }
   }, [
     showcaseMode,
@@ -5759,7 +5810,10 @@ export default function App() {
           {!showcaseMode && (
             <button
               className={`pill-btn cmd-topbar-btn ${commandPaletteOpen ? "active" : ""}`}
-              onClick={() => setCommandPaletteOpen(true)}
+              onClick={() => {
+                setAdminMenuOpen(false);
+                setCommandPaletteOpen(true);
+              }}
               title={`Open Studio Command Palette (${commandShortcutLabel})`}
             >
               <kbd className="cmd-topbar-kbd">{commandShortcutLabel}</kbd>
@@ -6433,7 +6487,7 @@ export default function App() {
                 >
                   {stackBuilderEvents
                     ? collapsedBuilderEventCount > 0
-                      ? `Stacked (-${collapsedBuilderEventCount})`
+                      ? `Stacked (${collapsedBuilderEventCount} grouped)`
                       : "Stacked"
                     : "Unstacked"}
                 </button>
@@ -6640,8 +6694,8 @@ export default function App() {
                         style={{ background: item.color }}
                         title={
                           item.isStack
-                            ? `Stack #${item.startStep}..#${item.endStep} (${item.count} builder events): ${item.badge} — ${item.detail}`
-                            : `Step #${item.endStep}/${timelineEvents.length}: ${item.badge} — ${item.detail}`
+                            ? `Stack #${item.startStep}..#${item.endStep} (${item.count} builder events): ${item.badge}${item.detail ? ` — ${item.detail}` : ""}`
+                            : `Step #${item.endStep}/${timelineEvents.length}: ${item.badge}${item.detail ? ` — ${item.detail}` : ""}`
                         }
                         onClick={() => scrubTo(item.endStep)}
                       />
@@ -9735,7 +9789,11 @@ export default function App() {
                           record scrubbable events.
                         </div>
                       ) : (
-                        [...filteredEventTimeline].reverse().map((item) => {
+                        <>
+                        {(showAllDockEvents
+                          ? [...filteredEventTimeline].reverse()
+                          : [...filteredEventTimeline].reverse().slice(0, 150)
+                        ).map((item) => {
                           const ev = item.event;
                           const isCurrent =
                             timelineCursor >= item.startStep && timelineCursor <= item.endStep;
@@ -9819,7 +9877,19 @@ export default function App() {
                               </div>
                             </div>
                           );
-                        })
+                        })}
+                        {!showAllDockEvents && filteredEventTimeline.length > 150 && (
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            style={{ width: "100%", marginTop: 6 }}
+                            onClick={() => setShowAllDockEvents(true)}
+                          >
+                            Show all {filteredEventTimeline.length} events (+
+                            {filteredEventTimeline.length - 150} older)
+                          </button>
+                        )}
+                        </>
                       )}
                     </div>
                   </>

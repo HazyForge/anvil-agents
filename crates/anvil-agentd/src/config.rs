@@ -118,7 +118,7 @@ impl Default for DaemonConfig {
                 quiet_window_ms: 1500,
                 max_window_ms: 4000,
                 max_items: 16,
-                compose_timeout_ms: 6000,
+                compose_timeout_ms: 20_000,
             },
             checkpoint_interval_secs: 90,
             ops_code_policy: default_ops_code_policy_from_env(),
@@ -213,12 +213,28 @@ pub fn default_socket_path(data_dir: Option<&PathBuf>) -> PathBuf {
     {
         return PathBuf::from(raw.trim());
     }
-    if let Ok(xdg_rt) = std::env::var("XDG_RUNTIME_DIR")
-        && !xdg_rt.trim().is_empty()
+    let data_sock = data_dir
+        .cloned()
+        .unwrap_or_else(default_data_dir)
+        .join("daemon.sock");
+    let xdg_sock = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(s).join("anvil-agentd").join("daemon.sock"));
+
+    // Prefer whichever socket already exists on disk (e.g. systemd prod installs bind
+    // `~/.local/share/anvil-agentd/daemon.sock`, while ad-hoc shells set `XDG_RUNTIME_DIR`).
+    if let Some(ref rt_sock) = xdg_sock
+        && rt_sock.exists()
     {
-        return PathBuf::from(xdg_rt.trim())
-            .join("anvil-agentd")
-            .join("daemon.sock");
+        return rt_sock.clone();
+    }
+    if data_sock.exists() {
+        return data_sock;
+    }
+    if let Some(rt_sock) = xdg_sock {
+        return rt_sock;
     }
     if let Some(dir) = data_dir {
         return dir.join("daemon.sock");

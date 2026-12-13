@@ -84,7 +84,7 @@ impl BurstPipeline {
                 quiet_window_ms: 5000,
                 max_window_ms: 5000,
                 max_items: 16,
-                compose_timeout_ms: 6000,
+                compose_timeout_ms: 20_000,
             },
         )
         .expect("spawn internal outbound chat bus");
@@ -2195,71 +2195,105 @@ fn resolve_explicit_new_project_target(
     summary: &str,
     nodes: &[anvil_projects::ClusterNodeSummary],
 ) -> Option<String> {
-    // 1. Explicit Chat composer target_worker metadata takes highest priority.
-    for msg in burst.messages.iter().rev() {
-        if let Some(raw) = msg
-            .metadata
+    let extract_target_worker = |msg: &anvil_messages::StoredMessage| -> Option<String> {
+        msg.metadata
             .get("target_worker")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        {
-            return Some(raw.to_string());
-        }
-    }
+            .map(ToString::to_string)
+    };
 
-    if nodes.is_empty() {
-        return None;
+    // 1. Explicit Chat/CLI target_worker metadata scoped strictly to the source messages that
+    //    produced this clause (so concurrent multi-node requests in one burst never cross-contaminate).
+    if !clause.source_message_ids.is_empty() {
+        let mut matched_targets: Vec<String> = Vec::new();
+        for msg in burst.messages.iter().rev() {
+            if clause
+                .source_message_ids
+                .iter()
+                .any(|sid| sid == msg.id.as_str())
+                && let Some(raw) = extract_target_worker(msg)
+            {
+                if !matched_targets
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&raw))
+                {
+                    matched_targets.push(raw);
+                }
+            }
+        }
+        if matched_targets.len() == 1 {
+            return matched_targets.into_iter().next();
+        }
     }
 
     // 2. Check whether the categorizer directive or summary explicitly names a known cluster node.
-    let hay = format!("{} {}", clause.directive, summary).to_ascii_lowercase();
-    let contains_token = |needle: &str| -> bool {
-        let n = needle.trim().to_ascii_lowercase();
-        if n.len() < 3 {
-            return false;
-        }
-        let mut search_from = 0usize;
-        while let Some(rel) = hay[search_from..].find(&n) {
-            let start = search_from + rel;
-            let end = start + n.len();
-            let left_ok = start == 0
-                || !hay[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric());
-            let right_ok = end == hay.len()
-                || !hay[end..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric());
-            if left_ok && right_ok {
-                return true;
+    if !nodes.is_empty() {
+        let hay = format!("{} {}", clause.directive, summary).to_ascii_lowercase();
+        let contains_token = |needle: &str| -> bool {
+            let n = needle.trim().to_ascii_lowercase();
+            if n.len() < 3 {
+                return false;
             }
-            search_from = end;
-        }
-        false
-    };
+            let mut search_from = 0usize;
+            while let Some(rel) = hay[search_from..].find(&n) {
+                let start = search_from + rel;
+                let end = start + n.len();
+                let left_ok = start == 0
+                    || !hay[..start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                let right_ok = end == hay.len()
+                    || !hay[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                if left_ok && right_ok {
+                    return true;
+                }
+                search_from = end;
+            }
+            false
+        };
 
-    for node in nodes {
-        let lbl = node.label.trim();
-        let nid = node.node_id.trim();
-        if !lbl.is_empty() && contains_token(lbl) {
-            return Some(lbl.to_string());
-        }
-        if !nid.is_empty() && contains_token(nid) {
-            return Some(if lbl.is_empty() { nid } else { lbl }.to_string());
-        }
-        // Handle natural spaced phrasing such as "arch linux" -> "archlinux" or "ubuntu wsl" -> "ubuntu-wsl"
-        if !lbl.is_empty() {
-            let spaced = lbl.replace('-', " ");
-            if spaced != lbl && contains_token(&spaced) {
+        for node in nodes {
+            let lbl = node.label.trim();
+            let nid = node.node_id.trim();
+            if !lbl.is_empty() && contains_token(lbl) {
                 return Some(lbl.to_string());
             }
-            if lbl.eq_ignore_ascii_case("archlinux") && contains_token("arch linux") {
-                return Some(lbl.to_string());
+            if !nid.is_empty() && contains_token(nid) {
+                return Some(if lbl.is_empty() { nid } else { lbl }.to_string());
+            }
+            // Handle natural spaced phrasing such as "arch linux" -> "archlinux" or "ubuntu wsl" -> "ubuntu-wsl"
+            if !lbl.is_empty() {
+                let spaced = lbl.replace('-', " ");
+                if spaced != lbl && contains_token(&spaced) {
+                    return Some(lbl.to_string());
+                }
+                if lbl.eq_ignore_ascii_case("archlinux") && contains_token("arch linux") {
+                    return Some(lbl.to_string());
+                }
             }
         }
+    }
+
+    // 3. Fallback to burst-wide target_worker metadata ONLY when all messages in the burst that
+    //    specify a non-auto target agree on a single host (never bleed another message's node pin).
+    let mut distinct_burst_targets: Vec<String> = Vec::new();
+    for msg in burst.messages.iter().rev() {
+        if let Some(raw) = extract_target_worker(msg)
+            && !distinct_burst_targets
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&raw))
+        {
+            distinct_burst_targets.push(raw);
+        }
+    }
+    if distinct_burst_targets.len() == 1 {
+        return distinct_burst_targets.into_iter().next();
     }
 
     None
@@ -2712,4 +2746,90 @@ fn extract_first_http_url(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod placement_isolation_tests {
+    use super::*;
+    use anvil_messages::{BurstId, FlushReason, MessageId, Sender, StoredMessage};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn multi_message_burst_isolates_explicit_target_worker_per_clause_source_message() {
+        let now = chrono::Utc::now();
+        let mut m1_meta = BTreeMap::new();
+        m1_meta.insert("target_worker".into(), serde_json::json!("ubuntu-wsl"));
+        let m1 = StoredMessage {
+            seq: 1,
+            id: MessageId::new("msg-ubuntu"),
+            sender: Sender::User,
+            content: "Create pulse-ledger on ubuntu-wsl".into(),
+            created_at: now,
+            metadata: m1_meta,
+        };
+
+        let mut m2_meta = BTreeMap::new();
+        m2_meta.insert("target_worker".into(), serde_json::json!("archlinux"));
+        let m2 = StoredMessage {
+            seq: 2,
+            id: MessageId::new("msg-arch"),
+            sender: Sender::User,
+            content: "Create chronicle-queue on archlinux".into(),
+            created_at: now,
+            metadata: m2_meta,
+        };
+
+        let burst = MessageBurst {
+            id: BurstId::generate(),
+            flush_reason: FlushReason::QuietWindow,
+            messages: vec![m1, m2],
+            started_at: now,
+            flushed_at: now,
+        };
+
+        let c_ubuntu = CutClause {
+            index: 0,
+            subject: ClauseSubject::NewProject {
+                suggested_name: "pulse-ledger".into(),
+                summary: "Personal finance app".into(),
+                repo_path: None,
+            },
+            intent: ClauseIntent::NewWork,
+            confidence: ClauseConfidence::Clear,
+            title: "Create pulse-ledger".into(),
+            directive: "Create pulse-ledger".into(),
+            priority: 0,
+            target_work_id: None,
+            source_message_ids: vec!["msg-ubuntu".into()],
+            reasoning: "m1".into(),
+            clarification_question: None,
+        };
+
+        let c_arch = CutClause {
+            index: 1,
+            subject: ClauseSubject::NewProject {
+                suggested_name: "chronicle-queue".into(),
+                summary: "Rust DAG queue".into(),
+                repo_path: None,
+            },
+            intent: ClauseIntent::NewWork,
+            confidence: ClauseConfidence::Clear,
+            title: "Create chronicle-queue".into(),
+            directive: "Create chronicle-queue".into(),
+            priority: 0,
+            target_work_id: None,
+            source_message_ids: vec!["msg-arch".into()],
+            reasoning: "m2".into(),
+            clarification_question: None,
+        };
+
+        assert_eq!(
+            resolve_explicit_new_project_target(&burst, &c_ubuntu, "Personal finance app", &[]),
+            Some("ubuntu-wsl".to_string())
+        );
+        assert_eq!(
+            resolve_explicit_new_project_target(&burst, &c_arch, "Rust DAG queue", &[]),
+            Some("archlinux".to_string())
+        );
+    }
 }

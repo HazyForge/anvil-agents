@@ -138,26 +138,38 @@ impl AnvilRuntime {
             let ops = ops.as_deref();
             async move {
                 let Some(ops) = ops else { return (peer, None) };
-                let response = tokio::time::timeout(
-                    PROBE_TIMEOUT,
-                    ops.inspect_peer_telemetry(
-                        peer.node_id.as_str(),
-                        &peer.label,
-                        PeerTelemetryRequest {
-                            include_resources: false,
-                            include_quotas: false,
-                            refresh_quotas: false,
-                            include_operational_state: false,
-                        },
-                    ),
-                )
-                .await
-                .ok()
-                .filter(|response| response.ok);
-                (
-                    peer,
-                    response.and_then(|r| r.active_profile_id.zip(r.state_epoch)),
-                )
+                // Brief convergence retry (up to 3 attempts × 350ms) so an immediate doctor call
+                // right after `profile switch` doesn't race follower epoch replication.
+                let mut latest: Option<(String, u64)> = None;
+                for attempt in 0..3 {
+                    let response = tokio::time::timeout(
+                        PROBE_TIMEOUT,
+                        ops.inspect_peer_telemetry(
+                            peer.node_id.as_str(),
+                            &peer.label,
+                            PeerTelemetryRequest {
+                                include_resources: false,
+                                include_quotas: false,
+                                refresh_quotas: false,
+                                include_operational_state: false,
+                            },
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .filter(|response| response.ok);
+                    latest = response.and_then(|r| r.active_profile_id.zip(r.state_epoch));
+                    if let Some((ref id, peer_epoch)) = latest
+                        && id == profile_id
+                        && peer_epoch == epoch
+                    {
+                        break;
+                    }
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                }
+                (peer, latest)
             }
         }))
         .await;

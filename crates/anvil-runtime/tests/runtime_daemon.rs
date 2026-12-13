@@ -1702,6 +1702,7 @@ async fn telemetry_watch_config_persists_and_wakes_system_ops_in_advisory_mode()
             consecutive_samples_required: 3,
             hysteresis_buffer_percent: 6.0,
             cooldown_secs: 900,
+            disk_cleanup_on_low_disk: false,
         });
         assert_eq!(saved.resource_poll_secs, 15);
         assert_eq!(saved.quota_remaining_warn_percent, 20.0);
@@ -4659,6 +4660,162 @@ async fn anv31_anv32_anv33_qa_evidence_gate_conflict_wire_contract_and_backoff_l
         .unwrap();
     assert_eq!(t_err.status, ThreadStatus::Error);
     assert!(t_err.provider_backoff.is_none());
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn scheduled_system_ops_and_low_disk_auto_cleanup_guard() {
+    use std::sync::{Arc, Mutex};
+
+    use anvil_categorizer::{CategorizerEvent, SystemOpsAgent, SystemOpsOutput, SystemOpsRequest};
+    use anvil_projects::{SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleTarget, ScheduledTask};
+    use anvil_protocol::{TelemetryThresholdBreach, TelemetryWatchConfig};
+    use anvil_runtime::AnvilRuntimeOverrides;
+    use tokio::sync::broadcast;
+
+    struct RecordingOpsAgent {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    #[async_trait::async_trait]
+    impl SystemOpsAgent for RecordingOpsAgent {
+        fn model_name(&self) -> Option<&str> {
+            Some("mock-ops")
+        }
+        async fn handle(
+            &self,
+            req: SystemOpsRequest,
+            _events: Option<&broadcast::Sender<CategorizerEvent>>,
+        ) -> anvil_categorizer::Result<SystemOpsOutput> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((req.topic.clone(), req.directive.clone()));
+            Ok(SystemOpsOutput {
+                content: format!("Ops handled {}", req.topic),
+                model: Some("mock-ops".into()),
+                input_tokens: 12,
+                output_tokens: 8,
+                tool_calls_executed: 1,
+            })
+        }
+    }
+
+    let dir = temp_dir("scheduled-system-ops");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let rt = AnvilRuntime::start_with_overrides(
+        test_config(Some(dir.clone()), "node-ops-sched"),
+        AnvilRuntimeOverrides {
+            system_ops: Some(Arc::new(RecordingOpsAgent {
+                calls: Arc::clone(&calls),
+            })),
+            ..AnvilRuntimeOverrides::default()
+        },
+    )
+    .await
+    .expect("start runtime");
+
+    // 1. Register a System Ops schedule with ZERO tracked projects.
+    let task = ScheduledTask::new_interval(
+        SYSTEM_OPS_SCHEDULE_SCOPE,
+        "WSL Disk Hygiene",
+        "Prune safe regenerable caches on ubuntu-wsl and report reclaimed GiB.",
+        43_200,
+        ScheduleTarget::RunSystemOps {
+            target_node: Some("ubuntu-wsl".into()),
+        },
+    );
+    assert!(task.is_system_ops());
+    assert!(!task.is_global());
+    assert!(!task.skip_if_unchanged);
+    assert!(!task.applies_to_project("any-project"));
+
+    let saved = rt
+        .registry()
+        .upsert_scheduled_task(task)
+        .await
+        .expect("upsert system_ops schedule");
+
+    // 2. Fire immediately even with zero projects registered.
+    let (fired_task, targets, run_ids) = rt
+        .fire_scheduled_task_now(&saved.id, "manual_test")
+        .await
+        .expect("fire system_ops schedule");
+    assert_eq!(fired_task.fire_count, 1);
+    assert_eq!(targets, vec!["system_ops:ubuntu-wsl"]);
+    assert_eq!(run_ids.len(), 1);
+
+    // Wait briefly for the spawned System Ops task to finish.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if !calls.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for scheduled System Ops invocation"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    {
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded[0].0, format!("scheduled_system_ops:{}", saved.id));
+        assert!(recorded[0].1.contains("Target Node: ubuntu-wsl"));
+        assert!(recorded[0].1.contains("Prune safe regenerable caches"));
+    }
+
+    // 3. Opt into `disk_cleanup_on_low_disk` and verify disk_low uses safe cleanup directive,
+    //    while quota_low alone remains strictly advisory.
+    let updated_cfg = rt.update_telemetry_watch_config(TelemetryWatchConfig {
+        disk_cleanup_on_low_disk: true,
+        ..TelemetryWatchConfig::default()
+    });
+    assert!(updated_cfg.disk_cleanup_on_low_disk);
+
+    let _ = rt
+        .trigger_telemetry_threshold_ops(
+            vec![TelemetryThresholdBreach {
+                alert_key: "disk_low:ubuntu-wsl".into(),
+                kind: "disk_low".into(),
+                subject: "ubuntu-wsl".into(),
+                measured_percent: 6.2,
+                threshold_percent: 8.0,
+                detail: "Node `ubuntu-wsl` disk available dropped to 6.2%".into(),
+            }],
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("trigger disk cleanup ops");
+
+    let _ = rt
+        .trigger_telemetry_threshold_ops(
+            vec![TelemetryThresholdBreach {
+                alert_key: "quota_low:claude".into(),
+                kind: "quota_low".into(),
+                subject: "anthropic-claude/weekly".into(),
+                measured_percent: 11.0,
+                threshold_percent: 15.0,
+                detail: "Claude weekly quota dropped to 11.0%".into(),
+            }],
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("trigger quota advisory ops");
+
+    {
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[1].0, "telemetry_disk_cleanup");
+        assert!(recorded[1].1.contains("SAFE REGENERABLE CLEANUP ONLY"));
+        assert!(recorded[1].1.contains("ubuntu-wsl"));
+        assert_eq!(recorded[2].0, "telemetry_threshold_alert");
+        assert!(recorded[2].1.contains("STRICTLY ADVISORY"));
+    }
 
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

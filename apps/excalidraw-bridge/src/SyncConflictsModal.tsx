@@ -64,6 +64,15 @@ export const SyncConflictsModal: React.FC<SyncConflictsModalProps> = ({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  React.useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const handleResolve = async (
@@ -121,6 +130,9 @@ export const SyncConflictsModal: React.FC<SyncConflictsModalProps> = ({
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Workspace Sync Conflicts"
         style={{
           background: "#fff",
           borderRadius: 12,

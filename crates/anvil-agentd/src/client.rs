@@ -71,7 +71,7 @@ impl DaemonClient {
                 bearer_token,
             },
             http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(30))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
         }
@@ -133,6 +133,10 @@ impl DaemonClient {
                     }
                     ClientRequest::GetClusterDoctor => {
                         req = req.timeout(Duration::from_secs(35));
+                    }
+                    ClientRequest::TriggerGoalDirectorSweep { .. }
+                    | ClientRequest::SyncProjectWorkspace { .. } => {
+                        req = req.timeout(Duration::from_secs(90));
                     }
                     ClientRequest::CaptureBrowserHandoffFrame { .. }
                     | ClientRequest::DispatchBrowserHandoffInput { .. }

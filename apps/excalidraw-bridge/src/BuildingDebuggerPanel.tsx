@@ -524,7 +524,7 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
                 </div>
               </div>
 
-              {(activeSpan.work_item_id || activeSpan.source_message_ids.length > 0) && (
+              {(activeSpan.work_item_id || (activeSpan.source_message_ids?.length ?? 0) > 0) && (
                 <div className="wb-link-row">
                   {activeSpan.work_item_id && activeSpan.project_id && onOpenWorkItem && (
                     <button
@@ -537,7 +537,7 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
                       Work Item {activeSpan.work_item_id} →
                     </button>
                   )}
-                  {activeSpan.source_message_ids.slice(0, 3).map(
+                  {(activeSpan.source_message_ids ?? []).slice(0, 3).map(
                     (mid) =>
                       onTraceMessage && (
                         <button
@@ -608,16 +608,16 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
                 </div>
               </details>
 
-              <details className="wb-collapsible" open={activeSpan.tool_calls.length > 0}>
+              <details className="wb-collapsible" open={(activeSpan.tool_calls?.length ?? 0) > 0}>
                 <summary>
                   <span>Tool Calls &amp; Results</span>
-                  <span className="wb-pill-muted">{activeSpan.tool_calls.length}</span>
+                  <span className="wb-pill-muted">{activeSpan.tool_calls?.length ?? 0}</span>
                 </summary>
-                {activeSpan.tool_calls.length === 0 ? (
+                {(activeSpan.tool_calls?.length ?? 0) === 0 ? (
                   <div className="wb-empty-xs">No tool calls recorded in this span.</div>
                 ) : (
                   <div className="wb-list-compact">
-                    {activeSpan.tool_calls.map((tc) => (
+                    {(activeSpan.tool_calls ?? []).map((tc) => (
                       <div
                         key={tc.tool_call_id}
                         className={`wb-tool-card ${tc.is_error ? "error" : ""}`}
@@ -662,17 +662,17 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
 
           <details
             className="wb-collapsible"
-            open={(snapshot?.recent_db_changes.length ?? 0) > 0}
+            open={(snapshot?.recent_db_changes?.length ?? 0) > 0}
           >
             <summary>
               <span>Relevant Database Changes</span>
               <span className="wb-pill-muted">
-                {(activeSpan?.db_changes.length ?? 0) +
-                  (snapshot?.recent_db_changes.length ?? 0)}
+                {(activeSpan?.db_changes?.length ?? 0) +
+                  (snapshot?.recent_db_changes?.length ?? 0)}
               </span>
             </summary>
-            {((activeSpan?.db_changes.length ?? 0) +
-              (snapshot?.recent_db_changes.length ?? 0)) === 0 ? (
+            {((activeSpan?.db_changes?.length ?? 0) +
+              (snapshot?.recent_db_changes?.length ?? 0)) === 0 ? (
               <div className="wb-empty-xs">No recent database mutations for this building.</div>
             ) : (
               <div className="wb-list-compact">

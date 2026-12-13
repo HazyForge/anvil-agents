@@ -1415,7 +1415,51 @@ pub async fn apply_local_repo_bundle_with_options(
                 });
             }
 
-            for df in &target_dirty_before {
+            // On unborn branches (or snapshot-synced repos), every tracked-by-snapshot file appears
+            // as "untracked" in `git status`, inflating `target_dirty_before` with files whose
+            // contents are byte-for-byte identical to the incoming source tree. Narrow to paths
+            // that actually differ between `desired_source_tree_oid` and `target_tree_before`
+            // whenever both tree objects are available in this repo.
+            let actual_tree_diff_paths: Option<BTreeSet<String>> = match (
+                desired_source_tree_oid.as_deref(),
+                target_tree_before.as_deref(),
+            ) {
+                (Some(src_tree), Some(dst_tree)) => git_ok(
+                    &repo_dir,
+                    &[
+                        "-c",
+                        "core.quotepath=false",
+                        "diff-tree",
+                        "--no-commit-id",
+                        "--name-only",
+                        "-r",
+                        src_tree,
+                        dst_tree,
+                    ],
+                )
+                .await
+                .ok()
+                .map(|out| {
+                    out.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(ToString::to_string)
+                        .collect::<BTreeSet<String>>()
+                }),
+                _ => None,
+            };
+
+            let effective_dirty_before: Vec<&_> = target_dirty_before
+                .iter()
+                .filter(|df| {
+                    df.status == "unmerged"
+                        || actual_tree_diff_paths
+                            .as_ref()
+                            .is_none_or(|diff_set| diff_set.contains(&df.path))
+                })
+                .collect();
+
+            for df in &effective_dirty_before {
                 let conflict_kind = if df.status == "unmerged" {
                     "destination_unmerged".to_string()
                 } else if source_changed_set.contains(&df.path) {
@@ -1511,10 +1555,14 @@ pub async fn apply_local_repo_bundle_with_options(
                 ));
             }
             if target_is_dirty && !target_matches_known_sync_baseline {
-                reasons.push(format!(
-                    "destination has {} uncommitted local file change(s) not present in source",
-                    target_dirty_before.len().max(1)
-                ));
+                let dirty_count = effective_dirty_before
+                    .len()
+                    .max(if conflict_files.is_empty() { 1 } else { 0 });
+                if dirty_count > 0 {
+                    reasons.push(format!(
+                        "destination has {dirty_count} uncommitted local file change(s) not present in source"
+                    ));
+                }
             }
             if destination_commits_ahead > 0 {
                 reasons.push(format!(

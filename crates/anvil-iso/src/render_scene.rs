@@ -9399,6 +9399,13 @@ impl IsoSceneEngine {
                     };
                     let proj_label = if t.project_id == "*" {
                         "ALL PROJECTS (*)".to_string()
+                    } else if t.project_id == "__system_ops__" {
+                        match t.target_agent_id.as_deref() {
+                            Some(n) if !n.is_empty() && n != "system_ops" => {
+                                format!("SYSTEM OPS ({n})")
+                            }
+                            _ => "SYSTEM OPS".to_string(),
+                        }
                     } else {
                         t.project_id.clone()
                     };

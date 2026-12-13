@@ -428,7 +428,19 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
 
                   <h3 className="wb-inbox-title">{entry.title}</h3>
                   <p className="wb-inbox-summary">{entry.summary}</p>
-                  {entry.detail && <div className="wb-meta-xs">{entry.detail}</div>}
+                  {entry.detail && (
+                    <div className="wb-meta-xs" style={{ overflowWrap: "anywhere" }}>
+                      {entry.detail.replace(/https?:\/\/\S+/g, (raw) => {
+                        try {
+                          const u = new URL(raw);
+                          const clean = `${u.origin}${u.pathname}`;
+                          return clean.length > 96 ? `${clean.slice(0, 93)}…` : clean;
+                        } catch {
+                          return raw.length > 96 ? `${raw.slice(0, 93)}…` : raw;
+                        }
+                      })}
+                    </div>
+                  )}
 
                   {isQuestion && (
                     <div className="wb-inline-reply-box">

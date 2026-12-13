@@ -10,8 +10,9 @@ pub mod worker;
 
 pub use agent_profile::{
     AgentProfile, AgentTrigger, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE, ProjectSignalPacket,
-    ProjectSignalSourceKind, ProposedWorkItem, ScheduleKind, ScheduleTarget, ScheduledTask,
-    SpecialistAgentReport, SpecialistCommandOutcome, sanitize_profile_id,
+    ProjectSignalSourceKind, ProposedWorkItem, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind,
+    ScheduleTarget, ScheduledTask, SpecialistAgentReport, SpecialistCommandOutcome,
+    sanitize_profile_id,
 };
 pub use context::{
     ClusterNodeSummary, DetailedNodePlacement, GlobalProjectContext, NodePlacementDecision,

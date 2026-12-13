@@ -584,6 +584,17 @@ pub enum ProjectManagerTool {
         desc = "Attach structured verification evidence (`test_output`, `command_check`, `screenshot_pair`, `deployment_check`, or `git_diff`) with command/exit_code, before/after artifact paths, running_version, and observed_behavior to a work item (`ANV-23`)."
     )]
     RecordWorkEvidence,
+    #[tool(
+        name = "write_kb_doc",
+        label = "kb",
+        group = Steward,
+        target = PropertySteward,
+        row = 5,
+        col = 1,
+        mutates_stack = false,
+        desc = "Create or update a persistent Markdown document (e.g. ADR, API spec, architecture note) in this project's Knowledge Base (`slug`, `title`, `content`)."
+    )]
+    WriteKbDoc,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -1196,7 +1207,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 31);
+        assert_eq!(ProjectManagerTool::ALL.len(), 32);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {

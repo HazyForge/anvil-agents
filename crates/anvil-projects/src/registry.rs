@@ -647,6 +647,10 @@ impl ProjectRegistry {
         if pid == &global_scope {
             return self.store.list_scheduled_tasks(Some(&global_scope)).await;
         }
+        let ops_scope = ProjectId::new(crate::SYSTEM_OPS_SCHEDULE_SCOPE);
+        if pid == &ops_scope {
+            return self.store.list_scheduled_tasks(Some(&ops_scope)).await;
+        }
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for t in self.store.list_scheduled_tasks(Some(pid)).await? {

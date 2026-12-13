@@ -1192,6 +1192,12 @@ pub struct TelemetryWatchConfig {
     /// Minimum seconds between repeat alerts for the same `(metric, target)` key (default: 1800s / 30m).
     #[serde(default = "default_watch_cooldown_secs")]
     pub cooldown_secs: u64,
+    /// When true, sustained `disk_low` alerts authorize System Ops to automatically clean safe,
+    /// regenerable host caches & untouched build artifacts (never persisted Anvil data, git work,
+    /// or non-regenerable state snapshots) on the affected node and report reclaimed GiB.
+    /// Defaults to `false` (advisory-only).
+    #[serde(default)]
+    pub disk_cleanup_on_low_disk: bool,
 }
 
 fn default_resource_poll_secs() -> u64 {
@@ -1235,6 +1241,7 @@ impl Default for TelemetryWatchConfig {
             consecutive_samples_required: default_consecutive_samples_required(),
             hysteresis_buffer_percent: default_hysteresis_buffer_percent(),
             cooldown_secs: default_watch_cooldown_secs(),
+            disk_cleanup_on_low_disk: false,
         }
     }
 }

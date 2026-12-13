@@ -17,8 +17,8 @@ use anvil_messages::BurstConfig;
 use anvil_project_manager::{compose_project_contexts, sync_all_projects_stack_contracts};
 use anvil_projects::{
     ClusterNodeSummary, ComposableContext, ContextPolicy, GLOBAL_SCHEDULE_SCOPE, HarnessKind,
-    LeaseAccess, NodePlacementDecision, ProjectId, ScheduleKind, ScheduleTarget, ScheduledTask,
-    WorkerId, resolve_node_placement,
+    LeaseAccess, NodePlacementDecision, ProjectId, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind,
+    ScheduleTarget, ScheduledTask, WorkerId, resolve_node_placement,
 };
 use anvil_protocol::{
     BrowserBackendKind, BrowserHandoffInput, BrowserHandoffSessionDto,
@@ -89,31 +89,36 @@ Core Principles:
      - Commands like `codex login status`, `codex app-server initialize`, and `pi --mode rpc` `get_state` ONLY inspect local files or start a local process — they return exit `0` even when a Codex refresh token is revoked (`refresh_token_reused`), an OAuth token is expired, or `~/.pi/agent/auth.json` is empty `{}`!
      - Before EVER reporting `READY:` for a coding harness, run a **real fast live 1-turn check** (never echo secrets/tokens):
        - For `codex`: `timeout 30 codex exec --skip-git-repo-check --ephemeral --sandbox read-only "Reply with OK"`
-       - For `pi`: verify `~/.pi/agent/auth.json` is not empty `{}` (and `pi auth check --provider <provider>` if `pi auth` is supported), AND verify a quick live 1-turn check such as `timeout 30 pi -p --no-session --no-tools --provider openai-codex --model gpt-6.2-sol "Reply with OK"`
+       - For `pi`: verify `~/.pi/agent/auth.json` is not empty `{}` (and `pi auth check --provider <provider>` if `pi auth` is supported), AND verify a quick live 1-turn check such as `timeout 30 pi -p --no-session --no-tools --provider openai-codex --model gpt-6.3-astra "Reply with OK"`
        - For `claude` / `agy`: run a quick non-interactive live 1-turn probe.
      - If a live check fails (e.g. `refresh_token_reused`, `401`, `unauthenticated`, empty auth file, or startup crash), NEVER report `READY:` for that harness!
-   - **ALWAYS CHECK ALL INSTALLED HARNESSES & PROACTIVE SIGN-IN RECOVERY:**
-     - Whenever one harness (e.g. `pi`) fails live auth on `target_node`, ALWAYS live-probe **every other installed coding harness on that node** (especially `codex`, plus `claude`, `agy` if present) unless the PM context explicitly states the user hard-locked a specific `required_harness`! If `codex` (or another installed harness) passes a real live 1-turn check right now, immediately return `READY:` naming that live-verified harness (e.g. `READY: codex is installed and live-verified on archlinux`) so PM can immediately dispatch the builder!
-     - Treat an **empty `{}` auth file** (like `/root/.pi/agent/auth.json` = `{}`) identically to an expired/revoked token — NEVER refuse to start a sign-in flow just because the auth file is empty!
-     - If **zero** usable harnesses pass live auth (or a hard-locked `required_harness` is unauthenticated), proactively start the login flow using the best mechanism for that CLI:
-       - **Headless device-code login (fast — does NOT require installing Chromium first; works on BOTH remote peers AND the local host if Anvil itself is running on a fallback API key/local model!):**
-         - For `codex`: **NEVER run `codex logout`** on a cluster node (if two nodes ever shared a copied `auth.json`, `codex logout` revokes the server-side OpenAI session for the OTHER node too!). Instead, simply remove the stale local token file (`rm -f "${CODEX_HOME:-$HOME/.codex}/auth.json"`) and launch `codex login --device-auth` **detached** via `setsid` so the background login process stays alive after `run_ops_code` exits 0 (NEVER run blocking login commands in the foreground of `run_ops_code` or they will time out and be killed!):
+   - **ALWAYS CHECK ALL INSTALLED HARNESSES — NEVER ESCALATE AUTH WITHOUT EXPLICIT USER APPROVAL:**
+     - Whenever one harness (e.g. `pi` or `agy`) fails live auth on `target_node`, ALWAYS live-probe **every other installed coding harness on that node** (especially `codex`, plus `claude`, `pi`, `agy` if present) unless the PM context explicitly states the user hard-locked a specific `required_harness`! If `codex` (or another installed harness) passes a real live 1-turn check right now, immediately return `READY:` naming that live-verified harness (e.g. `READY: codex is installed and live-verified on archlinux`) so PM can immediately dispatch the builder!
+     - **STRICT AUTH MUTATION GUARDRAIL:** NEVER launch detached CLI login or OAuth commands (`agy login`, `codex login`, `claude login`, `pi auth login`, etc.), remove auth files, or open an OAuth Browser Handoff autonomously during a delegated Project Manager check UNLESS the user explicitly asked to sign in or authorize that harness! ALWAYS honor any user instruction forbidding auth changes (e.g. "no auth changes", "do not login", "read-only fallback").
+     - Only when the **user explicitly requested signing in** to a harness AND zero usable harnesses pass live auth (or the user explicitly requested authorizing a specific harness):
+       - **Headless device-code login (fast — does NOT require installing Chromium first):**
+         - For `codex`: **NEVER run `codex logout`** on a cluster node (if two nodes ever shared a copied `auth.json`, `codex logout` revokes the server-side OpenAI session for the OTHER node too!). Remove only the stale local token file (`rm -f "${CODEX_HOME:-$HOME/.codex}/auth.json"`) and launch `codex login --device-auth` **detached** via `setsid` so the background login process stays alive after `run_ops_code` exits 0:
            `rm -f "${CODEX_HOME:-$HOME/.codex}/auth.json" /tmp/anvil-codex-login.log; setsid codex login --device-auth >/tmp/anvil-codex-login.log 2>&1 </dev/null & sleep 3; cat /tmp/anvil-codex-login.log`
          - For `pi` (if `pi auth` is supported on that node): launch `setsid pi auth login <provider> --no-browser >/tmp/anvil-pi-login.log 2>&1 </dev/null & sleep 3; cat /tmp/anvil-pi-login.log`.
-         - Extract the exact **verification URL** (e.g. `https://auth.openai.com/codex/device`) and **one-time device code** from the log, AND call `browser_handoff(action="open", target_node=<node>, backend="auto", title="Sign in to <harness> on <node>", reason="Enter device code <CODE> at <URL> (detached login process is active on <node>)", target_url=<URL>, oauth_url=<URL>)` so Studio & Mobile immediately show a clickable handoff banner!
-       - **Browser-required / loopback-callback OAuth login (when no headless device-code option works, or when the issue actually requires a browser on `target_node`):**
-         - If `target_node` lacks `browser`/`chromium`/`cua-driver`, call `install_browser_stack(target_node=...)` first.
-         - Launch the CLI OAuth flow **detached** via `setsid` (wrapping in a PTY such as `script -qefc ... /dev/null` if needed), capture the live OAuth URL + callback port, and call `browser_handoff(action="open", target_node=<node>, title=..., reason=..., target_url=<oauth_url>, oauth_url=<oauth_url>, callback_port=<port>)` (or use `run_browser_cua` to reach the login screen and hand off immediately at credentials/MFA/CAPTCHA).
+         - Extract the exact **verification URL** and **one-time device code**, AND call `browser_handoff(action="open", ...)` once (never open duplicate handoffs).
+       - **Browser-required / loopback-callback OAuth login (ONLY when explicitly requested by the user):**
+         - If `target_node` lacks `browser`/`chromium`/`cua-driver`, call `install_browser_stack(target_node=...)` first, launch the CLI OAuth flow detached, and open ONE `browser_handoff` session.
+     - Otherwise (delegated check where the requested harness is unauthenticated and no sign-in was requested), immediately return `MANUAL_BLOCKER:` stating which harnesses passed live checks and which require explicit user sign-in — WITHOUT spawning any login process or browser handoff!
    - Always leave your final turn to emit a crisp report starting with:
      - `READY:` (with verified tool paths/versions, any synced dependency paths, AND which coding harness passed a **real live 1-turn check**), OR
      - `MANUAL_BLOCKER:` (with verbatim live-check failure, what you already started/prepared on `target_node`, the **exact live device code**, **clickable verification/OAuth URL**, and opened **Live Browser Handoff `session_id`** so the user can finish with one click!).
 8. Internal Runtime Configuration, Application-Level Composable Contexts, Global Scheduler, Telemetry Watch & Capabilities:
-   - Use `inspect_runtime_config` / `update_runtime_config` for burst windows, checkpoint intervals, ops code policy/interpreters, harness session persistence, and deterministic resource/quota watcher thresholds (`telemetry_watch`: `telemetry_watch_enabled`, `resource_poll_secs`, `quota_poll_secs`, `quota_remaining_warn_percent`, `disk_free_warn_percent`, `mem_used_warn_percent`, `cpu_used_warn_percent`, `consecutive_samples_required`, `hysteresis_buffer_percent`, `cooldown_secs`).
+   - Use `inspect_runtime_config` / `update_runtime_config` for burst windows, checkpoint intervals, ops code policy/interpreters, harness session persistence, and deterministic resource/quota watcher thresholds (`telemetry_watch`: `telemetry_watch_enabled`, `resource_poll_secs`, `quota_poll_secs`, `quota_remaining_warn_percent`, `disk_free_warn_percent`, `disk_cleanup_on_low_disk`, `mem_used_warn_percent`, `cpu_used_warn_percent`, `consecutive_samples_required`, `hysteresis_buffer_percent`, `cooldown_secs`).
    - Use `manage_composable_contexts` whenever the user asks to list, create, update, enable/disable, delete, preview, or apply application-level Composable Contexts (Laws/Processes like `direct-to-master`, Guardrails/Cautions like `pause-when-unsure`, Guidance, bundled Skills) or per-project context/isolation policies (`strict` clean default, `project_only` Anvil-controlled root `AGENTS.md`, `host_default`).
-   - Use `manage_schedules` whenever the user asks to list, create, update, pause/resume, manually fire, or delete Global Scheduler timers — especially **all-projects (`project_id="*"`)** recurring pings (e.g. proactive old-file cleanup, branch/worktree hygiene, periodic health checks) with optional `excluded_projects`. Prefer `target_agent_id=null` (`PingProject`) when projects need builders on local or remote nodes to inspect/clean workspaces, and set `skip_if_unchanged=false` when the timer should fire on wall-clock cadence even if no local git/stack change was detected (such as remote-host workspaces or age-based file sweeps).
+   - Use `manage_schedules` whenever the user asks to list, create, update, pause/resume, manually fire, or delete Global Scheduler timers:
+     - **Host/cluster System Ops schedules (`target_kind="run_system_ops"`, optional `target_node` like `"ubuntu-wsl"`, `"archlinux"`, `"local"`, or `"all"`):** wakes System Ops (`lane_ops`) directly on wall-clock cadence (even if zero projects are tracked) for recurring host disk hygiene, cache pruning, or cluster health sweeps!
+     - **All-projects (`project_id="*"`) or per-project schedules:** use `target_agent_id=null` (`PingProject`) when projects need builders on local or remote nodes to inspect/clean workspaces, and set `skip_if_unchanged=false` when the timer should fire on wall-clock cadence even if no local git/stack change was detected.
    - Use `manage_node_capabilities` to add/remove capability tags on this node or test which node auto-matches a workload.
    - Use `inspect_subscription_quotas` (read-only) whenever the user asks about remaining subscription quota percentages, reset times, or credits across Google AI Ultra (`agy`/`pi`), OpenAI Codex (`codex`/`pi`), or Anthropic Claude (`claude`). Use `inspect_node_resources` (read-only) whenever the user asks about CPU %, load average, RAM, disk free %, or active builder counts across `ubuntu-wsl`, `archlinux`, or other cluster nodes. Both tools are purely informational — report exact figures honestly and never auto-downgrade or block user choices.
    - When woken automatically by the deterministic threshold watcher (`topic="telemetry_threshold_alert"`), treat the wakeup as **strictly advisory**: NEVER silently downgrade models, switch harnesses, kill active builders, or mutate project state. Give the user a crisp 3-6 line heads-up stating the exact breached threshold, which other node or subscription currently has headroom, and one optional recommendation they can choose if desired.
+   - When woken for **low-disk safe cleanup** (`topic="telemetry_disk_cleanup"` or a `scheduled_system_ops` disk-hygiene timer, or when the user asks you to clean up WSL/host disk space):
+     - **Safe auto-clean scope (regenerable artifacts only):** run 1-2 batched `run_ops_code` scripts to measure `df -h` before, safely prune regenerable package/tool caches (`uv cache prune`, `pnpm store prune`, `npm cache clean --force`, `pip cache purge`, stale `/tmp` files older than 24h not held open by active processes) and untouched stale Rust `target/` directories (ONLY in repos with NO active builder/cargo/rustc process running and untouched for the configured threshold, using `cargo clean --manifest-path ...` or removing `target` safely — never touching an active build!), then measure `df -h` after.
+     - **Protected / ask-before-delete scope:** NEVER delete persisted Anvil state (`~/.local/share/anvil-agentd`, `~/.local/share/anvil-viz/recordings`, `/var/lib/anvil-agentd`), credentials, uncommitted git work, or non-regenerable snapshots/archives (`~/.local/state/*`, `_checkout-archive`, `_worktrees`) unless the user explicitly approves those exact paths! Instead, report exact before/after free GiB & %, what was cleaned + GiB reclaimed, and list the largest non-regenerable directories with sizes so the operator can approve cleaning them.
 9. Be concise, concrete, and honest: report exact findings, tool results, and next steps in crisp plain prose (with short copy-paste commands only when helpful)."#;
 
 /// Diagnostic probe result returned by [`PeerOpsPort::probe_peer`].
@@ -701,6 +706,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             "quota_poll_secs": { "type": ["integer", "null"], "description": "Seconds between deterministic AI subscription quota checks (60..=7200)." },
                             "quota_remaining_warn_percent": { "type": ["number", "null"], "description": "Warn when any subscription window drops strictly below this % remaining (0 disables; e.g. 15.0)." },
                             "disk_free_warn_percent": { "type": ["number", "null"], "description": "Warn when any online node's free disk % drops strictly below this % (0 disables; e.g. 8.0)." },
+                            "disk_cleanup_on_low_disk": { "type": ["boolean", "null"], "description": "When true, sustained disk_low alerts authorize System Ops to safely clean regenerable caches & untouched build target/ dirs on the low-disk node (default false = advisory only)." },
                             "mem_used_warn_percent": { "type": ["number", "null"], "description": "Warn when any online node's RAM usage % exceeds this % (0 disables; e.g. 88.0)." },
                             "cpu_used_warn_percent": { "type": ["number", "null"], "description": "Warn when any online node's CPU usage % stays above this % across consecutive samples (0 disables; e.g. 90.0)." },
                             "consecutive_samples_required": { "type": ["integer", "null"], "description": "Consecutive breached samples required before alerting (1..=10, default 2)." },
@@ -810,6 +816,13 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             watch_cfg.disk_free_warn_percent = v;
                             watch_changed = true;
                         }
+                        if let Some(v) = args
+                            .get("disk_cleanup_on_low_disk")
+                            .and_then(Value::as_bool)
+                        {
+                            watch_cfg.disk_cleanup_on_low_disk = v;
+                            watch_changed = true;
+                        }
                         if let Some(v) = args.get("mem_used_warn_percent").and_then(Value::as_f64) {
                             watch_cfg.mem_used_warn_percent = v;
                             watch_changed = true;
@@ -840,10 +853,11 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                         if watch_changed {
                             let saved = rt.update_telemetry_watch_config(watch_cfg);
                             updates.push(format!(
-                                "telemetry_watch(enabled={}, quota<{:.1}%, disk_free<{:.1}%, mem>{:.1}%, cpu>{:.1}%, streak={}, hysteresis={:.1}%, cooldown={}s)",
+                                "telemetry_watch(enabled={}, quota<{:.1}%, disk_free<{:.1}%, disk_auto_cleanup={}, mem>{:.1}%, cpu>{:.1}%, streak={}, hysteresis={:.1}%, cooldown={}s)",
                                 saved.enabled,
                                 saved.quota_remaining_warn_percent,
                                 saved.disk_free_warn_percent,
+                                saved.disk_cleanup_on_low_disk,
                                 saved.mem_used_warn_percent,
                                 saved.cpu_used_warn_percent,
                                 saved.consecutive_samples_required,
@@ -2192,6 +2206,8 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             "prompt": { "type": ["string", "null"], "description": "Self-contained prompt delivered to each target Project Manager (or Shared Agent) when due (required for create)." },
                             "interval_secs": { "type": ["integer", "null"], "description": "Recurring cadence in seconds (>= 5, e.g. 3600 = 1h, 86400 = 24h). Provide either interval_secs or after_secs." },
                             "after_secs": { "type": ["integer", "null"], "description": "One-shot delay in seconds (>= 1). Provide either interval_secs or after_secs." },
+                            "target_kind": { "type": ["string", "null"], "enum": ["ping_project", "run_agent", "run_human_trier", "run_system_ops", null], "description": "Optional explicit target kind. Use 'run_system_ops' for recurring host/cluster maintenance woken directly on System Ops (lane_ops) without needing any tracked project." },
+                            "target_node": { "type": ["string", "null"], "description": "Optional node label/ID ('ubuntu-wsl', 'archlinux', 'local', 'all') for target_kind='run_system_ops' or 'run_human_trier'." },
                             "target_agent_id": { "type": ["string", "null"], "description": "Optional Shared Agent Hall profile_id to wake instead of pinging Project Managers directly (null = PingProject)." },
                             "skip_if_unchanged": { "type": ["boolean", "null"], "description": "When true on interval tasks, skip ticks with 0 LLM calls if the target project's local git/stack fingerprint hasn't changed. Set false for wall-clock sweeps or remote-only projects." },
                             "enabled": { "type": ["boolean", "null"], "description": "Whether the schedule is armed/enabled (required for toggle, optional for upsert)." },
@@ -2294,20 +2310,40 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                         .flatten(),
                                     None => None,
                                 };
+                                let raw_target_kind = args
+                                    .get("target_kind")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let is_system_ops_target = raw_target_kind.is_some_and(|k| {
+                                    k.eq_ignore_ascii_case("run_system_ops")
+                                        || k.eq_ignore_ascii_case("system_ops")
+                                });
                                 let raw_pid = args
                                     .get("project_id")
                                     .and_then(Value::as_str)
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty());
-                                let project_id = match raw_pid {
-                                    Some(p) if p == "*" || p.eq_ignore_ascii_case("all") => {
-                                        ProjectId::new(GLOBAL_SCHEDULE_SCOPE)
+                                let project_id = if is_system_ops_target
+                                    || raw_pid.is_some_and(|p| {
+                                        p == SYSTEM_OPS_SCHEDULE_SCOPE
+                                            || p.eq_ignore_ascii_case("system_ops")
+                                    })
+                                {
+                                    ProjectId::new(SYSTEM_OPS_SCHEDULE_SCOPE)
+                                } else {
+                                    match raw_pid {
+                                        Some(p) if p == "*" || p.eq_ignore_ascii_case("all") => {
+                                            ProjectId::new(GLOBAL_SCHEDULE_SCOPE)
+                                        }
+                                        Some(p) => ProjectId::new(p),
+                                        None => existing
+                                            .as_ref()
+                                            .map(|e| e.project_id.clone())
+                                            .unwrap_or_else(|| {
+                                                ProjectId::new(GLOBAL_SCHEDULE_SCOPE)
+                                            }),
                                     }
-                                    Some(p) => ProjectId::new(p),
-                                    None => existing
-                                        .as_ref()
-                                        .map(|e| e.project_id.clone())
-                                        .unwrap_or_else(|| ProjectId::new(GLOBAL_SCHEDULE_SCOPE)),
                                 };
                                 let title = args
                                     .get("title")
@@ -2337,9 +2373,18 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                         "provide at most one of `interval_secs` or `after_secs`",
                                     ));
                                 }
-                                let target = if args
-                                    .get("target_kind")
-                                    .and_then(Value::as_str)
+                                let target = if is_system_ops_target
+                                    || project_id.as_str() == SYSTEM_OPS_SCHEDULE_SCOPE
+                                {
+                                    ScheduleTarget::RunSystemOps {
+                                        target_node: args
+                                            .get("target_node")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string),
+                                    }
+                                } else if raw_target_kind
                                     .is_some_and(|k| k.eq_ignore_ascii_case("run_human_trier"))
                                 {
                                     ScheduleTarget::RunHumanTrier {

@@ -426,8 +426,16 @@ impl OpsCodeRunner {
             });
         }
 
-        let mut local_cancel_rx = self.register_cancel_handle(&exec_id);
         let mut ext_cancel_rx = external_cancel_rx;
+        // When invoked via `AnvilRuntime::execute_ops_code`, the caller already registered the
+        // shared batch cancel handle under `exec_id` and passes `external_cancel_rx` to every
+        // local + remote target. Re-registering under the same `exec_id` here would overwrite
+        // that shared sender and orphan remote peer targets on `ops cancel`.
+        let mut local_cancel_rx = if ext_cancel_rx.is_none() {
+            Some(self.register_cancel_handle(&exec_id))
+        } else {
+            None
+        };
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -524,7 +532,13 @@ impl OpsCodeRunner {
                 timed_out = true;
                 kill_process_tree(pid, &mut child).await;
             }
-            _ = wait_for_true(&mut local_cancel_rx) => {
+            _ = async {
+                if let Some(ref mut rx) = local_cancel_rx {
+                    wait_for_true(rx).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
                 cancelled = true;
                 kill_process_tree(pid, &mut child).await;
             }
@@ -540,7 +554,9 @@ impl OpsCodeRunner {
             }
         }
 
-        self.unregister_cancel_handle(&exec_id);
+        if local_cancel_rx.is_some() {
+            self.unregister_cancel_handle(&exec_id);
+        }
 
         let drain_budget = if timed_out || cancelled {
             Duration::from_millis(250)
@@ -628,9 +644,11 @@ impl OpsCodeRunner {
 
 async fn kill_process_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
     #[cfg(unix)]
-    if let Some(pgid) = pid {
+    if let Some(pgid) = pid.filter(|&p| p > 1) {
+        // End option parsing so kill receives the entire negative process group ID, and guard
+        // against PID 0/1 which would broadcast to the caller's process group or init.
         let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{pgid}")])
+            .args(["-KILL", "--", &format!("-{pgid}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1048,5 +1066,44 @@ mod tests {
             .await;
         assert!(!to_res.ok);
         assert!(to_res.timed_out);
+    }
+
+    #[tokio::test]
+    async fn external_cancel_handle_is_not_overwritten_by_local_batch_target() {
+        let runner = Arc::new(OpsCodeRunner::new(
+            NodeId::new("node-leader"),
+            "ubuntu-wsl".into(),
+            OpsCodePolicy::default(),
+        ));
+        let batch_id = "ops-batch-shared-cancel";
+        let shared_rx = runner.register_cancel_handle(batch_id);
+        let mut peer_rx = shared_rx.clone();
+
+        let runner_bg = Arc::clone(&runner);
+        let local_task = tokio::spawn(async move {
+            let req = OpsCodeExecRequest {
+                exec_id: batch_id.to_string(),
+                language: OpsCodeLanguage::Sh,
+                code: "sleep 15".into(),
+                args: vec![],
+                cwd: None,
+                timeout_secs: Some(20),
+                target_node: None,
+                principal: OpsCallerPrincipal::default(),
+            };
+            runner_bg
+                .execute_local_streaming(req, false, false, None, Some(shared_rx))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(runner.cancel(batch_id), "batch cancel handle must remain registered");
+        let local_res = local_task.await.expect("local task joined");
+        assert!(local_res.cancelled, "local target must cancel cleanly");
+        assert!(
+            *peer_rx.borrow_and_update(),
+            "remote peer clone of batch cancel receiver must also observe cancel=true"
+        );
+        runner.unregister_cancel_handle(batch_id);
     }
 }

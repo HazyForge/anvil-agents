@@ -59,6 +59,15 @@ export const DevicesSessionsModal: React.FC<DevicesSessionsModalProps> = ({
     }
   }, [open, connected, refresh]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const togglePairScope = (scope: AuthScope) => {
@@ -157,6 +166,9 @@ export const DevicesSessionsModal: React.FC<DevicesSessionsModalProps> = ({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Devices and Active Sessions"
       style={{
         position: "fixed",
         inset: 0,

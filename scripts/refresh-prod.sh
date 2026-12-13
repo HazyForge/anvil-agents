@@ -164,6 +164,22 @@ WantedBy=default.target
 EOF
 
 echo "[5/6] Reloading and restarting prod systemd user services (preserving persisted storage)..."
+# Stop any stray non-systemd daemon/viz instances holding ports 4180/4177 before starting systemd units.
+systemctl --user stop anvil-viz-server.service anvil-agentd.service >/dev/null 2>&1 || true
+if [[ -f "$DATA_DIR/anvil-agentd.pid" ]]; then
+  STRAY_PID="$(tr -d '[:space:]' < "$DATA_DIR/anvil-agentd.pid" || true)"
+  if [[ "$STRAY_PID" =~ ^[0-9]+$ ]] && (( STRAY_PID > 1 )) && kill -0 "$STRAY_PID" 2>/dev/null; then
+    kill -TERM "$STRAY_PID" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      kill -0 "$STRAY_PID" 2>/dev/null || break
+      sleep 0.15
+    done
+  fi
+fi
+pkill -TERM -f "^$BIN_DIR/anvil-viz-server(\$| )" 2>/dev/null || true
+pkill -TERM -f "^$BIN_DIR/anvil-agentd run " 2>/dev/null || true
+sleep 0.4
+
 systemctl --user daemon-reload
 systemctl --user enable anvil-agentd.service anvil-viz-server.service >/dev/null 2>&1 || true
 systemctl --user restart anvil-agentd.service anvil-viz-server.service

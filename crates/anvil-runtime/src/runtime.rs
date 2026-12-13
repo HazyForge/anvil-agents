@@ -47,7 +47,8 @@ use anvil_projects::{
     GLOBAL_AGENT_SCOPE, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
     InMemoryProjectStore, KnowledgeBase, LeaseAccess, LeaseState, LocalGitLogReader, MarkdownKb,
     NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectRegistry,
-    ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore, ProviderBackoffState, ScheduleKind,
+    ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore, ProviderBackoffState,
+    SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind,
     ScheduleTarget, ScheduledTask, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread,
     WorkItem, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica,
     sanitize_profile_id,
@@ -153,7 +154,7 @@ impl Default for AnvilRuntimeConfig {
                 quiet_window_ms: 1500,
                 max_window_ms: 4000,
                 max_items: 16,
-                compose_timeout_ms: 6000,
+                compose_timeout_ms: 20_000,
             },
             checkpoint_interval_secs: 90,
             failover_policy: FailoverPolicy::Auto,
@@ -3368,6 +3369,18 @@ impl AnvilRuntime {
             let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated { dispatch: d });
         }
         if removed {
+            let mut cfg = self.goal_director_config();
+            let has_pending = self
+                .daemon_store
+                .list_goal_dispatches(100)
+                .map(|v| v.iter().any(|d| d.status.is_pending()))
+                .unwrap_or(false);
+            if !has_pending {
+                cfg.last_decision_summary = Some(format!(
+                    "Goal `{goal_id}` deleted; no pending dispatches active."
+                ));
+                let _ = self.update_goal_director_config(cfg);
+            }
             let _ = self.emit_event(DaemonEvent::GlobalGoalDeleted {
                 goal_id: goal_id.to_string(),
             });
@@ -3770,6 +3783,13 @@ impl AnvilRuntime {
         let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
             dispatch: dispatch.clone(),
         });
+
+        let mut cfg = self.goal_director_config();
+        cfg.last_decision_summary = Some(format!(
+            "Vetoed `{}` ({}) on `{}`: {note}",
+            dispatch.title, dispatch.id, dispatch.project_id
+        ));
+        let _ = self.update_goal_director_config(cfg);
 
         if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
             goal.vetoed_count = goal.vetoed_count.saturating_add(1);
@@ -4599,8 +4619,21 @@ impl AnvilRuntime {
                 .join("\n")
         };
 
+        let watch_cfg = self.telemetry_watch_config();
+        let disk_low_nodes: Vec<String> = breaches
+            .iter()
+            .filter(|b| b.kind == "disk_low")
+            .map(|b| b.subject.clone())
+            .collect();
+        let auto_disk_cleanup = watch_cfg.disk_cleanup_on_low_disk && !disk_low_nodes.is_empty();
+
         let fallback_advisory = format!(
-            "Heads up (advisory only — no models or builders were changed):\n{}\n\nCurrent cluster headroom:\n{}",
+            "Heads up ({}):\n{}\n\nCurrent cluster headroom:\n{}",
+            if auto_disk_cleanup {
+                "low-disk cleanup guard enabled"
+            } else {
+                "advisory only — no models or builders were changed"
+            },
             breach_lines.join("\n"),
             if telemetry_lines.is_empty() {
                 "- (no additional telemetry snapshot attached)".to_string()
@@ -4624,22 +4657,51 @@ impl AnvilRuntime {
                 "ops-watch-{}",
                 &uuid::Uuid::new_v4().simple().to_string()[..10]
             );
-            let directive = format!(
-                "[Deterministic Threshold Watcher -> System Ops | ADVISORY ONLY]\n\
-                 One or more sustained cluster resource or subscription quota thresholds crossed their warning limits (verified across consecutive samples with hysteresis):\n{}\n\n\
-                 Live Telemetry Snapshot:\n{}\n\n\
-                 Currently Busy Projects:\n{}\n\n\
-                 Instructions (STRICTLY ADVISORY):\n\
-                 - NEVER silently downgrade models, switch harnesses, kill builds, or mutate project state.\n\
-                 - Synthesize a brief, calm, actionable heads-up (3-6 lines max) for the operator stating: (1) exactly what crossed its threshold, (2) which other node or subscription currently has headroom, and (3) one optional next step the operator can choose if they want.",
-                breach_lines.join("\n"),
-                if telemetry_lines.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    telemetry_lines.join("\n")
-                },
-                busy_summary
-            );
+            let (ops_topic, directive) = if auto_disk_cleanup {
+                (
+                    "telemetry_disk_cleanup".to_string(),
+                    format!(
+                        "[Deterministic Threshold Watcher -> System Ops | LOW-DISK SAFE AUTO-CLEANUP]\n\
+                         One or more sustained thresholds crossed their warning limits (disk_cleanup_on_low_disk=true for node(s): {}):\n{}\n\n\
+                         Live Telemetry Snapshot:\n{}\n\n\
+                         Currently Busy Projects:\n{}\n\n\
+                         Instructions (SAFE REGENERABLE CLEANUP ONLY):\n\
+                         - NEVER downgrade models, switch harnesses, kill active builds, or edit project source code.\n\
+                         - NEVER delete persisted Anvil data (`~/.local/share/anvil-agentd`, `~/.local/share/anvil-viz/recordings`, `/var/lib/anvil-agentd`), credentials, dirty git work, or non-regenerable state/archive directories (`~/.local/state/*`, `_checkout-archive`, `_worktrees`) without asking the operator first.\n\
+                         - Run 1-2 batched `run_ops_code` scripts on the low-disk node(s) ({}) to: (1) record `df -h` before, (2) safely prune regenerable caches (`uv cache prune`, `pnpm store prune`, `npm`/`pip` caches, stale `/tmp` files not in use) and stale Rust `target/` directories ONLY for untouched repos with no active build/builder process, (3) measure `df -h` after, and (4) identify any remaining large non-regenerable space hogs.\n\
+                         - Report concisely: before/after free GiB & %, exact items cleaned + GiB reclaimed, and any large non-regenerable directories that need operator approval before deletion.",
+                        disk_low_nodes.join(", "),
+                        breach_lines.join("\n"),
+                        if telemetry_lines.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            telemetry_lines.join("\n")
+                        },
+                        busy_summary,
+                        disk_low_nodes.join(", "),
+                    ),
+                )
+            } else {
+                (
+                    "telemetry_threshold_alert".to_string(),
+                    format!(
+                        "[Deterministic Threshold Watcher -> System Ops | ADVISORY ONLY]\n\
+                         One or more sustained cluster resource or subscription quota thresholds crossed their warning limits (verified across consecutive samples with hysteresis):\n{}\n\n\
+                         Live Telemetry Snapshot:\n{}\n\n\
+                         Currently Busy Projects:\n{}\n\n\
+                         Instructions (STRICTLY ADVISORY):\n\
+                         - NEVER silently downgrade models, switch harnesses, kill builds, or mutate project state.\n\
+                         - Synthesize a brief, calm, actionable heads-up (3-6 lines max) for the operator stating: (1) exactly what crossed its threshold, (2) which other node or subscription currently has headroom, and (3) one optional next step the operator can choose if they want.",
+                        breach_lines.join("\n"),
+                        if telemetry_lines.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            telemetry_lines.join("\n")
+                        },
+                        busy_summary
+                    ),
+                )
+            };
 
             let configured_model = ops_agent.resolved_model_name();
             if let Some(ev_tx) = events {
@@ -4665,7 +4727,7 @@ impl AnvilRuntime {
             let ops_req = SystemOpsRequest {
                 call_id: call_id.clone(),
                 burst_id: burst_id.clone(),
-                topic: "telemetry_threshold_alert".to_string(),
+                topic: ops_topic,
                 directive,
                 history_tail,
                 global_context,
@@ -4713,19 +4775,43 @@ impl AnvilRuntime {
             fallback_advisory
         };
 
-        // 1. Publish one calm, non-blocking advisory update to Chat/Studio/Mobile.
+        // 1. Publish one calm, non-blocking update to Chat/Studio/Mobile.
+        let report_title = if auto_disk_cleanup {
+            "System Ops Low-Disk Hygiene Report"
+        } else {
+            "System Ops Resource & Quota Advisory"
+        };
+        let report_subject = if auto_disk_cleanup {
+            "System Ops Low-Disk Hygiene & Resource Watch"
+        } else {
+            "System Ops Resource & Quota Advisory (advisory only)"
+        };
         let mut outbound_facts = OutboundFacts::default()
-            .with_subject("System Ops Resource & Quota Advisory (advisory only)")
+            .with_subject(report_subject)
+            .with_scope_completed(auto_disk_cleanup)
             .with_facts(breaches.iter().map(|b| b.detail.clone()));
-        if let Some(first_line) = advisory_text.lines().find(|l| !l.trim().is_empty()) {
+        if auto_disk_cleanup {
+            outbound_facts = outbound_facts.with_facts(
+                advisory_text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(12)
+                    .map(ToString::to_string),
+            );
+        } else if let Some(first_line) = advisory_text.lines().find(|l| !l.trim().is_empty()) {
             outbound_facts = outbound_facts.with_fact(first_line.trim().to_string());
         }
+        let item = if auto_disk_cleanup {
+            OutboundItem::result("system_ops:telemetry_watch", advisory_text.clone())
+        } else {
+            OutboundItem::progress_report("system_ops:telemetry_watch", advisory_text.clone())
+        };
         let _ = self
             .outbound_bus()
             .publish(
-                OutboundItem::progress_report("system_ops:telemetry_watch", advisory_text.clone())
-                    .with_lane("system_ops")
-                    .with_title("System Ops Resource & Quota Advisory")
+                item.with_lane("system_ops")
+                    .with_title(report_title)
                     .with_facts(outbound_facts)
                     .with_requires_reply(false)
                     .with_batchable(false),
@@ -4987,6 +5073,35 @@ impl AnvilRuntime {
         let slug = sanitize_profile_slug(profile);
         let launch_url = target_url.or(oauth_url);
 
+        // Deduplicate concurrent active handoffs for the same (node, profile, title) so repeated
+        // auth/takeover triggers update the existing card instead of spawning duplicate cards.
+        let normalized_title = title.trim();
+        let existing_active = self.browser.list_handoffs().await.into_iter().find(|s| {
+            s.status == BrowserHandoffStatus::WaitingForUser
+                && s.node_id == node_id
+                && s.profile == slug
+                && s.title.eq_ignore_ascii_case(normalized_title)
+        });
+        if let Some(mut existing) = existing_active {
+            existing.reason = reason.trim().to_string();
+            if let Some(url) = target_url {
+                existing.target_url = Some(url.to_string());
+                existing.current_url = Some(url.to_string());
+            }
+            if let Some(url) = oauth_url {
+                existing.oauth_url = Some(url.to_string());
+            }
+            if callback_port.is_some() {
+                existing.callback_port = callback_port;
+            }
+            existing.updated_at = Utc::now();
+            self.browser.upsert_handoff(existing.clone()).await;
+            let _ = self.emit_event(DaemonEvent::BrowserHandoffUpdated {
+                session: existing.clone(),
+            });
+            return Ok(existing);
+        }
+
         let mut cdp_port = None;
         let mut current_url = launch_url.map(ToString::to_string);
         let mut page_title = None;
@@ -5065,6 +5180,11 @@ impl AnvilRuntime {
             .get_handoff(session_id)
             .await
             .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+        if session.status == BrowserHandoffStatus::Closed {
+            return Err(format!(
+                "browser handoff session '{session_id}' is closed and no longer serves frames"
+            ));
+        }
         let (_, _, resp) = self
             .call_browser_rpc_on_node(
                 Some(session.node_id.as_str()),
@@ -5103,6 +5223,11 @@ impl AnvilRuntime {
             .get_handoff(session_id)
             .await
             .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+        if session.status == BrowserHandoffStatus::Closed {
+            return Err(format!(
+                "browser handoff session '{session_id}' is closed and does not accept input"
+            ));
+        }
         let (_, _, resp) = self
             .call_browser_rpc_on_node(
                 Some(session.node_id.as_str()),
@@ -5139,6 +5264,11 @@ impl AnvilRuntime {
             .get_handoff(session_id)
             .await
             .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+        if session.status == BrowserHandoffStatus::Closed {
+            return Err(format!(
+                "browser handoff session '{session_id}' is closed and cannot relay OAuth callbacks"
+            ));
+        }
         let normalized_url = crate::browser::resolve_oauth_callback_input(
             callback_url,
             session.oauth_url.as_deref(),
@@ -6095,6 +6225,29 @@ impl AnvilRuntime {
                 conflict.files.len(),
                 conflict.destination_commits_ahead
             )));
+        }
+
+        // Clean sync succeeded with zero conflicts: auto-clear any stale unresolved sync conflict
+        // records for this `(project_id, target_worker)` pair so resolved conflicts do not linger.
+        let stale_conflict_ids: Vec<String> = self
+            .list_workspace_sync_conflicts(Some(project_id.as_str()))
+            .into_iter()
+            .filter(|c| {
+                c.target_worker
+                    .eq_ignore_ascii_case(report.target_worker.as_str())
+                    || c.target_label
+                        .eq_ignore_ascii_case(report.target_worker.as_str())
+            })
+            .map(|c| c.conflict_id)
+            .collect();
+        for cid in stale_conflict_ids {
+            if self.take_workspace_sync_conflict(&cid).is_some() {
+                let _ = self.emit_event(DaemonEvent::WorkspaceSyncConflictResolved {
+                    conflict_id: cid,
+                    project_id: project_id.to_string(),
+                    resolution: WorkspaceSyncResolution::KeepDestination,
+                });
+            }
         }
 
         // True unchanged no-op: avoid bumping sync_generation or emitting metadata churn when both
@@ -8865,28 +9018,60 @@ impl AnvilRuntime {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(WorkItemId::new);
-                let was_active = self
+                let open_leases_before = self
                     .registry()
-                    .project_stack(&pid)
+                    .store()
+                    .list_active_leases(&pid)
                     .await
-                    .ok()
-                    .and_then(|st| st.active)
-                    .is_some_and(|a| wid.as_ref().is_none_or(|w| w == &a.id));
-                match self.registry().cancel(&pid, wid.as_ref(), reason).await {
+                    .unwrap_or_default();
+                let stack_before = self.registry().project_stack(&pid).await.ok();
+                match self.registry().cancel(&pid, wid.as_ref(), reason.clone()).await {
                     Ok(wi) => {
-                        // ANV-06: If an active work item was cancelled, stop any active builder running it.
-                        if was_active
+                        let cancelled_wid = wi.id.clone();
+                        let was_active = stack_before
+                            .as_ref()
+                            .is_some_and(|st| st.all_active().iter().any(|a| a.id == cancelled_wid));
+                        // Collect every active lease claiming this cancelled work item (or any open
+                        // lease if this item was active), aborting the ACTUAL leased harness + worker
+                        // rather than only `proj.properties.preferred_harness`, and releasing leases.
+                        let mut abort_targets: Vec<(WorkerId, HarnessKind)> = Vec::new();
+                        let mut matched_any_lease = false;
+                        for lease in open_leases_before {
+                            let matches_item = lease.claimed_work_ids.contains(&cancelled_wid)
+                                || (was_active && lease.claimed_work_ids.is_empty());
+                            if matches_item {
+                                matched_any_lease = true;
+                                let pair = (lease.worker_id.clone(), lease.harness_kind);
+                                if !abort_targets.contains(&pair) {
+                                    abort_targets.push(pair);
+                                }
+                            }
+                        }
+                        if (was_active || !abort_targets.is_empty())
                             && let Ok(Some(proj)) = self.registry().get_project(&pid).await
                         {
-                            let worker_id = proj
+                            let fallback_wid = proj
                                 .properties
                                 .git_repo
                                 .as_acquired()
                                 .map(|b| b.worker_id.clone())
                                 .unwrap_or_else(WorkerId::local);
+                            let fallback_pair = (fallback_wid, proj.properties.preferred_harness);
+                            if abort_targets.is_empty() {
+                                abort_targets.push(fallback_pair);
+                            }
+                            for (worker_id, harness) in abort_targets {
+                                let _ = self.workers().abort(&pid, &worker_id, harness).await;
+                            }
+                        }
+                        if matched_any_lease || was_active {
                             let _ = self
-                                .workers()
-                                .abort(&pid, &worker_id, proj.properties.preferred_harness)
+                                .release_open_project_leases(
+                                    &pid,
+                                    None,
+                                    Some(&cancelled_wid),
+                                    &format!("Cancelled work item `{}`: {reason}", wi.id),
+                                )
                                 .await;
                         }
                         DaemonWireFrame::ok(
@@ -9470,16 +9655,40 @@ impl AnvilRuntime {
                 project_id,
                 profile_id,
             } => {
-                let pid = ProjectId::new(project_id);
-                match self
+                let mut effective_pid = ProjectId::new(project_id);
+                let delete_res = match self
                     .registry()
-                    .delete_agent_profile(&pid, &profile_id)
+                    .delete_agent_profile(&effective_pid, &profile_id)
                     .await
                 {
+                    Ok(false) if effective_pid.as_str() != "*" => {
+                        // Custom profiles created via `/api/projects/agents/upsert` are normalized
+                        // under canonical `project_id = "*"` with `bound_projects = [pid]`.
+                        let global_pid = ProjectId::new("*");
+                        let matches_bound = self
+                            .registry()
+                            .list_agent_profiles(&effective_pid)
+                            .await
+                            .ok()
+                            .is_some_and(|list| {
+                                list.iter().any(|p| p.id == profile_id && p.project_id == global_pid)
+                            });
+                        if matches_bound {
+                            effective_pid = global_pid;
+                            self.registry()
+                                .delete_agent_profile(&effective_pid, &profile_id)
+                                .await
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    other => other,
+                };
+                match delete_res {
                     Ok(deleted) => {
                         if deleted {
                             let _ = self.emit_event(DaemonEvent::AgentProfileChanged {
-                                project_id: pid.to_string(),
+                                project_id: effective_pid.to_string(),
                                 profile_id: profile_id.clone(),
                                 profile_name: profile_id.clone(),
                                 enabled: false,
@@ -9500,7 +9709,7 @@ impl AnvilRuntime {
                             req_id,
                             ClientResponsePayload::Json(json!({
                                 "deleted": deleted,
-                                "project_id": pid.as_str(),
+                                "project_id": effective_pid.as_str(),
                                 "profile_id": profile_id,
                             })),
                         )
@@ -11264,6 +11473,16 @@ impl AnvilRuntime {
                     if let Some(raw_wi) = work_item_json
                         && let Ok(mut full_wi) = serde_json::from_value::<WorkItem>(raw_wi.clone())
                     {
+                        // Canonicalize leader-relative `"local"` machine assignments using the
+                        // event's `origin_node` so followers never misattribute leader-local work
+                        // to themselves (which causes persistent divergence at lag=0 in doctor).
+                        if full_wi
+                            .assigned_machine
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case("local"))
+                        {
+                            full_wi.assigned_machine = Some(envelope.origin_node.to_string());
+                        }
                         // Cross-Node #2/#3/#6: Preserve monotonically accumulated evidence, modified files,
                         // and lifecycle entries if an out-of-order WorkItemChanged arrives with older metadata.
                         if let Ok(Some(existing)) = self
@@ -13477,6 +13696,39 @@ impl AnvilRuntime {
                                 continue;
                             }
                             let is_interval = matches!(task.schedule, ScheduleKind::Interval { .. });
+                            if task.is_system_ops() {
+                                let ops_key = schedule_in_flight_key(
+                                    &task.id,
+                                    &ProjectId::new(SYSTEM_OPS_SCHEDULE_SCOPE),
+                                );
+                                if is_interval
+                                    && rt.in_flight_schedules.lock().await.contains(&ops_key)
+                                {
+                                    task.advance_after_skip(now_utc);
+                                    let _ = rt
+                                        .registry()
+                                        .upsert_scheduled_task_with_action(
+                                            task,
+                                            "skipped_in_flight",
+                                        )
+                                        .await;
+                                    continue;
+                                }
+                                let reason = match task.schedule {
+                                    ScheduleKind::OneShot { .. } => {
+                                        "scheduled_one_shot".to_string()
+                                    }
+                                    ScheduleKind::Interval { interval_secs, .. } => {
+                                        format!("scheduled_interval:{interval_secs}s")
+                                    }
+                                };
+                                task.advance_after_fire(now_utc);
+                                let _ = rt.registry().upsert_scheduled_task(task.clone()).await;
+                                let _ = rt
+                                    .dispatch_scheduled_system_ops_task(&task, &reason)
+                                    .await;
+                                continue;
+                            }
                             let target_projects = rt.resolve_schedule_target_projects(&task).await;
                             if target_projects.is_empty() {
                                 if is_interval && task.is_global() {
@@ -14583,6 +14835,13 @@ impl AnvilRuntime {
                 work_item,
                 ..
             } => {
+                let mut work_item = work_item;
+                if work_item.assigned_machine.as_deref().is_some_and(|m| {
+                    m.eq_ignore_ascii_case("local")
+                        || m.eq_ignore_ascii_case(&self.identity.label)
+                }) {
+                    work_item.assigned_machine = Some(self.identity.node_id.to_string());
+                }
                 let is_completed = work_item.status == anvil_projects::WorkItemStatus::Completed;
                 let wi_id_str = work_item.id.to_string();
                 let wi_title = work_item.title.clone();
@@ -14938,6 +15197,12 @@ impl AnvilRuntime {
                     ScheduleTarget::AskProjectQuestion { .. } => {
                         ("ask_question".to_string(), None)
                     }
+                    ScheduleTarget::RunSystemOps { target_node } => (
+                        "run_system_ops".to_string(),
+                        target_node
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| Some("system_ops".to_string())),
+                    ),
                 };
                 let _ = self.emit_event(DaemonEvent::ScheduledTaskChanged {
                     task_id: task.id,
@@ -15107,6 +15372,25 @@ impl AnvilRuntime {
         else {
             return Err(format!("scheduled task `{task_id}` not found"));
         };
+        if task.is_system_ops() {
+            let now = Utc::now();
+            task.advance_after_fire(now);
+            let saved = self
+                .registry()
+                .upsert_scheduled_task(task.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+            let run_id = self
+                .dispatch_scheduled_system_ops_task(&saved, trigger_reason)
+                .await;
+            let target_label = match &saved.target {
+                ScheduleTarget::RunSystemOps {
+                    target_node: Some(n),
+                } if !n.trim().is_empty() => format!("system_ops:{n}"),
+                _ => "system_ops".to_string(),
+            };
+            return Ok((saved, vec![target_label], vec![run_id]));
+        }
         let target_projects = self.resolve_schedule_target_projects(&task).await;
         if target_projects.is_empty() {
             return Err(if task.is_global() {
@@ -15415,7 +15699,190 @@ impl AnvilRuntime {
                 let _ = self.outbound_bus().publish(item).await;
                 q_id
             }
+            ScheduleTarget::RunSystemOps { .. } => {
+                self.dispatch_scheduled_system_ops_task(task, trigger_reason)
+                    .await
+            }
         }
+    }
+
+    /// Dispatch a due [`ScheduleTarget::RunSystemOps`] task directly to System Ops (`lane_ops`)
+    /// without requiring any tracked project, publishing its finished summary to Chat/Studio/Mobile.
+    async fn dispatch_scheduled_system_ops_task(
+        &self,
+        task: &ScheduledTask,
+        trigger_reason: &str,
+    ) -> String {
+        let run_id = format!(
+            "ops-sch-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let target_node = match &task.target {
+            ScheduleTarget::RunSystemOps { target_node } => target_node
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            _ => None,
+        };
+        if let Some(ops_agent) = self.resolve_system_ops_agent() {
+            let rt = self.clone();
+            let in_flight = Arc::clone(&self.in_flight_schedules);
+            let ops_key = schedule_in_flight_key(
+                &task.id,
+                &ProjectId::new(SYSTEM_OPS_SCHEDULE_SCOPE),
+            );
+            let task_id = task.id.clone();
+            let title = task.title.clone();
+            let prompt = task.prompt.clone();
+            let reason = trigger_reason.to_string();
+            let rid = run_id.clone();
+            in_flight.lock().await.insert(ops_key.clone());
+            tokio::spawn(async move {
+                let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
+                let rt_fwd = rt.clone();
+                let fwd_task = tokio::spawn(async move {
+                    while let Ok(ev) = ev_rx.recv().await {
+                        rt_fwd.forward_categorizer_event(ev);
+                    }
+                });
+
+                let mut global_context = rt.registry().global_context().await.unwrap_or_default();
+                global_context.nodes = rt.cluster_node_summaries().await;
+                let history_tail = rt.history().recent(6).await.unwrap_or_default();
+                let resources = rt.inspect_node_resources(target_node.as_deref()).await;
+                let node_lines: Vec<String> = resources
+                    .nodes
+                    .iter()
+                    .filter(|n| n.online)
+                    .map(|n| {
+                        format!(
+                            "- `{}`: disk={:.1}% avail ({:.1} / {:.1} GiB on {}), mem={:.1}% used, cpu={:.1}%, active_builders={}",
+                            n.node_label,
+                            n.canonical_disk_available_percent().unwrap_or(0.0),
+                            n.disk_available_gib,
+                            n.disk_total_gib,
+                            n.disk_path,
+                            n.mem_used_percent,
+                            n.cpu_usage_percent.unwrap_or(0.0),
+                            n.active_builders
+                        )
+                    })
+                    .collect();
+                let target_desc = target_node
+                    .as_deref()
+                    .unwrap_or("local (or all online nodes as needed)");
+                let directive = format!(
+                    "[Global Scheduler -> System Ops]\n\
+                     Schedule: `{task_id}` — {title}\n\
+                     Trigger: {reason}\n\
+                     Target Node: {target_desc}\n\n\
+                     Live Node Telemetry:\n{}\n\n\
+                     Scheduled Instructions:\n{prompt}\n\n\
+                     Guardrails:\n\
+                     - Never edit user project source files, downgrade models, kill active builds, or delete persisted Anvil data (`~/.local/share/anvil-agentd`, `~/.local/share/anvil-viz/recordings`, `/var/lib/anvil-agentd`), credentials, dirty git work, or non-regenerable user state/archives without asking the operator in chat first.\n\
+                     - Keep your final report concise with concrete numbers (before/after free GiB & %, items cleaned, and any large non-regenerable items needing operator approval).",
+                    if node_lines.is_empty() {
+                        "- (no online node telemetry sampled)".to_string()
+                    } else {
+                        node_lines.join("\n")
+                    }
+                );
+
+                let burst_id = anvil_messages::BurstId::generate();
+                let configured_model = ops_agent.resolved_model_name();
+                let _ = ev_tx.send(CategorizerEvent::ResponderStarted {
+                    call_id: rid.clone(),
+                    burst_id: burst_id.clone(),
+                    lane: "system_ops".to_string(),
+                    project_id: None,
+                    model: configured_model.clone(),
+                    uses_global_context: true,
+                    input_preview: format!("[Scheduled OPS: {title}] {prompt}"),
+                    context_preview: global_context.render_for_prompt(),
+                });
+
+                let req = SystemOpsRequest {
+                    call_id: rid.clone(),
+                    burst_id: burst_id.clone(),
+                    topic: format!("scheduled_system_ops:{task_id}"),
+                    directive,
+                    history_tail,
+                    global_context,
+                };
+
+                let (completed_ok, report_text) = match ops_agent.handle(req, Some(&ev_tx)).await {
+                    Ok(out) => {
+                        let _ = ev_tx.send(CategorizerEvent::ResponderCompleted {
+                            call_id: rid.clone(),
+                            burst_id,
+                            lane: "system_ops".to_string(),
+                            project_id: None,
+                            model: out.model.or(configured_model),
+                            input_tokens: out.input_tokens,
+                            output_tokens: out.output_tokens,
+                            output_preview: out.content.clone(),
+                        });
+                        (true, out.content.trim().to_string())
+                    }
+                    Err(err) => {
+                        let _ = ev_tx.send(CategorizerEvent::ResponderFailed {
+                            call_id: rid.clone(),
+                            burst_id,
+                            lane: "system_ops".to_string(),
+                            project_id: None,
+                            model: configured_model,
+                            error: err.to_string(),
+                            destination: None,
+                            message_ids: Vec::new(),
+                        });
+                        (
+                            false,
+                            format!("Scheduled System Ops run `{title}` (`{task_id}`) failed: {err}"),
+                        )
+                    }
+                };
+
+                if !report_text.is_empty() {
+                    let mut facts = OutboundFacts::default()
+                        .with_subject(format!("Scheduled System Ops: {title}"))
+                        .with_scope_completed(completed_ok)
+                        .with_fact(format!("schedule_id={task_id}"))
+                        .with_fact(format!("trigger={reason}"));
+                    if let Some(node) = target_node.as_deref() {
+                        facts = facts.with_fact(format!("target_node={node}"));
+                    }
+                    facts = facts.with_facts(
+                        report_text
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .take(12)
+                            .map(ToString::to_string),
+                    );
+                    let item = if completed_ok {
+                        OutboundItem::result(format!("system_ops:schedule:{task_id}"), report_text)
+                    } else {
+                        OutboundItem::blocker(format!("system_ops:schedule:{task_id}"), report_text)
+                    };
+                    let _ = rt
+                        .outbound_bus()
+                        .publish(
+                            item.with_lane("system_ops")
+                                .with_title(format!("System Ops · {title}"))
+                                .with_facts(facts)
+                                .with_requires_reply(false)
+                                .with_batchable(false),
+                        )
+                        .await;
+                }
+
+                drop(ev_tx);
+                let _ = fwd_task.await;
+                in_flight.lock().await.remove(&ops_key);
+            });
+        }
+        run_id
     }
 
     /// Fire any configured `AgentTrigger::OnStackDrained` Event Listeners when a project's

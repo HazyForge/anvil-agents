@@ -64,20 +64,6 @@ impl AnvilRuntime {
             .workspace_host_status(binding.map(|b| &b.worker_id));
         let primary_offline = host_status.is_offline();
 
-        if !primary_offline {
-            return Ok(ReplicaRecoveryAssessmentDto {
-                project_id: pid.to_string(),
-                primary_worker_id: primary_wid,
-                primary_offline: false,
-                recoverable: false,
-                recommended_worker_id: None,
-                recommended_worker_label: None,
-                summary: "Primary workspace host is online; replica recovery is not needed."
-                    .to_string(),
-                candidates: Vec::new(),
-            });
-        }
-
         let cluster = self.cluster_status().await;
         let self_id = self.identity().node_id.as_str();
         let self_label = self.identity().label.as_str();
@@ -449,6 +435,41 @@ impl AnvilRuntime {
                     ),
                 )
             };
+
+        if !primary_offline {
+            let eligible_count = candidates.iter().filter(|c| c.eligible).count();
+            let summary = if candidates.is_empty() {
+                "Primary workspace host is online; replica recovery is not needed (0 secondary replicas registered).".to_string()
+            } else {
+                let blocked_notes: Vec<String> = candidates
+                    .iter()
+                    .filter(|c| !c.eligible)
+                    .map(|c| format!("{} ({})", c.worker_label, c.blockers.join("; ")))
+                    .collect();
+                if blocked_notes.is_empty() {
+                    format!(
+                        "Primary workspace host is online; replica recovery is not needed ({eligible_count}/{} replica(s) ready for failover).",
+                        candidates.len()
+                    )
+                } else {
+                    format!(
+                        "Primary workspace host is online; replica recovery is not needed ({eligible_count}/{} replica(s) ready for failover; warnings: {}).",
+                        candidates.len(),
+                        blocked_notes.join(" | ")
+                    )
+                }
+            };
+            return Ok(ReplicaRecoveryAssessmentDto {
+                project_id: pid.to_string(),
+                primary_worker_id: primary_wid,
+                primary_offline: false,
+                recoverable: false,
+                recommended_worker_id: None,
+                recommended_worker_label: None,
+                summary,
+                candidates,
+            });
+        }
 
         Ok(ReplicaRecoveryAssessmentDto {
             project_id: pid.to_string(),

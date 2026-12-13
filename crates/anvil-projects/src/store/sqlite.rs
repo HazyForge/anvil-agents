@@ -1022,7 +1022,7 @@ impl ProjectStore for SqliteProjectStore {
     async fn upsert_scheduled_task(&self, task: &ScheduledTask) -> Result<()> {
         let task = task.clone();
         self.with_conn(move |conn| {
-            if !task.is_global() {
+            if !task.is_global() && !task.is_system_ops() {
                 let exists: Option<i64> = conn
                     .query_row(
                         "SELECT 1 FROM projects WHERE id = ?1",

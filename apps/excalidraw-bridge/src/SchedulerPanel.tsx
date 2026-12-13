@@ -18,17 +18,25 @@ interface SchedulerPanelProps {
 
 type CadenceUnit = "seconds" | "minutes" | "hours" | "days";
 
+const SYSTEM_OPS_SCOPE = "__system_ops__";
+
 interface ScheduleDraft {
   id: string;
-  project_id: string; // "*" for all tracked projects, or concrete project slug
+  project_id: string; // "*" for all tracked projects, "__system_ops__" for host/cluster System Ops, or concrete project slug
   excluded_projects: string[];
   title: string;
   prompt: string;
   schedule_kind: "interval" | "one_shot";
   duration_value: number;
   duration_unit: CadenceUnit;
-  target_kind: "ping_project" | "run_agent" | "run_human_trier" | "ask_project_question";
+  target_kind:
+    | "ping_project"
+    | "run_agent"
+    | "run_human_trier"
+    | "ask_project_question"
+    | "run_system_ops";
   target_agent_id: string;
+  target_node: string;
   skip_if_unchanged: boolean;
   enabled: boolean;
   required_harness: string;
@@ -61,6 +69,30 @@ const QUICK_INTERVALS: { label: string; value: number; unit: CadenceUnit }[] = [
 
 const SCHEDULE_PRESETS: SchedulePreset[] = [
   {
+    id: "wsl-host-disk-hygiene",
+    label: "WSL / Host Disk Hygiene (Ops Agent)",
+    badge: "OPS · 12h",
+    description:
+      "Runs System Ops every 12h to prune safe regenerable caches & untouched Rust target/ dirs, and asks before touching state snapshots or archives.",
+    draft: {
+      project_id: SYSTEM_OPS_SCOPE,
+      excluded_projects: [],
+      title: "WSL safe disk hygiene & cache cleanup",
+      prompt:
+        "Run a safe host disk-hygiene pass on ubuntu-wsl: record `df -h /` before, prune regenerable caches (`uv cache prune`, `pnpm store prune`, `npm cache clean --force`, `pip cache purge`, stale `/tmp` files older than 24h not held open), and clean stale Rust `target/` directories under `~/CodingFiles/HAZYFORGE` whose `target/` has not been modified in > 24h and has no active `cargo`/`rustc` process targeting that repo (ignore unrelated IDE/agent processes in other repos; never touch `anvil-agents/target` if modified recently or persisted Anvil data). Record `df -h /` after and report exact GiB freed, remaining free space, and the largest non-regenerable directories (`~/.local/state/*`, `_checkout-archive`, `_worktrees`) for operator approval before deleting them.",
+      schedule_kind: "interval",
+      duration_value: 12,
+      duration_unit: "hours",
+      target_kind: "run_system_ops",
+      target_agent_id: "",
+      target_node: "ubuntu-wsl",
+      skip_if_unchanged: false,
+      enabled: true,
+      required_harness: "",
+      required_model: "",
+    },
+  },
+  {
     id: "proactive-old-file-cleanup",
     label: "Proactive Old-File Cleanup",
     badge: "ALL * · 24h",
@@ -77,6 +109,7 @@ const SCHEDULE_PRESETS: SchedulePreset[] = [
       duration_unit: "hours",
       target_kind: "ping_project",
       target_agent_id: "",
+      target_node: "",
       skip_if_unchanged: false,
       enabled: true,
       required_harness: "",
@@ -100,6 +133,7 @@ const SCHEDULE_PRESETS: SchedulePreset[] = [
       duration_unit: "hours",
       target_kind: "ping_project",
       target_agent_id: "",
+      target_node: "",
       skip_if_unchanged: true,
       enabled: true,
       required_harness: "",
@@ -123,6 +157,7 @@ const SCHEDULE_PRESETS: SchedulePreset[] = [
       duration_unit: "days",
       target_kind: "ping_project",
       target_agent_id: "",
+      target_node: "",
       skip_if_unchanged: false,
       enabled: true,
       required_harness: "",
@@ -142,6 +177,7 @@ const BLANK_DRAFT: ScheduleDraft = {
   duration_unit: "hours",
   target_kind: "ping_project",
   target_agent_id: "",
+  target_node: "",
   skip_if_unchanged: false,
   enabled: true,
   required_harness: "",
@@ -193,11 +229,14 @@ function draftToTaskPayload(
   );
   const now = new Date();
   const nextIso = new Date(now.getTime() + rawSecs * 1000).toISOString();
-  const isGlobal = draft.project_id === "*";
+  const isSystemOps =
+    draft.target_kind === "run_system_ops" || draft.project_id === SYSTEM_OPS_SCOPE;
+  const effectiveProjectId = isSystemOps ? SYSTEM_OPS_SCOPE : draft.project_id;
+  const isGlobal = !isSystemOps && effectiveProjectId === "*";
 
   return {
     id: draft.id.trim(),
-    project_id: draft.project_id,
+    project_id: effectiveProjectId,
     excluded_projects: isGlobal ? draft.excluded_projects : [],
     title: draft.title.trim(),
     prompt: draft.prompt.trim(),
@@ -213,19 +252,25 @@ function draftToTaskPayload(
             run_at: nextIso,
           },
     target:
-      draft.target_kind === "run_agent" && draft.target_agent_id.trim()
+      isSystemOps
+        ? {
+            kind: "run_system_ops",
+            target_node: draft.target_node.trim() || null,
+          }
+        : draft.target_kind === "run_agent" && draft.target_agent_id.trim()
         ? { kind: "run_agent", profile_id: draft.target_agent_id.trim() }
         : draft.target_kind === "run_human_trier"
         ? { kind: "run_human_trier" }
         : draft.target_kind === "ask_project_question"
         ? { kind: "ask_project_question", question: draft.prompt.trim() || draft.title.trim() }
         : { kind: "ping_project" },
-    required_harness: draft.required_harness.trim() || null,
-    required_model: draft.required_model.trim() || null,
+    required_harness: isSystemOps ? null : draft.required_harness.trim() || null,
+    required_model: isSystemOps ? null : draft.required_model.trim() || null,
     skills: existing?.skills ?? [],
     access: existing?.access ?? null,
     enabled: draft.enabled,
-    skip_if_unchanged: draft.schedule_kind === "interval" ? draft.skip_if_unchanged : false,
+    skip_if_unchanged:
+      !isSystemOps && draft.schedule_kind === "interval" ? draft.skip_if_unchanged : false,
     last_state_fingerprint: existing?.last_state_fingerprint ?? null,
     project_state_fingerprints: existing?.project_state_fingerprints ?? {},
     consecutive_noops: existing?.consecutive_noops ?? 0,
@@ -328,6 +373,7 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
       duration_unit: unit,
       target_kind: task.target.kind,
       target_agent_id: task.target.kind === "run_agent" ? task.target.profile_id : "",
+      target_node: task.target.kind === "run_system_ops" ? (task.target.target_node ?? "") : "",
       skip_if_unchanged: Boolean(task.skip_if_unchanged),
       enabled: task.enabled,
       required_harness: task.required_harness ?? "",
@@ -343,7 +389,13 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
     try {
       const payload = draftToTaskPayload({ id: "", ...preset.draft });
       const res = await bridgeApi.upsertSchedule(payload);
-      onToast(`Armed "${res.task.title}" (${res.task.project_id === "*" ? "All Projects *" : res.task.project_id})`);
+      const scopeLabel =
+        res.task.project_id === SYSTEM_OPS_SCOPE
+          ? "System Ops"
+          : res.task.project_id === "*"
+          ? "All Projects *"
+          : res.task.project_id;
+      onToast(`Armed "${res.task.title}" (${scopeLabel})`);
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -368,9 +420,13 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
     try {
       const payload = draftToTaskPayload(draft, editingTask);
       const res = await bridgeApi.upsertSchedule(payload);
-      onToast(
-        `Saved schedule "${res.task.title}" (${res.task.project_id === "*" ? "All Projects *" : res.task.project_id})`
-      );
+      const scopeLabel =
+        res.task.project_id === SYSTEM_OPS_SCOPE
+          ? "System Ops"
+          : res.task.project_id === "*"
+          ? "All Projects *"
+          : res.task.project_id;
+      onToast(`Saved schedule "${res.task.title}" (${scopeLabel})`);
       setEditorOpen(false);
       setEditingTask(null);
       await loadAll();
@@ -527,9 +583,18 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
               <span>Scope (Target Projects)</span>
               <select
                 value={draft.project_id}
-                onChange={(e) => setDraft((d) => ({ ...d, project_id: e.target.value }))}
+                disabled={draft.target_kind === "run_system_ops"}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setDraft((d) => ({
+                    ...d,
+                    project_id: next,
+                    target_kind: next === SYSTEM_OPS_SCOPE ? "run_system_ops" : d.target_kind,
+                  }));
+                }}
               >
                 <option value="*">★ All Tracked Projects (*)</option>
+                <option value={SYSTEM_OPS_SCOPE}>⚙ System Ops (Host / Cluster)</option>
                 {projects.map((p) => (
                   <option key={p.project.id} value={p.project.id}>
                     {p.project.id} ({p.project.name})
@@ -542,22 +607,27 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
               <span>Wake Target</span>
               <select
                 value={draft.target_kind}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextKind = e.target.value as ScheduleDraft["target_kind"];
                   setDraft((d) => ({
                     ...d,
-                    target_kind: e.target.value as
-                      | "ping_project"
-                      | "run_agent"
-                      | "run_human_trier"
-                      | "ask_project_question",
+                    target_kind: nextKind,
+                    project_id:
+                      nextKind === "run_system_ops"
+                        ? SYSTEM_OPS_SCOPE
+                        : d.project_id === SYSTEM_OPS_SCOPE
+                        ? "*"
+                        : d.project_id,
+                    skip_if_unchanged: nextKind === "run_system_ops" ? false : d.skip_if_unchanged,
                     target_agent_id:
-                      e.target.value === "run_agent" && !d.target_agent_id && globalAgents[0]
+                      nextKind === "run_agent" && !d.target_agent_id && globalAgents[0]
                         ? globalAgents[0].id
                         : d.target_agent_id,
-                  }))
-                }
+                  }));
+                }}
               >
                 <option value="ping_project">Ping Project Manager (local &amp; remote builders)</option>
+                <option value="run_system_ops">System Ops Agent (host / cluster maintenance)</option>
                 <option value="run_human_trier">Human Trier QA Harness (black-box test → PM packet)</option>
                 <option value="ask_project_question">PM Asking Question (user reply → deterministic PM)</option>
                 <option value="run_agent" disabled={globalAgents.length === 0}>
@@ -566,6 +636,18 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
               </select>
             </label>
           </div>
+
+          {draft.target_kind === "run_system_ops" && (
+            <label className="ctx-field">
+              <span>Target Node (optional: ubuntu-wsl, archlinux, local, all)</span>
+              <input
+                type="text"
+                value={draft.target_node}
+                onChange={(e) => setDraft((d) => ({ ...d, target_node: e.target.value }))}
+                placeholder="ubuntu-wsl (leave blank for leader/local)"
+              />
+            </label>
+          )}
 
           {draft.target_kind === "run_agent" && (
             <label className="ctx-field">
@@ -690,7 +772,7 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
             ))}
           </div>
 
-          {draft.schedule_kind === "interval" && (
+          {draft.schedule_kind === "interval" && draft.target_kind !== "run_system_ops" && (
             <label
               style={{
                 display: "flex",
@@ -717,31 +799,33 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
             </label>
           )}
 
-          <div className="ctx-form-grid">
-            <label className="ctx-field">
-              <span>Optional Builder Harness</span>
-              <select
-                value={draft.required_harness}
-                onChange={(e) => setDraft((d) => ({ ...d, required_harness: e.target.value }))}
-              >
-                <option value="">Any (project default)</option>
-                <option value="codex">codex</option>
-                <option value="claude">claude</option>
-                <option value="pi">pi</option>
-                <option value="agy">agy</option>
-              </select>
-            </label>
+          {draft.target_kind !== "run_system_ops" && (
+            <div className="ctx-form-grid">
+              <label className="ctx-field">
+                <span>Optional Builder Harness</span>
+                <select
+                  value={draft.required_harness}
+                  onChange={(e) => setDraft((d) => ({ ...d, required_harness: e.target.value }))}
+                >
+                  <option value="">Any (project default)</option>
+                  <option value="codex">codex</option>
+                  <option value="claude">claude</option>
+                  <option value="pi">pi</option>
+                  <option value="agy">agy</option>
+                </select>
+              </label>
 
-            <label className="ctx-field">
-              <span>Optional Model Override</span>
-              <input
-                type="text"
-                value={draft.required_model}
-                onChange={(e) => setDraft((d) => ({ ...d, required_model: e.target.value }))}
-                placeholder="leave blank for default"
-              />
-            </label>
-          </div>
+              <label className="ctx-field">
+                <span>Optional Model Override</span>
+                <input
+                  type="text"
+                  value={draft.required_model}
+                  onChange={(e) => setDraft((d) => ({ ...d, required_model: e.target.value }))}
+                  placeholder="leave blank for default"
+                />
+              </label>
+            </div>
+          )}
 
           <div className="ctx-item-actions" style={{ justifyContent: "flex-end" }}>
             <button
@@ -783,7 +867,9 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
         ) : (
           <div className="ctx-list">
             {tasks.map((t) => {
-              const isGlobal = t.project_id === "*";
+              const isSystemOps =
+                t.target.kind === "run_system_ops" || t.project_id === SYSTEM_OPS_SCOPE;
+              const isGlobal = !isSystemOps && t.project_id === "*";
               const nextIso =
                 t.schedule.kind === "interval" ? t.schedule.next_run_at : t.schedule.run_at;
               return (
@@ -794,14 +880,16 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
                   <div className="ctx-item-head">
                     <div className="ctx-item-title">
                       <span
-                        className={`ctx-kind-badge ${isGlobal ? "law" : "guidance"}`}
+                        className={`ctx-kind-badge ${isSystemOps ? "caution" : isGlobal ? "law" : "guidance"}`}
                         title={
-                          isGlobal
+                          isSystemOps
+                            ? "Host / cluster System Ops maintenance schedule"
+                            : isGlobal
                             ? "Fans out to all non-paused tracked projects"
                             : `Scoped to project ${t.project_id}`
                         }
                       >
-                        {isGlobal ? "ALL PROJECTS *" : t.project_id}
+                        {isSystemOps ? "SYSTEM OPS" : isGlobal ? "ALL PROJECTS *" : t.project_id}
                       </span>
                       <strong>{t.title}</strong>
                     </div>
@@ -811,7 +899,9 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
                   <div className="ctx-meta-row">
                     <span className="ctx-pill">{formatCadenceShort(t)}</span>
                     <span className="ctx-pill">
-                      {t.target.kind === "run_agent"
+                      {t.target.kind === "run_system_ops"
+                        ? `System Ops${t.target.target_node ? `: ${t.target.target_node}` : ""}`
+                        : t.target.kind === "run_agent"
                         ? `Agent: ${t.target.profile_id}`
                         : t.target.kind === "run_human_trier"
                         ? "Human Trier QA"
