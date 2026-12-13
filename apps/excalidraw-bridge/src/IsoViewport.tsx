@@ -229,14 +229,60 @@ interface BuildingModelPreset {
   model: string;
 }
 
-const BUILDER_HARNESS_OPTIONS = ["pi", "codex", "claude", "agy"] as const;
+const BUILDER_HARNESS_OPTIONS = ["pi", "codex", "claude", "agy", "master"] as const;
 
 const BUILDER_DEFAULT_MODEL_BY_HARNESS: Record<string, string> = {
   pi: "google-ai-ultra/gemini-4-neon",
   codex: "gpt-6.3-astra",
   claude: "claude-opus-5-5",
   agy: "gemini-4-neon-high",
+  master: "agy:gemini-4-neon-high -> codex:gpt-6.3-astra",
 };
+
+type MasterAccessChoice = "hands_off" | "rw" | "ro";
+
+const MASTER_ACCESS_CHOICES: { value: MasterAccessChoice; label: string; title: string }[] = [
+  {
+    value: "hands_off",
+    label: "Hands-Off Supervisor",
+    title: "Master inspects files, runs tests, and drives Subordinate via anvil-drive; Subordinate makes all code edits.",
+  },
+  {
+    value: "rw",
+    label: "Turn-Locked RW",
+    title: "Master may also directly edit workspace files when Subordinate is idle.",
+  },
+  {
+    value: "ro",
+    label: "Read-Only",
+    title: "Master runs strictly read-only alongside the anvil-drive bridge.",
+  },
+];
+
+function stripMasterAccessSuffix(spec: string): string {
+  const pipeIdx = spec.indexOf("|");
+  return (pipeIdx >= 0 ? spec.slice(0, pipeIdx) : spec).trim();
+}
+
+function extractMasterAccessChoice(spec: string): MasterAccessChoice {
+  const pipeIdx = spec.indexOf("|");
+  if (pipeIdx < 0) return "hands_off";
+  const tail = spec.slice(pipeIdx + 1).trim().toLowerCase();
+  if (tail === "rw" || tail === "read-write" || tail === "turn_locked_rw" || tail === "turn-locked-rw") {
+    return "rw";
+  }
+  if (tail === "ro" || tail === "read-only" || tail === "read_only") {
+    return "ro";
+  }
+  return "hands_off";
+}
+
+function applyMasterAccessChoice(spec: string, mode: MasterAccessChoice): string {
+  const base = stripMasterAccessSuffix(spec) || BUILDER_DEFAULT_MODEL_BY_HARNESS.master;
+  if (mode === "rw") return `${base} | rw`;
+  if (mode === "ro") return `${base} | ro`;
+  return base;
+}
 
 const BUILDER_MODEL_PRESETS: Record<string, BuildingModelPreset[]> = {
   pi: [
@@ -264,6 +310,13 @@ const BUILDER_MODEL_PRESETS: Record<string, BuildingModelPreset[]> = {
     { label: "GPT-5.4", model: "gpt-5.4" },
     { label: "GPT-5.4 Mini", model: "gpt-5.4-mini" },
     { label: "o3", model: "o3" },
+  ],
+  master: [
+    { label: "Neon (Agy) → GPT-6.3 Astra", model: "agy:gemini-4-neon-high -> codex:gpt-6.3-astra" },
+    { label: "Neon XHigh → GPT-6.3 Astra", model: "agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra" },
+    { label: "Neon (Pi) → GPT-6.3 Astra", model: "pi:google-ai-ultra/gemini-4-neon -> codex:gpt-6.3-astra" },
+    { label: "Claude Opus → GPT-6.3 Astra", model: "claude:claude-opus-5-5 -> codex:gpt-6.3-astra" },
+    { label: "Neon (Agy) → Claude Opus 5.5", model: "agy:gemini-4-neon-high -> claude:claude-opus-5-5" },
   ],
 };
 
@@ -3638,8 +3691,12 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                     ? BUILDER_MODEL_PRESETS[draftHarness] ?? []
                     : LLM_BUILDING_MODEL_PRESETS
                   ).map((preset) => {
+                    const currentCompared =
+                      draftHarness === "master"
+                        ? stripMasterAccessSuffix(activeBuildingModelTarget.current_model)
+                        : activeBuildingModelTarget.current_model;
                     const isCurrent =
-                      activeBuildingModelTarget.current_model === preset.model &&
+                      currentCompared === preset.model &&
                       (activeBuildingModelTarget.kind !== "builder" ||
                         (activeBuildingModelTarget.harness ?? "pi") === draftHarness);
                     return (
@@ -3649,10 +3706,17 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                         className={`building-model-chip ${isCurrent ? "active" : ""}`}
                         disabled={!canEditBuildingModels || savingBuildingModel}
                         onClick={() => {
-                          setDraftModel(preset.model);
+                          const nextModel =
+                            draftHarness === "master"
+                              ? applyMasterAccessChoice(
+                                  preset.model,
+                                  extractMasterAccessChoice(draftModel)
+                                )
+                              : preset.model;
+                          setDraftModel(nextModel);
                           void submitBuildingModelUpdate(
                             activeBuildingModelTarget,
-                            preset.model,
+                            nextModel,
                             activeBuildingModelTarget.kind === "builder"
                               ? draftHarness
                               : undefined
@@ -3681,6 +3745,35 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                     )}
                 </div>
 
+                {activeBuildingModelTarget.kind === "builder" && draftHarness === "master" && (
+                  <div className="building-model-pill-row">
+                    {MASTER_ACCESS_CHOICES.map((choice) => {
+                      const activeChoice = extractMasterAccessChoice(draftModel);
+                      const isActive = activeChoice === choice.value;
+                      return (
+                        <button
+                          key={choice.value}
+                          type="button"
+                          className={`building-model-chip ${isActive ? "active" : ""}`}
+                          disabled={!canEditBuildingModels || savingBuildingModel}
+                          title={choice.title}
+                          onClick={() => {
+                            const nextSpec = applyMasterAccessChoice(draftModel, choice.value);
+                            setDraftModel(nextSpec);
+                            void submitBuildingModelUpdate(
+                              activeBuildingModelTarget,
+                              nextSpec,
+                              "master"
+                            );
+                          }}
+                        >
+                          {choice.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <form
                   className="building-model-custom-row"
                   onSubmit={(ev) => {
@@ -3703,7 +3796,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                     disabled={!canEditBuildingModels || savingBuildingModel}
                     placeholder={
                       activeBuildingModelTarget.kind === "builder"
-                        ? "provider/model (e.g. google-ai-ultra/gemini-4-neon:high)"
+                        ? draftHarness === "master"
+                          ? "master:model -> sub:model (e.g. agy:gemini-4-neon-high -> codex:gpt-6.3-astra)"
+                          : "provider/model (e.g. google-ai-ultra/gemini-4-neon:high)"
                         : "model ID (or local/<ollama-model>)"
                     }
                     onChange={(ev) => setDraftModel(ev.target.value)}

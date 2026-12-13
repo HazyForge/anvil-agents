@@ -761,7 +761,7 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
                     className="wb-input"
                     value={ivHarness}
                     onChange={(e) => setIvHarness(e.target.value)}
-                    placeholder="Harness (optional: pi / codex / claude / agy)"
+                    placeholder="Harness (optional: pi / codex / claude / agy / master)"
                   />
                 </div>
                 <div className="wb-btn-row">

@@ -7,10 +7,12 @@
 //! launches builder harnesses CLEAN by default (`ContextPolicy::Strict`) and injects ONLY Anvil's
 //! composed system prompts (`stack-contract.md`) and explicitly composed skills.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anvil_projects::{ContextPolicy, HarnessKind, LeaseAccess, ProjectId};
 use serde::{Deserialize, Serialize};
+use tokio::process::Command;
 
 use crate::error::{Result, WorkerError};
 
@@ -33,6 +35,10 @@ pub struct BuilderLaunchScope {
     pub disallowed_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owned_paths: Vec<String>,
+    /// Extra environment variables injected onto the spawned harness subprocess (e.g.
+    /// `ANVIL_DRIVER_SOCKET`, `ANVIL_DRIVER_TOKEN`, and `ANVIL_PREPEND_PATH` for `HarnessKind::Master`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_env: BTreeMap<String, String>,
 }
 
 impl Default for BuilderLaunchScope {
@@ -44,6 +50,7 @@ impl Default for BuilderLaunchScope {
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
             owned_paths: Vec::new(),
+            extra_env: BTreeMap::new(),
         }
     }
 }
@@ -58,6 +65,36 @@ impl BuilderLaunchScope {
             || self.allowed_tools != other.allowed_tools
             || self.disallowed_tools != other.disallowed_tools
             || self.owned_paths != other.owned_paths
+            || self.extra_env != other.extra_env
+    }
+}
+
+/// Apply optional `BuilderLaunchScope::extra_env` entries onto a child harness `Command`.
+///
+/// The special key `"ANVIL_PREPEND_PATH"` prepends one or more directories onto the inherited
+/// `PATH` so Anvil-staged shims (such as `anvil-drive`) are immediately callable without clobbering
+/// the user's system `PATH`.
+pub fn apply_launch_scope_extra_env(cmd: &mut Command, extra_env: &BTreeMap<String, String>) {
+    if extra_env.is_empty() {
+        return;
+    }
+    if let Some(prepend) = extra_env
+        .get("ANVIL_PREPEND_PATH")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let existing = std::env::var("PATH").unwrap_or_default();
+        let merged = if existing.is_empty() {
+            prepend.to_string()
+        } else {
+            format!("{prepend}:{existing}")
+        };
+        cmd.env("PATH", merged);
+    }
+    for (k, v) in extra_env {
+        if k != "ANVIL_PREPEND_PATH" {
+            cmd.env(k, v);
+        }
     }
 }
 
@@ -364,6 +401,9 @@ pub fn describe_harness_isolation(harness: HarnessKind, policy: ContextPolicy) -
                 HarnessKind::OpenCode => format!(
                     "opencode: Anvil-managed stack-contract.md{repo_note}"
                 ),
+                HarnessKind::Master => format!(
+                    "master: paired Master -> Subordinate isolation (Master receives MasterDriver protocol + auto-matched model playbooks & scoped anvil-drive bridge; Subordinate runs with full Anvil lease isolation){repo_note}"
+                ),
             }
         }
     }
@@ -426,6 +466,7 @@ pub fn stage_codex_ephemeral_isolated_home(managed_root: &Path) -> Result<PathBu
         allowed_tools: Vec::new(),
         disallowed_tools: Vec::new(),
         owned_paths: Vec::new(),
+        extra_env: BTreeMap::new(),
     };
     stage_codex_isolated_home_at(&staged, &scope, None)
 }
@@ -554,6 +595,7 @@ mod tests {
                 allowed_tools: Vec::new(),
                 disallowed_tools: Vec::new(),
                 owned_paths: Vec::new(),
+                extra_env: BTreeMap::new(),
             };
             let staged =
                 stage_codex_isolated_home(&managed, &ProjectId::new("demo"), &scope, &ws).unwrap();

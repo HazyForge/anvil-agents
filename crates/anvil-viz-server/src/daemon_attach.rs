@@ -787,28 +787,36 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             active_turn_id,
             provider_backoff,
             rolling_summary,
+            thread_json,
             ..
-        } => vec![VizEvent::BuilderThreadUpdated {
-            project_id: project_id.clone(),
-            thread_id: thread_id.clone(),
-            worker_id: resolve_wid(worker_id),
-            harness: harness.clone(),
-            model: model.clone(),
-            requested_model: requested_model.clone(),
-            effective_access: effective_access.clone(),
-            effective_sandbox: effective_sandbox.clone(),
-            ownership: "managed".to_string(),
-            status: status.clone(),
-            active_tool: active_tool.clone(),
-            active_turn_id: active_turn_id.clone(),
-            backoff_reason: provider_backoff.as_ref().map(|b| b.reason.clone()),
-            backoff_attempt: provider_backoff.as_ref().and_then(|b| b.attempt),
-            backoff_max_attempts: provider_backoff.as_ref().and_then(|b| b.max_attempts),
-            backoff_next_retry_at: provider_backoff
+        } => {
+            let paired_state = thread_json
                 .as_ref()
-                .and_then(|b| b.next_retry_at.map(|ts| ts.to_rfc3339())),
-            rolling_summary: rolling_summary.clone(),
-        }],
+                .and_then(|v| v.get("paired_state"))
+                .and_then(|ps| serde_json::from_value::<anvil_iso::PairedHarnessViz>(ps.clone()).ok());
+            vec![VizEvent::BuilderThreadUpdated {
+                project_id: project_id.clone(),
+                thread_id: thread_id.clone(),
+                worker_id: resolve_wid(worker_id),
+                harness: harness.clone(),
+                model: model.clone(),
+                requested_model: requested_model.clone(),
+                effective_access: effective_access.clone(),
+                effective_sandbox: effective_sandbox.clone(),
+                ownership: "managed".to_string(),
+                status: status.clone(),
+                active_tool: active_tool.clone(),
+                active_turn_id: active_turn_id.clone(),
+                backoff_reason: provider_backoff.as_ref().map(|b| b.reason.clone()),
+                backoff_attempt: provider_backoff.as_ref().and_then(|b| b.attempt),
+                backoff_max_attempts: provider_backoff.as_ref().and_then(|b| b.max_attempts),
+                backoff_next_retry_at: provider_backoff
+                    .as_ref()
+                    .and_then(|b| b.next_retry_at.map(|ts| ts.to_rfc3339())),
+                paired_state,
+                rolling_summary: rolling_summary.clone(),
+            }]
+        }
         DaemonEvent::BuilderToolActivity {
             project_id,
             thread_id,

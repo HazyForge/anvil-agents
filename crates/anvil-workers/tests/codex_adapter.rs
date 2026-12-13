@@ -250,11 +250,17 @@ async fn worker_registry_defaults_register_both_pi_and_codex_with_distinct_capab
     let reg = WorkerRegistry::with_local_defaults(tmp.clone()).await;
 
     let caps = reg.list_capabilities(&WorkerId::local()).await;
-    assert_eq!(caps.len(), 4);
+    assert_eq!(caps.len(), 5);
     let agy_cap = caps.iter().find(|c| c.harness_kind == HarnessKind::Agy).unwrap();
     let claude_cap = caps.iter().find(|c| c.harness_kind == HarnessKind::Claude).unwrap();
     let codex_cap = caps.iter().find(|c| c.harness_kind == HarnessKind::Codex).unwrap();
+    let master_cap = caps.iter().find(|c| c.harness_kind == HarnessKind::Master).unwrap();
     let pi_cap = caps.iter().find(|c| c.harness_kind == HarnessKind::Pi).unwrap();
+    assert_eq!(master_cap.transport, "master-paired-uds-bridge");
+    assert_eq!(
+        master_cap.default_model,
+        "agy:gemini-4-neon-high -> codex:gpt-6.3-astra"
+    );
 
     assert_eq!(agy_cap.transport, "agy-stream-json");
     assert_eq!(agy_cap.default_model, "gemini-4-neon-high");

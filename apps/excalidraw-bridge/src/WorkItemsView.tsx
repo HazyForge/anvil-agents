@@ -1209,6 +1209,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                               <option value="codex">codex</option>
                               <option value="claude">claude</option>
                               <option value="agy">agy</option>
+                              <option value="master">master (paired driver)</option>
                             </select>
                             <select
                               className="wb-select"

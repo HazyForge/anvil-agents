@@ -22,7 +22,7 @@ use crate::error::{Result, WorkerError};
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
-use crate::skills::BuilderLaunchScope;
+use crate::skills::{BuilderLaunchScope, apply_launch_scope_extra_env};
 use crate::types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
     WorkspaceCheckResult, WorkspaceEvidence,
@@ -462,6 +462,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        apply_launch_scope_extra_env(&mut cmd, &scope.extra_env);
 
         let mut child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!(

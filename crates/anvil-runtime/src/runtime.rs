@@ -40,18 +40,17 @@ use anvil_messages::{
 use anvil_project_manager::{
     HarnessProjectOrganizer, ProjectBuilderQuestionAction, ProjectBuilderQuestionPort,
     ProjectHumanTrierPort, ProjectSystemOpsPort, ProjectSystemOpsReport, ProjectSystemOpsRequest,
-    compose_project_contexts, sync_all_projects_stack_contracts,
+    compose_project_contexts_with_model, sync_all_projects_stack_contracts,
 };
 use anvil_projects::{
-    AgentProfile, AgentTrigger, ClusterNodeSummary, ComposableContext, ContextPolicy,
-    GLOBAL_AGENT_SCOPE, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
+    AgentProfile, AgentTrigger, BUILTIN_MASTER_PAIR_PRESETS, ClusterNodeSummary, ComposableContext,
+    ContextPolicy, GLOBAL_AGENT_SCOPE, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
     InMemoryProjectStore, KnowledgeBase, LeaseAccess, LeaseState, LocalGitLogReader, MarkdownKb,
-    NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId, ProjectRegistry,
-    ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore, ProviderBackoffState,
-    SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind,
-    ScheduleTarget, ScheduledTask, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread,
-    WorkItem, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica,
-    sanitize_profile_id,
+    MasterHarnessSpec, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId,
+    ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore,
+    ProviderBackoffState, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind, ScheduleTarget, ScheduledTask,
+    SqliteProjectStore, StackLease, ThreadStatus, TrackedThread, WorkItem, WorkItemId,
+    WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica, sanitize_profile_id,
 };
 use anvil_protocol::{
     ActiveSessionDto, AuthScope, BrowserBackendKind, BrowserHandoffFrameDto, BrowserHandoffInput,
@@ -2523,6 +2522,7 @@ impl AnvilRuntime {
                             tracked.active_tool = snap.active_tool.clone();
                             tracked.active_turn_id = snap.active_turn_id.clone();
                             tracked.provider_backoff = snap.provider_backoff.clone();
+                            tracked.paired_state = snap.paired_state.clone();
                             tracked.updated_at = Utc::now();
                             let _ = self.registry().store().upsert_thread(&tracked).await;
                         }
@@ -9357,6 +9357,15 @@ impl AnvilRuntime {
                         HarnessKind::Claude => normalize_claude_model(raw),
                         HarnessKind::Agy => normalize_agy_model(raw),
                         HarnessKind::OpenCode => raw.to_string(),
+                        HarnessKind::Master => match MasterHarnessSpec::parse(raw) {
+                            Ok(spec) => spec.canonical_spec(),
+                            Err(err) => {
+                                return DaemonWireFrame::err(
+                                    req_id,
+                                    WireError::new(WireErrorCode::InvalidRequest, err),
+                                );
+                            }
+                        },
                     },
                     None => kind.default_model().to_string(),
                 };
@@ -9384,7 +9393,10 @@ impl AnvilRuntime {
                 let caps = self.workers().list_capabilities(&WorkerId::local()).await;
                 DaemonWireFrame::ok(
                     req_id,
-                    ClientResponsePayload::Json(serde_json::json!({ "harnesses": caps })),
+                    ClientResponsePayload::Json(serde_json::json!({
+                        "harnesses": caps,
+                        "master_presets": BUILTIN_MASTER_PAIR_PRESETS,
+                    })),
                 )
             }
             ClientRequest::SetHarnessPersistSessions { harness, persist } => {
@@ -9911,6 +9923,7 @@ impl AnvilRuntime {
                             "process_contexts": anvil_tools::builtin_process_contexts(),
                             "contexts": contexts,
                             "templates": anvil_tools::starter_context_templates(),
+                            "driving_playbooks": anvil_tools::builtin_model_driving_contexts(),
                         })),
                     ),
                     Err(err) => DaemonWireFrame::err(
@@ -9971,6 +9984,7 @@ impl AnvilRuntime {
                 project_id,
                 target,
                 harness,
+                model,
             } => {
                 let role = anvil_tools::CompositionRole::parse_loose(&target)
                     .unwrap_or(anvil_tools::CompositionRole::Builder);
@@ -9988,18 +10002,51 @@ impl AnvilRuntime {
                     .and_then(HarnessKind::parse_loose)
                     .or_else(|| project.as_ref().map(|p| p.properties.preferred_harness))
                     .unwrap_or(HarnessKind::Codex);
-                let harness_arg = if role == anvil_tools::CompositionRole::Builder {
-                    Some(effective_harness.as_str())
-                } else {
-                    None
+                let (harness_arg, model_arg): (Option<String>, Option<String>) = match role {
+                    anvil_tools::CompositionRole::Builder => (
+                        Some(effective_harness.as_str().to_string()),
+                        model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                    ),
+                    anvil_tools::CompositionRole::MasterDriver => {
+                        let project_spec = project
+                            .as_ref()
+                            .filter(|p| p.properties.preferred_harness.is_master())
+                            .map(|p| MasterHarnessSpec::parse_or_default(&p.properties.preferred_model))
+                            .unwrap_or_default();
+                        let sub_h = harness
+                            .as_deref()
+                            .and_then(HarnessKind::parse_loose)
+                            .filter(|h| !h.is_master())
+                            .unwrap_or(project_spec.subordinate_harness);
+                        let sub_m = model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                if sub_h == project_spec.subordinate_harness {
+                                    project_spec.subordinate_model.clone()
+                                } else if sub_h == HarnessKind::Codex {
+                                    "gpt-6.3-astra".to_string()
+                                } else {
+                                    sub_h.default_model().to_string()
+                                }
+                            });
+                        (Some(sub_h.as_str().to_string()), Some(sub_m))
+                    }
+                    _ => (
+                        None,
+                        model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                    ),
                 };
-                let bundle = compose_project_contexts(
+                let bundle = compose_project_contexts_with_model(
                     &self.registry(),
                     pid.as_ref(),
                     &[],
                     &[],
                     role,
-                    harness_arg,
+                    harness_arg.as_deref(),
+                    model_arg.as_deref(),
                 )
                 .await;
                 let effective_policy = project
@@ -12546,6 +12593,7 @@ impl AnvilRuntime {
                             let is_live_busy = live_snap.as_ref().is_some_and(|s| s.is_busy);
                             let live_turn_id = live_snap.as_ref().and_then(|s| s.active_turn_id.clone());
                             let live_backoff = live_snap.as_ref().and_then(|s| s.provider_backoff.clone());
+                            let live_paired = live_snap.as_ref().and_then(|s| s.paired_state.clone());
                             let effective_perms =
                                 live_snap.and_then(|s| s.effective_permissions);
                             let mut t = TrackedThread::new_managed(
@@ -12560,6 +12608,7 @@ impl AnvilRuntime {
                             t.effective_permissions = effective_perms.clone();
                             t.active_turn_id = live_turn_id.clone();
                             t.provider_backoff = live_backoff.clone();
+                            t.paired_state = live_paired;
                             if is_live_busy {
                                 t.status = if live_backoff.is_some() {
                                     ThreadStatus::Waiting
@@ -12663,6 +12712,7 @@ impl AnvilRuntime {
                                     t.rolling_summary = s.rolling_summary.clone();
                                     t.active_turn_id = s.active_turn_id.clone();
                                     t.provider_backoff = s.provider_backoff.clone();
+                                    t.paired_state = s.paired_state.clone();
                                     t.active_work_ids = existing_active_work_ids;
                                     t
                                 }
@@ -12903,7 +12953,7 @@ impl AnvilRuntime {
                             tool_name,
                             args_summary,
                         } => {
-                            let (_, harness) = rt
+                            let (wid, harness) = rt
                                 .resolve_thread_worker_and_harness(&project_id, &thread_id)
                                 .await;
                             rt.record_builder_span_tool(
@@ -12917,13 +12967,73 @@ impl AnvilRuntime {
                             );
                             let _ = rt.emit_event(DaemonEvent::BuilderToolActivity {
                                 project_id: project_id.to_string(),
-                                thread_id,
+                                thread_id: thread_id.clone(),
                                 tool_call_id,
                                 tool_name,
                                 phase: "started".to_string(),
                                 is_error: false,
                                 summary: args_summary,
                             });
+                            if harness.is_master()
+                                && let Ok(Some(snap)) =
+                                    rt.workers().thread_snapshot(&project_id, &wid, harness).await
+                            {
+                                let canonical_wid = if wid.is_local() {
+                                    WorkerId::new(rt.identity.node_id.as_str())
+                                } else {
+                                    wid.clone()
+                                };
+                                let mut t = TrackedThread::new_managed(
+                                    snap.thread_id.clone(),
+                                    project_id.clone(),
+                                    canonical_wid.clone(),
+                                    snap.harness_kind,
+                                    snap.session_ref.clone(),
+                                    snap.model.clone(),
+                                );
+                                t.requested_model = snap.requested_model.clone();
+                                t.effective_permissions = snap.effective_permissions.clone();
+                                t.status = if snap.provider_backoff.is_some() {
+                                    ThreadStatus::Waiting
+                                } else if snap.is_busy {
+                                    ThreadStatus::Busy
+                                } else {
+                                    ThreadStatus::Idle
+                                };
+                                t.active_tool = snap.active_tool.clone();
+                                t.active_turn_id = snap.active_turn_id.clone();
+                                t.provider_backoff = snap.provider_backoff.clone();
+                                t.paired_state = snap.paired_state.clone();
+                                t.rolling_summary = snap.rolling_summary.clone();
+                                let t_json = serde_json::to_value(&t).ok();
+                                let _ = rt.registry().store().upsert_thread(&t).await;
+                                let _ = rt.emit_event(DaemonEvent::BuilderThreadChanged {
+                                    project_id: project_id.to_string(),
+                                    thread_id: snap.thread_id,
+                                    worker_id: canonical_wid.to_string(),
+                                    harness: harness.to_string(),
+                                    model: snap.model,
+                                    requested_model: snap.requested_model,
+                                    effective_access: snap
+                                        .effective_permissions
+                                        .as_ref()
+                                        .map(|p| p.effective_access.as_str().to_string()),
+                                    effective_sandbox: snap
+                                        .effective_permissions
+                                        .as_ref()
+                                        .map(|p| p.sandbox_mode.clone())
+                                        .filter(|s| !s.is_empty()),
+                                    status: t.status.as_str().to_string(),
+                                    active_tool: snap.active_tool,
+                                    active_turn_id: snap.active_turn_id,
+                                    provider_backoff: snap
+                                        .provider_backoff
+                                        .as_ref()
+                                        .map(Self::provider_backoff_to_dto),
+                                    rolling_summary: snap.rolling_summary,
+                                    thread_json: t_json,
+                                });
+                            }
                         }
                         CanonicalThreadEvent::ToolFinished {
                             project_id,
@@ -13069,6 +13179,7 @@ impl AnvilRuntime {
                                         t.status = ThreadStatus::Idle;
                                         t.active_turn_id = None;
                                         t.provider_backoff = None;
+                                        t.paired_state = snap.paired_state;
                                         t.rolling_summary = snap.rolling_summary;
                                         let tj = serde_json::to_value(&t).ok();
                                         if is_leader {

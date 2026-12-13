@@ -23,7 +23,8 @@ use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
 use crate::skills::{
-    BuilderLaunchScope, stage_codex_ephemeral_isolated_home, stage_codex_isolated_home,
+    BuilderLaunchScope, apply_launch_scope_extra_env, stage_codex_ephemeral_isolated_home,
+    stage_codex_isolated_home,
 };
 use crate::types::{
     BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution, CanonicalThreadEvent,
@@ -608,6 +609,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         {
             cmd.env("CODEX_HOME", staged_home);
         }
+        apply_launch_scope_extra_env(&mut cmd, &desired_scope.extra_env);
 
         let mut child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!(

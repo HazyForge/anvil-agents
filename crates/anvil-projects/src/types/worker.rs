@@ -7,6 +7,7 @@ use super::id::{ProjectId, WorkItemId};
 
 pub const LOCAL_WORKER_ID: &str = "local";
 pub const DEFAULT_BUILDER_MODEL: &str = "google-ai-ultra/gemini-4-neon";
+pub const DEFAULT_MASTER_PAIR_SPEC: &str = "agy:gemini-4-neon-high -> codex:gpt-6.3-astra";
 pub const DEFAULT_DESIRED_WORKTREE_LIMIT: u8 = 3;
 
 /// Identifier for the host / worker machine where a workspace or builder thread lives.
@@ -75,6 +76,8 @@ pub enum HarnessKind {
     Claude,
     Agy,
     OpenCode,
+    /// Native paired Master-over-Subordinate harness (one coding harness driving another managed coding harness).
+    Master,
 }
 
 impl HarnessKind {
@@ -85,6 +88,7 @@ impl HarnessKind {
             Self::Claude => "claude",
             Self::Agy => "agy",
             Self::OpenCode => "opencode",
+            Self::Master => "master",
         }
     }
 
@@ -95,8 +99,15 @@ impl HarnessKind {
             "claude" | "claude-code" | "claude-opus" | "opus" => Some(Self::Claude),
             "agy" | "antigravity" | "antigravity-cli" => Some(Self::Agy),
             "opencode" | "open-code" => Some(Self::OpenCode),
+            "master" | "paired" | "driver" | "master-driver" | "master_driver" => {
+                Some(Self::Master)
+            }
             _ => None,
         }
+    }
+
+    pub fn is_master(&self) -> bool {
+        matches!(self, Self::Master)
     }
 
     pub fn default_model(&self) -> &'static str {
@@ -106,6 +117,412 @@ impl HarnessKind {
             Self::Claude => "claude-opus-5-5",
             Self::Agy => "gemini-4-neon-high",
             Self::OpenCode => "gpt-6.2-sol",
+            Self::Master => DEFAULT_MASTER_PAIR_SPEC,
+        }
+    }
+}
+
+/// Workspace editing permissions granted to the Master harness while driving a Subordinate harness.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MasterAccessMode {
+    /// Default: Master reads files, inspects diffs, runs verification checks & `anvil-drive`,
+    /// answers subordinate questions, and steers; Subordinate makes all workspace code edits.
+    #[default]
+    HandsOffSupervisor,
+    /// Master may edit workspace files directly while Subordinate is idle, and yields write access
+    /// whenever a Subordinate turn is in flight.
+    TurnLockedReadWrite,
+    /// Strictly read-only Master (no direct edits or mutating commands).
+    ReadOnly,
+}
+
+impl MasterAccessMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HandsOffSupervisor => "hands_off_supervisor",
+            Self::TurnLockedReadWrite => "turn_locked_rw",
+            Self::ReadOnly => "read_only",
+        }
+    }
+
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::HandsOffSupervisor => "supervisor",
+            Self::TurnLockedReadWrite => "rw",
+            Self::ReadOnly => "ro",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hands_off_supervisor" | "hands-off" | "hands_off" | "supervisor" | "default" | "" => {
+                Some(Self::HandsOffSupervisor)
+            }
+            "turn_locked_rw" | "turn-locked-rw" | "turn_locked" | "rw" | "read_write" => {
+                Some(Self::TurnLockedReadWrite)
+            }
+            "read_only" | "read-only" | "readonly" | "ro" => Some(Self::ReadOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Named preset for configuring a native `HarnessKind::Master` pair in Studio UI / CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MasterPairPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub spec: &'static str,
+    pub description: &'static str,
+}
+
+pub const BUILTIN_MASTER_PAIR_PRESETS: &[MasterPairPreset] = &[
+    MasterPairPreset {
+        id: "neon-astra",
+        label: "Neon (Agy) → GPT-6.3 Astra",
+        spec: "agy:gemini-4-neon-high -> codex:gpt-6.3-astra",
+        description: "Gemini 4 Neon High in Antigravity driving GPT-6.3 Astra in Codex (Hands-Off Supervisor)",
+    },
+    MasterPairPreset {
+        id: "neon-xhigh-astra",
+        label: "Neon XHigh (Agy) → GPT-6.3 Astra",
+        spec: "agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra",
+        description: "Gemini 4 Neon XHigh in Antigravity driving GPT-6.3 Astra in Codex for deep architecture/review",
+    },
+    MasterPairPreset {
+        id: "pi-neon-astra",
+        label: "Neon (Pi) → GPT-6.3 Astra",
+        spec: "pi:google-ai-ultra/gemini-4-neon -> codex:gpt-6.3-astra",
+        description: "Gemini 4 Neon in Pi driving GPT-6.3 Astra in Codex with tool-enforced read/verify supervisor mode",
+    },
+    MasterPairPreset {
+        id: "opus-astra",
+        label: "Claude Opus 5.5 → GPT-6.3 Astra",
+        spec: "claude:claude-opus-5-5 -> codex:gpt-6.3-astra",
+        description: "Claude Opus 5.5 driving GPT-6.3 Astra in Codex (Edit/Write structurally blocked on Master)",
+    },
+    MasterPairPreset {
+        id: "neon-opus",
+        label: "Neon (Agy) → Claude Opus 5.5",
+        spec: "agy:gemini-4-neon-high -> claude:claude-opus-5-5",
+        description: "Gemini 4 Neon High driving Claude Opus 5.5 for UI/UX craft and holistic refactors",
+    },
+];
+
+/// Canonical specification of a native `HarnessKind::Master` pairing (`master -> subordinate`).
+///
+/// Serializes cleanly into a single `model` string (e.g. `"agy:gemini-4-neon-high -> codex:gpt-6.3-astra"`
+/// or `"agy:gemini-4-neon-high -> codex:gpt-6.3-astra | rw"`) so the entire Anvil stack (ProjectProperties,
+/// WorkItem, ScheduledTask, StackLease, RemoteWorkerAdapter, CLI, Studio) treats it as one native harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MasterHarnessSpec {
+    pub master_harness: HarnessKind,
+    pub master_model: String,
+    pub subordinate_harness: HarnessKind,
+    pub subordinate_model: String,
+    #[serde(default)]
+    pub master_access: MasterAccessMode,
+}
+
+impl Default for MasterHarnessSpec {
+    fn default() -> Self {
+        Self {
+            master_harness: HarnessKind::Agy,
+            master_model: "gemini-4-neon-high".to_string(),
+            subordinate_harness: HarnessKind::Codex,
+            subordinate_model: "gpt-6.3-astra".to_string(),
+            master_access: MasterAccessMode::HandsOffSupervisor,
+        }
+    }
+}
+
+impl MasterHarnessSpec {
+    /// Parse a Master pair expression or preset slug into a validated [`MasterHarnessSpec`].
+    ///
+    /// Accepted forms:
+    /// - Empty / `"default"` / `"neon->astra"` / `"neon-astra"` / `"neon-drives-astra"`
+    /// - Built-in preset slugs (`"neon-xhigh-astra"`, `"pi-neon-astra"`, `"opus-astra"`, `"neon-opus"`)
+    /// - Explicit `"<master_harness>[:<master_model>] -> <sub_harness>[:<sub_model>][ | supervisor|rw|ro]"`
+    ///   (also accepts `=>`, `→`, or `drives` as separator)
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "default" | "neon->astra" | "neon-astra" | "neon-drives-astra" | "neon drives astra"
+            )
+        {
+            return Ok(Self::default());
+        }
+
+        // Optional trailing `| <mode>` suffix (e.g. `| rw`, `| turn_locked_rw`, `| ro`, `| supervisor`).
+        let (pair_part, access_mode) = match trimmed.rsplit_once('|') {
+            Some((lhs, rhs)) => {
+                let parsed_mode = MasterAccessMode::parse_loose(rhs).ok_or_else(|| {
+                    format!(
+                        "invalid master access mode '{}' (expected supervisor, rw, or ro)",
+                        rhs.trim()
+                    )
+                })?;
+                (lhs.trim(), parsed_mode)
+            }
+            None => (trimmed, MasterAccessMode::HandsOffSupervisor),
+        };
+
+        let lower_pair = pair_part.to_ascii_lowercase();
+        for preset in BUILTIN_MASTER_PAIR_PRESETS {
+            if lower_pair == preset.id {
+                let mut spec = Self::parse(preset.spec)?;
+                spec.master_access = access_mode;
+                return Ok(spec);
+            }
+        }
+        match lower_pair.as_str() {
+            "neon-xhigh->astra" | "neon-xhigh-drives-astra" => {
+                return Ok(Self {
+                    master_harness: HarnessKind::Agy,
+                    master_model: "gemini-4-neon-xhigh".to_string(),
+                    subordinate_harness: HarnessKind::Codex,
+                    subordinate_model: "gpt-6.3-astra".to_string(),
+                    master_access: access_mode,
+                });
+            }
+            "pi-neon->astra" | "pi->astra" => {
+                return Ok(Self {
+                    master_harness: HarnessKind::Pi,
+                    master_model: DEFAULT_BUILDER_MODEL.to_string(),
+                    subordinate_harness: HarnessKind::Codex,
+                    subordinate_model: "gpt-6.3-astra".to_string(),
+                    master_access: access_mode,
+                });
+            }
+            "opus->astra" | "claude->astra" => {
+                return Ok(Self {
+                    master_harness: HarnessKind::Claude,
+                    master_model: "claude-opus-5-5".to_string(),
+                    subordinate_harness: HarnessKind::Codex,
+                    subordinate_model: "gpt-6.3-astra".to_string(),
+                    master_access: access_mode,
+                });
+            }
+            "neon->opus" | "neon->claude" => {
+                return Ok(Self {
+                    master_harness: HarnessKind::Agy,
+                    master_model: "gemini-4-neon-high".to_string(),
+                    subordinate_harness: HarnessKind::Claude,
+                    subordinate_model: "claude-opus-5-5".to_string(),
+                    master_access: access_mode,
+                });
+            }
+            _ => {}
+        }
+
+        let (lhs, rhs) = split_master_pair_sides(pair_part).ok_or_else(|| {
+            format!(
+                "invalid master harness spec '{raw}'; expected '<master_harness>:<master_model> -> <sub_harness>:<sub_model>' (e.g. '{DEFAULT_MASTER_PAIR_SPEC}')"
+            )
+        })?;
+
+        let (master_harness, master_model) = parse_pair_endpoint(lhs, true)?;
+        let (subordinate_harness, subordinate_model) = parse_pair_endpoint(rhs, false)?;
+
+        if master_harness.is_master() || subordinate_harness.is_master() {
+            return Err("recursive master -> master nesting is not permitted".to_string());
+        }
+
+        Ok(Self {
+            master_harness,
+            master_model,
+            subordinate_harness,
+            subordinate_model,
+            master_access: access_mode,
+        })
+    }
+
+    pub fn parse_or_default(raw: &str) -> Self {
+        Self::parse(raw).unwrap_or_default()
+    }
+
+    /// Canonical single-string representation used in `model` / `preferred_model`.
+    pub fn canonical_spec(&self) -> String {
+        let base = format!(
+            "{}:{} -> {}:{}",
+            self.master_harness.as_str(),
+            self.master_model.trim(),
+            self.subordinate_harness.as_str(),
+            self.subordinate_model.trim()
+        );
+        match self.master_access {
+            MasterAccessMode::HandsOffSupervisor => base,
+            mode => format!("{base} | {}", mode.short_tag()),
+        }
+    }
+
+    /// Compact human-readable pair label (e.g. `"agy:neon-high → codex:gpt-6.3-astra"`).
+    pub fn short_label(&self) -> String {
+        let short_m = shorten_model_slug(&self.master_model);
+        let short_s = shorten_model_slug(&self.subordinate_model);
+        format!(
+            "{}:{short_m} → {}:{short_s}",
+            self.master_harness.as_str(),
+            self.subordinate_harness.as_str()
+        )
+    }
+}
+
+fn split_master_pair_sides(input: &str) -> Option<(&str, &str)> {
+    for sep in ["->", "=>", "→"] {
+        if let Some((l, r)) = input.split_once(sep) {
+            return Some((l.trim(), r.trim()));
+        }
+    }
+    let lower = input.to_ascii_lowercase();
+    if let Some(idx) = lower.find(" drives ") {
+        let l = input[..idx].trim();
+        let r = input[idx + " drives ".len()..].trim();
+        return Some((l, r));
+    }
+    None
+}
+
+fn parse_pair_endpoint(raw: &str, is_master: bool) -> std::result::Result<(HarnessKind, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "{} endpoint must not be empty",
+            if is_master { "master" } else { "subordinate" }
+        ));
+    }
+    // Split `<harness>:<model>` only when the prefix before `:` is a known HarnessKind
+    // (preserving `provider/model:effort` when someone omits harness prefix).
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && let Some(harness) = HarnessKind::parse_loose(prefix)
+    {
+        let model = rest.trim();
+        let resolved_model = if model.is_empty() {
+            default_pair_model_for_harness(harness).to_string()
+        } else {
+            model.to_string()
+        };
+        return Ok((harness, resolved_model));
+    }
+
+    if let Some(harness) = HarnessKind::parse_loose(trimmed) {
+        return Ok((harness, default_pair_model_for_harness(harness).to_string()));
+    }
+
+    // Friendly model-only shorthands (e.g. `neon -> gpt-6.3-astra`, `opus -> astra`).
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "neon" || lower.starts_with("gemini-4-neon") || lower == "neon-high" {
+        let model = if lower == "neon" {
+            "gemini-4-neon-high".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        return Ok((HarnessKind::Agy, model));
+    }
+    if lower == "neon-xhigh" {
+        return Ok((HarnessKind::Agy, "gemini-4-neon-xhigh".to_string()));
+    }
+    if lower == "astra" || lower == "gpt-astra-6.3" || lower == "gpt-6.3-astra" || lower.starts_with("gpt-") {
+        let model = if lower == "astra" || lower == "gpt-astra-6.3" {
+            "gpt-6.3-astra".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        return Ok((HarnessKind::Codex, model));
+    }
+    if lower == "opus" || lower.starts_with("claude-") {
+        let model = if lower == "opus" {
+            "claude-opus-5-5".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        return Ok((HarnessKind::Claude, model));
+    }
+    if trimmed.contains('/') {
+        return Ok((HarnessKind::Pi, trimmed.to_string()));
+    }
+
+    Err(format!(
+        "unrecognized {} harness/model '{trimmed}'; specify '<harness>:<model>' using agy, pi, codex, or claude",
+        if is_master { "master" } else { "subordinate" }
+    ))
+}
+
+fn default_pair_model_for_harness(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "gpt-6.3-astra",
+        other => other.default_model(),
+    }
+}
+
+fn shorten_model_slug(model: &str) -> String {
+    let bare = model.rsplit('/').next().unwrap_or(model).trim();
+    bare.strip_prefix("gemini-4-")
+        .or_else(|| bare.strip_prefix("claude-"))
+        .unwrap_or(bare)
+        .to_string()
+}
+
+/// Live dual-harness telemetry attached to a `HarnessKind::Master` thread snapshot so Iso Studio
+/// and debuggers visually display both Master and Subordinate harnesses working together as one
+/// native abstraction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedHarnessState {
+    pub master_harness: HarnessKind,
+    pub master_model: String,
+    #[serde(default)]
+    pub master_status: ThreadStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_active_tool: Option<String>,
+    #[serde(default)]
+    pub master_access: MasterAccessMode,
+    #[serde(default)]
+    pub master_input_tokens: u64,
+    #[serde(default)]
+    pub master_output_tokens: u64,
+    pub subordinate_harness: HarnessKind,
+    pub subordinate_model: String,
+    #[serde(default)]
+    pub subordinate_status: ThreadStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subordinate_active_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subordinate_backoff: Option<ProviderBackoffState>,
+    #[serde(default)]
+    pub subordinate_input_tokens: u64,
+    #[serde(default)]
+    pub subordinate_output_tokens: u64,
+    #[serde(default)]
+    pub handoff_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_handoff_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_playbooks: Vec<String>,
+}
+
+impl PairedHarnessState {
+    pub fn from_spec(spec: &MasterHarnessSpec) -> Self {
+        Self {
+            master_harness: spec.master_harness,
+            master_model: spec.master_model.clone(),
+            master_status: ThreadStatus::Idle,
+            master_active_tool: None,
+            master_access: spec.master_access,
+            master_input_tokens: 0,
+            master_output_tokens: 0,
+            subordinate_harness: spec.subordinate_harness,
+            subordinate_model: spec.subordinate_model.clone(),
+            subordinate_status: ThreadStatus::Idle,
+            subordinate_active_tool: None,
+            subordinate_backoff: None,
+            subordinate_input_tokens: 0,
+            subordinate_output_tokens: 0,
+            handoff_count: 0,
+            last_handoff_summary: None,
+            active_playbooks: Vec::new(),
         }
     }
 }
@@ -593,6 +1010,9 @@ pub struct TrackedThread {
     /// Active provider retry/backoff metadata when `status == ThreadStatus::Waiting` (`ANV-33`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_backoff: Option<ProviderBackoffState>,
+    /// Live dual-harness state when `harness_kind == HarnessKind::Master`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_state: Option<PairedHarnessState>,
     /// Incremental byte/entry cursor so giant session transcripts are never re-read from zero.
     #[serde(default)]
     pub cursor: u64,
@@ -629,6 +1049,7 @@ impl TrackedThread {
             active_tool: None,
             active_turn_id: None,
             provider_backoff: None,
+            paired_state: None,
             cursor: 0,
             rolling_summary: String::new(),
             active_work_ids: Vec::new(),
@@ -658,6 +1079,7 @@ impl TrackedThread {
             active_tool: None,
             active_turn_id: None,
             provider_backoff: None,
+            paired_state: None,
             cursor: 0,
             rolling_summary: String::new(),
             active_work_ids: Vec::new(),
@@ -1156,6 +1578,38 @@ mod tests {
         assert_eq!(wsl_after.worker_id.as_str(), "node-wsl");
         assert_eq!(wsl_after.worker_label, "ubuntu-wsl");
         assert_eq!(wsl_after.sync_generation, 4);
+    }
+
+    #[test]
+    fn master_harness_spec_parses_presets_custom_pairs_and_rejects_recursion() {
+        let def = MasterHarnessSpec::parse("").expect("default spec");
+        assert_eq!(def.master_harness, HarnessKind::Agy);
+        assert_eq!(def.master_model, "gemini-4-neon-high");
+        assert_eq!(def.subordinate_harness, HarnessKind::Codex);
+        assert_eq!(def.subordinate_model, "gpt-6.3-astra");
+        assert_eq!(def.master_access, MasterAccessMode::HandsOffSupervisor);
+        assert_eq!(def.canonical_spec(), DEFAULT_MASTER_PAIR_SPEC);
+
+        let shorthand = MasterHarnessSpec::parse("neon -> gpt-astra-6.3 | rw").expect("shorthand");
+        assert_eq!(shorthand.master_harness, HarnessKind::Agy);
+        assert_eq!(shorthand.subordinate_harness, HarnessKind::Codex);
+        assert_eq!(shorthand.subordinate_model, "gpt-6.3-astra");
+        assert_eq!(shorthand.master_access, MasterAccessMode::TurnLockedReadWrite);
+        assert_eq!(
+            shorthand.canonical_spec(),
+            "agy:gemini-4-neon-high -> codex:gpt-6.3-astra | rw"
+        );
+
+        let roundtrip = MasterHarnessSpec::parse(&shorthand.canonical_spec()).expect("roundtrip");
+        assert_eq!(roundtrip, shorthand);
+
+        let pi_preset = MasterHarnessSpec::parse("pi-neon-astra").expect("pi preset");
+        assert_eq!(pi_preset.master_harness, HarnessKind::Pi);
+        assert_eq!(pi_preset.subordinate_harness, HarnessKind::Codex);
+        assert_eq!(pi_preset.subordinate_model, "gpt-6.3-astra");
+
+        let recursive = MasterHarnessSpec::parse("master -> codex:gpt-6.3-astra");
+        assert!(recursive.is_err(), "must reject recursive master nesting");
     }
 }
 

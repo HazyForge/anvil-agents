@@ -2950,6 +2950,7 @@ fn default_pi_property_never_fabricates_phantom_second_bay_when_codex_leases_fir
         backoff_attempt: None,
         backoff_max_attempts: None,
         backoff_next_retry_at: None,
+        paired_state: None,
         rolling_summary: String::new(),
     });
     assert_eq!(count_bays(&engine.render_scene()), 1);
@@ -4682,6 +4683,7 @@ fn composable_contexts_hub_renders_slabs_truthful_wires_overrides_and_zero_overl
         backoff_attempt: None,
         backoff_max_attempts: None,
         backoff_next_retry_at: None,
+        paired_state: None,
         rolling_summary: String::new(),
     });
     engine.apply(anvil_iso::VizEvent::BuilderThreadUpdated {
@@ -4701,6 +4703,7 @@ fn composable_contexts_hub_renders_slabs_truthful_wires_overrides_and_zero_overl
         backoff_attempt: None,
         backoff_max_attempts: None,
         backoff_next_retry_at: None,
+        paired_state: None,
         rolling_summary: String::new(),
     });
 
@@ -4985,6 +4988,7 @@ fn multi_node_project_renders_equivalent_platform_islands_with_mounted_workers_a
             backoff_attempt: None,
             backoff_max_attempts: None,
             backoff_next_retry_at: None,
+            paired_state: None,
             rolling_summary: "Editing engine on Arch".into(),
         }
     );
@@ -5506,5 +5510,88 @@ fn anv24_time_travel_tracks_contexts_responses_and_unbounded_completed_counts() 
                     && info.fields.iter().any(|(k, v)| k == "Debug Building" && v == "builder:alpha:pi")
         )),
         "expected builder cube inspect metadata to carry exact Debug Building identifier"
+    );
+}
+
+#[test]
+fn master_harness_renders_coupled_master_and_subordinate_reactors_with_driver_conduit() {
+    let mut engine = IsoSceneEngine::new(anvil_iso::DEFAULT_LIBRARY_JSON, None).unwrap();
+    engine.apply(anvil_iso::VizEvent::ProjectPropertiesUpdated {
+        project_id: "anvil-agents".into(),
+        git_repo_state: "acquired".into(),
+        worker_id: "node-ubuntu".into(),
+        workspace_path: Some("/tmp/anvil-agents".into()),
+        verified_git: true,
+        preferred_harness: "master".into(),
+        preferred_model: "agy:gemini-4-neon-high -> codex:gpt-6.3-astra".into(),
+        builder_paused: false,
+        desired_worktree_limit: 3,
+    });
+    engine.apply(anvil_iso::VizEvent::BuilderThreadUpdated {
+        project_id: "anvil-agents".into(),
+        thread_id: "master-anvil-agents".into(),
+        worker_id: "node-ubuntu".into(),
+        harness: "master".into(),
+        model: "agy:gemini-4-neon-high -> codex:gpt-6.3-astra".into(),
+        requested_model: Some("agy:gemini-4-neon-high -> codex:gpt-6.3-astra".into()),
+        effective_access: Some("read_write".into()),
+        effective_sandbox: Some("master:supervisor+sub:read_write".into()),
+        ownership: "managed".into(),
+        status: "busy".into(),
+        active_tool: Some("drive:codex:prompt".into()),
+        active_turn_id: None,
+        backoff_reason: None,
+        backoff_attempt: None,
+        backoff_max_attempts: None,
+        backoff_next_retry_at: None,
+        paired_state: Some(anvil_iso::PairedHarnessViz {
+            master_harness: "agy".into(),
+            master_model: "gemini-4-neon-high".into(),
+            master_status: "busy".into(),
+            master_active_tool: Some("anvil-drive".into()),
+            master_access: "hands_off_supervisor".into(),
+            master_input_tokens: 800,
+            master_output_tokens: 240,
+            subordinate_harness: "codex".into(),
+            subordinate_model: "gpt-6.3-astra".into(),
+            subordinate_status: "busy".into(),
+            subordinate_active_tool: Some("cargo test".into()),
+            subordinate_input_tokens: 1500,
+            subordinate_output_tokens: 600,
+            handoff_count: 2,
+            last_handoff_summary: Some("[prompt] Implement master harness".into()),
+            active_playbooks: vec![
+                "master-driver-protocol".into(),
+                "playbook-drive-gpt-6-3-astra".into(),
+            ],
+        }),
+        rolling_summary: "Neon driving GPT-6.3 Astra".into(),
+    });
+    let scene = engine.render_scene();
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
+                if id == "pbuilder_sub_core_anvil-agents" && lbl.contains("cargo")
+        )),
+        "expected coupled subordinate reactor cube showing live subordinate tool"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Connector { id, animated: true, .. }
+                if id == "conn_master_to_sub_anvil-agents"
+        )),
+        "expected live animated Master -> Subordinate driver conduit"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, inspect: Some(info), .. }
+                if id == "pbuilder_cube_anvil-agents"
+                    && info.title.contains("AGY → CODEX")
+                    && info.fields.iter().any(|(k, v)| k == "Driving Playbooks" && v.contains("playbook-drive-gpt-6-3-astra"))
+        )),
+        "expected unified Master bay inspect card to show both harnesses and active driving playbooks"
     );
 }

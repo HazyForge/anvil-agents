@@ -26,11 +26,16 @@ interface ContextsPanelProps {
 const TARGET_OPTIONS: { value: ContextTarget; label: string; hint: string }[] = [
   { value: "auto", label: "Auto (Responsible)", hint: "Route by domain responsibility" },
   { value: "project_manager", label: "Project Manager", hint: "Orchestrator, worktrees & escalations" },
-  { value: "builders", label: "All Builders", hint: "Codex, Claude, Pi & Agy via stack-contract.md" },
+  { value: "builders", label: "All Builders", hint: "Codex, Claude, Pi, Agy & Master via stack-contract.md" },
   { value: "codex", label: "Codex", hint: "Codex builder only" },
   { value: "claude", label: "Claude", hint: "Claude Code builder only" },
   { value: "pi", label: "Pi", hint: "Pi builder only" },
   { value: "agy", label: "Agy", hint: "Antigravity CLI builder only" },
+  {
+    value: "master_driver",
+    label: "Master Driver",
+    hint: "Master harness driving a subordinate harness (model playbooks)",
+  },
   { value: "specialists", label: "Specialists", hint: "Read-only auditor/verifier agents" },
   { value: "system_ops", label: "System Ops", hint: "Cluster & host ops agent" },
 ];
@@ -42,6 +47,7 @@ const RESPONSIBILITY_OPTIONS: { value: ContextResponsibility; label: string }[] 
   { value: "architecture_and_code", label: "Architecture & Code (Builders + Specialists)" },
   { value: "verification_and_review", label: "Verification & Review (PM + Builders + Specialists)" },
   { value: "ops_and_cluster", label: "Ops & Cluster (System Ops + PM)" },
+  { value: "harness_driving", label: "Harness Driving (Master → Subordinate)" },
 ];
 
 const BLANK_DRAFT: ComposableContext = {
@@ -53,6 +59,7 @@ const BLANK_DRAFT: ComposableContext = {
   responsibility: "delivery_and_git",
   scope: "global",
   targets: ["auto"],
+  target_models: [],
   priority: 65,
   directive: "",
   skills: [],
@@ -87,6 +94,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
   const [contexts, setContexts] = useState<ComposableContext[]>([]);
   const [builtins, setBuiltins] = useState<BuiltinProcessContextSpec[]>([]);
   const [templates, setTemplates] = useState<ComposableContext[]>([]);
+  const [drivingPlaybooks, setDrivingPlaybooks] = useState<ComposableContext[]>([]);
   const [availableSkills, setAvailableSkills] = useState<AvailableSkillInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -97,6 +105,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
   const [editingExistingId, setEditingExistingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<ComposableContext>(BLANK_DRAFT);
   const [customSkillInput, setCustomSkillInput] = useState("");
+  const [customModelPattern, setCustomModelPattern] = useState("");
 
   // Per-project context & isolation settings state
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
@@ -111,6 +120,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
   const [previewProjectId, setPreviewProjectId] = useState<string>("");
   const [previewTarget, setPreviewTarget] = useState<string>("builders");
   const [previewHarness, setPreviewHarness] = useState<string>("codex");
+  const [previewModel, setPreviewModel] = useState<string>("gpt-6.3-astra");
   const [preview, setPreview] = useState<ComposedContextsPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
@@ -156,6 +166,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
       setContexts(ctxRes.contexts ?? []);
       setBuiltins(ctxRes.process_contexts ?? []);
       setTemplates(ctxRes.templates ?? []);
+      setDrivingPlaybooks(ctxRes.driving_playbooks ?? []);
       setAvailableSkills(skillsRes.skills ?? []);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -175,7 +186,11 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
       const res = await bridgeApi.previewComposedContexts({
         project_id: previewProjectId || null,
         target: previewTarget,
-        harness: previewTarget === "builders" ? previewHarness : null,
+        harness:
+          previewTarget === "builders" || previewTarget === "master_driver"
+            ? previewHarness
+            : null,
+        model: previewTarget === "master_driver" ? previewModel.trim() || null : null,
       });
       setPreview(res);
     } catch (err) {
@@ -183,7 +198,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
     } finally {
       setPreviewLoading(false);
     }
-  }, [connected, previewProjectId, previewTarget, previewHarness]);
+  }, [connected, previewProjectId, previewTarget, previewHarness, previewModel]);
 
   useEffect(() => {
     void loadPreview();
@@ -193,8 +208,25 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
 
   const openNewEditor = () => {
     setEditingExistingId(null);
-    setDraft({ ...BLANK_DRAFT });
+    setDraft({ ...BLANK_DRAFT, target_models: [] });
     setCustomSkillInput("");
+    setCustomModelPattern("");
+    setEditorOpen(true);
+  };
+
+  const openNewPlaybookEditor = () => {
+    setEditingExistingId(null);
+    setDraft({
+      ...BLANK_DRAFT,
+      kind: "guidance",
+      responsibility: "harness_driving",
+      scope: "global",
+      targets: ["master_driver"],
+      target_models: [],
+      priority: 75,
+    });
+    setCustomSkillInput("");
+    setCustomModelPattern("");
     setEditorOpen(true);
   };
 
@@ -203,11 +235,13 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
     setDraft({
       ...ctx,
       targets: ctx.targets.length > 0 ? [...ctx.targets] : ["auto"],
+      target_models: [...(ctx.target_models ?? [])],
       skills: [...(ctx.skills ?? [])],
       bound_projects: [...(ctx.bound_projects ?? [])],
       excluded_projects: [...(ctx.excluded_projects ?? [])],
     });
     setCustomSkillInput("");
+    setCustomModelPattern("");
     setEditorOpen(true);
   };
 
@@ -216,12 +250,73 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
     setDraft({
       ...tpl,
       targets: tpl.targets.length > 0 ? [...tpl.targets] : ["auto"],
+      target_models: [...(tpl.target_models ?? [])],
       skills: [...(tpl.skills ?? [])],
       bound_projects: [...(tpl.bound_projects ?? [])],
       excluded_projects: [...(tpl.excluded_projects ?? [])],
     });
     setCustomSkillInput("");
+    setCustomModelPattern("");
     setEditorOpen(true);
+  };
+
+  const openPlaybookInEditor = (pb: ComposableContext) => {
+    const override = contexts.find((c) => c.id === pb.id) ?? null;
+    const effective = override ?? pb;
+    setEditingExistingId(pb.id);
+    setDraft({
+      ...effective,
+      builtin: false,
+      targets: effective.targets.length > 0 ? [...effective.targets] : ["master_driver"],
+      target_models: [...(effective.target_models ?? [])],
+      skills: [...(effective.skills ?? [])],
+      bound_projects: [...(effective.bound_projects ?? [])],
+      excluded_projects: [...(effective.excluded_projects ?? [])],
+    });
+    setCustomSkillInput("");
+    setCustomModelPattern("");
+    setEditorOpen(true);
+  };
+
+  const handleToggleBuiltinPlaybook = async (pb: ComposableContext) => {
+    if (!connected) return;
+    const override = contexts.find((c) => c.id === pb.id) ?? null;
+    const effective = override ?? pb;
+    const nextEnabled = !effective.enabled;
+    setSaving(true);
+    setError(null);
+    try {
+      await bridgeApi.upsertComposableContext({
+        ...effective,
+        builtin: false,
+        enabled: nextEnabled,
+      });
+      onToast(`${pb.name}: ${nextEnabled ? "enabled" : "disabled"}`);
+      await loadAll();
+      await loadPreview();
+      onProjectsUpdated?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleResetBuiltinPlaybook = async (pb: ComposableContext) => {
+    if (!connected) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await bridgeApi.deleteComposableContext(pb.id);
+      onToast(`Reset "${pb.name}" to built-in default`);
+      await loadAll();
+      await loadPreview();
+      onProjectsUpdated?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleQuickAddTemplate = async (tpl: ComposableContext) => {
@@ -346,6 +441,23 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
     }));
   };
 
+  const addDraftModelPattern = (pattern: string) => {
+    const clean = pattern.trim();
+    if (!clean) return;
+    setDraft((prev) => {
+      const curr = prev.target_models ?? [];
+      if (curr.some((m) => m.toLowerCase() === clean.toLowerCase())) return prev;
+      return { ...prev, target_models: [...curr, clean] };
+    });
+  };
+
+  const removeDraftModelPattern = (pattern: string) => {
+    setDraft((prev) => ({
+      ...prev,
+      target_models: (prev.target_models ?? []).filter((m) => m !== pattern),
+    }));
+  };
+
   const toggleDraftProject = (field: "bound_projects" | "excluded_projects", pid: string) => {
     setDraft((prev) => {
       const list = prev[field];
@@ -394,12 +506,116 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
         </div>
         <p className="ctx-subtle">
           Builder harnesses (<code>codex</code>, <code>claude</code>, <code>pi</code>,{" "}
-          <code>agy</code>) launch <strong>clean</strong> by default (<code>strict</code>): ambient
-          host <code>AGENTS.md</code>/<code>CLAUDE.md</code>, global skills, plugins, hooks &amp;
-          MCPs are suppressed so Anvil composes your standing <strong>Laws</strong>,{" "}
-          <strong>Guardrails</strong>, and <strong>Skills</strong> explicitly.
+          <code>agy</code>, and paired <code>master</code>) launch <strong>clean</strong> by
+          default (<code>strict</code>): ambient host <code>AGENTS.md</code>/
+          <code>CLAUDE.md</code>, global skills, plugins, hooks &amp; MCPs are suppressed so Anvil
+          composes your standing <strong>Laws</strong>, <strong>Guardrails</strong>,{" "}
+          <strong>Model Driving Playbooks</strong>, and <strong>Skills</strong> explicitly.
         </p>
         {error && <div className="error-banner">{error}</div>}
+      </div>
+
+      {/* 1b. Built-in Model Driving Playbooks (Master -> Subordinate) */}
+      <div className="card">
+        <div className="card-title">
+          <span>Model Driving Playbooks (Master → Subordinate)</span>
+          <div className="row" style={{ gap: 6 }}>
+            <span className="badge">{drivingPlaybooks.length} built-in defaults</span>
+            <button
+              type="button"
+              className="mini-btn green"
+              disabled={!connected}
+              onClick={openNewPlaybookEditor}
+              title="Author a custom model-driving playbook matched by subordinate model wildcard"
+            >
+              + New Playbook
+            </button>
+          </div>
+        </div>
+        <p className="ctx-subtle">
+          When a project runs the native <code>master</code> paired harness (default:{" "}
+          <code>agy:gemini-4-neon-high -&gt; codex:gpt-6.3-astra</code>), Anvil automatically
+          injects the matching Master protocol and subordinate-model playbooks into the Master
+          harness&apos;s <code>stack-contract.md</code>. Customize, disable, or reset any default
+          live without restarting.
+        </p>
+        <div className="ctx-template-grid">
+          {drivingPlaybooks.map((pb) => {
+            const override = contexts.find((c) => c.id === pb.id) ?? null;
+            const effective = override ?? pb;
+            const statusLabel = !override
+              ? "BUILT-IN DEFAULT"
+              : effective.enabled
+                ? "CUSTOMIZED"
+                : "DISABLED";
+            return (
+              <div
+                key={pb.id}
+                className={`ctx-template-item ${effective.enabled ? "" : "ctx-item-disabled"}`}
+              >
+                <div className="ctx-template-head">
+                  <span className={kindBadgeClass(effective.kind)}>
+                    {kindLabel(effective.kind)}
+                  </span>
+                  <strong>{effective.name}</strong>
+                  <span className="ctx-prio">p={effective.priority}</span>
+                </div>
+                <div className="ctx-meta-row" style={{ marginTop: 4 }}>
+                  <span
+                    className={`ctx-pill ${
+                      !override
+                        ? "ctx-pill-balanced"
+                        : effective.enabled
+                          ? "ctx-pill-skill"
+                          : ""
+                    }`}
+                  >
+                    {statusLabel}
+                  </span>
+                  {(effective.target_models ?? []).length > 0 ? (
+                    (effective.target_models ?? []).map((pat) => (
+                      <span key={pat} className="ctx-pill">
+                        model:{pat}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="ctx-pill">all subordinate models</span>
+                  )}
+                </div>
+                <div className="ctx-template-desc">{effective.description}</div>
+                <div className="ctx-template-actions">
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    disabled={!connected}
+                    onClick={() => openPlaybookInEditor(pb)}
+                  >
+                    {override ? "Edit Override" : "Customize…"}
+                  </button>
+                  <button
+                    type="button"
+                    className={`mini-btn ${effective.enabled ? "green" : ""}`}
+                    disabled={!connected || saving}
+                    onClick={() => void handleToggleBuiltinPlaybook(pb)}
+                  >
+                    {effective.enabled ? "ON" : "OFF"}
+                  </button>
+                  {override && (
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      disabled={!connected || saving}
+                      onClick={() => void handleResetBuiltinPlaybook(pb)}
+                      title="Delete your override and restore Anvil's built-in playbook"
+                    >
+                      Reset Default
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       {/* 2. Starter Templates Strip */}
@@ -501,6 +717,11 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
                   {ctx.responsibility !== "general" && (
                     <span className="ctx-pill">{ctx.responsibility.replace(/_/g, " ")}</span>
                   )}
+                  {(ctx.target_models ?? []).map((pat) => (
+                    <span key={pat} className="ctx-pill">
+                      model:{pat}
+                    </span>
+                  ))}
                   {(ctx.skills ?? []).map((sk) => (
                     <span key={sk} className="ctx-pill ctx-pill-skill">
                       skill:{sk}
@@ -742,6 +963,68 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
               </div>
             </div>
           )}
+
+          <div className="ctx-field">
+            <span>
+              Target Model Wildcards (optional — matches subordinate model for Master Driver
+              playbooks)
+            </span>
+            <div className="ctx-chip-wrap">
+              {(draft.target_models ?? []).map((pat) => (
+                <span key={pat} className="ctx-pill">
+                  {pat}
+                  <button
+                    type="button"
+                    className="ctx-chip-x"
+                    onClick={() => removeDraftModelPattern(pat)}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              {(draft.target_models ?? []).length === 0 && (
+                <span className="ctx-subtle" style={{ margin: 0 }}>
+                  All models (leave empty for universal rules, or add wildcards like{" "}
+                  <code>gpt-6.3-astra*</code>).
+                </span>
+              )}
+            </div>
+            <div className="ctx-skill-adder">
+              <input
+                type="text"
+                value={customModelPattern}
+                onChange={(e) => setCustomModelPattern(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addDraftModelPattern(customModelPattern);
+                    setCustomModelPattern("");
+                  }
+                }}
+                placeholder="e.g. gpt-6.3-astra*, *astra*, claude-opus*"
+              />
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => {
+                  addDraftModelPattern(customModelPattern);
+                  setCustomModelPattern("");
+                }}
+              >
+                + Pattern
+              </button>
+              {["gpt-6.3-astra*", "claude-opus*", "gemini-4-neon*"].map((ex) => (
+                <button
+                  key={ex}
+                  type="button"
+                  className="mini-btn"
+                  onClick={() => addDraftModelPattern(ex)}
+                >
+                  + {ex}
+                </button>
+              ))}
+            </div>
+          </div>
 
           <div className="ctx-field">
             <span>Bundled Skills (Anvil-Controlled — Never Auto-Loaded Unless Composed)</span>
@@ -1025,17 +1308,56 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
           </select>
           <select value={previewTarget} onChange={(e) => setPreviewTarget(e.target.value)}>
             <option value="builders">Coding Builders</option>
+            <option value="master_driver">Master Driver (Master → Subordinate)</option>
             <option value="project_manager">Project Manager</option>
             <option value="specialists">Specialists</option>
             <option value="system_ops">System Ops</option>
           </select>
-          {previewTarget === "builders" && (
-            <select value={previewHarness} onChange={(e) => setPreviewHarness(e.target.value)}>
+          {(previewTarget === "builders" || previewTarget === "master_driver") && (
+            <select
+              value={previewHarness}
+              onChange={(e) => setPreviewHarness(e.target.value)}
+              title={
+                previewTarget === "master_driver"
+                  ? "Subordinate harness being driven by Master"
+                  : "Builder harness"
+              }
+            >
               <option value="codex">codex</option>
               <option value="claude">claude</option>
               <option value="pi">pi</option>
               <option value="agy">agy</option>
             </select>
+          )}
+          {previewTarget === "master_driver" && (
+            <>
+              <input
+                type="text"
+                className="ctx-compact-select"
+                style={{ minWidth: 165 }}
+                value={previewModel}
+                onChange={(e) => setPreviewModel(e.target.value)}
+                placeholder="Subordinate model (e.g. gpt-6.3-astra)"
+                title="Subordinate model used to match Model Driving Playbooks"
+              />
+              {[
+                { label: "GPT-6.3 Astra", harness: "codex", model: "gpt-6.3-astra" },
+                { label: "Claude Opus", harness: "claude", model: "claude-opus-5-5" },
+                { label: "Gemini 4 Neon", harness: "agy", model: "gemini-4-neon-high" },
+              ].map((preset) => (
+                <button
+                  key={preset.model}
+                  type="button"
+                  className={`mini-btn ${previewModel === preset.model ? "green" : ""}`}
+                  onClick={() => {
+                    setPreviewHarness(preset.harness);
+                    setPreviewModel(preset.model);
+                  }}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </>
           )}
         </div>
 
@@ -1051,6 +1373,9 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
               <span className="ctx-pill">
                 active: {preview.bundle.active.length}
               </span>
+              {preview.bundle.target_model && (
+                <span className="ctx-pill">subordinate model: {preview.bundle.target_model}</span>
+              )}
               {preview.bundle.has_guardrails && preview.bundle.has_laws && (
                 <span className="ctx-pill ctx-pill-balanced">Guardrail ↔ Law Balanced</span>
               )}
@@ -1090,7 +1415,11 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
                 No custom contexts apply to{" "}
                 <code>
                   {previewTarget}
-                  {previewTarget === "builders" ? `:${previewHarness}` : ""}
+                  {previewTarget === "builders"
+                    ? `:${previewHarness}`
+                    : previewTarget === "master_driver"
+                      ? `:${previewHarness}/${previewModel || "*"}`
+                      : ""}
                 </code>{" "}
                 yet — this harness receives only Anvil&apos;s base prompt and active brokered lease.
               </div>

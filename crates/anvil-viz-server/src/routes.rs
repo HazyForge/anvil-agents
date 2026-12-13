@@ -590,6 +590,7 @@ async fn list_harnesses(State(bridge): State<LiveBridge>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "harnesses": harnesses,
+        "master_presets": anvil_projects::BUILTIN_MASTER_PAIR_PRESETS,
     }))
 }
 
@@ -1731,6 +1732,7 @@ async fn list_process_contexts(State(bridge): State<LiveBridge>) -> impl IntoRes
                 "process_contexts": anvil_tools::builtin_process_contexts(),
                 "contexts": [],
                 "templates": anvil_tools::starter_context_templates(),
+                "driving_playbooks": anvil_tools::builtin_model_driving_contexts(),
                 "warning": err,
             })),
         ),
@@ -1776,6 +1778,8 @@ struct PreviewContextsQuery {
     target: String,
     #[serde(default)]
     harness: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 fn default_preview_target() -> String {
@@ -1787,7 +1791,7 @@ async fn preview_composed_contexts(
     Query(q): Query<PreviewContextsQuery>,
 ) -> impl IntoResponse {
     match bridge
-        .preview_composed_contexts(q.project_id, q.target, q.harness)
+        .preview_composed_contexts(q.project_id, q.target, q.harness, q.model)
         .await
     {
         Ok(mut payload) => {

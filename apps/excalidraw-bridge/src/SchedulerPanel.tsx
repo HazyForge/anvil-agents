@@ -812,6 +812,7 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
                   <option value="claude">claude</option>
                   <option value="pi">pi</option>
                   <option value="agy">agy</option>
+                  <option value="master">master (paired driver)</option>
                 </select>
               </label>
 

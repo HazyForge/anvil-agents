@@ -1,5 +1,38 @@
 use serde::{Deserialize, Serialize};
 
+/// Live dual-harness visualization state for a `HarnessKind::Master` paired bay (`master -> subordinate`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedHarnessViz {
+    pub master_harness: String,
+    pub master_model: String,
+    #[serde(default)]
+    pub master_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_active_tool: Option<String>,
+    #[serde(default)]
+    pub master_access: String,
+    #[serde(default)]
+    pub master_input_tokens: u64,
+    #[serde(default)]
+    pub master_output_tokens: u64,
+    pub subordinate_harness: String,
+    pub subordinate_model: String,
+    #[serde(default)]
+    pub subordinate_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subordinate_active_tool: Option<String>,
+    #[serde(default)]
+    pub subordinate_input_tokens: u64,
+    #[serde(default)]
+    pub subordinate_output_tokens: u64,
+    #[serde(default)]
+    pub handoff_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_handoff_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_playbooks: Vec<String>,
+}
+
 /// Why a burst crate sealed and cut off incoming messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -802,6 +835,8 @@ pub enum VizEvent {
         backoff_max_attempts: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backoff_next_retry_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paired_state: Option<PairedHarnessViz>,
         #[serde(default)]
         rolling_summary: String,
     },

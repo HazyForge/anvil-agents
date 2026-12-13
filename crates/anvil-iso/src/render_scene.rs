@@ -54,6 +54,7 @@ pub(crate) fn harness_bay_palette(harness: &str) -> IsoPalette {
         "claude" => IsoPalette::Purple,
         "agy" => IsoPalette::Cyan,
         "pi" => IsoPalette::Green,
+        "master" => IsoPalette::Purple,
         _ => IsoPalette::Cyan,
     }
 }
@@ -64,6 +65,7 @@ pub(crate) fn harness_accent_hex(harness: &str) -> &'static str {
         "claude" => "#7e22ce",
         "agy" => "#0891b2",
         "pi" => "#15803d",
+        "master" => "#6d28d9",
         _ => "#0e7490",
     }
 }

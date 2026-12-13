@@ -3059,6 +3059,7 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
                 active_tool: None,
                 active_turn_id: None,
                 provider_backoff: None,
+                paired_state: None,
                 cursor: 0,
                 rolling_summary: String::new(),
                 active_work_ids: Vec::new(),

@@ -31,10 +31,11 @@ pub use work_item::{
     is_human_trier_agent,
 };
 pub use worker::{
-    ContextPolicy, DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT,
-    EffectiveLaunchPermissions, HarnessEventRecord, HarnessKind, LOCAL_WORKER_ID, LeaseAccess,
-    LeaseConflict, LeaseState, NewHarnessEvent, ProjectProperties, PropertyState,
-    ProviderBackoffState, StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkerId,
-    WorkspaceBinding, WorkspaceReplica,
+    BUILTIN_MASTER_PAIR_PRESETS, ContextPolicy, DEFAULT_BUILDER_MODEL,
+    DEFAULT_DESIRED_WORKTREE_LIMIT, DEFAULT_MASTER_PAIR_SPEC, EffectiveLaunchPermissions,
+    HarnessEventRecord, HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseConflict, LeaseState,
+    MasterAccessMode, MasterHarnessSpec, MasterPairPreset, NewHarnessEvent, PairedHarnessState,
+    ProjectProperties, PropertyState, ProviderBackoffState, StackLease, ThreadOwnership,
+    ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding, WorkspaceReplica,
     lease_scope_paths_overlap, normalize_lease_scope_path,
 };

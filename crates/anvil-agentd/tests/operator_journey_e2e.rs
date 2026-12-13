@@ -304,6 +304,7 @@ impl WorkerHarnessAdapter for JourneyWorkerAdapter {
             last_assistant_text: None,
             active_turn_id: None,
             provider_backoff: None,
+            paired_state: None,
             updated_at: Utc::now(),
         }))
     }
@@ -333,6 +334,7 @@ impl WorkerHarnessAdapter for JourneyWorkerAdapter {
                 last_assistant_text: None,
                 active_turn_id: None,
                 provider_backoff: None,
+                paired_state: None,
                 updated_at: Utc::now(),
             })
             .collect()

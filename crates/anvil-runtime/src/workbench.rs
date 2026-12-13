@@ -4902,6 +4902,7 @@ impl AnvilRuntime {
                         allowed_tools: Vec::new(),
                         disallowed_tools: Vec::new(),
                         owned_paths: lease.owned_paths.clone(),
+                        extra_env: Default::default(),
                     };
                     let _ = self
                         .workers()
@@ -5387,6 +5388,7 @@ impl AnvilRuntime {
                                     allowed_tools: Vec::new(),
                                     disallowed_tools: Vec::new(),
                                     owned_paths: new_owned_paths,
+                                    extra_env: Default::default(),
                                 },
                             )
                             .await;

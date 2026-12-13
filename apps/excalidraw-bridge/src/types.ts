@@ -682,7 +682,8 @@ export type ContextResponsibility =
   | "safety_and_uncertainty"
   | "architecture_and_code"
   | "verification_and_review"
-  | "ops_and_cluster";
+  | "ops_and_cluster"
+  | "harness_driving";
 
 export type ContextScope = "global" | "projects" | "attached_only";
 
@@ -694,6 +695,7 @@ export type ContextTarget =
   | "claude"
   | "pi"
   | "agy"
+  | "master_driver"
   | "specialists"
   | "system_ops";
 
@@ -716,6 +718,7 @@ export interface ComposableContext {
   responsibility: ContextResponsibility;
   scope: ContextScope;
   targets: ContextTarget[];
+  target_models?: string[];
   priority: number;
   directive: string;
   skills: string[];
@@ -738,6 +741,7 @@ export interface ResolvedComposedContext {
   priority: number;
   activation_source: string;
   resolved_targets: ContextTarget[];
+  target_models?: string[];
   skills?: string[];
   directive: string;
 }
@@ -757,6 +761,7 @@ export interface ComposedSkillRef {
 export interface ComposedContextBundle {
   target_role: string;
   target_harness?: string | null;
+  target_model?: string | null;
   project_id?: string | null;
   active: ResolvedComposedContext[];
   skipped: SkippedComposedContext[];
@@ -809,6 +814,33 @@ export interface EffectiveLaunchPermissionsSnapshot {
   acknowledged_by?: string;
 }
 
+export interface PairedHarnessStateSnapshot {
+  master_harness: string;
+  master_model: string;
+  master_status: string;
+  master_active_tool?: string | null;
+  master_thread_id?: string | null;
+  master_access: "hands_off_supervisor" | "turn_locked_rw" | "read_only" | string;
+  subordinate_harness: string;
+  subordinate_model: string;
+  subordinate_status: string;
+  subordinate_active_tool?: string | null;
+  subordinate_thread_id?: string | null;
+  subordinate_last_summary?: string;
+  subordinate_pending_question?: string | null;
+  subordinate_backoff_secs?: number | null;
+  drive_turns: number;
+  active_playbooks?: string[];
+  last_driver_action?: string | null;
+}
+
+export interface MasterPairPreset {
+  id: string;
+  label: string;
+  spec: string;
+  description: string;
+}
+
 export interface TrackedThreadSnapshot {
   thread_id: string;
   project_id: string;
@@ -818,6 +850,7 @@ export interface TrackedThreadSnapshot {
   model: string;
   requested_model?: string | null;
   effective_permissions?: EffectiveLaunchPermissionsSnapshot | null;
+  paired_state?: PairedHarnessStateSnapshot | null;
   ownership: "managed" | "external";
   status: string;
   active_tool?: string | null;
@@ -899,7 +932,7 @@ export interface WorkspaceEvidenceSnapshot {
 }
 
 export interface HarnessCapabilitiesSnapshot {
-  harness_kind: "pi" | "codex" | "claude" | "agy" | "opencode" | string;
+  harness_kind: "pi" | "codex" | "claude" | "agy" | "master" | "opencode" | string;
   transport: string;
   contract_injection: string;
   native_follow_up_queue: boolean;

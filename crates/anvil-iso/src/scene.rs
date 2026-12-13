@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::events::{
-    BurstFlushReason, FileDiffPreviewViz, FsTreeEntryViz, OutboundItemViz, PmInboxItemViz,
-    VizEvent, VizEventKind, WorktreeViz,
+    BurstFlushReason, FileDiffPreviewViz, FsTreeEntryViz, OutboundItemViz, PairedHarnessViz,
+    PmInboxItemViz, VizEvent, VizEventKind, WorktreeViz,
 };
 use crate::grid::{IsoCoord, ScreenPoint};
 use crate::iso_graph;
@@ -134,6 +134,8 @@ pub struct BuilderSlotViz {
     pub backoff_max_attempts: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backoff_next_retry_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_state: Option<PairedHarnessViz>,
     #[serde(default)]
     pub rolling_summary: String,
     #[serde(default)]
@@ -3808,6 +3810,7 @@ impl IsoSceneEngine {
                 backoff_attempt,
                 backoff_max_attempts,
                 backoff_next_retry_at,
+                paired_state,
                 rolling_summary,
                 ..
             } => {
@@ -3867,6 +3870,9 @@ impl IsoSceneEngine {
                         slot.backoff_attempt = None;
                         slot.backoff_max_attempts = None;
                         slot.backoff_next_retry_at = None;
+                    }
+                    if let Some(ps) = paired_state {
+                        slot.paired_state = Some(ps);
                     }
                     if !rolling_summary.trim().is_empty() {
                         slot.rolling_summary = rolling_summary;
@@ -6927,6 +6933,7 @@ pub(crate) fn default_model_for_harness(harness: &str) -> String {
         "claude" => "claude-opus-5-5".to_string(),
         "codex" => "gpt-6.2-sol".to_string(),
         "agy" => "agy".to_string(),
+        "master" => "agy:gemini-4-neon-high -> codex:gpt-6.3-astra".to_string(),
         _ => default_pi_model(),
     }
 }
@@ -6966,6 +6973,7 @@ fn ensure_builder_slot<'a>(
             backoff_attempt: None,
             backoff_max_attempts: None,
             backoff_next_retry_at: None,
+            paired_state: None,
             rolling_summary: String::new(),
             role: None,
             owned_paths: Vec::new(),
@@ -6996,7 +7004,7 @@ fn find_builder_slot_harness_for_thread(proj: &ProjectVizState, thread_id: &str)
         return h.clone();
     }
     let lower = thread_id.to_ascii_lowercase();
-    for prefix in ["claude", "codex", "agy", "pi"] {
+    for prefix in ["master", "claude", "codex", "agy", "pi"] {
         if lower.starts_with(&format!("{prefix}-")) || lower.starts_with(&format!("{prefix}_")) {
             return prefix.to_string();
         }
@@ -7006,11 +7014,12 @@ fn find_builder_slot_harness_for_thread(proj: &ProjectVizState, thread_id: &str)
 
 fn harness_sort_rank(harness: &str) -> (u8, &str) {
     match harness {
-        "codex" => (0, harness),
-        "claude" => (1, harness),
-        "agy" => (2, harness),
-        "pi" => (3, harness),
-        other => (4, other),
+        "master" => (0, harness),
+        "codex" => (1, harness),
+        "claude" => (2, harness),
+        "agy" => (3, harness),
+        "pi" => (4, harness),
+        other => (5, other),
     }
 }
 
@@ -7028,6 +7037,7 @@ pub(crate) fn effective_builder_slots(proj: &ProjectVizState) -> Vec<BuilderSlot
             backoff_attempt: None,
             backoff_max_attempts: None,
             backoff_next_retry_at: None,
+            paired_state: None,
             rolling_summary: proj.builder_summary.clone(),
             role: None,
             owned_paths: Vec::new(),

@@ -458,7 +458,11 @@ export const bridgeApi = {
       model: model ?? null,
     }),
   getHarnesses: () =>
-    getJson<{ ok: boolean; harnesses: HarnessCapabilitiesSnapshot[] }>("/api/harnesses"),
+    getJson<{
+      ok: boolean;
+      harnesses: HarnessCapabilitiesSnapshot[];
+      master_presets?: import("./types").MasterPairPreset[];
+    }>("/api/harnesses"),
   setHarnessPersistSessions: (harness: string, persist: boolean) =>
     postJson<{ ok: boolean; harnesses: HarnessCapabilitiesSnapshot[] }>("/api/harnesses/persist-sessions", {
       harness,
@@ -627,6 +631,7 @@ export const bridgeApi = {
       process_contexts: BuiltinProcessContextSpec[];
       contexts: ComposableContext[];
       templates: ComposableContext[];
+      driving_playbooks?: ComposableContext[];
     }>("/api/process-contexts"),
   upsertComposableContext: (context: Partial<ComposableContext> & { name: string; directive: string }) =>
     postJson<{ ok: boolean; context: ComposableContext }>("/api/process-contexts/upsert", context),
@@ -638,10 +643,12 @@ export const bridgeApi = {
     project_id?: string | null;
     target: string;
     harness?: string | null;
+    model?: string | null;
   }) => {
     const qs = new URLSearchParams({ target: params.target });
     if (params.project_id) qs.set("project_id", params.project_id);
     if (params.harness) qs.set("harness", params.harness);
+    if (params.model) qs.set("model", params.model);
     return getJson<ComposedContextsPreviewResponse>(
       `/api/process-contexts/preview?${qs.toString()}`
     );

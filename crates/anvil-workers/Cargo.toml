@@ -16,6 +16,6 @@ serde.workspace = true
 serde_json.workspace = true
 tar = "0.4"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "net"] }
 tracing.workspace = true
 uuid.workspace = true

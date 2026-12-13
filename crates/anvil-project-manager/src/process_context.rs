@@ -11,7 +11,7 @@ use anvil_messages::HistoryStore;
 use anvil_projects::{HarnessKind, ProjectId, ProjectRegistry, ScheduleKind, ScheduledTask};
 use anvil_tools::{
     ComposedContextBundle, CompositionRole, ProcessContextId, ProcessContextSpec,
-    compose_contexts_for_target, resolve_process_contexts,
+    compose_contexts_for_target_with_model, resolve_process_contexts,
 };
 use anvil_workers::WorkerRegistry;
 use harness::openai::response_model;
@@ -61,6 +61,30 @@ pub async fn compose_project_contexts(
     role: CompositionRole,
     harness: Option<&str>,
 ) -> ComposedContextBundle {
+    compose_project_contexts_with_model(
+        registry,
+        project_id,
+        extra_attached,
+        extra_skills,
+        role,
+        harness,
+        None,
+    )
+    .await
+}
+
+/// Resolve and render all applicable application-level [`anvil_tools::ComposableContext`]s
+/// and Anvil-controlled skills for `(project_id, role, harness, model)` (including auto-matched
+/// built-in editable model-driving playbooks for `CompositionRole::MasterDriver`).
+pub async fn compose_project_contexts_with_model(
+    registry: &ProjectRegistry,
+    project_id: Option<&ProjectId>,
+    extra_attached: &[String],
+    extra_skills: &[String],
+    role: CompositionRole,
+    harness: Option<&str>,
+    model: Option<&str>,
+) -> ComposedContextBundle {
     let all_contexts = registry
         .list_composable_contexts()
         .await
@@ -77,7 +101,7 @@ pub async fn compose_project_contexts(
         ),
         None => (&[][..], &[][..], &[][..]),
     };
-    compose_contexts_for_target(
+    compose_contexts_for_target_with_model(
         &all_contexts,
         project_id.map(ProjectId::as_str),
         proj_attached,
@@ -87,6 +111,7 @@ pub async fn compose_project_contexts(
         extra_skills,
         role,
         harness,
+        model,
     )
 }
 

@@ -247,6 +247,8 @@ pub enum ContextResponsibility {
     VerificationAndReview,
     /// Daemon, cluster nodes, host ops, toolchains -> System Ops + PM.
     OpsAndCluster,
+    /// Master-over-subordinate harness driving rules & model-specific driving playbooks -> MasterDriver.
+    HarnessDriving,
 }
 
 impl ContextResponsibility {
@@ -258,6 +260,7 @@ impl ContextResponsibility {
             Self::ArchitectureAndCode => "architecture_and_code",
             Self::VerificationAndReview => "verification_and_review",
             Self::OpsAndCluster => "ops_and_cluster",
+            Self::HarnessDriving => "harness_driving",
         }
     }
 
@@ -277,6 +280,9 @@ impl ContextResponsibility {
                 Some(Self::VerificationAndReview)
             }
             "ops_and_cluster" | "ops" | "cluster" | "infra" | "host" => Some(Self::OpsAndCluster),
+            "harness_driving" | "model_driving" | "master_driver" | "driving" | "playbook" => {
+                Some(Self::HarnessDriving)
+            }
             _ => None,
         }
     }
@@ -335,6 +341,8 @@ pub enum ContextTarget {
     SystemOps,
     /// Human Trier exploratory QA tester (`human_trier`).
     HumanTrier,
+    /// Master coding harness driving a subordinate coding harness (`HarnessKind::Master`).
+    MasterDriver,
 }
 
 impl ContextTarget {
@@ -350,6 +358,7 @@ impl ContextTarget {
             Self::Specialists => "specialists",
             Self::SystemOps => "system_ops",
             Self::HumanTrier => "human_trier",
+            Self::MasterDriver => "master_driver",
         }
     }
 
@@ -365,6 +374,9 @@ impl ContextTarget {
             "specialists" | "specialist" | "agents" => Some(Self::Specialists),
             "system_ops" | "system-ops" | "ops" => Some(Self::SystemOps),
             "human_trier" | "human-trier" | "trier" | "qa" | "tester" => Some(Self::HumanTrier),
+            "master_driver" | "master-driver" | "master" | "driver" | "paired" => {
+                Some(Self::MasterDriver)
+            }
             _ => None,
         }
     }
@@ -376,6 +388,7 @@ pub enum CompositionRole {
     ProjectManager,
     ReadOnlyPm,
     Builder,
+    MasterDriver,
     Specialist,
     SystemOps,
     HumanTrier,
@@ -387,6 +400,7 @@ impl CompositionRole {
             Self::ProjectManager => "project_manager",
             Self::ReadOnlyPm => "readonly_pm",
             Self::Builder => "builders",
+            Self::MasterDriver => "master_driver",
             Self::Specialist => "specialists",
             Self::SystemOps => "system_ops",
             Self::HumanTrier => "human_trier",
@@ -399,6 +413,9 @@ impl CompositionRole {
             "readonly_pm" | "readonly-pm" | "ro_pm" | "ro-pm" => Some(Self::ReadOnlyPm),
             "builder" | "builders" | "coding" | "codex" | "claude" | "pi" | "agy" => {
                 Some(Self::Builder)
+            }
+            "master_driver" | "master-driver" | "master" | "driver" | "paired" => {
+                Some(Self::MasterDriver)
             }
             "specialist" | "specialists" | "agent" => Some(Self::Specialist),
             "system_ops" | "system-ops" | "ops" => Some(Self::SystemOps),
@@ -478,6 +495,10 @@ pub struct ComposableContext {
     pub scope: ContextScope,
     #[serde(default = "default_targets")]
     pub targets: Vec<ContextTarget>,
+    /// Optional model/harness wildcard patterns (e.g. `["gpt-6.3-astra*", "*astra*"]`).
+    /// Empty matches any model; for `MasterDriver` contexts, patterns match the subordinate model/harness.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_models: Vec<String>,
     #[serde(default = "default_priority")]
     pub priority: i32,
     pub directive: String,
@@ -530,6 +551,7 @@ impl ComposableContext {
             },
             scope: ContextScope::Global,
             targets: vec![ContextTarget::Auto],
+            target_models: Vec::new(),
             priority: kind.default_priority(),
             directive: directive.into().trim().to_string(),
             skills: Vec::new(),
@@ -553,6 +575,7 @@ impl ComposableContext {
             responsibility: ContextResponsibility::General,
             scope: ContextScope::AttachedOnly,
             targets: vec![ContextTarget::Specialists],
+            target_models: Vec::new(),
             priority: ContextKind::Capability.default_priority(),
             directive: spec.directive.to_string(),
             skills: Vec::new(),
@@ -594,6 +617,24 @@ impl ComposableContext {
         I: IntoIterator<Item = ContextTarget>,
     {
         self.targets = targets.into_iter().collect();
+        self
+    }
+
+    pub fn with_target_models<I, S>(mut self, models: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.target_models = models
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_builtin(mut self, builtin: bool) -> Self {
+        self.builtin = builtin;
         self
     }
 
@@ -669,6 +710,7 @@ impl ComposableContext {
             }
             self.targets = deduped;
         }
+        self.target_models = dedupe_strings(&self.target_models);
         self.skills = dedupe_strings(&self.skills);
         self.bound_projects = dedupe_strings(&self.bound_projects);
         self.excluded_projects = dedupe_strings(&self.excluded_projects);
@@ -720,11 +762,80 @@ impl ComposableContext {
                     _ => false,
                 }
             }
+            CompositionRole::MasterDriver => resolved.contains(&ContextTarget::MasterDriver),
             CompositionRole::Specialist => resolved.contains(&ContextTarget::Specialists),
             CompositionRole::SystemOps => resolved.contains(&ContextTarget::SystemOps),
             CompositionRole::HumanTrier => resolved.contains(&ContextTarget::HumanTrier),
         }
     }
+
+    /// True when `target_models` is empty OR any pattern matches `model` (full or bare slug after `/`)
+    /// or `harness`. When `model` and `harness` are both absent during a generic preview, returns `true`.
+    pub fn matches_model(&self, model: Option<&str>, harness: Option<&str>) -> bool {
+        if self.target_models.is_empty() {
+            return true;
+        }
+        let norm_model = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let bare_model = norm_model
+            .as_deref()
+            .and_then(|m| m.rsplit('/').next())
+            .map(str::to_string);
+        let norm_harness = harness
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        if norm_model.is_none() && norm_harness.is_none() {
+            return true;
+        }
+        self.target_models.iter().any(|pat| {
+            let p = pat.trim().to_ascii_lowercase();
+            if p.is_empty() {
+                return false;
+            }
+            norm_model
+                .as_deref()
+                .is_some_and(|m| wildcard_match_ci(&p, m))
+                || bare_model
+                    .as_deref()
+                    .is_some_and(|m| wildcard_match_ci(&p, m))
+                || norm_harness
+                    .as_deref()
+                    .is_some_and(|h| wildcard_match_ci(&p, h))
+        })
+    }
+}
+
+/// Simple case-insensitive wildcard matcher supporting `*` (matches 0..N chars).
+pub fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn dedupe_strings(items: &[String]) -> Vec<String> {
@@ -773,6 +884,7 @@ fn infer_responsible_targets(ctx: &ComposableContext) -> Vec<ContextTarget> {
         ContextResponsibility::OpsAndCluster => {
             vec![ContextTarget::SystemOps, ContextTarget::ProjectManager]
         }
+        ContextResponsibility::HarnessDriving => vec![ContextTarget::MasterDriver],
         ContextResponsibility::General => {
             let text = format!(
                 "{} {} {}",
@@ -817,6 +929,94 @@ fn infer_responsible_targets(ctx: &ComposableContext) -> Vec<ContextTarget> {
             }
         }
     }
+}
+
+/// Built-in, operator-editable default contexts & model-driving playbooks for `MasterDriver`
+/// (when a Master coding harness drives a Subordinate coding harness via `HarnessKind::Master`).
+///
+/// Any user-saved [`ComposableContext`] with the same `id` transparently overrides (or disables)
+/// the built-in entry with zero recompilation.
+pub fn builtin_model_driving_contexts() -> Vec<ComposableContext> {
+    vec![
+        ComposableContext::new(
+            "master-driver-protocol",
+            "Master Harness Driving Protocol",
+            ContextKind::Law,
+            "You are the Master technical-lead harness driving an Anvil-managed Subordinate coding harness through the native `anvil-drive` bridge.\n\
+             1. Always drive your subordinate via `anvil-drive` (`status`, `send`, `wait`, `read`, `answer`, `diff`, `abort`) — NEVER shell out directly to raw `codex`, `claude`, `agy`, or `pi` CLIs, because Anvil enforces workspace isolation, lease `owned_paths`, telemetry, and live Studio visibility through `anvil-drive`.\n\
+             2. Read the relevant codebase files and form a crisp architectural plan BEFORE delegating. Send self-contained prompts specifying exact target files/crates, invariants, non-goals, acceptance criteria, and verification commands.\n\
+             3. Use `anvil-drive send \"<prompt>\" --wait` for implementation rounds. If a long turn returns `outcome=still_running` or `waiting_backoff`, call `anvil-drive wait` to keep waiting; use `anvil-drive send --mode steer \"...\"` ONLY when the subordinate is clearly going down a wrong path.\n\
+             4. If the subordinate returns `outcome=user_input_requested`, inspect its structured question and resolve it decisively via `anvil-drive answer` whenever project context/KB answers it (only escalate back if genuine operator judgment is required).\n\
+             5. Never trust completion claims blindly: after every subordinate settle, run `anvil-drive diff` (or `git diff`) and execute real verification commands yourself. If anything is missing or failing, send a concise evidence-backed follow-up citing exact `file:line` and failing output. Stop and summarize cleanly once verified.",
+        )
+        .with_short_label("DRV·LAW")
+        .with_description(
+            "Core operating protocol for a Master harness orchestrating a managed Subordinate harness via anvil-drive.",
+        )
+        .with_responsibility(ContextResponsibility::HarnessDriving)
+        .with_scope(ContextScope::Global)
+        .with_targets([ContextTarget::MasterDriver])
+        .with_priority(85)
+        .with_builtin(true),
+        ComposableContext::new(
+            "playbook-drive-gpt-6-3-astra",
+            "Model Playbook: Driving GPT-6.3 Astra",
+            ContextKind::Guidance,
+            "Subordinate model profile: **GPT-6.3 Astra** (typically via `codex`).\n\
+             - **Strengths:** Surgical multi-file systems engineering, strict Rust/TypeScript typing, deep debugging, thorough edge-case implementation, and disciplined end-to-end execution once invariants are clear.\n\
+             - **How to prompt it:** Give clear architectural boundaries, exact crate/module entrypoints, explicit invariants, non-goals, and concrete verification commands (`cargo test ...`, `npm run build`). Do NOT micromanage line-by-line edits — let Astra inspect surrounding callers and write idiomatic code.\n\
+             - **Cadence & backoff:** Let Astra complete its full turn naturally before critiquing; avoid premature mid-turn steers. If Astra enters provider capacity or HTTP 429 retry backoff (`waiting_backoff`), wait patiently with `anvil-drive wait` rather than aborting.\n\
+             - **Review checklist:** Inspect `anvil-drive diff` closely for unrequested extra files, legacy shims, skipped tests, or broad refactors outside scope. Keep follow-up critiques short, concrete, and evidence-backed (`file:line` + observed failing output).",
+        )
+        .with_short_label("ASTRA·6.3")
+        .with_description(
+            "Auto-attached driving guide when a Master harness drives GPT-6.3 Astra (prompting, patience on backoff, diff review).",
+        )
+        .with_responsibility(ContextResponsibility::HarnessDriving)
+        .with_scope(ContextScope::Global)
+        .with_targets([ContextTarget::MasterDriver])
+        .with_target_models(["gpt-6.3-astra*", "gpt-6.2-astra*", "gpt-6-astra*", "*astra*"])
+        .with_priority(78)
+        .with_builtin(true),
+        ComposableContext::new(
+            "playbook-drive-claude-opus",
+            "Model Playbook: Driving Claude Opus",
+            ContextKind::Guidance,
+            "Subordinate model profile: **Claude Opus / Sonnet** (via `claude`).\n\
+             - **Strengths:** Expressive UI/UX craft, layout hierarchy, visual polish, clear prose, and holistic multi-component frontend/fullstack refactors.\n\
+             - **How to prompt it:** Anchor it to concrete visual/behavioral goals, existing design tokens, and strict scope boundaries. Explicitly specify required build/typecheck/test verification commands and forbid leaving placeholder stubs or deleting unrelated controls.\n\
+             - **Review checklist:** Always verify real builds (`npm run build`, typecheck, tests) and check `anvil-drive diff` for overly ornate abstractions, accidental removals, or unrequested styling churn.",
+        )
+        .with_short_label("OPUS·DRV")
+        .with_description(
+            "Auto-attached driving guide when a Master harness drives Claude Opus / Sonnet.",
+        )
+        .with_responsibility(ContextResponsibility::HarnessDriving)
+        .with_scope(ContextScope::Global)
+        .with_targets([ContextTarget::MasterDriver])
+        .with_target_models(["claude-opus*", "claude-sonnet*", "claude"])
+        .with_priority(72)
+        .with_builtin(true),
+        ComposableContext::new(
+            "playbook-drive-gemini-4-neon",
+            "Model Playbook: Driving Gemini 4 Neon",
+            ContextKind::Guidance,
+            "Subordinate model profile: **Gemini 4 Neon** (via `agy` or `pi`).\n\
+             - **Strengths:** Large-context whole-repo synthesis, rapid multi-file iteration, cross-cutting refactors, and multimodal/visual reasoning.\n\
+             - **How to prompt it:** State explicit `owned_paths`, canonical abstraction boundaries, and concrete verification gates up front so fast iteration stays tightly scoped.\n\
+             - **Review checklist:** Verify every claimed build/test actually ran against the final assembled diff and inspect `anvil-drive diff` for stray artifacts or edits outside scope.",
+        )
+        .with_short_label("NEON·DRV")
+        .with_description(
+            "Auto-attached driving guide when a Master harness drives Gemini 4 Neon.",
+        )
+        .with_responsibility(ContextResponsibility::HarnessDriving)
+        .with_scope(ContextScope::Global)
+        .with_targets([ContextTarget::MasterDriver])
+        .with_target_models(["gemini-4-neon*", "*neon*"])
+        .with_priority(72)
+        .with_builtin(true),
+    ]
 }
 
 /// One-click editable starter templates shown in Studio UI & CLI (never silently enabled on a clean install).
@@ -895,6 +1095,8 @@ pub struct ResolvedComposedContext {
     pub activation_source: String,
     pub resolved_targets: Vec<ContextTarget>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
     pub directive: String,
 }
@@ -922,6 +1124,8 @@ pub struct ComposedContextBundle {
     pub target_role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     pub active: Vec<ResolvedComposedContext>,
@@ -955,13 +1159,65 @@ pub fn compose_contexts_for_target(
     role: CompositionRole,
     harness: Option<&str>,
 ) -> ComposedContextBundle {
+    compose_contexts_for_target_with_model(
+        all_contexts,
+        project_id,
+        project_attached,
+        project_disabled,
+        extra_attached,
+        project_default_skills,
+        extra_skills,
+        role,
+        harness,
+        None,
+    )
+}
+
+/// Deterministically resolve, order, balance, and render all applicable [`ComposableContext`]s
+/// and Anvil-controlled skills for one `(role, harness, model, project_id)` invocation.
+///
+/// For `CompositionRole::MasterDriver`, merges built-in editable model-driving defaults
+/// ([`builtin_model_driving_contexts`]) with any user-saved overrides (a user context sharing the
+/// same `id` cleanly replaces or disables the built-in default).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_contexts_for_target_with_model(
+    all_contexts: &[ComposableContext],
+    project_id: Option<&str>,
+    project_attached: &[String],
+    project_disabled: &[String],
+    extra_attached: &[String],
+    project_default_skills: &[String],
+    extra_skills: &[String],
+    role: CompositionRole,
+    harness: Option<&str>,
+    model: Option<&str>,
+) -> ComposedContextBundle {
     let norm_pid = project_id
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let norm_model = model.map(str::trim).filter(|s| !s.is_empty());
     let mut active: Vec<ResolvedComposedContext> = Vec::new();
     let mut skipped: Vec<SkippedComposedContext> = Vec::new();
 
-    for ctx in all_contexts {
+    // Merge user-stored contexts with built-in editable MasterDriver defaults (user entries with
+    // matching ID always take precedence over built-in defaults).
+    let mut merged: Vec<(ComposableContext, bool)> = all_contexts
+        .iter()
+        .cloned()
+        .map(|c| (c, false))
+        .collect();
+    if role == CompositionRole::MasterDriver {
+        for builtin in builtin_model_driving_contexts() {
+            let overridden = all_contexts
+                .iter()
+                .any(|c| c.id.eq_ignore_ascii_case(&builtin.id));
+            if !overridden {
+                merged.push((builtin, true));
+            }
+        }
+    }
+
+    for (ctx, is_builtin_default) in &merged {
         if ctx.kind == ContextKind::Capability {
             continue;
         }
@@ -999,6 +1255,8 @@ pub fn compose_contexts_for_target(
             Some("explicit_attached")
         } else if is_project_attached {
             Some("project_attached")
+        } else if *is_builtin_default {
+            Some("builtin_default")
         } else {
             match ctx.scope {
                 ContextScope::Global => {
@@ -1060,6 +1318,21 @@ pub fn compose_contexts_for_target(
             continue;
         }
 
+        // Model/harness wildcard filter (auto-selects model-specific driving playbooks!).
+        if !is_extra_attached && !ctx.matches_model(norm_model, harness) {
+            skipped.push(SkippedComposedContext {
+                id: ctx.id.clone(),
+                name: ctx.name.clone(),
+                kind: ctx.kind,
+                reason: format!(
+                    "model_mismatch (want [{}], got {})",
+                    ctx.target_models.join(", "),
+                    norm_model.or(harness).unwrap_or("unspecified")
+                ),
+            });
+            continue;
+        }
+
         active.push(ResolvedComposedContext {
             id: ctx.id.clone(),
             name: ctx.name.clone(),
@@ -1070,6 +1343,7 @@ pub fn compose_contexts_for_target(
             priority: ctx.priority,
             activation_source: activation_source.unwrap_or("global").to_string(),
             resolved_targets: ctx.resolved_targets(),
+            target_models: ctx.target_models.clone(),
             skills: ctx.skills.clone(),
             directive: ctx.directive.clone(),
         });
@@ -1129,7 +1403,7 @@ pub fn compose_contexts_for_target(
     let prompt_markdown = if active.is_empty() {
         String::new()
     } else {
-        render_composed_prompt_markdown(&active, role, harness, has_guardrails, has_laws)
+        render_composed_prompt_markdown(&active, role, harness, norm_model, has_guardrails, has_laws)
     };
 
     ComposedContextBundle {
@@ -1138,6 +1412,7 @@ pub fn compose_contexts_for_target(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        target_model: norm_model.map(str::to_string),
         project_id: norm_pid.map(str::to_string),
         active,
         skipped,
@@ -1152,6 +1427,7 @@ fn render_composed_prompt_markdown(
     active: &[ResolvedComposedContext],
     role: CompositionRole,
     harness: Option<&str>,
+    model: Option<&str>,
     has_guardrails: bool,
     has_laws: bool,
 ) -> String {
@@ -1175,6 +1451,9 @@ fn render_composed_prompt_markdown(
                 "Role mandate (`builder`): You are the executing coding harness in this workspace. Anvil started this harness in isolated mode so Anvil controls your active system rules and composed skills. Follow these operator-composed contexts alongside your active brokered lease."
             }
         },
+        CompositionRole::MasterDriver => {
+            "Role mandate (`master_driver`): You are the Master coding harness orchestrating an Anvil-managed Subordinate coding harness through `anvil-drive`. Follow this operating protocol and auto-matched model-driving playbook so you scope work clearly, review real diffs/tests, and get peak results from the subordinate model."
+        }
         CompositionRole::Specialist => {
             "Role mandate (`specialist`): Evaluate code, diffs, and work proposals strictly against these operator-composed contexts when reporting findings back to the Project Manager."
         }
@@ -1191,6 +1470,22 @@ fn render_composed_prompt_markdown(
         && let Some(h) = harness.map(str::trim).filter(|s| !s.is_empty())
     {
         out.push_str(&format!(" (active harness=`{h}`)."));
+    } else if role == CompositionRole::MasterDriver {
+        match (
+            harness.map(str::trim).filter(|s| !s.is_empty()),
+            model.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(h), Some(m)) => {
+                out.push_str(&format!(" (subordinate=`{h}` · model=`{m}`)."));
+            }
+            (Some(h), None) => {
+                out.push_str(&format!(" (subordinate=`{h}`)."));
+            }
+            (None, Some(m)) => {
+                out.push_str(&format!(" (subordinate model=`{m}`)."));
+            }
+            (None, None) => {}
+        }
     }
     out.push('\n');
 
@@ -1362,5 +1657,102 @@ mod tests {
         );
         assert!(for_codex.active.is_empty());
         assert!(for_codex.skill_names().is_empty());
+    }
+
+    #[test]
+    fn master_driver_auto_matches_builtin_model_playbooks_and_supports_user_overrides() {
+        // 1. Default clean store driving codex:gpt-6.3-astra activates master-driver-protocol + Astra playbook only.
+        let astra_bundle = compose_contexts_for_target_with_model(
+            &[],
+            Some("anvil-agents"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            CompositionRole::MasterDriver,
+            Some("codex"),
+            Some("gpt-6.3-astra"),
+        );
+        let ids: Vec<&str> = astra_bundle.active.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["master-driver-protocol", "playbook-drive-gpt-6-3-astra"]
+        );
+        assert!(astra_bundle
+            .skipped
+            .iter()
+            .any(|s| s.id == "playbook-drive-claude-opus" && s.reason.starts_with("model_mismatch")));
+        assert!(astra_bundle
+            .prompt_markdown
+            .contains("subordinate=`codex` · model=`gpt-6.3-astra`"));
+
+        // 2. User override replaces built-in Astra playbook text, and disabling suppresses it cleanly.
+        let mut custom_astra = ComposableContext::new(
+            "playbook-drive-gpt-6-3-astra",
+            "Custom Astra Playbook",
+            ContextKind::Guidance,
+            "Always ask Astra to run cargo clippy --all-targets.",
+        )
+        .with_targets([ContextTarget::MasterDriver])
+        .with_target_models(["gpt-6.3-astra*"]);
+        let overridden = compose_contexts_for_target_with_model(
+            std::slice::from_ref(&custom_astra),
+            Some("anvil-agents"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            CompositionRole::MasterDriver,
+            Some("codex"),
+            Some("gpt-6.3-astra"),
+        );
+        assert!(overridden
+            .prompt_markdown
+            .contains("Always ask Astra to run cargo clippy --all-targets."));
+
+        custom_astra.enabled = false;
+        let disabled = compose_contexts_for_target_with_model(
+            &[custom_astra],
+            Some("anvil-agents"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            CompositionRole::MasterDriver,
+            Some("codex"),
+            Some("gpt-6.3-astra"),
+        );
+        let disabled_ids: Vec<&str> = disabled.active.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(disabled_ids, vec!["master-driver-protocol"]);
+
+        // 3. Brand-new user-created model playbook auto-matches new model slugs without recompile.
+        let future_model_pb = ComposableContext::new(
+            "playbook-drive-gpt-7-nova",
+            "Model Playbook: GPT-7 Nova",
+            ContextKind::Guidance,
+            "Keep prompts concise and verify async concurrency.",
+        )
+        .with_targets([ContextTarget::MasterDriver])
+        .with_target_models(["gpt-7-nova*"]);
+        let future_bundle = compose_contexts_for_target_with_model(
+            &[future_model_pb],
+            Some("anvil-agents"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            CompositionRole::MasterDriver,
+            Some("codex"),
+            Some("gpt-7-nova-preview"),
+        );
+        let future_ids: Vec<&str> = future_bundle.active.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            future_ids,
+            vec!["master-driver-protocol", "playbook-drive-gpt-7-nova"]
+        );
     }
 }

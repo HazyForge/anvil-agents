@@ -384,6 +384,7 @@ async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
             Some("hazy-trade".into()),
             "builders".into(),
             Some("codex".into()),
+            None,
         )
         .await
         .unwrap();
@@ -419,9 +420,22 @@ async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
             Some("hazy-trade".into()),
             "builders".into(),
             Some("claude".into()),
+            None,
         )
         .await
         .unwrap();
+    let master_preview = bridge
+        .preview_composed_contexts(
+            Some("hazy-trade".into()),
+            "master_driver".into(),
+            Some("codex".into()),
+            Some("gpt-6.3-astra".into()),
+        )
+        .await
+        .unwrap();
+    let master_md = master_preview["bundle"]["prompt_markdown"].as_str().unwrap();
+    assert!(master_md.contains("Master Harness Driving Protocol"));
+    assert!(master_md.contains("GPT-6.3 Astra"));
     assert_eq!(preview_after["context_policy"], "project_only");
     assert!(
         preview_after["isolation_summary"]

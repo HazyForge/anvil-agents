@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS project_threads (
     active_tool TEXT,
     active_turn_id TEXT,
     provider_backoff_json TEXT,
+    paired_state_json TEXT,
     cursor INTEGER NOT NULL DEFAULT 0,
     rolling_summary TEXT NOT NULL DEFAULT '',
     active_work_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -282,6 +283,10 @@ impl SqliteProjectStore {
         );
         let _ = conn.execute(
             "ALTER TABLE project_threads ADD COLUMN provider_backoff_json TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE project_threads ADD COLUMN paired_state_json TEXT",
             [],
         );
         Ok(Self {
@@ -453,13 +458,18 @@ impl ProjectStore for SqliteProjectStore {
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?;
+            let paired_state_json = thread
+                .paired_state
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
             conn.execute(
                 "INSERT INTO project_threads (
                     project_id, thread_id, worker_id, harness_kind, session_ref, model,
                     requested_model, effective_permissions_json,
                     ownership, status, active_tool, active_turn_id, provider_backoff_json,
-                    cursor, rolling_summary, active_work_ids_json, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                    paired_state_json, cursor, rolling_summary, active_work_ids_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                  ON CONFLICT(project_id, thread_id) DO UPDATE SET
                    worker_id = excluded.worker_id,
                    harness_kind = excluded.harness_kind,
@@ -472,6 +482,7 @@ impl ProjectStore for SqliteProjectStore {
                    active_tool = excluded.active_tool,
                    active_turn_id = excluded.active_turn_id,
                    provider_backoff_json = excluded.provider_backoff_json,
+                   paired_state_json = excluded.paired_state_json,
                    cursor = excluded.cursor,
                    rolling_summary = excluded.rolling_summary,
                    active_work_ids_json = excluded.active_work_ids_json,
@@ -490,6 +501,7 @@ impl ProjectStore for SqliteProjectStore {
                     thread.active_tool,
                     thread.active_turn_id,
                     provider_backoff_json,
+                    paired_state_json,
                     thread.cursor as i64,
                     thread.rolling_summary,
                     active_ids_json,
@@ -510,7 +522,7 @@ impl ProjectStore for SqliteProjectStore {
                     "SELECT project_id, thread_id, worker_id, harness_kind, session_ref, model,
                             requested_model, effective_permissions_json,
                             ownership, status, active_tool, active_turn_id, provider_backoff_json,
-                            cursor, rolling_summary, active_work_ids_json, updated_at
+                            paired_state_json, cursor, rolling_summary, active_work_ids_json, updated_at
                      FROM project_threads
                      WHERE project_id = ?1
                      ORDER BY CASE ownership WHEN 'managed' THEN 0 ELSE 1 END, updated_at DESC, thread_id ASC",
@@ -2095,16 +2107,20 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TrackedThr
     let active_tool: Option<String> = row.get(10)?;
     let active_turn_id: Option<String> = row.get(11)?;
     let provider_backoff_json: Option<String> = row.get(12)?;
-    let cursor: i64 = row.get(13)?;
-    let rolling_summary: String = row.get(14)?;
-    let active_work_ids_json: String = row.get(15)?;
-    let updated_at: String = row.get(16)?;
+    let paired_state_json: Option<String> = row.get(13)?;
+    let cursor: i64 = row.get(14)?;
+    let rolling_summary: String = row.get(15)?;
+    let active_work_ids_json: String = row.get(16)?;
+    let updated_at: String = row.get(17)?;
 
     Ok((|| -> Result<TrackedThread> {
         let effective_permissions = effective_permissions_json
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok());
         let provider_backoff = provider_backoff_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
+        let paired_state = paired_state_json
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok());
         Ok(TrackedThread {
@@ -2132,6 +2148,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TrackedThr
             active_tool,
             active_turn_id,
             provider_backoff,
+            paired_state,
             cursor: cursor.max(0) as u64,
             rolling_summary,
             active_work_ids: serde_json::from_str(&active_work_ids_json).unwrap_or_default(),

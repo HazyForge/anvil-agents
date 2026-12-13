@@ -18,9 +18,9 @@ pub use process_context::{
     ComposedSkillRef, CompositionRole, ContextKind, ContextResponsibility, ContextScope,
     ContextTarget, PM_CONFER_SPEC, PROJECT_STACKS_SPEC, ProcessContextId, ProcessContextSpec,
     ResolvedComposedContext, SCHEDULE_SELF_TUNE_SPEC, SkippedComposedContext,
-    auto_tools_for_process_contexts, builtin_process_contexts, compose_contexts_for_target,
-    find_process_context, resolve_process_contexts, sanitize_context_id,
-    starter_context_templates,
+    auto_tools_for_process_contexts, builtin_model_driving_contexts, builtin_process_contexts,
+    compose_contexts_for_target, compose_contexts_for_target_with_model, find_process_context,
+    resolve_process_contexts, sanitize_context_id, starter_context_templates, wildcard_match_ci,
 };
 use serde::{Deserialize, Serialize};
 

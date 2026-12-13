@@ -11,6 +11,7 @@ use crate::agy_local::AgyLocalAdapter;
 use crate::claude_local::ClaudeLocalAdapter;
 use crate::codex_local::CodexLocalAdapter;
 use crate::error::{Result, WorkerError};
+use crate::master_local::MasterHarnessAdapter;
 use crate::pi_local::PiLocalAdapter;
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::HarnessCapabilities;
@@ -146,6 +147,7 @@ impl WorkerRegistry {
         let codex_contracts = base_runtime_dir.join("codex-sessions");
         let claude_contracts = base_runtime_dir.join("claude-sessions");
         let agy_contracts = base_runtime_dir.join("agy-sessions");
+        let master_sessions = base_runtime_dir.join("master-sessions");
         let reg = Self::new(scratch);
         reg.register(Arc::new(PiLocalAdapter::new(pi_sessions))).await;
         reg.register(Arc::new(CodexLocalAdapter::new(codex_contracts)))
@@ -153,6 +155,8 @@ impl WorkerRegistry {
         reg.register(Arc::new(ClaudeLocalAdapter::new(claude_contracts)))
             .await;
         reg.register(Arc::new(AgyLocalAdapter::new(agy_contracts)))
+            .await;
+        reg.register(Arc::new(MasterHarnessAdapter::new(master_sessions)))
             .await;
         reg
     }

@@ -234,6 +234,9 @@ pub struct ThreadSnapshot {
     /// Active provider retry/backoff metadata when waiting on rate-limit/capacity retry (`ANV-33`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_backoff: Option<anvil_projects::ProviderBackoffState>,
+    /// Live dual-harness state when `harness_kind == HarnessKind::Master`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_state: Option<anvil_projects::PairedHarnessState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tool: Option<String>,
     pub pending_steering: usize,

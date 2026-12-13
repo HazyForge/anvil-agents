@@ -8700,7 +8700,7 @@ export default function App() {
                       const tool = String(ev.tool_name ?? "tool");
                       const tid = String(ev.thread_id ?? "").toLowerCase();
                       const inferredHarness =
-                        ["claude", "codex", "agy", "pi"].find(
+                        ["master", "claude", "codex", "agy", "pi"].find(
                           (h) => tid.startsWith(`${h}-`) || tid.startsWith(`${h}_`),
                         ) ?? curr.harness;
                       const bay = ensureBay(inferredHarness);
@@ -9312,7 +9312,7 @@ export default function App() {
                                     <span style={{ fontSize: 10, color: "#64748b", fontWeight: 600 }}>Harness:</span>
                                   {(registeredHarnesses.length > 0
                                     ? registeredHarnesses.map((h) => h.harness_kind)
-                                    : ["pi", "codex", "claude", "agy"]
+                                    : ["pi", "codex", "claude", "agy", "master"]
                                   ).map((hKind) => {
                                     const isCurrentHarness = liveHarness === hKind;
                                     const cap = registeredHarnesses.find((c) => c.harness_kind === hKind);

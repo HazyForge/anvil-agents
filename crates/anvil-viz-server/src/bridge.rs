@@ -25,7 +25,7 @@ use anvil_messages::{
     MessageIngress, Sender, SqliteHistoryStore,
 };
 use anvil_project_manager::{
-    HarnessProjectOrganizer, compose_project_contexts, sync_all_projects_stack_contracts,
+    HarnessProjectOrganizer, sync_all_projects_stack_contracts,
 };
 use anvil_projects::{
     AgentProfile, ComposableContext, ContextPolicy, GlobalProjectContext, HarnessEventRecord,
@@ -6659,7 +6659,7 @@ impl LiveBridge {
         persist: bool,
     ) -> Result<Vec<HarnessCapabilities>, String> {
         let kind = HarnessKind::parse_loose(&harness).ok_or_else(|| {
-            format!("unsupported harness '{harness}' (supported: pi, codex, claude, agy)")
+            format!("unsupported harness '{harness}' (supported: pi, codex, claude, agy, master)")
         })?;
         // Always mirror locally too so standalone/fallback state stays in sync.
         let local_workers = self.inner.read().await.workers.clone();
@@ -6717,7 +6717,7 @@ impl LiveBridge {
         model: Option<String>,
     ) -> Result<ProjectProperties, String> {
         let kind = HarnessKind::parse_loose(&harness).ok_or_else(|| {
-            format!("unsupported harness '{harness}' (supported: pi, codex, claude, agy)")
+            format!("unsupported harness '{harness}' (supported: pi, codex, claude, agy, master)")
         })?;
         if let Some(ref cli) = self.daemon_client {
             let resp = cli
@@ -6761,17 +6761,19 @@ impl LiveBridge {
             .await
             .map_err(|e| e.to_string())?;
 
-        let normalized_model = model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(|raw| match kind {
+        let normalized_model = match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            Some(raw) => Some(match kind {
                 HarnessKind::Pi => normalize_pi_model(raw),
                 HarnessKind::Codex => normalize_codex_model(raw),
                 HarnessKind::Claude => normalize_claude_model(raw),
                 HarnessKind::Agy => normalize_agy_model(raw),
                 HarnessKind::OpenCode => raw.to_string(),
-            });
+                HarnessKind::Master => {
+                    anvil_projects::MasterHarnessSpec::parse(raw)?.canonical_spec()
+                }
+            }),
+            None => None,
+        };
         workers.shutdown_all_for_project(&pid).await;
         let updated = reg
             .set_preferred_builder(&pid, kind, normalized_model)
@@ -7146,6 +7148,7 @@ impl LiveBridge {
             "process_contexts": anvil_tools::builtin_process_contexts(),
             "contexts": contexts,
             "templates": anvil_tools::starter_context_templates(),
+            "driving_playbooks": anvil_tools::builtin_model_driving_contexts(),
         }))
     }
 
@@ -7221,12 +7224,13 @@ impl LiveBridge {
         Ok(deleted)
     }
 
-    /// Render the exact effective composed prompt, skill list, and isolation summary for a `(project, target, harness)`.
+    /// Render the exact effective composed prompt, skill list, and isolation summary for a `(project, target, harness, model)`.
     pub async fn preview_composed_contexts(
         &self,
         project_id: Option<String>,
         target: String,
         harness: Option<String>,
+        model: Option<String>,
     ) -> Result<serde_json::Value, String> {
         if let Some(ref cli) = self.daemon_client {
             let frame = cli
@@ -7235,6 +7239,7 @@ impl LiveBridge {
                         project_id: project_id.clone(),
                         target: target.clone(),
                         harness: harness.clone(),
+                        model: model.clone(),
                     },
                     None,
                 )
@@ -7264,18 +7269,63 @@ impl LiveBridge {
             .and_then(HarnessKind::parse_loose)
             .or_else(|| project.as_ref().map(|p| p.properties.preferred_harness))
             .unwrap_or(HarnessKind::Codex);
-        let harness_arg = if role == anvil_tools::CompositionRole::Builder {
-            Some(effective_harness.as_str())
-        } else {
-            None
+        let (harness_arg, model_arg): (Option<String>, Option<String>) = match role {
+            anvil_tools::CompositionRole::Builder => (
+                Some(effective_harness.as_str().to_string()),
+                model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            ),
+            anvil_tools::CompositionRole::MasterDriver => {
+                let project_spec = project
+                    .as_ref()
+                    .filter(|p| p.properties.preferred_harness.is_master())
+                    .map(|p| {
+                        anvil_projects::MasterHarnessSpec::parse_or_default(
+                            &p.properties.preferred_model,
+                        )
+                    })
+                    .unwrap_or_default();
+                let sub_h = harness
+                    .as_deref()
+                    .and_then(HarnessKind::parse_loose)
+                    .filter(|h| !h.is_master())
+                    .unwrap_or(project_spec.subordinate_harness);
+                let sub_m = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if sub_h == project_spec.subordinate_harness {
+                            project_spec.subordinate_model.clone()
+                        } else if sub_h == HarnessKind::Codex {
+                            "gpt-6.3-astra".to_string()
+                        } else {
+                            sub_h.default_model().to_string()
+                        }
+                    });
+                (Some(sub_h.as_str().to_string()), Some(sub_m))
+            }
+            _ => (
+                None,
+                model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            ),
         };
-        let bundle = compose_project_contexts(
+        let bundle = anvil_project_manager::compose_project_contexts_with_model(
             &reg,
             pid.as_ref(),
             &[],
             &[],
             role,
-            harness_arg,
+            harness_arg.as_deref(),
+            model_arg.as_deref(),
         )
         .await;
         let effective_policy = project
@@ -8542,6 +8592,7 @@ fn spawn_wiring_tasks(
                             backoff_attempt: None,
                             backoff_max_attempts: None,
                             backoff_next_retry_at: None,
+                            paired_state: None,
                             rolling_summary: String::new(),
                         })
                     }
@@ -8568,6 +8619,7 @@ fn spawn_wiring_tasks(
                             backoff_attempt: None,
                             backoff_max_attempts: None,
                             backoff_next_retry_at: None,
+                            paired_state: None,
                             rolling_summary: String::new(),
                         })
                     }
@@ -8594,6 +8646,7 @@ fn spawn_wiring_tasks(
                             backoff_attempt: backoff.attempt,
                             backoff_max_attempts: backoff.max_attempts,
                             backoff_next_retry_at: backoff.next_retry_at.map(|ts| ts.to_rfc3339()),
+                            paired_state: None,
                             rolling_summary: String::new(),
                         })
                     }
@@ -8619,6 +8672,7 @@ fn spawn_wiring_tasks(
                             backoff_attempt: None,
                             backoff_max_attempts: None,
                             backoff_next_retry_at: None,
+                            paired_state: None,
                             rolling_summary: String::new(),
                         })
                     }
@@ -8759,6 +8813,7 @@ fn spawn_wiring_tasks(
                             backoff_attempt: None,
                             backoff_max_attempts: None,
                             backoff_next_retry_at: None,
+                            paired_state: None,
                             rolling_summary: last_assistant_text.unwrap_or_default(),
                         })
                     }
@@ -8804,6 +8859,7 @@ fn spawn_wiring_tasks(
                             backoff_attempt: None,
                             backoff_max_attempts: None,
                             backoff_next_retry_at: None,
+                            paired_state: None,
                             rolling_summary: message,
                         })
                     }
@@ -10511,6 +10567,11 @@ fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
                 .provider_backoff
                 .as_ref()
                 .and_then(|b| b.next_retry_at.map(|ts| ts.to_rfc3339())),
+            paired_state: thread
+                .paired_state
+                .as_ref()
+                .and_then(|ps| serde_json::to_value(ps).ok())
+                .and_then(|v| serde_json::from_value(v).ok()),
             rolling_summary: thread.rolling_summary,
         },
         ProjectEvent::WorkQueued {

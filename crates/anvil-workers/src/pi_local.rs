@@ -25,7 +25,10 @@ use crate::pi_sessions::{
 };
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
-use crate::skills::{BuilderLaunchScope, resolve_skill_sources, stage_pi_isolated_agent_dir};
+use crate::skills::{
+    BuilderLaunchScope, apply_launch_scope_extra_env, resolve_skill_sources,
+    stage_pi_isolated_agent_dir,
+};
 use crate::types::{
     BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution, CanonicalThreadEvent,
     DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot, WorkspaceCheckResult,
@@ -546,6 +549,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        apply_launch_scope_extra_env(&mut cmd, &desired_scope.extra_env);
 
         let mut child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!(

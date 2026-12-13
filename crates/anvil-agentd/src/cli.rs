@@ -47,6 +47,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "projects" => cmd_projects(rest).await,
         "profile" | "profiles" => cmd_profile(rest).await,
         "contexts" => cmd_contexts(rest).await,
+        "drive" => cmd_drive(rest).await,
         "schedule" | "schedules" => cmd_schedules(rest).await,
         "goal" | "goals" => cmd_goals(rest).await,
         "sync" => cmd_sync(rest).await,
@@ -93,13 +94,16 @@ fn print_subcommand_help(cmd: &str, sub: Option<&str>) {
             "Usage:\n  anvil-agentd profile <list|create|switch|delete|snapshot|snapshots|restore|delete-snapshot> [options] [conn-opts]\n  anvil-agentd profile create <NAME> [--description TEXT] [--tag TAG] [--seed blank|fixtures|clone|snapshot] [--from-profile ID] [--from-snapshot ID] [--switch]\n  anvil-agentd profile switch <PROFILE_ID>\n  anvil-agentd profile snapshot <NAME> [--description TEXT]"
         ),
         ("contexts", Some("add" | "upsert")) => println!(
-            "Usage:\n  anvil-agentd contexts add --name \"Name\" --directive \"Prompt text\" [--id slug] [--description TEXT] [--kind law|guardrail|guidance] [--scope global|projects|attached_only] [--project slug[,slug2]] [--targets auto,project_manager,builders] [--priority 70] [--skill slug] [--disabled] [conn-opts]"
+            "Usage:\n  anvil-agentd contexts add --name \"Name\" --directive \"Prompt text\" [--id slug] [--description TEXT] [--kind law|guardrail|guidance] [--responsibility general|delivery_and_git|safety_and_uncertainty|architecture_and_code|verification_and_review|ops_and_cluster|harness_driving] [--scope global|projects|attached_only] [--project slug[,slug2]] [--targets auto,project_manager,builders,master_driver] [--target-models \"gpt-6.3-astra*,*astra*\"] [--priority 70] [--skill slug] [--disabled] [conn-opts]"
         ),
         ("contexts", Some("preview")) => println!(
-            "Usage:\n  anvil-agentd contexts preview [--project slug] [--target|--role builders|project_manager|categorizer] [--harness pi|codex|claude|agy] [conn-opts]"
+            "Usage:\n  anvil-agentd contexts preview [--project slug] [--target|--role builders|master_driver|project_manager|specialists|system_ops] [--harness pi|codex|claude|agy|master] [--model slug] [conn-opts]"
         ),
         ("contexts", _) => println!(
-            "Usage:\n  anvil-agentd contexts <list|templates|add|delete|preview|skills> [options] [conn-opts]"
+            "Usage:\n  anvil-agentd contexts <list|templates|playbooks|add|delete|preview|skills> [options] [conn-opts]"
+        ),
+        ("drive", _) => println!(
+            "Usage:\n  anvil-agentd drive <status|send|wait|read|answer|abort|diff> [options]\n\n  Spoken by a Master harness (via `anvil-drive`) over $ANVIL_DRIVER_SOCKET to drive its managed Subordinate harness.\n  Examples:\n    anvil-agentd drive status\n    anvil-agentd drive send \"Implement X and run cargo test\" --wait [--mode prompt|follow_up|steer] [--timeout 120]\n    anvil-agentd drive wait [--timeout 120]\n    anvil-agentd drive read [--tail 25]\n    anvil-agentd drive answer <request_id> --question <qid> --choice \"Option A\" [--wait] | --cancel\n    anvil-agentd drive diff\n    anvil-agentd drive abort"
         ),
         ("schedule" | "schedules", _) => println!(
             "Usage:\n  anvil-agentd schedules <list|add|pause|resume|fire|delete> [options] [conn-opts]\n  anvil-agentd schedules add --title \"...\" --prompt \"...\" (--every 24h | --after 10m) [--ops [--node HOST|all]] [--project '*'|<slug>] [--exclude a,b] [--agent <profile_id>] [--skip-if-unchanged true|false]"
@@ -161,8 +165,10 @@ MESSAGE & CLIENT COMMANDS:
   projects [conn-opts]      List tracked projects, stack counts, and workspace host/replica status
   profile <list|create|switch|delete|snapshot|snapshots|restore|delete-snapshot> [options]
                             Switch Anvil runtime profiles (`Main`, fixtures, debug) & revisit snapshots
-  contexts <list|templates|add|delete|preview|skills> [options]
-                            Manage application-level Composable Contexts (laws, guardrails, skills)
+  contexts <list|templates|playbooks|add|delete|preview|skills> [options]
+                            Manage Composable Contexts & editable Model Driving Playbooks
+  drive <status|send|wait|read|answer|abort|diff> [options]
+                            Scoped Master -> Subordinate driver CLI (backed by $ANVIL_DRIVER_SOCKET)
   schedules <list|add|pause|resume|fire|delete> [options]
                             Manage Global Scheduler timers (single project or `*` all projects)
   goals <list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|shares|config> [options]
@@ -1785,7 +1791,7 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
             let contexts = val["contexts"].as_array().cloned().unwrap_or_default();
             if contexts.is_empty() {
                 println!("No custom composable contexts defined yet.");
-                println!("Run `anvil-agentd contexts templates` to see starter templates or open Studio -> Contexts.");
+                println!("Run `anvil-agentd contexts templates` or `anvil-agentd contexts playbooks`, or open Studio -> Contexts.");
             } else {
                 for c in &contexts {
                     let enabled = if c["enabled"].as_bool().unwrap_or(true) {
@@ -1802,13 +1808,27 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                                 .join(",")
                         })
                         .unwrap_or_default();
+                    let models = c["target_models"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default();
                     let skill_part = if skills.is_empty() {
                         String::new()
                     } else {
                         format!("  skills=[{skills}]")
                     };
+                    let model_part = if models.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  models=[{models}]")
+                    };
                     println!(
-                        "[{enabled}] {:<24} {:<10} p={:<3} scope={:<13} {}{skill_part}",
+                        "[{enabled}] {:<28} {:<10} p={:<3} scope={:<13} {}{model_part}{skill_part}",
                         c["id"].as_str().unwrap_or(""),
                         c["kind"].as_str().unwrap_or("law"),
                         c["priority"].as_i64().unwrap_or(60),
@@ -1816,6 +1836,75 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                         c["name"].as_str().unwrap_or(""),
                     );
                 }
+            }
+            if let Some(playbooks) = val["driving_playbooks"].as_array()
+                && !playbooks.is_empty()
+            {
+                println!("\nBuilt-in Master Driving Playbooks (auto-matched by subordinate model):");
+                for pb in playbooks {
+                    let pid = pb["id"].as_str().unwrap_or("");
+                    let custom = contexts
+                        .iter()
+                        .find(|c| c["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(pid)));
+                    let state = match custom {
+                        Some(c) if c["enabled"].as_bool().unwrap_or(true) => "CUSTOM ",
+                        Some(_) => "OFF    ",
+                        None => "DEFAULT",
+                    };
+                    let models = pb["target_models"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default();
+                    let model_part = if models.is_empty() {
+                        "all models".to_string()
+                    } else {
+                        models
+                    };
+                    println!(
+                        "[{state}] {:<30} p={:<3} models=[{}]  {}",
+                        pid,
+                        pb["priority"].as_i64().unwrap_or(70),
+                        model_part,
+                        pb["name"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+        }
+        "playbooks" => {
+            let frame = client
+                .call(anvil_protocol::ClientRequest::ListComposableContexts, None)
+                .await?;
+            let DaemonWireFrame::Response {
+                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                ..
+            } = frame
+            else {
+                return Err("unexpected daemon response for ListComposableContexts".into());
+            };
+            for pb in val["driving_playbooks"].as_array().into_iter().flatten() {
+                let models = pb["target_models"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_else(|| "*".to_string());
+                println!(
+                    "{:<30} [{:<9} p={:<3}] models=[{}] {} — {}",
+                    pb["id"].as_str().unwrap_or(""),
+                    pb["kind"].as_str().unwrap_or("guidance"),
+                    pb["priority"].as_i64().unwrap_or(70),
+                    if models.is_empty() { "*" } else { &models },
+                    pb["name"].as_str().unwrap_or(""),
+                    pb["description"].as_str().unwrap_or(""),
+                );
             }
         }
         "templates" => {
@@ -1850,6 +1939,7 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
             let mut scope_explicit = false;
             let mut bound_projects: Vec<String> = Vec::new();
             let mut targets: Vec<String> = vec!["auto".to_string()];
+            let mut target_models: Vec<String> = Vec::new();
             let mut priority: Option<i64> = None;
             let mut directive = String::new();
             let mut skills: Vec<String> = Vec::new();
@@ -1906,6 +1996,15 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .collect();
+                    }
+                    "--target-models" | "--models" => {
+                        i += 1;
+                        let raw = rest.get(i).ok_or("--target-models requires a value")?;
+                        for m in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if !target_models.iter().any(|e| e == m) {
+                                target_models.push(m.to_string());
+                            }
+                        }
                     }
                     "--priority" => {
                         i += 1;
@@ -1966,6 +2065,7 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                 "scope": scope,
                 "bound_projects": bound_projects,
                 "targets": targets,
+                "target_models": target_models,
                 "priority": prio,
                 "directive": directive,
                 "skills": skills,
@@ -2022,6 +2122,7 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
             let mut project_id: Option<String> = None;
             let mut target = "builders".to_string();
             let mut harness: Option<String> = None;
+            let mut model: Option<String> = None;
             let mut i = 1;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -2037,6 +2138,10 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                         i += 1;
                         harness = Some(rest.get(i).ok_or("--harness requires a value")?.clone());
                     }
+                    "--model" => {
+                        i += 1;
+                        model = Some(rest.get(i).ok_or("--model requires a value")?.clone());
+                    }
                     other => {
                         return Err(format!(
                             "unrecognized `contexts preview` option '{other}'. Run `anvil-agentd contexts preview --help` for usage."
@@ -2051,6 +2156,7 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                         project_id,
                         target,
                         harness,
+                        model,
                     },
                     None,
                 )
@@ -3460,6 +3566,217 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
             "unknown goals subcommand `{other}` (use list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|shares|config)"
         )),
     }
+}
+
+async fn cmd_drive(args: Vec<String>) -> Result<(), String> {
+    use std::io::Read;
+
+    let Some(sub) = args.first().map(String::as_str) else {
+        print_subcommand_help("drive", None);
+        return Ok(());
+    };
+    let rest = &args[1..];
+    let socket_path = std::env::var("ANVIL_DRIVER_SOCKET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or("ANVIL_DRIVER_SOCKET is not set (this command runs inside a Master harness session)")?;
+    let token = std::env::var("ANVIL_DRIVER_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or("ANVIL_DRIVER_TOKEN is not set")?;
+
+    let req = match sub {
+        "status" => anvil_workers::DriverBridgeRequest::Status,
+        "abort" => anvil_workers::DriverBridgeRequest::Abort,
+        "diff" => anvil_workers::DriverBridgeRequest::Diff,
+        "wait" => {
+            let mut timeout_secs: u64 = 120;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--timeout" | "-t" => {
+                        i += 1;
+                        timeout_secs = rest
+                            .get(i)
+                            .ok_or("--timeout requires seconds")?
+                            .parse::<u64>()
+                            .map_err(|e| format!("invalid --timeout: {e}"))?;
+                    }
+                    other => return Err(format!("unrecognized `drive wait` option '{other}'")),
+                }
+                i += 1;
+            }
+            anvil_workers::DriverBridgeRequest::Wait { timeout_secs }
+        }
+        "read" => {
+            let mut tail: usize = 25;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--tail" | "-n" => {
+                        i += 1;
+                        tail = rest
+                            .get(i)
+                            .ok_or("--tail requires a count")?
+                            .parse::<usize>()
+                            .map_err(|e| format!("invalid --tail: {e}"))?;
+                    }
+                    other => return Err(format!("unrecognized `drive read` option '{other}'")),
+                }
+                i += 1;
+            }
+            anvil_workers::DriverBridgeRequest::Read { tail }
+        }
+        "send" => {
+            let mut mode = anvil_workers::DispatchMode::Prompt;
+            let mut wait = true;
+            let mut timeout_secs: u64 = 120;
+            let mut prompt_parts: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--mode" | "-m" => {
+                        i += 1;
+                        let m = rest.get(i).ok_or("--mode requires a value")?;
+                        mode = match m.trim().to_ascii_lowercase().as_str() {
+                            "prompt" => anvil_workers::DispatchMode::Prompt,
+                            "follow_up" | "followup" | "follow-up" => {
+                                anvil_workers::DispatchMode::FollowUp
+                            }
+                            "steer" => anvil_workers::DispatchMode::Steer,
+                            other => {
+                                return Err(format!(
+                                    "invalid --mode '{other}' (expected prompt, follow_up, or steer)"
+                                ));
+                            }
+                        };
+                    }
+                    "--wait" => wait = true,
+                    "--no-wait" | "--async" => wait = false,
+                    "--timeout" | "-t" => {
+                        i += 1;
+                        timeout_secs = rest
+                            .get(i)
+                            .ok_or("--timeout requires seconds")?
+                            .parse::<u64>()
+                            .map_err(|e| format!("invalid --timeout: {e}"))?;
+                    }
+                    "--stdin" => {
+                        let mut buf = String::new();
+                        std::io::stdin()
+                            .read_to_string(&mut buf)
+                            .map_err(|e| format!("failed to read stdin: {e}"))?;
+                        prompt_parts.push(buf);
+                    }
+                    part => prompt_parts.push(part.to_string()),
+                }
+                i += 1;
+            }
+            let prompt = prompt_parts.join(" ").trim().to_string();
+            if prompt.is_empty() {
+                return Err("`drive send` requires a non-empty prompt".into());
+            }
+            anvil_workers::DriverBridgeRequest::Send {
+                prompt,
+                mode,
+                wait,
+                timeout_secs,
+            }
+        }
+        "answer" => {
+            let request_id = rest
+                .first()
+                .ok_or("usage: anvil-agentd drive answer <request_id> --question <qid> --choice <answer> [--wait] | --cancel")?
+                .clone();
+            let mut answers_map: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            let mut current_q: Option<String> = None;
+            let mut raw_json: Option<String> = None;
+            let mut cancel = false;
+            let mut reason: Option<String> = None;
+            let mut wait = false;
+            let mut timeout_secs: u64 = 120;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--question" | "-q" => {
+                        i += 1;
+                        let q = rest.get(i).ok_or("--question requires a question_id")?.clone();
+                        answers_map.entry(q.clone()).or_default();
+                        current_q = Some(q);
+                    }
+                    "--choice" | "--answer" | "-a" => {
+                        i += 1;
+                        let val = rest.get(i).ok_or("--choice requires a value")?.clone();
+                        let qid = current_q.clone().unwrap_or_else(|| "q1".to_string());
+                        answers_map.entry(qid).or_default().push(val);
+                    }
+                    "--json" => {
+                        i += 1;
+                        raw_json = Some(rest.get(i).ok_or("--json requires a JSON array")?.clone());
+                    }
+                    "--cancel" => cancel = true,
+                    "--reason" => {
+                        i += 1;
+                        reason = Some(rest.get(i).ok_or("--reason requires text")?.clone());
+                    }
+                    "--wait" => wait = true,
+                    "--timeout" | "-t" => {
+                        i += 1;
+                        timeout_secs = rest
+                            .get(i)
+                            .ok_or("--timeout requires seconds")?
+                            .parse::<u64>()
+                            .map_err(|e| format!("invalid --timeout: {e}"))?;
+                    }
+                    other => return Err(format!("unrecognized `drive answer` option '{other}'")),
+                }
+                i += 1;
+            }
+            let answers = if let Some(j) = raw_json {
+                serde_json::from_str::<Vec<anvil_workers::BuilderQuestionAnswer>>(&j)
+                    .map_err(|e| format!("invalid --json answers payload: {e}"))?
+            } else {
+                answers_map
+                    .into_iter()
+                    .map(|(question_id, answers)| anvil_workers::BuilderQuestionAnswer {
+                        question_id,
+                        answers,
+                    })
+                    .collect()
+            };
+            anvil_workers::DriverBridgeRequest::Answer {
+                request_id,
+                answers,
+                cancel,
+                reason,
+                wait,
+                timeout_secs,
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown `drive` subcommand '{other}' (expected status|send|wait|read|answer|abort|diff)"
+            ));
+        }
+    };
+
+    let resp = anvil_workers::send_driver_bridge_request(&socket_path, &token, req)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into())
+    );
+    if !resp.ok {
+        return Err(resp
+            .error
+            .unwrap_or_else(|| format!("drive operation failed ({})", resp.outcome)));
+    }
+    Ok(())
 }
 
 async fn wait_for_shutdown_signal() {

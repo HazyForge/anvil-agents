@@ -554,6 +554,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             backoff_attempt: None,
             backoff_max_attempts: None,
             backoff_next_retry_at: None,
+            paired_state: None,
             rolling_summary: "Running on archlinux-wsl: inspecting src/metrics.rs".into(),
         },
     );
@@ -600,6 +601,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             backoff_attempt: None,
             backoff_max_attempts: None,
             backoff_next_retry_at: None,
+            paired_state: None,
             rolling_summary: "Editing src/metrics.rs on archlinux-wsl to add /metrics/peer-latency".into(),
         },
     );
@@ -666,6 +668,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             backoff_attempt: None,
             backoff_max_attempts: None,
             backoff_next_retry_at: None,
+            paired_state: None,
             rolling_summary: "Running `cargo test` inside archlinux-wsl:/srv/repos/edge-telemetry".into(),
         },
     );
@@ -714,6 +717,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             backoff_attempt: None,
             backoff_max_attempts: None,
             backoff_next_retry_at: None,
+            paired_state: None,
             rolling_summary: "Settled on archlinux-wsl: added /metrics/peer-latency histogram; cargo test 12/12 passed.".into(),
         },
     );

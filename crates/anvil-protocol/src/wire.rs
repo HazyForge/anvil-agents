@@ -755,6 +755,8 @@ pub enum ClientRequest {
         target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     UpdateProjectContextConfig {
         project_id: String,

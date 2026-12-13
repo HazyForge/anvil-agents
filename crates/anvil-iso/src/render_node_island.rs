@@ -112,22 +112,199 @@ impl IsoSceneEngine {
             .or_else(|| node_ws.and_then(|nw| nw.workspace_path.as_deref()))
             .or(proj.workspace_path.as_deref());
 
+        let is_master_slot = slot.harness.eq_ignore_ascii_case("master");
+        let parsed_pair_endpoints = if is_master_slot {
+            if let Some(ref ps) = slot.paired_state {
+                Some((
+                    ps.master_harness.clone(),
+                    ps.master_model.clone(),
+                    ps.subordinate_harness.clone(),
+                    ps.subordinate_model.clone(),
+                    if ps.master_access.is_empty() {
+                        "hands_off_supervisor".to_string()
+                    } else {
+                        ps.master_access.clone()
+                    },
+                ))
+            } else {
+                let spec_str = if slot.model.contains("->") {
+                    slot.model.as_str()
+                } else {
+                    "agy:gemini-4-neon-high -> codex:gpt-6.3-astra"
+                };
+                let (pair_part, access_tag) = spec_str
+                    .rsplit_once('|')
+                    .map(|(l, r)| (l.trim(), r.trim()))
+                    .unwrap_or((spec_str.trim(), "supervisor"));
+                let (lhs, rhs) = pair_part
+                    .split_once("->")
+                    .unwrap_or(("agy:gemini-4-neon-high", "codex:gpt-6.3-astra"));
+                let (mh, mm) = lhs
+                    .trim()
+                    .split_once(':')
+                    .map(|(h, m)| (h.trim().to_string(), m.trim().to_string()))
+                    .unwrap_or_else(|| ("agy".to_string(), lhs.trim().to_string()));
+                let (sh, sm) = rhs
+                    .trim()
+                    .split_once(':')
+                    .map(|(h, m)| (h.trim().to_string(), m.trim().to_string()))
+                    .unwrap_or_else(|| ("codex".to_string(), rhs.trim().to_string()));
+                let access_str = match access_tag.to_ascii_lowercase().as_str() {
+                    "rw" | "turn_locked_rw" => "turn_locked_rw",
+                    "ro" | "read_only" => "read_only",
+                    _ => "hands_off_supervisor",
+                };
+                Some((mh, mm, sh, sm, access_str.to_string()))
+            }
+        } else {
+            None
+        };
+
         let bay_pad_id = if is_primary_slot {
             format!("pbuilder_pad_{}", proj.id)
         } else {
             format!("pbuilder_bay_{}_{}_pad", proj.id, slot.harness)
         };
-        let bay_inspect = InspectInfo {
-            title: format!(
-                "Builder Bay · {}{}{} — {}",
-                slot.harness.to_ascii_uppercase(),
-                if slot_is_ro { " [RO]" } else { "" },
-                role_label
-                    .as_deref()
-                    .map(|r| format!(" [{r}]"))
-                    .unwrap_or_default(),
-                proj.id
+        let mut bay_fields = vec![
+            ("Harness".into(), slot.harness.clone()),
+            ("Model".into(), slot.model.clone()),
+            ("Access".into(), slot.access.clone()),
+            ("Context Policy".into(), slot.context_policy.clone()),
+            (
+                "Applied Contexts".into(),
+                self.format_applied_contexts_field(
+                    Some(&proj.id),
+                    &[],
+                    CompositionRole::Builder,
+                    Some(&slot.harness),
+                ),
             ),
+            (
+                "Composed Skills".into(),
+                if slot.skills.is_empty() {
+                    "(none)".into()
+                } else {
+                    slot.skills.join(", ")
+                },
+            ),
+            (
+                "Role".into(),
+                role_label.clone().unwrap_or_else(|| "(general)".into()),
+            ),
+            ("Owned Paths".into(), owned_summary.clone()),
+            ("Node Platform".into(), slot_worker_display.clone()),
+            (
+                "Workspace".into(),
+                ws_path_display
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "(unbound)".into()),
+            ),
+            (
+                "Active Tool".into(),
+                slot.active_tool
+                    .clone()
+                    .unwrap_or_else(|| "none".into()),
+            ),
+            (
+                "Provider Backoff".into(),
+                if slot_waiting {
+                    let reason = slot
+                        .backoff_reason
+                        .as_deref()
+                        .unwrap_or("provider retry wait");
+                    let att = match (slot.backoff_attempt, slot.backoff_max_attempts) {
+                        (Some(a), Some(m)) => format!(" · attempt {a}/{m}"),
+                        (Some(a), None) => format!(" · attempt {a}"),
+                        _ => String::new(),
+                    };
+                    let retry = slot
+                        .backoff_next_retry_at
+                        .as_deref()
+                        .map(|r| format!(" · next retry {r}"))
+                        .unwrap_or_else(|| " · next retry unknown".to_string());
+                    format!("{reason}{att}{retry}")
+                } else {
+                    "none".into()
+                },
+            ),
+            (
+                "Claimed Items".into(),
+                if slot.claimed_work_ids.is_empty() {
+                    "(none)".into()
+                } else {
+                    slot.claimed_work_ids.join(", ")
+                },
+            ),
+            (
+                "Debug Building".into(),
+                format!("builder:{}:{}", proj.id, slot.harness),
+            ),
+        ];
+        if let Some((ref mh, ref mm, ref sh, ref sm, ref m_access)) = parsed_pair_endpoints {
+            let ps = slot.paired_state.as_ref();
+            bay_fields.insert(
+                2,
+                (
+                    "Master Harness".into(),
+                    format!(
+                        "{mh} · {mm} ({}, mode={m_access})",
+                        ps.map(|p| p.master_status.as_str()).unwrap_or(&slot.status)
+                    ),
+                ),
+            );
+            bay_fields.insert(
+                3,
+                (
+                    "Subordinate Harness".into(),
+                    format!(
+                        "{sh} · {sm} ({})",
+                        ps.map(|p| p.subordinate_status.as_str()).unwrap_or("idle")
+                    ),
+                ),
+            );
+            if let Some(p) = ps {
+                bay_fields.insert(
+                    4,
+                    (
+                        "Driver Handoffs".into(),
+                        format!(
+                            "{}{}",
+                            p.handoff_count,
+                            p.last_handoff_summary
+                                .as_deref()
+                                .map(|s| format!(" · {}", shorten_wt_label(s, 48)))
+                                .unwrap_or_default()
+                        ),
+                    ),
+                );
+                if !p.active_playbooks.is_empty() {
+                    bay_fields.insert(
+                        5,
+                        ("Driving Playbooks".into(), p.active_playbooks.join(", ")),
+                    );
+                }
+            }
+        }
+        let bay_inspect = InspectInfo {
+            title: if let Some((ref mh, _, ref sh, _, _)) = parsed_pair_endpoints {
+                format!(
+                    "Master Pair Bay · {} → {} — {}",
+                    mh.to_ascii_uppercase(),
+                    sh.to_ascii_uppercase(),
+                    proj.id
+                )
+            } else {
+                format!(
+                    "Builder Bay · {}{}{} — {}",
+                    slot.harness.to_ascii_uppercase(),
+                    if slot_is_ro { " [RO]" } else { "" },
+                    role_label
+                        .as_deref()
+                        .map(|r| format!(" [{r}]"))
+                        .unwrap_or_default(),
+                    proj.id
+                )
+            },
             badge: bay_badge,
             accent: if slot_err || slot_offline {
                 "#dc2626".into()
@@ -138,92 +315,25 @@ impl IsoSceneEngine {
             } else {
                 sig_accent.into()
             },
-            subtitle: Some(format!(
-                "{} · {} @ {}",
-                slot.harness, slot.model, slot_worker_display
-            )),
+            subtitle: Some(if let Some((ref mh, ref mm, ref sh, ref sm, _)) = parsed_pair_endpoints {
+                format!(
+                    "master {mh}:{} → sub {sh}:{} @ {slot_worker_display}",
+                    mm.rsplit('/').next().unwrap_or(mm),
+                    sm.rsplit('/').next().unwrap_or(sm)
+                )
+            } else {
+                format!("{} · {} @ {}", slot.harness, slot.model, slot_worker_display)
+            }),
             body: Some(if !slot.rolling_summary.trim().is_empty() {
                 slot.rolling_summary.clone()
+            } else if is_master_slot && builder_bound {
+                "Native Master-over-Subordinate harness bay: Master plans, verifies diffs/tests, and drives the managed Subordinate via anvil-drive with auto-matched Model Driving Playbooks.".into()
             } else if builder_bound {
                 "Isolated managed coding harness bay mounted directly on its execution node platform; every emitted JSONL record is captured verbatim.".into()
             } else {
                 "Waiting for git_repo property to be bound before launching coding builder.".into()
             }),
-            fields: vec![
-                ("Harness".into(), slot.harness.clone()),
-                ("Model".into(), slot.model.clone()),
-                ("Access".into(), slot.access.clone()),
-                ("Context Policy".into(), slot.context_policy.clone()),
-                (
-                    "Applied Contexts".into(),
-                    self.format_applied_contexts_field(
-                        Some(&proj.id),
-                        &[],
-                        CompositionRole::Builder,
-                        Some(&slot.harness),
-                    ),
-                ),
-                (
-                    "Composed Skills".into(),
-                    if slot.skills.is_empty() {
-                        "(none)".into()
-                    } else {
-                        slot.skills.join(", ")
-                    },
-                ),
-                (
-                    "Role".into(),
-                    role_label.clone().unwrap_or_else(|| "(general)".into()),
-                ),
-                ("Owned Paths".into(), owned_summary.clone()),
-                ("Node Platform".into(), slot_worker_display.clone()),
-                (
-                    "Workspace".into(),
-                    ws_path_display
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| "(unbound)".into()),
-                ),
-                (
-                    "Active Tool".into(),
-                    slot.active_tool
-                        .clone()
-                        .unwrap_or_else(|| "none".into()),
-                ),
-                (
-                    "Provider Backoff".into(),
-                    if slot_waiting {
-                        let reason = slot
-                            .backoff_reason
-                            .as_deref()
-                            .unwrap_or("provider retry wait");
-                        let att = match (slot.backoff_attempt, slot.backoff_max_attempts) {
-                            (Some(a), Some(m)) => format!(" · attempt {a}/{m}"),
-                            (Some(a), None) => format!(" · attempt {a}"),
-                            _ => String::new(),
-                        };
-                        let retry = slot
-                            .backoff_next_retry_at
-                            .as_deref()
-                            .map(|r| format!(" · next retry {r}"))
-                            .unwrap_or_else(|| " · next retry unknown".to_string());
-                        format!("{reason}{att}{retry}")
-                    } else {
-                        "none".into()
-                    },
-                ),
-                (
-                    "Claimed Items".into(),
-                    if slot.claimed_work_ids.is_empty() {
-                        "(none)".into()
-                    } else {
-                        slot.claimed_work_ids.join(", ")
-                    },
-                ),
-                (
-                    "Debug Building".into(),
-                    format!("builder:{}:{}", proj.id, slot.harness),
-                ),
-            ],
+            fields: bay_fields,
         };
         let bay_d = if builder_bound { 4.95 } else { 2.05 };
         primitives.push(RenderPrimitive::Box {
@@ -248,12 +358,29 @@ impl IsoSceneEngine {
             inspect: Some(bay_inspect.clone()),
         });
 
-        let short_model = slot
-            .model
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&slot.model);
+        let short_model_owned = if let Some((ref mh, ref mm, ref sh, ref sm, _)) = parsed_pair_endpoints {
+            let short_m = mm
+                .rsplit('/')
+                .next()
+                .unwrap_or(mm)
+                .strip_prefix("gemini-4-")
+                .unwrap_or_else(|| mm.rsplit('/').next().unwrap_or(mm));
+            let short_s = sm
+                .rsplit('/')
+                .next()
+                .unwrap_or(sm)
+                .strip_prefix("claude-")
+                .unwrap_or_else(|| sm.rsplit('/').next().unwrap_or(sm));
+            format!("{mh}:{short_m} → {sh}:{short_s}")
+        } else {
+            slot.model
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&slot.model)
+                .to_string()
+        };
+        let short_model = short_model_owned.as_str();
         let builder_tag_status = if slot_offline || slot_err {
             "failed"
         } else if slot_waiting {
@@ -398,8 +525,18 @@ impl IsoSceneEngine {
             anim: AnimHint::Static,
             inspect: Some(bay_inspect.clone()),
         });
+        let master_reactor_pal = parsed_pair_endpoints
+            .as_ref()
+            .map(|(mh, _, _, _, _)| harness_bay_palette(mh))
+            .unwrap_or(sig_pal);
         let core_face = if slot_offline {
             "OFFLINE".to_string()
+        } else if let Some((ref mh, _, _, _, _)) = parsed_pair_endpoints {
+            slot.paired_state
+                .as_ref()
+                .and_then(|p| p.master_active_tool.as_deref())
+                .map(|t| shorten_wt_label(t, 10))
+                .unwrap_or_else(|| format!("M:{mh}"))
         } else {
             slot.active_tool
                 .as_deref()
@@ -411,7 +548,7 @@ impl IsoSceneEngine {
         } else if slot_busy {
             IsoPalette::Orange
         } else {
-            sig_pal
+            master_reactor_pal
         };
         primitives.push(RenderPrimitive::Box {
             id: if is_primary_slot {
@@ -502,104 +639,262 @@ impl IsoSceneEngine {
             });
         }
 
-        // D1. Role & Owned-Paths Scope Module beside the Reactor
-        let (scope_x, scope_y, scope_w, scope_d) = if multi_bay {
+        // D1. Either Coupled Subordinate Reactor Tower (when `harness == "master"`, visually showing
+        //     Master + Subordinate working together inside one native bay!) OR standard Role/Scope Module.
+        let (scope_x, scope_y, scope_w, scope_d): (f64, f64, f64, f64) = if multi_bay {
             (bay_x + 4.35, bay_y + 0.40, 3.9, 1.7)
         } else {
             (bay_x + 4.7, bay_y + 0.55, 4.1, 2.65)
         };
-        let role_face = role_label
-            .clone()
-            .unwrap_or_else(|| short_scope_label(slot));
-        let has_explicit_scope = role_label.is_some() || !slot.owned_paths.is_empty();
-        primitives.push(RenderPrimitive::Box {
-            id: format!("pbuilder_scope_{}_{}", proj.id, slot.harness),
-            node_id: host_node_id.to_string(),
-            x: scope_x,
-            y: scope_y,
-            z: base_z + 0.50,
-            w: scope_w,
-            d: scope_d,
-            h: if has_explicit_scope { 0.96 } else { 0.62 },
-            palette: if has_explicit_scope {
-                sig_pal
+        if let Some((ref mh, _, ref sh, ref sm, _)) = parsed_pair_endpoints {
+            let ps = slot.paired_state.as_ref();
+            let sub_status = ps
+                .map(|p| p.subordinate_status.as_str())
+                .unwrap_or("idle");
+            let sub_busy = !slot_offline && sub_status == "busy";
+            let sub_waiting = !slot_offline && sub_status == "waiting";
+            let sub_err = !slot_offline && sub_status == "error";
+            let sub_pal = harness_bay_palette(sh);
+            let sub_accent = harness_accent_hex(sh);
+            let sub_core_pal = if sub_err || slot_offline {
+                IsoPalette::Red
+            } else if sub_waiting {
+                IsoPalette::Yellow
+            } else if sub_busy {
+                IsoPalette::Orange
             } else {
-                IsoPalette::Grey
-            },
-            opacity: if has_explicit_scope { 0.96 } else { 0.72 },
-            dashed: !has_explicit_scope,
-            struck: false,
-            face_label: Some(shorten_wt_label(&role_face, 12)),
-            anim: AnimHint::Static,
-            inspect: Some(InspectInfo {
-                title: format!("Builder Role & Scope — {}", slot.harness),
-                badge: role_label.clone().unwrap_or_else(|| "GENERAL".into()),
-                accent: sig_accent.into(),
-                subtitle: Some(owned_summary.clone()),
+                sub_pal
+            };
+            let sub_face = if slot_offline {
+                "OFFLINE".to_string()
+            } else {
+                ps.and_then(|p| p.subordinate_active_tool.as_deref())
+                    .map(|t| shorten_wt_label(t, 10))
+                    .unwrap_or_else(|| format!("S:{sh}"))
+            };
+            let sub_inspect = InspectInfo {
+                title: format!(
+                    "Subordinate Reactor · {} (driven by {}) — {}",
+                    sh.to_ascii_uppercase(),
+                    mh.to_ascii_uppercase(),
+                    proj.id
+                ),
+                badge: sub_status.to_ascii_uppercase(),
+                accent: if sub_err {
+                    "#dc2626".into()
+                } else if sub_waiting {
+                    "#d97706".into()
+                } else if sub_busy {
+                    "#ea580c".into()
+                } else {
+                    sub_accent.into()
+                },
+                subtitle: Some(format!("{sh} · {sm} (managed via anvil-drive)")),
                 body: Some(
-                    "Explicit file-scope ownership enforced by `broker_lease` so concurrent builders never clobber sibling edits."
-                        .into(),
+                    ps.and_then(|p| p.last_handoff_summary.clone())
+                        .unwrap_or_else(|| {
+                            "Managed subordinate coding harness driven natively by the Master harness inside this unified bay."
+                                .into()
+                        }),
                 ),
                 fields: vec![
-                    ("Harness".into(), slot.harness.clone()),
-                    ("Access".into(), slot.access.clone()),
-                    ("Context Policy".into(), slot.context_policy.clone()),
+                    ("Subordinate Harness".into(), sh.clone()),
+                    ("Subordinate Model".into(), sm.clone()),
+                    ("Subordinate Status".into(), sub_status.to_string()),
                     (
-                        "Composed Skills".into(),
-                        if slot.skills.is_empty() {
-                            "(none)".into()
-                        } else {
-                            slot.skills.join(", ")
-                        },
+                        "Subordinate Tool".into(),
+                        ps.and_then(|p| p.subordinate_active_tool.clone())
+                            .unwrap_or_else(|| "none".into()),
                     ),
-                    ("Owned Paths".into(), owned_summary),
                     (
-                        "Worktree".into(),
-                        slot.worktree_path
-                            .clone()
-                            .unwrap_or_else(|| "(shared repo, disjoint paths)".into()),
+                        "Handoffs".into(),
+                        ps.map(|p| p.handoff_count.to_string())
+                            .unwrap_or_else(|| "0".into()),
                     ),
+                    (
+                        "Subordinate Tokens".into(),
+                        ps.map(|p| format!("{} in / {} out", p.subordinate_input_tokens, p.subordinate_output_tokens))
+                            .unwrap_or_else(|| "0 in / 0 out".into()),
+                    ),
+                    ("Owned Paths".into(), owned_summary.clone()),
                 ],
-            }),
-        });
+            };
 
-        // D1b. Composed Skills Cartridge stacked cleanly atop Scope Module
-        if !slot.skills.is_empty() {
-            let skill_z = base_z + if has_explicit_scope { 1.48 } else { 1.14 };
+            // Subordinate pedestal base
+            let sub_w = (scope_w - 0.9).max(2.4);
+            let sub_d = (scope_d + 0.15).min(2.8);
             primitives.push(RenderPrimitive::Box {
-                id: format!("pbuilder_skills_{}_{}", proj.id, slot.harness),
+                id: format!("pbuilder_sub_base_{}", proj.id),
                 node_id: host_node_id.to_string(),
                 x: scope_x + 0.35,
-                y: scope_y + 0.22,
-                z: skill_z,
-                w: (scope_w - 0.7).max(1.8),
-                d: (scope_d - 0.44).max(1.0),
-                h: 0.44,
-                palette: IsoPalette::Cyan,
+                y: bay_y + 0.48,
+                z: base_z + 0.50,
+                w: sub_w,
+                d: sub_d,
+                h: 0.48,
+                palette: IsoPalette::Grey,
+                opacity: 0.96,
+                dashed: false,
+                struck: false,
+                face_label: None,
+                anim: AnimHint::Static,
+                inspect: Some(sub_inspect.clone()),
+            });
+            // Subordinate core cube
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pbuilder_sub_core_{}", proj.id),
+                node_id: host_node_id.to_string(),
+                x: scope_x + 0.60,
+                y: bay_y + 0.74,
+                z: base_z + 1.00,
+                w: (sub_w - 0.50).max(1.8),
+                d: (sub_d - 0.52).max(1.4),
+                h: 1.28,
+                palette: sub_core_pal,
+                opacity: if slot_offline { 0.78 } else { 1.0 },
+                dashed: slot_offline,
+                struck: sub_err || slot_offline,
+                face_label: Some(sub_face),
+                anim: if sub_busy {
+                    AnimHint::PulseActive
+                } else {
+                    AnimHint::Static
+                },
+                inspect: Some(sub_inspect.clone()),
+            });
+            // Subordinate signature cap
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pbuilder_sub_crest_{}", proj.id),
+                node_id: host_node_id.to_string(),
+                x: scope_x + 0.90,
+                y: bay_y + 1.04,
+                z: base_z + 2.30,
+                w: (sub_w - 1.10).max(1.3),
+                d: (sub_d - 1.12).max(1.0),
+                h: 0.36,
+                palette: if sub_err || slot_offline {
+                    IsoPalette::Red
+                } else {
+                    sub_pal
+                },
                 opacity: 0.98,
                 dashed: false,
                 struck: false,
-                face_label: Some(format!("{}sk", slot.skills.len())),
-                anim: AnimHint::DropIn,
+                face_label: Some(sh.clone()),
+                anim: AnimHint::Static,
+                inspect: Some(sub_inspect),
+            });
+
+            // Live Master -> Subordinate Driver Conduit linking the two reactors!
+            let conduit_active = sub_busy || slot_busy;
+            primitives.push(RenderPrimitive::Connector {
+                id: format!("conn_master_to_sub_{}", proj.id),
+                from: IsoCoord::new(bay_x + 3.55, bay_y + 1.90, base_z + 1.75),
+                to: IsoCoord::new(scope_x + 0.60, bay_y + 1.85, base_z + 1.65),
+                color: if sub_waiting {
+                    "#d97706".into()
+                } else if sub_busy {
+                    "#ea580c".into()
+                } else {
+                    "#7c3aed".into()
+                },
+                dashed: !conduit_active,
+                animated: conduit_active,
+            });
+        } else {
+            let role_face = role_label
+                .clone()
+                .unwrap_or_else(|| short_scope_label(slot));
+            let has_explicit_scope = role_label.is_some() || !slot.owned_paths.is_empty();
+            primitives.push(RenderPrimitive::Box {
+                id: format!("pbuilder_scope_{}_{}", proj.id, slot.harness),
+                node_id: host_node_id.to_string(),
+                x: scope_x,
+                y: scope_y,
+                z: base_z + 0.50,
+                w: scope_w,
+                d: scope_d,
+                h: if has_explicit_scope { 0.96 } else { 0.62 },
+                palette: if has_explicit_scope {
+                    sig_pal
+                } else {
+                    IsoPalette::Grey
+                },
+                opacity: if has_explicit_scope { 0.96 } else { 0.72 },
+                dashed: !has_explicit_scope,
+                struck: false,
+                face_label: Some(shorten_wt_label(&role_face, 12)),
+                anim: AnimHint::Static,
                 inspect: Some(InspectInfo {
-                    title: format!("Composed Skills — {}", slot.harness),
-                    badge: format!("{} SKILL(S)", slot.skills.len()),
-                    accent: "#0e7490".into(),
-                    subtitle: Some(format!("Context policy: {}", slot.context_policy)),
+                    title: format!("Builder Role & Scope — {}", slot.harness),
+                    badge: role_label.clone().unwrap_or_else(|| "GENERAL".into()),
+                    accent: sig_accent.into(),
+                    subtitle: Some(owned_summary.clone()),
                     body: Some(
-                        slot.skills
-                            .iter()
-                            .map(|s| format!("• {s}"))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
+                        "Explicit file-scope ownership enforced by `broker_lease` so concurrent builders never clobber sibling edits."
+                            .into(),
                     ),
                     fields: vec![
                         ("Harness".into(), slot.harness.clone()),
                         ("Access".into(), slot.access.clone()),
                         ("Context Policy".into(), slot.context_policy.clone()),
+                        (
+                            "Composed Skills".into(),
+                            if slot.skills.is_empty() {
+                                "(none)".into()
+                            } else {
+                                slot.skills.join(", ")
+                            },
+                        ),
+                        ("Owned Paths".into(), owned_summary),
+                        (
+                            "Worktree".into(),
+                            slot.worktree_path
+                                .clone()
+                                .unwrap_or_else(|| "(shared repo, disjoint paths)".into()),
+                        ),
                     ],
                 }),
             });
+
+            // D1b. Composed Skills Cartridge stacked cleanly atop Scope Module
+            if !slot.skills.is_empty() {
+                let skill_z = base_z + if has_explicit_scope { 1.48 } else { 1.14 };
+                primitives.push(RenderPrimitive::Box {
+                    id: format!("pbuilder_skills_{}_{}", proj.id, slot.harness),
+                    node_id: host_node_id.to_string(),
+                    x: scope_x + 0.35,
+                    y: scope_y + 0.22,
+                    z: skill_z,
+                    w: (scope_w - 0.7).max(1.8),
+                    d: (scope_d - 0.44).max(1.0),
+                    h: 0.44,
+                    palette: IsoPalette::Cyan,
+                    opacity: 0.98,
+                    dashed: false,
+                    struck: false,
+                    face_label: Some(format!("{}sk", slot.skills.len())),
+                    anim: AnimHint::DropIn,
+                    inspect: Some(InspectInfo {
+                        title: format!("Composed Skills — {}", slot.harness),
+                        badge: format!("{} SKILL(S)", slot.skills.len()),
+                        accent: "#0e7490".into(),
+                        subtitle: Some(format!("Context policy: {}", slot.context_policy)),
+                        body: Some(
+                            slot.skills
+                                .iter()
+                                .map(|s| format!("• {s}"))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                        fields: vec![
+                            ("Harness".into(), slot.harness.clone()),
+                            ("Access".into(), slot.access.clone()),
+                            ("Context Policy".into(), slot.context_policy.clone()),
+                        ],
+                    }),
+                });
+            }
         }
 
         // D2. Git Workspace / Worktree Dock Module

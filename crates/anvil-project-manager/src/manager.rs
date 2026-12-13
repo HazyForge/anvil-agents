@@ -12,18 +12,21 @@ use anvil_categorizer::{
 };
 use anvil_messages::{BurstId, DEFAULT_CHAT_DESTINATION, HistoryStore};
 use anvil_projects::{
-    AgentTrigger, ContextPolicy, HUMAN_TRIER_AGENT_NAME, HarnessKind, LOCAL_WORKER_ID, LeaseAccess,
-    LeaseState, NewWorkItem, NodePlacementDecision, ProjectId, ProjectRegistry,
-    ProjectSignalPacket, ProjectSignalSourceKind, PropertyState, ScheduleTarget, ScheduledTask,
-    StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
+    AgentTrigger, ContextPolicy, DEFAULT_MASTER_PAIR_SPEC, HUMAN_TRIER_AGENT_NAME, HarnessKind,
+    LOCAL_WORKER_ID, LeaseAccess, LeaseState, MasterHarnessSpec, NewWorkItem,
+    NodePlacementDecision, ProjectId, ProjectRegistry, ProjectSignalPacket,
+    ProjectSignalSourceKind, PropertyState, ScheduleTarget, ScheduledTask, StackLease,
+    ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
     WorkspaceBinding, WorkspaceReplica, is_human_trier_agent, resolve_node_placement,
     resolve_node_placement_detailed,
 };
 use anvil_tools::{CompositionRole, ProjectManagerTool};
 use anvil_workers::{
-    BuilderLaunchScope, DispatchMode, REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorktreeInfo,
-    describe_harness_isolation, inspect_local_worktrees, read_project_root_instructions,
-    render_composed_skills_markdown, resolve_skill_sources,
+    BuilderLaunchScope, DispatchMode, MASTER_ACTIVE_PLAYBOOKS_PREFIX,
+    MASTER_ACTIVE_PLAYBOOKS_SUFFIX, MASTER_ONLY_CONTRACT_END, MASTER_ONLY_CONTRACT_START,
+    REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorktreeInfo, describe_harness_isolation,
+    inspect_local_worktrees, read_project_root_instructions, render_composed_skills_markdown,
+    resolve_skill_sources,
 };
 use async_trait::async_trait;
 use harness::openai::response_model;
@@ -31,7 +34,7 @@ use harness::prelude::*;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::process_context::compose_project_contexts;
+use crate::process_context::{compose_project_contexts, compose_project_contexts_with_model};
 use crate::specialist::{SpecialistRuntimeDeps, run_specialist_agent};
 
 const MAX_NEGOTIATION_ROUNDS: u8 = 2;
@@ -157,11 +160,12 @@ pub trait ProjectBuilderQuestionPort: Send + Sync {
     ) -> std::result::Result<String, String>;
 }
 
-pub(crate) const ALL_LOCAL_HARNESSES: [HarnessKind; 4] = [
+pub(crate) const ALL_LOCAL_HARNESSES: [HarnessKind; 5] = [
     HarnessKind::Codex,
     HarnessKind::Claude,
     HarnessKind::Agy,
     HarnessKind::Pi,
+    HarnessKind::Master,
 ];
 
 /// Compact, stable, cache-friendly core Project Floor Agent system prompt (AA-012).
@@ -172,7 +176,7 @@ pub const PROJECT_FLOOR_SYSTEM_PROMPT: &str = r#"You are the unified Project Man
 You are the SOLE writer to the project's `ProjectStack` and `StackLease`s.
 
 1. Stack & Single-Owner `StackLease` Protocol:
-   - Distinct builder harnesses (`codex`, `claude`, `agy`, `pi`) may hold at most 1 open lease each (`Active|Negotiating|WaitingForUser|Settled|Released`).
+   - Distinct builder harnesses (`codex`, `claude`, `agy`, `pi`, `master`) may hold at most 1 open lease each (`Active|Negotiating|WaitingForUser|Settled|Released`). `master` is a native paired harness where one coding harness drives another (default `agy:gemini-4-neon-high -> codex:gpt-6.3-astra`; pass custom `<master>:<model> -> <subordinate>:<model>` via `model`).
    - Concurrent `read_write` leases MUST claim distinct `claimed_work_ids` and disjoint `owned_paths` (empty `owned_paths` = exclusive lock on that worktree); use `coordinate_worktrees(action="create")` only when overlapping edits must run concurrently.
    - `access="read_only"` leases never conflict and enforce read-only builder tools.
    - Builders start clean (`context_policy="strict"`) with Anvil-composed `GUARDRAIL`/`LAW`/`GUIDANCE` contexts and `stack-contract.md`. Operator `LAW`s override conflicting built-in defaults.
@@ -819,7 +823,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "origin": { "type": ["string", "null"], "description": "Optional origin tag ('user', 'internal:pm_qa_review', or 'internal:<source_id>')" },
                             "creation_reason": { "type": ["string", "null"], "description": "Concise explanation of why this work item was created (e.g. user request, QA regression follow-up, dependency split)." },
                             "depends_on": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Optional list of upstream work item IDs (e.g. ['wi-1']) that must complete before this item runs." },
-                            "required_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "ONLY set when explicitly demanded; otherwise null." },
+                            "required_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", "master", null], "description": "ONLY set when explicitly demanded; otherwise null." },
                             "required_model": { "type": ["string", "null"], "description": "ONLY set when explicitly demanded; otherwise null." }
                         },
                         "required": ["title", "prompt", "priority"],
@@ -1605,7 +1609,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "harness": {
                                 "type": ["string", "null"],
-                                "enum": ["pi", "codex", "claude", "agy", null],
+                                "enum": ["pi", "codex", "claude", "agy", "master", null],
                                 "description": "Target builder harness for this lease (defaults to project preferred_harness)"
                             },
                             "role": {
@@ -1881,6 +1885,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                                 allowed_tools: Vec::new(),
                                                 disallowed_tools: Vec::new(),
                                                 owned_paths: lease.owned_paths.clone(),
+                                                extra_env: Default::default(),
                                             },
                                         )
                                         .await
@@ -1957,7 +1962,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "target_harness": {
                                 "type": ["string", "null"],
-                                "enum": ["pi", "codex", "claude", "agy", null],
+                                "enum": ["pi", "codex", "claude", "agy", "master", null],
                                 "description": "Optional builder harness whose work/worktree is being audited or checked"
                             }
                         },
@@ -2124,7 +2129,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "required_harness": {
                                 "type": ["string", "null"],
-                                "enum": ["pi", "codex", "claude", "agy", null],
+                                "enum": ["pi", "codex", "claude", "agy", "master", null],
                                 "description": "Optional hard builder harness constraint when this task fires (PM MUST oblige)."
                             },
                             "required_model": {
@@ -3250,8 +3255,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         json!({
                             "type": "object",
                             "properties": {
-                                "harness": { "type": "string", "enum": ["pi", "codex", "claude", "agy"] },
-                                "model": { "type": ["string", "null"], "description": "Optional model override; null uses harness default (e.g. google-ai-ultra/gemini-4-neon for pi, claude-opus-5-5 for claude, gpt-6.3-astra for codex, gemini-4-neon-high for agy)" }
+                                "harness": { "type": "string", "enum": ["pi", "codex", "claude", "agy", "master"] },
+                                "model": { "type": ["string", "null"], "description": "Optional model override; null uses harness default (e.g. google-ai-ultra/gemini-4-neon for pi, claude-opus-5-5 for claude, gpt-6.3-astra for codex, gemini-4-neon-high for agy, or 'agy:gemini-4-neon-high -> codex:gpt-6.3-astra' / 'neon->astra' for master)" }
                             },
                             "required": ["harness"],
                             "additionalProperties": false
@@ -3264,7 +3269,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             let raw_h = args["harness"].as_str().unwrap_or("");
                             let Some(harness) = HarnessKind::parse_loose(raw_h) else {
                                 return Ok(ToolOutput::error(format!(
-                                    "unsupported builder harness '{raw_h}' (supported: pi, codex, claude, agy)"
+                                    "unsupported builder harness '{raw_h}' (supported: pi, codex, claude, agy, master)"
                                 )));
                             };
                             let model = args["model"].as_str().map(str::to_string);
@@ -3307,8 +3312,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 },
                                 "harness": {
                                     "type": ["string", "null"],
-                                    "enum": ["pi", "codex", "claude", "agy", null],
-                                    "description": "Target builder harness (e.g. 'codex' for Rust backend, 'claude' for Vite UI). Defaults to the work item's agent_name or project default."
+                                    "enum": ["pi", "codex", "claude", "agy", "master", null],
+                                    "description": "Target builder harness (e.g. 'codex' for Rust backend, 'claude' for Vite UI, 'master' for one harness driving another like Neon -> GPT-6.3 Astra). Defaults to the work item's agent_name or project default."
                                 },
                                 "model": {
                                     "type": ["string", "null"],
@@ -3394,7 +3399,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "properties": {
                                 "work_ids": { "type": "array", "items": { "type": "string" } },
                                 "prompt": { "type": "string" },
-                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null] }
+                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", "master", null] }
                             },
                             "required": ["work_ids", "prompt"],
                             "additionalProperties": false
@@ -3443,7 +3448,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "properties": {
                                 "prompt": { "type": "string", "description": "Urgent redirection message for the active builder" },
                                 "reason": { "type": "string", "description": "Why mid-run steering was unavoidable" },
-                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "Optional target harness to steer" }
+                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", "master", null], "description": "Optional target harness to steer" }
                             },
                             "required": ["prompt", "reason"],
                             "additionalProperties": false
@@ -3480,7 +3485,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "type": "object",
                             "properties": {
                                 "reason": { "type": "string" },
-                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "Optional target builder harness to abort (defaults to project preferred_harness)" }
+                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", "master", null], "description": "Optional target builder harness to abort (defaults to project preferred_harness)" }
                             },
                             "required": ["reason"],
                             "additionalProperties": false
@@ -3703,7 +3708,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "properties": {
                                 "message": { "type": "string", "description": "Concise negotiation question/proposal for the builder" },
                                 "reason": { "type": "string", "description": "Why negotiation is needed against the current lease" },
-                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", null], "description": "Optional target builder harness to negotiate with" }
+                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", "master", null], "description": "Optional target builder harness to negotiate with" }
                             },
                             "required": ["message", "reason"],
                             "additionalProperties": false
@@ -5110,17 +5115,19 @@ pub(crate) async fn render_builder_context_snapshot(
     if let Some(workers) = workers
         && let Some(binding) = proj.properties.git_repo.as_acquired()
     {
-        let (s_pi, s_codex, s_claude, s_agy) = tokio::join!(
+        let (s_pi, s_codex, s_claude, s_agy, s_master) = tokio::join!(
             workers.thread_snapshot(project_id, &binding.worker_id, HarnessKind::Pi),
             workers.thread_snapshot(project_id, &binding.worker_id, HarnessKind::Codex),
             workers.thread_snapshot(project_id, &binding.worker_id, HarnessKind::Claude),
             workers.thread_snapshot(project_id, &binding.worker_id, HarnessKind::Agy),
+            workers.thread_snapshot(project_id, &binding.worker_id, HarnessKind::Master),
         );
         for (h, res) in [
             (HarnessKind::Pi, s_pi),
             (HarnessKind::Codex, s_codex),
             (HarnessKind::Claude, s_claude),
             (HarnessKind::Agy, s_agy),
+            (HarnessKind::Master, s_master),
         ] {
             if let Ok(Some(snap)) = res {
                 any_live_thread = true;
@@ -5133,6 +5140,19 @@ pub(crate) async fn render_builder_context_snapshot(
                     snap.pending_steering,
                     snap.pending_follow_up
                 ));
+                if let Some(ref ps) = snap.paired_state {
+                    out.push_str(&format!(
+                        "  paired_pair: master={}:{} ({}) -> sub={}:{} ({}) | mode={} | handoffs={}\n",
+                        ps.master_harness.as_str(),
+                        ps.master_model,
+                        ps.master_status.as_str(),
+                        ps.subordinate_harness.as_str(),
+                        ps.subordinate_model,
+                        ps.subordinate_status.as_str(),
+                        ps.master_access.short_tag(),
+                        ps.handoff_count
+                    ));
+                }
                 if !snap.rolling_summary.trim().is_empty() {
                     out.push_str(&format!("- managed_thread_summary[{h}]:\n"));
                     for line in snap
@@ -7718,6 +7738,7 @@ async fn dispatch_to_builder(
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
             owned_paths: lease.owned_paths.clone(),
+            extra_env: Default::default(),
         }
     } else {
         BuilderLaunchScope {
@@ -7729,6 +7750,7 @@ async fn dispatch_to_builder(
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
             owned_paths: target.owned_paths.clone().unwrap_or_default(),
+            extra_env: Default::default(),
         }
     };
     if let Err(e) = workers
@@ -8097,15 +8119,44 @@ pub async fn build_stack_contract_markdown_for_harness(
         .as_ref()
         .map(|l| l.skills.clone())
         .unwrap_or_default();
+    let master_spec = if target_harness.is_master() {
+        let raw_model = if snap.project.properties.preferred_harness.is_master() {
+            snap.project.properties.preferred_model.as_str()
+        } else {
+            DEFAULT_MASTER_PAIR_SPEC
+        };
+        Some(MasterHarnessSpec::parse_or_default(raw_model))
+    } else {
+        None
+    };
+    let builder_harness_for_ctx = master_spec
+        .as_ref()
+        .map(|s| s.subordinate_harness.as_str())
+        .unwrap_or_else(|| target_harness.as_str());
     let composed_bundle = compose_project_contexts(
         registry,
         Some(project_id),
         &[],
         &lease_skills,
         CompositionRole::Builder,
-        Some(target_harness.as_str()),
+        Some(builder_harness_for_ctx),
     )
     .await;
+    let master_driver_bundle = match master_spec.as_ref() {
+        Some(spec) => Some(
+            compose_project_contexts_with_model(
+                registry,
+                Some(project_id),
+                &[],
+                &[],
+                CompositionRole::MasterDriver,
+                Some(spec.subordinate_harness.as_str()),
+                Some(spec.subordinate_model.as_str()),
+            )
+            .await,
+        ),
+        None => None,
+    };
     let effective_skills = composed_bundle.skill_names();
 
     let mut md = String::new();
@@ -8149,6 +8200,22 @@ pub async fn build_stack_contract_markdown_for_harness(
     if !composed_bundle.prompt_markdown.is_empty() {
         md.push_str(&composed_bundle.prompt_markdown);
         md.push('\n');
+    }
+
+    if let Some(ref drv_bundle) = master_driver_bundle {
+        let playbook_ids: Vec<&str> = drv_bundle.active.iter().map(|c| c.id.as_str()).collect();
+        if !playbook_ids.is_empty() {
+            md.push_str(&format!(
+                "{MASTER_ACTIVE_PLAYBOOKS_PREFIX} {} {MASTER_ACTIVE_PLAYBOOKS_SUFFIX}\n",
+                playbook_ids.join(", ")
+            ));
+        }
+        if !drv_bundle.prompt_markdown.is_empty() {
+            md.push_str(&format!(
+                "{MASTER_ONLY_CONTRACT_START}\n{}\n{MASTER_ONLY_CONTRACT_END}\n\n",
+                drv_bundle.prompt_markdown
+            ));
+        }
     }
 
     md.push_str("## Active Brokered Lease\n");

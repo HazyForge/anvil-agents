@@ -13,6 +13,7 @@ pub mod codex_local;
 pub mod codex_sessions;
 pub mod error;
 pub mod fs_inspect;
+pub mod master_local;
 pub mod pi_local;
 pub mod pi_sessions;
 pub mod ports;
@@ -57,6 +58,12 @@ pub use fs_inspect::{
     resolve_jailed_path, resolve_jailed_path_or_root, resolve_local_project_worktree_path,
     run_git_string, scan_local_workspace_tree, truncate_utf8,
 };
+pub use master_local::{
+    DriverBridgeEnvelope, DriverBridgeRequest, DriverBridgeResponse, MASTER_ACTIVE_PLAYBOOKS_PREFIX,
+    MASTER_ACTIVE_PLAYBOOKS_SUFFIX, MASTER_ONLY_CONTRACT_END, MASTER_ONLY_CONTRACT_START,
+    MasterHarnessAdapter, PendingSubordinateQuestion, extract_active_playbooks_from_contract,
+    send_driver_bridge_request, split_master_and_subordinate_contract, stage_anvil_drive_shim,
+};
 pub use pi_local::{
     DEFAULT_PI_MODEL, PiLocalAdapter, extract_pi_message_usage, normalize_pi_model,
     parse_pi_extension_ui_request, parse_pi_rpc_event, split_provider_model,
@@ -70,10 +77,10 @@ pub use ports::WorkerHarnessAdapter;
 pub use registry::{REMOTE_SCRATCH_PREFIX, WorkerHostEntry, WorkerRegistry};
 pub use runtime::{HarnessCapabilities, ManagedRuntimeState, parse_provider_backoff_stderr_line};
 pub use skills::{
-    AvailableSkillInfo, BuilderLaunchScope, ResolvedSkill, describe_harness_isolation,
-    discover_available_skills, read_project_root_instructions, render_composed_skills_markdown,
-    resolve_skill_sources, stage_codex_ephemeral_isolated_home, stage_codex_isolated_home,
-    stage_pi_isolated_agent_dir,
+    AvailableSkillInfo, BuilderLaunchScope, ResolvedSkill, apply_launch_scope_extra_env,
+    describe_harness_isolation, discover_available_skills, read_project_root_instructions,
+    render_composed_skills_markdown, resolve_skill_sources, stage_codex_ephemeral_isolated_home,
+    stage_codex_isolated_home, stage_pi_isolated_agent_dir,
 };
 pub use types::{
     BuilderQuestionAnswer, BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution,

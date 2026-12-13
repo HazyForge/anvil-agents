@@ -659,7 +659,10 @@ impl PeerMeshManager {
                 HarnessKind::Codex,
                 HarnessKind::Claude,
                 HarnessKind::Agy,
+                HarnessKind::Master,
             ];
+        } else if !harnesses.contains(&HarnessKind::Master) {
+            harnesses.push(HarnessKind::Master);
         }
 
         let mut registered_any = false;

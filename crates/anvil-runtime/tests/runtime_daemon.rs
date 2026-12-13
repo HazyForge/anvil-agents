@@ -1121,6 +1121,7 @@ async fn builder_runtime_error_updates_tracked_thread_and_wakes_pm_once_for_dupl
                 active_tool: None,
                 active_turn_id: None,
                 provider_backoff: None,
+                paired_state: None,
                 cursor: 0,
                 rolling_summary: String::new(),
                 active_work_ids: Vec::new(),
