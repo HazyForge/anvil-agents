@@ -35,7 +35,7 @@ struct QueueReceiptCardView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if receipt.items.count >= 2 {
+            if receipt.items.count >= 2 || (receipt.status == "completed" && !receipt.items.isEmpty) {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(receipt.items, id: \.self) { item in
                         HStack(spacing: 8) {
@@ -46,7 +46,7 @@ struct QueueReceiptCardView: View {
                             Spacer()
                             Text(item.status.replacingOccurrences(of: "_", with: " "))
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(item.status == "completed" ? .mint : .secondary)
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -57,9 +57,9 @@ struct QueueReceiptCardView: View {
             }
 
             if let nextStep = receipt.nextStep, !nextStep.isEmpty {
-                Text("Next: \(nextStep)")
+                Text("\(receipt.status == "completed" ? "Status" : "Next"): \(nextStep)")
                     .font(.caption2)
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(receipt.status == "completed" ? .mint : .blue)
                     .padding(.top, 2)
             }
         }

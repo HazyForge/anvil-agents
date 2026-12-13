@@ -679,7 +679,8 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
     func replyToPending(pendingMessageId: String, replyText: String) 
     
     /**
-     * Retry a previously failed optimistic send using its original `idempotency_key`.
+     * Retry a previously failed optimistic send OR a post-ingest message whose LLM processing failed
+     * (without duplicating the message in daemon history).
      */
     func retryFailedMessage(localId: String) 
     
@@ -688,6 +689,11 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
      * Works identically whether targeting a Follower (Arch Linux) or Leader (WSL).
      */
     func sendMessage(content: String) 
+    
+    /**
+     * Persist the unsent draft text under the currently active profile (isolated across profile switches).
+     */
+    func setDraft(text: String) 
     
     /**
      * Attach a visual-shell observer and immediately push the current state snapshot.
@@ -912,7 +918,8 @@ open func replyToPending(pendingMessageId: String, replyText: String)  {try! rus
 }
     
     /**
-     * Retry a previously failed optimistic send using its original `idempotency_key`.
+     * Retry a previously failed optimistic send OR a post-ingest message whose LLM processing failed
+     * (without duplicating the message in daemon history).
      */
 open func retryFailedMessage(localId: String)  {try! rustCall() {
         uniffiCallStatus in
@@ -932,6 +939,18 @@ open func sendMessage(content: String)  {try! rustCall() {
     uniffi_anvil_mobile_core_fn_method_anvilmobileclient_send_message(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(content),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Persist the unsent draft text under the currently active profile (isolated across profile switches).
+     */
+open func setDraft(text: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_set_draft(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(text),uniffiCallStatus
     )
 }
 }
@@ -1025,11 +1044,15 @@ public struct MobileChatMessage: Equatable, Hashable {
     public var requiresReply: Bool
     public var deliveryState: MobileDeliveryState
     public var idempotencyKey: String?
+    public var processingError: String?
+    public var failedStage: String?
+    public var actionableHint: String?
+    public var retryable: Bool
     public var createdAtEpochMs: Int64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, seq: UInt64, senderKind: MobileSenderKind, senderLabel: String, content: String, projectId: String?, lane: String?, receipts: [MobileQueueReceipt], questionPrompts: [MobileQuestionPrompt], requiresReply: Bool, deliveryState: MobileDeliveryState, idempotencyKey: String?, createdAtEpochMs: Int64) {
+    public init(id: String, seq: UInt64, senderKind: MobileSenderKind, senderLabel: String, content: String, projectId: String?, lane: String?, receipts: [MobileQueueReceipt], questionPrompts: [MobileQuestionPrompt], requiresReply: Bool, deliveryState: MobileDeliveryState, idempotencyKey: String?, processingError: String?, failedStage: String?, actionableHint: String?, retryable: Bool, createdAtEpochMs: Int64) {
         self.id = id
         self.seq = seq
         self.senderKind = senderKind
@@ -1042,6 +1065,10 @@ public struct MobileChatMessage: Equatable, Hashable {
         self.requiresReply = requiresReply
         self.deliveryState = deliveryState
         self.idempotencyKey = idempotencyKey
+        self.processingError = processingError
+        self.failedStage = failedStage
+        self.actionableHint = actionableHint
+        self.retryable = retryable
         self.createdAtEpochMs = createdAtEpochMs
     }
 
@@ -1073,6 +1100,10 @@ public struct FfiConverterTypeMobileChatMessage: FfiConverterRustBuffer {
                 requiresReply: FfiConverterBool.read(from: &buf), 
                 deliveryState: FfiConverterTypeMobileDeliveryState.read(from: &buf), 
                 idempotencyKey: FfiConverterOptionString.read(from: &buf), 
+                processingError: FfiConverterOptionString.read(from: &buf), 
+                failedStage: FfiConverterOptionString.read(from: &buf), 
+                actionableHint: FfiConverterOptionString.read(from: &buf), 
+                retryable: FfiConverterBool.read(from: &buf), 
                 createdAtEpochMs: FfiConverterInt64.read(from: &buf)
         )
     }
@@ -1090,6 +1121,10 @@ public struct FfiConverterTypeMobileChatMessage: FfiConverterRustBuffer {
         FfiConverterBool.write(value.requiresReply, into: &buf)
         FfiConverterTypeMobileDeliveryState.write(value.deliveryState, into: &buf)
         FfiConverterOptionString.write(value.idempotencyKey, into: &buf)
+        FfiConverterOptionString.write(value.processingError, into: &buf)
+        FfiConverterOptionString.write(value.failedStage, into: &buf)
+        FfiConverterOptionString.write(value.actionableHint, into: &buf)
+        FfiConverterBool.write(value.retryable, into: &buf)
         FfiConverterInt64.write(value.createdAtEpochMs, into: &buf)
     }
 }
@@ -1118,10 +1153,15 @@ public struct MobileChatSnapshot: Equatable, Hashable {
     public var serverUrl: String
     public var destination: String
     public var deviceLabel: String?
+    public var activeProfileId: String
+    public var activeProfileName: String
+    public var stateEpoch: UInt64
+    public var draftText: String
     public var cluster: MobileClusterSummary?
     public var availableWorkers: [MobileWorkerHost]
     public var selectedWorker: String?
     public var activity: MobileChatActivity
+    public var syncProgress: MobileSyncProgress?
     public var messages: [MobileChatMessage]
     public var pendingReplies: [MobilePendingReply]
     public var hasMoreHistory: Bool
@@ -1130,15 +1170,20 @@ public struct MobileChatSnapshot: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(connectionPhase: MobileConnectionPhase, serverUrl: String, destination: String, deviceLabel: String?, cluster: MobileClusterSummary?, availableWorkers: [MobileWorkerHost], selectedWorker: String?, activity: MobileChatActivity, messages: [MobileChatMessage], pendingReplies: [MobilePendingReply], hasMoreHistory: Bool, isLoadingHistory: Bool, lastError: String?) {
+    public init(connectionPhase: MobileConnectionPhase, serverUrl: String, destination: String, deviceLabel: String?, activeProfileId: String, activeProfileName: String, stateEpoch: UInt64, draftText: String, cluster: MobileClusterSummary?, availableWorkers: [MobileWorkerHost], selectedWorker: String?, activity: MobileChatActivity, syncProgress: MobileSyncProgress?, messages: [MobileChatMessage], pendingReplies: [MobilePendingReply], hasMoreHistory: Bool, isLoadingHistory: Bool, lastError: String?) {
         self.connectionPhase = connectionPhase
         self.serverUrl = serverUrl
         self.destination = destination
         self.deviceLabel = deviceLabel
+        self.activeProfileId = activeProfileId
+        self.activeProfileName = activeProfileName
+        self.stateEpoch = stateEpoch
+        self.draftText = draftText
         self.cluster = cluster
         self.availableWorkers = availableWorkers
         self.selectedWorker = selectedWorker
         self.activity = activity
+        self.syncProgress = syncProgress
         self.messages = messages
         self.pendingReplies = pendingReplies
         self.hasMoreHistory = hasMoreHistory
@@ -1166,10 +1211,15 @@ public struct FfiConverterTypeMobileChatSnapshot: FfiConverterRustBuffer {
                 serverUrl: FfiConverterString.read(from: &buf), 
                 destination: FfiConverterString.read(from: &buf), 
                 deviceLabel: FfiConverterOptionString.read(from: &buf), 
+                activeProfileId: FfiConverterString.read(from: &buf), 
+                activeProfileName: FfiConverterString.read(from: &buf), 
+                stateEpoch: FfiConverterUInt64.read(from: &buf), 
+                draftText: FfiConverterString.read(from: &buf), 
                 cluster: FfiConverterOptionTypeMobileClusterSummary.read(from: &buf), 
                 availableWorkers: FfiConverterSequenceTypeMobileWorkerHost.read(from: &buf), 
                 selectedWorker: FfiConverterOptionString.read(from: &buf), 
                 activity: FfiConverterTypeMobileChatActivity.read(from: &buf), 
+                syncProgress: FfiConverterOptionTypeMobileSyncProgress.read(from: &buf), 
                 messages: FfiConverterSequenceTypeMobileChatMessage.read(from: &buf), 
                 pendingReplies: FfiConverterSequenceTypeMobilePendingReply.read(from: &buf), 
                 hasMoreHistory: FfiConverterBool.read(from: &buf), 
@@ -1183,10 +1233,15 @@ public struct FfiConverterTypeMobileChatSnapshot: FfiConverterRustBuffer {
         FfiConverterString.write(value.serverUrl, into: &buf)
         FfiConverterString.write(value.destination, into: &buf)
         FfiConverterOptionString.write(value.deviceLabel, into: &buf)
+        FfiConverterString.write(value.activeProfileId, into: &buf)
+        FfiConverterString.write(value.activeProfileName, into: &buf)
+        FfiConverterUInt64.write(value.stateEpoch, into: &buf)
+        FfiConverterString.write(value.draftText, into: &buf)
         FfiConverterOptionTypeMobileClusterSummary.write(value.cluster, into: &buf)
         FfiConverterSequenceTypeMobileWorkerHost.write(value.availableWorkers, into: &buf)
         FfiConverterOptionString.write(value.selectedWorker, into: &buf)
         FfiConverterTypeMobileChatActivity.write(value.activity, into: &buf)
+        FfiConverterOptionTypeMobileSyncProgress.write(value.syncProgress, into: &buf)
         FfiConverterSequenceTypeMobileChatMessage.write(value.messages, into: &buf)
         FfiConverterSequenceTypeMobilePendingReply.write(value.pendingReplies, into: &buf)
         FfiConverterBool.write(value.hasMoreHistory, into: &buf)
@@ -1942,6 +1997,71 @@ public func FfiConverterTypeMobileStructuredQuestion_lift(_ buf: RustBuffer) thr
 
 
 /**
+ * Event-log synchronization progress surfaced while paginated replay or gap recovery is active.
+ */
+public struct MobileSyncProgress: Equatable, Hashable {
+    public var replayedCount: UInt64
+    public var totalToReplay: UInt64
+    public var lastReplayedSeq: UInt64
+    public var isSyncing: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(replayedCount: UInt64, totalToReplay: UInt64, lastReplayedSeq: UInt64, isSyncing: Bool) {
+        self.replayedCount = replayedCount
+        self.totalToReplay = totalToReplay
+        self.lastReplayedSeq = lastReplayedSeq
+        self.isSyncing = isSyncing
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileSyncProgress: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileSyncProgress: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileSyncProgress {
+        return
+            try MobileSyncProgress(
+                replayedCount: FfiConverterUInt64.read(from: &buf), 
+                totalToReplay: FfiConverterUInt64.read(from: &buf), 
+                lastReplayedSeq: FfiConverterUInt64.read(from: &buf), 
+                isSyncing: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileSyncProgress, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.replayedCount, into: &buf)
+        FfiConverterUInt64.write(value.totalToReplay, into: &buf)
+        FfiConverterUInt64.write(value.lastReplayedSeq, into: &buf)
+        FfiConverterBool.write(value.isSyncing, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSyncProgress_lift(_ buf: RustBuffer) throws -> MobileSyncProgress {
+    return try FfiConverterTypeMobileSyncProgress.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileSyncProgress_lower(_ value: MobileSyncProgress) -> RustBuffer {
+    return FfiConverterTypeMobileSyncProgress.lower(value)
+}
+
+
+/**
  * One cluster machine available to host/build project workspaces (e.g. `ubuntu-wsl`, `archlinux`, `mac-studio`).
  */
 public struct MobileWorkerHost: Equatable, Hashable {
@@ -2042,6 +2162,8 @@ public enum MobileChatActivity: Equatable, Hashable {
     case thinking(summary: String
     )
     case composing
+    case failed(stage: String, summary: String
+    )
 
 
 
@@ -2073,6 +2195,9 @@ public struct FfiConverterTypeMobileChatActivity: FfiConverterRustBuffer {
         
         case 4: return .composing
         
+        case 5: return .failed(stage: try FfiConverterString.read(from: &buf), summary: try FfiConverterString.read(from: &buf)
+        )
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -2098,6 +2223,12 @@ public struct FfiConverterTypeMobileChatActivity: FfiConverterRustBuffer {
         case .composing:
             writeInt(&buf, Int32(4))
         
+        
+        case let .failed(stage,summary):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(stage, into: &buf)
+            FfiConverterString.write(summary, into: &buf)
+            
         }
     }
 }
@@ -2710,6 +2841,30 @@ fileprivate struct FfiConverterOptionTypeMobileQuestionPrompt: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeMobileSyncProgress: FfiConverterRustBuffer {
+    typealias SwiftType = MobileSyncProgress?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileSyncProgress.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileSyncProgress.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
     typealias SwiftType = [String]
 
@@ -3005,10 +3160,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_reply_to_pending() != 37053) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_retry_failed_message() != 65013) {
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_retry_failed_message() != 51763) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_send_message() != 36528) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_set_draft() != 15237) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_set_observer() != 30188) {

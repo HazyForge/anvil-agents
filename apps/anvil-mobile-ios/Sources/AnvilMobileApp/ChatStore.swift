@@ -23,6 +23,7 @@ final class ChatStore {
     var availableWorkers: [MobileWorkerHost] = []
     var selectedWorker: String? = nil
     var activity: MobileChatActivity = .idle
+    var syncProgress: MobileSyncProgress? = nil
     var messages: [MobileChatMessage] = []
     var pendingReplies: [MobilePendingReply] = []
     var hasMoreHistory: Bool = false
@@ -31,6 +32,8 @@ final class ChatStore {
 
     @ObservationIgnored private let core: AnvilMobileClient
     @ObservationIgnored private var observerBridge: ObserverBridge?
+    @ObservationIgnored private var stateEpoch: UInt64 = 0
+    @ObservationIgnored private var hasAppliedSnapshot: Bool = false
 
     init(core: AnvilMobileClient = AnvilMobileClient(destination: nil), autoRestoreCredentials: Bool = true) {
         self.core = core
@@ -173,33 +176,73 @@ final class ChatStore {
     func unpair() {
         core.clearAndDisconnect()
         KeychainStore.delete()
+        draftText = ""
         isPaired = false
         pairingError = nil
     }
 
     private func apply(_ snapshot: MobileChatSnapshot) {
-        connectionPhase = snapshot.connectionPhase
-        activeProfileId = snapshot.activeProfileId
-        activeProfileName = snapshot.activeProfileName
-        draftText = snapshot.draftText
-        if !snapshot.serverUrl.isEmpty {
+        let profileOrEpochChanged = !hasAppliedSnapshot
+            || snapshot.activeProfileId != activeProfileId
+            || snapshot.stateEpoch != stateEpoch
+            || (snapshot.connectionPhase == .disconnected && snapshot.serverUrl.isEmpty)
+        hasAppliedSnapshot = true
+        stateEpoch = snapshot.stateEpoch
+
+        if connectionPhase != snapshot.connectionPhase {
+            connectionPhase = snapshot.connectionPhase
+        }
+        if activeProfileId != snapshot.activeProfileId {
+            activeProfileId = snapshot.activeProfileId
+        }
+        if activeProfileName != snapshot.activeProfileName {
+            activeProfileName = snapshot.activeProfileName
+        }
+        if profileOrEpochChanged && draftText != snapshot.draftText {
+            draftText = snapshot.draftText
+        }
+        if !snapshot.serverUrl.isEmpty && serverURL != snapshot.serverUrl {
             serverURL = snapshot.serverUrl
         }
-        if let label = snapshot.deviceLabel, !label.isEmpty {
+        if let label = snapshot.deviceLabel, !label.isEmpty, deviceLabel != label {
             deviceLabel = label
         }
-        cluster = snapshot.cluster
-        availableWorkers = snapshot.availableWorkers
-        selectedWorker = snapshot.selectedWorker
-        activity = snapshot.activity
-        messages = snapshot.messages
-        pendingReplies = snapshot.pendingReplies
-        hasMoreHistory = snapshot.hasMoreHistory
-        isLoadingHistory = snapshot.isLoadingHistory
-        lastError = snapshot.lastError
+        if cluster != snapshot.cluster {
+            cluster = snapshot.cluster
+        }
+        if availableWorkers != snapshot.availableWorkers {
+            availableWorkers = snapshot.availableWorkers
+        }
+        if selectedWorker != snapshot.selectedWorker {
+            selectedWorker = snapshot.selectedWorker
+        }
+        if activity != snapshot.activity {
+            activity = snapshot.activity
+        }
+        if syncProgress != snapshot.syncProgress {
+            syncProgress = snapshot.syncProgress
+        }
+        if messages != snapshot.messages {
+            messages = snapshot.messages
+        }
+        if pendingReplies != snapshot.pendingReplies {
+            pendingReplies = snapshot.pendingReplies
+        }
+        if hasMoreHistory != snapshot.hasMoreHistory {
+            hasMoreHistory = snapshot.hasMoreHistory
+        }
+        if isLoadingHistory != snapshot.isLoadingHistory {
+            isLoadingHistory = snapshot.isLoadingHistory
+        }
+        if lastError != snapshot.lastError {
+            lastError = snapshot.lastError
+        }
 
         if snapshot.connectionPhase == .authFailed {
-            pairingError = snapshot.lastError ?? "Device token was rejected or revoked. Please pair again."
+            let nextError = snapshot.lastError ?? "Device token was rejected or revoked. Please pair again."
+            if pairingError != nextError {
+                pairingError = nextError
+            }
         }
     }
 

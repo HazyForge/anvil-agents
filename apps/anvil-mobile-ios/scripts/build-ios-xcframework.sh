@@ -24,6 +24,9 @@ if [[ "$PROFILE" == "debug" ]]; then
   TARGET_SUBDIR="debug"
 fi
 
+# Match project.yml deploymentTarget (iOS 17.0) so C/asm crates (e.g. ring) do not inherit the host Xcode SDK version.
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
+
 cd "$REPO_ROOT"
 
 echo "==> Ensuring iOS rustup targets are installed..."

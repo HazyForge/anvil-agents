@@ -52,6 +52,10 @@ struct ChatView: View {
                     )
                 }
 
+                if let sync = store.syncProgress, sync.isSyncing {
+                    SyncProgressBannerView(progress: sync)
+                }
+
                 if store.connectionPhase == .authFailed {
                     AuthErrorBanner(
                         message: store.lastError ?? "Device token revoked.",
@@ -152,7 +156,8 @@ struct ChatView: View {
                 ToolbarItem(placement: .principal) {
                     TopologyHeaderView(
                         phase: store.connectionPhase,
-                        cluster: store.cluster
+                        cluster: store.cluster,
+                        activeProfileName: store.activeProfileName
                     )
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -171,6 +176,7 @@ struct ChatView: View {
                     serverURL: store.serverURL,
                     liveIsoURL: liveIsoURL?.absoluteString ?? "-",
                     deviceLabel: store.deviceLabel,
+                    activeProfileName: store.activeProfileName,
                     phase: store.connectionPhase,
                     cluster: store.cluster,
                     onReconnect: {
@@ -190,6 +196,7 @@ struct ChatView: View {
 private struct TopologyHeaderView: View {
     let phase: MobileConnectionPhase
     let cluster: MobileClusterSummary?
+    let activeProfileName: String
 
     var body: some View {
         VStack(spacing: 1) {
@@ -227,13 +234,46 @@ private struct TopologyHeaderView: View {
         case .disconnected: prefix = "Offline · "
         case .authFailed: prefix = "Auth Failed · "
         }
-        guard let c = cluster else {
-            return prefix.isEmpty ? "Connected" : String(prefix.dropLast(3))
+        let base: String
+        if let c = cluster {
+            if c.role == "follower", let leader = c.leaderLabel, !leader.isEmpty {
+                base = "\(prefix)\(c.nodeLabel) (follower) → \(leader)"
+            } else {
+                base = "\(prefix)\(c.nodeLabel) (\(c.role))"
+            }
+        } else {
+            base = prefix.isEmpty ? "Connected" : String(prefix.dropLast(3))
         }
-        if c.role == "follower", let leader = c.leaderLabel, !leader.isEmpty {
-            return "\(prefix)\(c.nodeLabel) (follower) → \(leader)"
+        let trimmedProfile = activeProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedProfile.isEmpty && trimmedProfile.lowercased() != "main" {
+            return "\(base) · \(trimmedProfile)"
         }
-        return "\(prefix)\(c.nodeLabel) (\(c.role))"
+        return base
+    }
+}
+
+private struct SyncProgressBannerView: View {
+    let progress: MobileSyncProgress
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.mini)
+                .tint(.cyan)
+            Text(labelText)
+                .font(.caption)
+                .foregroundStyle(.cyan)
+                .lineLimit(1)
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color.cyan.opacity(0.1))
+    }
+
+    private var labelText: String {
+        let total = progress.totalToReplay > 0 ? "\(progress.totalToReplay)" : "?"
+        return "Syncing events (\(progress.replayedCount)/\(total))…"
     }
 }
 
@@ -653,6 +693,7 @@ private struct DaemonInfoSheet: View {
     let serverURL: String
     let liveIsoURL: String
     let deviceLabel: String
+    let activeProfileName: String
     let phase: MobileConnectionPhase
     let cluster: MobileClusterSummary?
     let onReconnect: () -> Void
@@ -667,6 +708,7 @@ private struct DaemonInfoSheet: View {
                     LabeledContent("Target Daemon", value: serverURL.isEmpty ? "-" : serverURL)
                     LabeledContent("Live Iso", value: liveIsoURL)
                     LabeledContent("Device", value: deviceLabel)
+                    LabeledContent("Profile", value: activeProfileName.isEmpty ? "Main" : activeProfileName)
                     LabeledContent("State", value: "\(phase)")
                 }
 
