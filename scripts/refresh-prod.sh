@@ -9,13 +9,13 @@ set -euo pipefail
 # WITHOUT wiping persisted state (unless `--fresh-start` is explicitly passed).
 #
 # Usage:
-#   ./scripts/refresh-prod.sh [--skip-ui] [--fresh-start] [--allow-branch] [--leader-ip 10.0.0.83]
+#   ./scripts/refresh-prod.sh [--skip-ui] [--fresh-start] [--allow-branch] [--bind-host 0.0.0.0] [--loopback-only]
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKIP_UI=0
 FRESH_START=0
 ALLOW_BRANCH=0
-LEADER_IP="10.0.0.83"
+BIND_HOST="0.0.0.0"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -31,8 +31,16 @@ while [[ $# -gt 0 ]]; do
       ALLOW_BRANCH=1
       shift
       ;;
+    --bind-host)
+      BIND_HOST="${2:-0.0.0.0}"
+      shift 2
+      ;;
+    --loopback-only)
+      BIND_HOST="127.0.0.1"
+      shift
+      ;;
     --leader-ip)
-      LEADER_IP="${2:-}"
+      # Legacy flag retained as no-op alias; local peer mesh uses loopback.
       shift 2
       ;;
     *)
@@ -130,7 +138,7 @@ Type=simple
 WorkingDirectory=$DATA_DIR
 Environment=PATH=$SERVICE_PATH
 EnvironmentFile=-$HOME/.config/anvil-agents/secrets.env
-ExecStart=$BIN_DIR/anvil-agentd run --data-dir $DATA_DIR --http-bind 127.0.0.1:4180 --advertise http://127.0.0.1:4180 --node-label ubuntu-wsl --mesh static --failover auto --auth-mode paired --peer http://127.0.0.1:4181
+ExecStart=$BIN_DIR/anvil-agentd run --data-dir $DATA_DIR --http-bind ${BIND_HOST}:4180 --advertise http://127.0.0.1:4180 --node-label ubuntu-wsl --mesh static --failover auto --auth-mode paired --peer http://127.0.0.1:4181
 Restart=always
 RestartSec=2
 
@@ -150,7 +158,7 @@ WorkingDirectory=$VIZ_DATA_DIR
 Environment=PATH=$SERVICE_PATH
 EnvironmentFile=-$HOME/.config/anvil-agents/secrets.env
 Environment=ANVIL_DAEMON_SOCKET=%t/anvil-agentd/daemon.sock
-Environment=ANVIL_VIZ_HOST=127.0.0.1
+Environment=ANVIL_VIZ_HOST=${BIND_HOST}
 Environment=ANVIL_VIZ_PORT=4177
 Environment=ANVIL_VIZ_RECORDINGS_DIR=$VIZ_RECORDINGS_DIR
 Environment=ANVIL_VIZ_STATIC_DIR=$PROD_UI_DIR
@@ -229,8 +237,8 @@ echo "  Viz binary:     $BIN_DIR/anvil-viz-server (release)"
 echo "  Studio UI:      $PROD_UI_DIR"
 echo "  Leader data:    $DATA_DIR (persisted)"
 echo "  Recordings:     $VIZ_RECORDINGS_DIR (persisted)"
-echo "  Studio URL:     http://127.0.0.1:4177/ (loopback-bound, remote auth required)"
-echo "  Daemon HTTP:    http://127.0.0.1:4180 (auth_mode=paired, token-authenticated remote)"
+echo "  Studio URL:     http://127.0.0.1:4177/ (bind=${BIND_HOST}:4177, remote auth required)"
+echo "  Daemon HTTP:    http://127.0.0.1:4180 (bind=${BIND_HOST}:4180, auth_mode=paired)"
 echo ""
 curl -sS http://127.0.0.1:4180/v1/cluster | python3 -m json.tool 2>/dev/null || curl -sS http://127.0.0.1:4180/v1/cluster
 echo ""
