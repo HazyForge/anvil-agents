@@ -659,6 +659,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         let reader_task = spawn_codex_stdout_reader(CodexReaderCtx {
             project_id: project_id.clone(),
             worker_id: self.worker_id.clone(),
+            contract_path: self.project_contract_path(project_id),
             stdin: Arc::clone(&stdin_arc),
             pending_rpc: Arc::clone(&pending_rpc),
             pending_user_input: Arc::clone(&pending_user_input),
@@ -997,6 +998,57 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 }
             }
             _ => {
+                // Belt-and-suspenders: if context compaction invalidated the cached developer
+                // stack contract and background re-injection has not completed yet, re-inject the
+                // latest authoritative `stack-contract.md` right before `turn/start`.
+                let needs_contract_reinject = proc_handle
+                    .state
+                    .read()
+                    .await
+                    .last_injected_contract
+                    .is_none();
+                if needs_contract_reinject
+                    && let Some(latest_contract) = self.read_contract_if_present(project_id).await
+                    && proc_handle
+                        .send_rpc(
+                            "thread/inject_items",
+                            json!({
+                                "threadId": thread_id,
+                                "items": [{
+                                    "type": "message",
+                                    "role": "developer",
+                                    "content": [{
+                                        "type": "input_text",
+                                        "text": latest_contract,
+                                    }]
+                                }]
+                            }),
+                        )
+                        .await
+                        .is_ok()
+                {
+                    proc_handle.state.write().await.last_injected_contract =
+                        Some(latest_contract.clone());
+                    let _ = self.raw_events_tx.send(RawHarnessEmit {
+                        project_id: project_id.clone(),
+                        thread_id: thread_id.clone(),
+                        worker_id: self.worker_id.clone(),
+                        harness_kind: HarnessKind::Codex,
+                        event_type: "anvil_contract_reinjected".to_string(),
+                        summary: format!(
+                            "re-injected developer stack contract before turn ({} chars)",
+                            latest_contract.len()
+                        ),
+                        raw_json: json!({
+                            "type": "anvil_contract_reinjected",
+                            "trigger": "dispatch_after_compaction",
+                            "method": "thread/inject_items",
+                            "contract": latest_contract,
+                        })
+                        .to_string(),
+                    });
+                }
+
                 // Idle: launch turn immediately via `turn/start`.
                 {
                     let mut st = proc_handle.state.write().await;
@@ -1821,6 +1873,7 @@ fn codex_effective_permissions(
 struct CodexReaderCtx {
     project_id: ProjectId,
     worker_id: WorkerId,
+    contract_path: PathBuf,
     stdin: Arc<Mutex<ChildStdin>>,
     pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     pending_user_input: Arc<Mutex<HashMap<String, PendingCodexInput>>>,
@@ -1831,6 +1884,29 @@ struct CodexReaderCtx {
     launch_scope: BuilderLaunchScope,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+}
+
+/// Returns true when a `codex app-server` notification signals that Codex compacted the thread's
+/// context (dropping earlier `thread/inject_items` developer messages back to the initial
+/// `developerInstructions` from thread start).
+pub fn is_codex_compaction_notification(val: &Value) -> bool {
+    let Some(method) = val.get("method").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if method == "thread/compacted" {
+        return true;
+    }
+    if method == "item/completed"
+        && let Some(kind) = val
+            .get("params")
+            .and_then(|p| p.get("item"))
+            .and_then(|i| i.get("type"))
+            .and_then(|v| v.as_str())
+    {
+        return kind.eq_ignore_ascii_case("contextCompaction")
+            || kind.eq_ignore_ascii_case("context_compaction");
+    }
+    false
 }
 
 /// Pure parser turning a Codex `item/tool/requestUserInput` or `mcpServer/elicitation/request`
@@ -2229,6 +2305,89 @@ fn spawn_codex_stdout_reader(
                     let _ = stdin.flush().await;
                 }
                 continue;
+            }
+
+            // Context compaction drops prior `thread/inject_items` developer messages back to the
+            // thread's original `developerInstructions` (stale earlier leases!). Immediately clear
+            // our injected-contract cache and re-inject the latest `stack-contract.md` on disk so
+            // Codex never loses active lease authorization mid-run.
+            if is_codex_compaction_notification(&val) {
+                let (tid_for_inject, fallback_contract) = {
+                    let mut st = ctx.state.write().await;
+                    let prev = st.last_injected_contract.take();
+                    st.push_note(
+                        "codex context compacted — re-injecting authoritative stack contract"
+                            .to_string(),
+                    );
+                    (st.thread_id.clone(), prev)
+                };
+                let contract_path_c = ctx.contract_path.clone();
+                let stdin_c = Arc::clone(&ctx.stdin);
+                let pending_c = Arc::clone(&ctx.pending_rpc);
+                let req_seq_c = Arc::clone(&ctx.req_seq);
+                let state_c = Arc::clone(&ctx.state);
+                let raw_events_tx_c = ctx.raw_events_tx.clone();
+                let pid_c = ctx.project_id.clone();
+                let wid_c = ctx.worker_id.clone();
+                tokio::spawn(async move {
+                    let latest = tokio::fs::read_to_string(&contract_path_c)
+                        .await
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or(fallback_contract);
+                    let Some(contract_md) = latest else {
+                        return;
+                    };
+                    let res = send_codex_jsonrpc(
+                        &stdin_c,
+                        &pending_c,
+                        &req_seq_c,
+                        "thread/inject_items",
+                        json!({
+                            "threadId": tid_for_inject,
+                            "items": [{
+                                "type": "message",
+                                "role": "developer",
+                                "content": [{
+                                    "type": "input_text",
+                                    "text": contract_md,
+                                }]
+                            }]
+                        }),
+                    )
+                    .await;
+                    match res {
+                        Ok(_) => {
+                            state_c.write().await.last_injected_contract =
+                                Some(contract_md.clone());
+                            let _ = raw_events_tx_c.send(RawHarnessEmit {
+                                project_id: pid_c,
+                                thread_id: tid_for_inject,
+                                worker_id: wid_c,
+                                harness_kind: HarnessKind::Codex,
+                                event_type: "anvil_contract_reinjected".to_string(),
+                                summary: format!(
+                                    "re-injected developer stack contract after compaction ({} chars)",
+                                    contract_md.len()
+                                ),
+                                raw_json: json!({
+                                    "type": "anvil_contract_reinjected",
+                                    "trigger": "context_compaction",
+                                    "method": "thread/inject_items",
+                                    "contract": contract_md,
+                                })
+                                .to_string(),
+                            });
+                        }
+                        Err(err) => {
+                            warn!(
+                                project = %pid_c,
+                                "codex post-compaction thread/inject_items failed (will retry on next sync/turn): {err}"
+                            );
+                        }
+                    }
+                });
             }
 
             // Capture authoritative `turn.id` on `turn/started` for mid-turn `turn/steer` & `turn/interrupt`.

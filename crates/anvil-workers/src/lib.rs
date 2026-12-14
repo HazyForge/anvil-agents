@@ -48,9 +48,10 @@ pub use claude_sessions::{
     encode_claude_project_dir_name, summarize_claude_session_file,
 };
 pub use codex_local::{
-    CodexLocalAdapter, DEFAULT_CODEX_MODEL, extract_codex_token_usage, normalize_codex_model,
-    normalize_codex_model_and_effort, parse_codex_exec_last_agent_message,
-    parse_codex_notification, parse_codex_user_input_request, summarize_codex_raw_event,
+    CodexLocalAdapter, DEFAULT_CODEX_MODEL, extract_codex_token_usage,
+    is_codex_compaction_notification, normalize_codex_model, normalize_codex_model_and_effort,
+    parse_codex_exec_last_agent_message, parse_codex_notification,
+    parse_codex_user_input_request, summarize_codex_raw_event,
 };
 pub use codex_sessions::{
     default_codex_sessions_root, discover_codex_external_sessions, summarize_codex_session_file,

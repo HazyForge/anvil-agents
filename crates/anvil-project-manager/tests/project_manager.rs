@@ -4957,3 +4957,32 @@ async fn strict_model_lock_blocks_coding_substitutions_while_allowing_readonly_r
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn pm_strategic_decomposition_prompt_checkpoint_kb_and_quota_visibility() {
+    use anvil_project_manager::{
+        PROJECT_FLOOR_SYSTEM_PROMPT_CHARS, PmToolScope, render_scoped_cluster_context,
+    };
+
+    assert!(
+        PROJECT_FLOOR_SYSTEM_PROMPT_CHARS < 7_000,
+        "PROJECT_FLOOR_SYSTEM_PROMPT_CHARS ({PROJECT_FLOOR_SYSTEM_PROMPT_CHARS}) must remain under 7,000 bytes (AA-012)"
+    );
+    assert!(
+        PmToolScope::Checkpoint.includes(anvil_tools::ProjectManagerTool::WriteKbDoc),
+        "Checkpoint scope must allow updating KB roadmaps/coverage ledgers on settlement"
+    );
+
+    let mut global = anvil_projects::GlobalProjectContext::default();
+    let pid = ProjectId::new("world-economy");
+    assert!(!render_scoped_cluster_context(&global, &pid).contains("Live Subscription Quota Pools"));
+
+    global.quota_summary = Some(
+        "antigravity-3p (3P Claude/GPT): 99% weekly; google-ai-ultra-external (Pi/OpenCode): active separate pool"
+            .to_string(),
+    );
+    let rendered = render_scoped_cluster_context(&global, &pid);
+    assert!(rendered.contains("Live Subscription Quota Pools"));
+    assert!(rendered.contains("antigravity-3p"));
+    assert!(rendered.contains("google-ai-ultra-external"));
+}

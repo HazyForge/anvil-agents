@@ -592,7 +592,7 @@ pub enum ProjectManagerTool {
         row = 5,
         col = 1,
         mutates_stack = false,
-        desc = "Create or update a persistent Markdown document (e.g. ADR, API spec, architecture note) in this project's Knowledge Base (`slug`, `title`, `content`)."
+        desc = "Create or update a persistent Markdown document (e.g. tiered strategy roadmap, coverage ledger, ADR, API spec, or architecture note) in this project's Knowledge Base (`slug`, `title`, `content`)."
     )]
     WriteKbDoc,
     #[tool(
@@ -603,7 +603,7 @@ pub enum ProjectManagerTool {
         row = 5,
         col = 2,
         mutates_stack = true,
-        desc = "Create, update, list, pause, resume, or delete a reusable read-only Specialist Agent profile on the Shared Agent Hall (supporting a smaller/custom model, opt-in public web tools `web_search`/`web_fetch`, repo inspection tools, process contexts like `project-stacks`/`schedule-self-tune`, and triggers like `on_stack_drained`). Pair with `schedule_task(target_kind='run_agent')` for continuous background research or monitoring."
+        desc = "Create, update, list, pause, resume, or delete a reusable read-only Specialist Agent profile on the Shared Agent Hall (supporting a smaller/custom model, opt-in public web & browser tools `web_search`/`web_fetch`/`browseros`, repo inspection tools, process contexts like `project-stacks`/`schedule-self-tune`, and triggers like `on_stack_drained`). Pair with `schedule_task(target_kind='run_agent')` for continuous background research or monitoring."
     )]
     ManageAgentProfile,
 }

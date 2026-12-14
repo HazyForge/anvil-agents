@@ -753,3 +753,119 @@ for raw in sys.stdin:
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn codex_reinjects_latest_stack_contract_automatically_after_context_compaction() {
+    use std::os::unix::fs::PermissionsExt;
+
+    assert!(anvil_workers::is_codex_compaction_notification(&json!({
+        "method": "item/completed",
+        "params": {
+            "item": { "type": "contextCompaction", "id": "cmp-1" },
+            "threadId": "thr-cmp"
+        }
+    })));
+    assert!(anvil_workers::is_codex_compaction_notification(&json!({
+        "method": "thread/compacted",
+        "params": { "threadId": "thr-cmp" }
+    })));
+    assert!(!anvil_workers::is_codex_compaction_notification(&json!({
+        "method": "item/completed",
+        "params": { "item": { "type": "agentMessage", "text": "hello" } }
+    })));
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-codex-compact-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ws = tmp.join("ws");
+    let contracts = tmp.join("contracts");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+
+    let rpc_log = tmp.join("rpc_log.jsonl");
+    let mock_bin = tmp.join("mock-codex-compact");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+rpc_log = r"{rpc_log}"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    with open(rpc_log, "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"serverInfo":{{"name":"mock-codex","version":"1.0"}}}}}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"thread":{{"id":"thr-cmp"}},"model":"gpt-6.3-astra","reasoningEffort":"xhigh"}}}}), flush=True)
+    elif method == "thread/inject_items":
+        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"ok":True}}}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"turn":{{"id":"turn-cmp"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"turn/started","params":{{"turn":{{"id":"turn-cmp"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"id":"cmp-1","type":"contextCompaction"}},"threadId":"thr-cmp"}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"id":"m1","type":"agentMessage","text":"ok"}},"threadId":"thr-cmp"}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"id":"turn-cmp","status":"completed"}}}}}}), flush=True)
+"#,
+        rpc_log = rpc_log.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = CodexLocalAdapter::new(contracts).with_codex_binary(&mock_bin);
+    let pid = ProjectId::new("world-economy");
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    // Initial wi-1 contract baked into thread/start developerInstructions.
+    adapter
+        .sync_stack_contract(&pid, "# Stack Contract r37\nclaimed_work_ids: [wi-1]")
+        .await
+        .unwrap();
+    adapter
+        .ensure_managed_thread(&pid, &binding, "gpt-6.3-astra:xhigh")
+        .await
+        .unwrap();
+
+    // Update to wi-2 -> injected once; identical re-sync deduped.
+    let wi2_contract = "# Stack Contract r46\nlease_id: lease-wi-2\nclaimed_work_ids: [wi-2]";
+    adapter.sync_stack_contract(&pid, wi2_contract).await.unwrap();
+    adapter.sync_stack_contract(&pid, wi2_contract).await.unwrap();
+
+    // Dispatch turn that triggers `contextCompaction` -> Anvil MUST auto-reinject wi-2 contract!
+    adapter
+        .dispatch(&pid, anvil_workers::DispatchMode::Prompt, "Continue wi-2")
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let logged: Vec<serde_json::Value> = std::fs::read_to_string(&rpc_log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let injections: Vec<&serde_json::Value> = logged
+        .iter()
+        .filter(|v| v["method"] == "thread/inject_items")
+        .collect();
+    assert_eq!(
+        injections.len(),
+        2,
+        "expected 1 initial wi-2 inject + 1 automatic post-compaction re-inject, got: {injections:?}"
+    );
+    let reinjected_text = injections[1]["params"]["items"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reinjected_text.contains("claimed_work_ids: [wi-2]"),
+        "post-compaction re-injection must carry latest wi-2 contract, got: {reinjected_text}"
+    );
+
+    adapter.shutdown_project(&pid).await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

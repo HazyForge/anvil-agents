@@ -1172,6 +1172,8 @@ where
     if has_web_tools || has_browser_mcp {
         system_prompt.push_str(
             "\n## Web & Browser Research Evidence Rules\n\
+             - **Top-Down Prioritization:** Work top-down by impact & scale — prioritize authoritative bulk registries, official open-data catalogs, and highest-impact top-tier entities before drilling down into regional/mid-tier and city-level long-tail sources.\n\
+             - **Avoid Redundant Research:** Check existing project KB/stack context or workspace docs first (when repo tools are available) so each pass discovers net-new verified sources, advances the next tier, or resolves concrete open gaps instead of repeating already-documented findings.\n\
              - Always cite exact primary URLs, fetch dates, and verified licensing/access terms directly from fetched/viewed pages.\n\
              - Explicitly separate verified facts from unverified claims or gaps — never fabricate endpoints, coverage counts, or license URLs.\n",
         );
