@@ -24,6 +24,7 @@ use async_trait::async_trait;
 struct ObservedComposeCall {
     destination: OutboundDestination,
     sources: Vec<String>,
+    source_message_ids: Vec<Vec<String>>,
     history_contents: Vec<String>,
     anchor_projects: Vec<String>,
     scope_completed_flags: Vec<bool>,
@@ -37,6 +38,7 @@ struct StubComposer {
     delay_ms: u64,
     emit_receipts: bool,
     forge_anchor_id: Option<String>,
+    suppress_response: bool,
 }
 
 impl StubComposer {
@@ -49,6 +51,7 @@ impl StubComposer {
             delay_ms: 0,
             emit_receipts: true,
             forge_anchor_id: None,
+            suppress_response: false,
         }
     }
 }
@@ -97,6 +100,11 @@ impl OutboundComposer for StubComposer {
                     .items
                     .iter()
                     .map(|i| i.source_component.clone())
+                    .collect(),
+                source_message_ids: ctx
+                    .items
+                    .iter()
+                    .map(|i| i.source_message_ids.clone())
                     .collect(),
                 history_contents: ctx.history_tail.iter().map(|m| m.content.clone()).collect(),
                 anchor_projects: ctx
@@ -152,9 +160,21 @@ impl OutboundComposer for StubComposer {
             })
             .collect();
 
+        if self.suppress_response {
+            return Ok(ComposedOutboundOutput {
+                content: String::new(),
+                receipt_drafts: Vec::new(),
+                suppress: true,
+                model: self.model.clone(),
+                input_tokens: 90,
+                output_tokens: 12,
+            });
+        }
+
         Ok(ComposedOutboundOutput {
             content: format!("Bus composed: {}", lines.join(" | ")),
             receipt_drafts: drafts,
+            suppress: false,
             model: self.model.clone(),
             input_tokens: 140,
             output_tokens: 64,
@@ -668,6 +688,7 @@ async fn composer_timeout_and_failure_synthesize_sanitized_fallback_from_verifie
         delay_ms: 0,
         emit_receipts: false,
         forge_anchor_id: None,
+        suppress_response: false,
     };
     let bus_err = OutboundChatBus::spawn_with_verifier(
         Arc::clone(&history),
@@ -1227,4 +1248,167 @@ fn sanitize_plain_text_never_truncates_mid_markdown_oauth_link() {
         !out.contains("(https://claude.ai/oauth/authorize…"),
         "must never slice inside OAuth URL: {out}"
     );
+}
+
+#[tokio::test]
+async fn redundant_progress_update_suppressed_cleanly_without_raw_fallback() {
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut stub = StubComposer::ok("gpt-5.4-mini", Arc::clone(&calls));
+    stub.suppress_response = true;
+    let observed = Arc::clone(&stub.observed);
+    let composer: Arc<dyn OutboundComposer> = Arc::new(stub);
+
+    let bus = OutboundChatBus::spawn(
+        Arc::clone(&history),
+        Some(composer),
+        OutboundBatchConfig {
+            quiet_window_ms: 40,
+            max_window_ms: 120,
+            max_items: 6,
+            compose_timeout_ms: 1000,
+        },
+    )
+    .expect("spawn bus");
+    let mut bus_rx = bus.subscribe();
+
+    bus.publish(
+        OutboundItem::progress_report("project:world-economy", "Already stated status")
+            .with_project("world-economy")
+            .with_source_message_ids(["msg-59"]),
+    )
+    .await
+    .unwrap();
+
+    let deliveries = bus.flush_now().await;
+    assert!(
+        deliveries.is_empty(),
+        "suppressed redundant progress batch must emit 0 deliveries"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        history.recent(10).await.unwrap().is_empty(),
+        "suppressed batch must NOT write fallback text to HistoryStore"
+    );
+
+    let mut saw_suppressed_complete = false;
+    let mut saw_failed = false;
+    while let Ok(ev) = bus_rx.try_recv() {
+        match ev {
+            OutboundBusEvent::ComposeCompleted { output_preview, .. }
+                if output_preview.contains("suppressed") =>
+            {
+                saw_suppressed_complete = true;
+            }
+            OutboundBusEvent::ComposeFailed { .. } => saw_failed = true,
+            _ => {}
+        }
+    }
+    assert!(saw_suppressed_complete, "expected ComposeCompleted with suppressed marker");
+    assert!(!saw_failed, "clean suppression must not emit ComposeFailed");
+
+    let obs = observed.lock().unwrap();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].source_message_ids, vec![vec!["msg-59".to_string()]]);
+
+    bus.shutdown().await;
+}
+
+#[tokio::test]
+async fn suppress_is_blocked_for_questions_blockers_and_verified_anchors() {
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let reg = new_test_registry();
+    reg.register_project(
+        Project::new("world-economy", "World Economy").with_workspace(
+            WorkspaceBinding::local("/tmp/world-economy").with_git_verified(true),
+        ),
+    )
+    .await
+    .unwrap();
+    let w1 = reg
+        .enqueue(
+            &ProjectId::new("world-economy"),
+            NewWorkItem::new("Build globe", "Interactive globe"),
+        )
+        .await
+        .unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut stub = StubComposer::ok("gpt-5.4-mini", Arc::clone(&calls));
+    stub.suppress_response = true;
+    let composer: Arc<dyn OutboundComposer> = Arc::new(stub);
+    let verifier: Arc<dyn StackReceiptVerifier> = Arc::new(reg);
+
+    let bus = OutboundChatBus::spawn_with_verifier(
+        Arc::clone(&history),
+        Some(composer),
+        Some(verifier),
+        OutboundBatchConfig {
+            quiet_window_ms: 40,
+            max_window_ms: 120,
+            max_items: 6,
+            compose_timeout_ms: 1000,
+        },
+    )
+    .expect("spawn bus");
+
+    // 1. Question (requires_reply = true) CANNOT be suppressed.
+    bus.publish(
+        OutboundItem::from_facts(
+            "project:world-economy",
+            OutboundKind::Question,
+            OutboundFacts::default()
+                .with_subject("Research cadence")
+                .with_question("Should web research run every 15 minutes?"),
+        )
+        .with_project("world-economy")
+        .with_requires_reply(true),
+    )
+    .await
+    .unwrap();
+    let q_deliveries = bus.flush_now().await;
+    assert_eq!(q_deliveries.len(), 1, "questions must never be suppressed");
+
+    // 2. Blocker CANNOT be suppressed.
+    bus.publish(
+        OutboundItem::from_facts(
+            "project:world-economy",
+            OutboundKind::Blocker,
+            OutboundFacts::default()
+                .with_subject("Auth needed")
+                .with_blocker("Codex login required on archlinux"),
+        )
+        .with_project("world-economy"),
+    )
+    .await
+    .unwrap();
+    let b_deliveries = bus.flush_now().await;
+    assert_eq!(b_deliveries.len(), 1, "blockers must never be suppressed");
+
+    // 3. Verified receipt anchor CANNOT be suppressed.
+    bus.publish(
+        OutboundItem::from_facts(
+            "project:world-economy",
+            OutboundKind::ProgressReport,
+            OutboundFacts::default()
+                .with_subject("Build globe")
+                .with_fact("Queued on ubuntu-wsl"),
+        )
+        .with_project("world-economy")
+        .with_receipt_hint(StackReceiptHint {
+            project_id: "world-economy".into(),
+            work_ids: vec![w1.id.to_string()],
+            action: ReceiptActionKind::Enqueued,
+        }),
+    )
+    .await
+    .unwrap();
+    let r_deliveries = bus.flush_now().await;
+    assert_eq!(
+        r_deliveries.len(),
+        1,
+        "batches carrying verified receipt anchors must never be suppressed"
+    );
+
+    bus.shutdown().await;
 }

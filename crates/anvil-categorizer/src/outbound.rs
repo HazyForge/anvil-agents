@@ -44,7 +44,11 @@ Strict rules:
    - When an anchor lists multiple parallel, queued, or completed `tasks`, make sure `goal` and `understood` reflect ALL of those tasks together (not just one of them).
    - For minor steering/amendment updates (`verified_status="updated"`, `is_update=true`) where a card would add noise, prefer concise plain text with `"receipts": []` unless scope materially changed.
    - Never contradict an anchor's verified status or next step.
-7. When an item carries an attached interactive `question_prompt` option card, write a brief 1–2 sentence lead-in framing the decision—do NOT duplicate every option bullet in prose because the interactive choice card renders right underneath."#;
+7. When an item carries an attached interactive `question_prompt` option card, write a brief 1–2 sentence lead-in framing the decision—do NOT duplicate every option bullet in prose because the interactive choice card renders right underneath.
+8. DELTA-ONLY ANTI-DUPLICATION & TRIGGER SCOPING:
+   - ONLY answer user messages listed under `Triggering User Message(s) For This Batch`. NEVER answer a newer unrelated user question that is NOT in this batch's triggering messages (another lane is already handling it).
+   - ALWAYS check `Recently Sent Assistant Messages (Already Delivered In Chat — DO NOT REPEAT)`: NEVER repeat confirmations, status summaries, or facts already delivered there. Write ONLY net-new facts, status changes, corrections, or caveats (keep corrections crisp, e.g. a brief follow-up clarification rather than repeating the full original answer).
+   - Return `"suppress": true` (with `"text": ""`, `"receipts": []`) ONLY when EVERY item in this batch is a redundant progress/status update already communicated in `Recently Sent Assistant Messages`, with NO `requires_reply` questions, NO blockers, and NO app-verified receipt anchors. Otherwise ALWAYS return `"suppress": false`."#;
 
 /// Typed classification for an outbound update published onto the shared [`OutboundChatBus`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -545,10 +549,14 @@ pub struct StrictReceiptDraft {
 /// OpenAI `strict: true` envelope emitted by the Output Bus AI Composer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StrictOutboundCompose {
-    /// Required readable plain-text / Markdown reply (universal text fallback).
+    /// Required readable plain-text / Markdown reply (universal text fallback; empty only when `suppress` is true).
     pub text: String,
     /// Optional inline queue receipts referencing app-provided `anchor_id`s; empty for plain text.
     pub receipts: Vec<StrictReceiptDraft>,
+    /// Set `true` ONLY when every item in this batch is already covered by recently sent assistant
+    /// messages in this chat and has no new blockers, questions, or receipt anchors.
+    #[serde(default)]
+    pub suppress: bool,
 }
 
 /// App-verified receipt anchor passed to the Output Bus Composer for a single `(destination, project_id)` in a batch.
@@ -598,6 +606,7 @@ pub struct OutboundComposeContext {
 pub struct ComposedOutboundOutput {
     pub content: String,
     pub receipt_drafts: Vec<StrictReceiptDraft>,
+    pub suppress: bool,
     pub model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -1251,6 +1260,10 @@ pub struct OutboundItem {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burst_id: Option<String>,
+    /// Exact user message IDs that triggered this outbound item (prevents leaking newer unrelated
+    /// user questions from concurrent bursts into this batch's composer prompt).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_message_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
     pub kind: OutboundKind,
@@ -1295,6 +1308,7 @@ impl OutboundItem {
             lane,
             project_id: None,
             burst_id: None,
+            source_message_ids: Vec::new(),
             work_id: None,
             kind,
             title: None,
@@ -1352,6 +1366,19 @@ impl OutboundItem {
 
     pub fn with_burst(mut self, burst_id: impl Into<String>) -> Self {
         self.burst_id = Some(burst_id.into());
+        self
+    }
+
+    pub fn with_source_message_ids<I, S>(mut self, ids: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.source_message_ids = ids
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         self
     }
 
@@ -1646,6 +1673,7 @@ pub trait OutboundComposer: Send + Sync {
         Ok(ComposedOutboundOutput {
             content: plain.content,
             receipt_drafts: Vec::new(),
+            suppress: false,
             model: plain.model,
             input_tokens: plain.input_tokens,
             output_tokens: plain.output_tokens,
@@ -1748,6 +1776,7 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
         Ok(ComposedOutboundOutput {
             content: parsed.text.trim().to_string(),
             receipt_drafts: parsed.receipts,
+            suppress: parsed.suppress,
             model,
             input_tokens: out.usage.input_tokens,
             output_tokens: out.usage.output_tokens,
@@ -1839,12 +1868,59 @@ fn build_outbound_composer_prompt(ctx: &OutboundComposeContext) -> String {
         ctx.items.len()
     ));
 
-    if !ctx.history_tail.is_empty() {
-        prompt.push_str("## Recent Same-Chat Context (strictly this destination)\n");
-        for m in ctx.history_tail.iter().rev().take(4).rev() {
-            prompt.push_str(&format!("- [{}] {}\n", m.sender, m.content.trim()));
+    let mut batch_source_ids = std::collections::BTreeSet::new();
+    for item in &ctx.items {
+        for mid in &item.source_message_ids {
+            let trimmed = mid.trim();
+            if !trimmed.is_empty() {
+                batch_source_ids.insert(trimmed.to_string());
+            }
         }
-        prompt.push('\n');
+    }
+
+    if !ctx.history_tail.is_empty() {
+        let triggering_users: Vec<&StoredMessage> = if !batch_source_ids.is_empty() {
+            ctx.history_tail
+                .iter()
+                .filter(|m| m.sender == Sender::User && batch_source_ids.contains(m.id.as_str()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let recent_assistant: Vec<&StoredMessage> = ctx
+            .history_tail
+            .iter()
+            .filter(|m| m.sender != Sender::User)
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+
+        if !triggering_users.is_empty() {
+            prompt.push_str("## Triggering User Message(s) For This Batch (ONLY answer these)\n");
+            for m in triggering_users {
+                prompt.push_str(&format!("- [user u{}] {}\n", m.seq, m.content.trim()));
+            }
+            prompt.push('\n');
+        } else {
+            prompt.push_str(
+                "## Triggering User Message(s) For This Batch\n\
+                 (none — async/background update; do NOT answer newer unrelated user questions in chat)\n\n",
+            );
+        }
+
+        if !recent_assistant.is_empty() {
+            prompt.push_str(
+                "## Recently Sent Assistant Messages (Already Delivered In Chat — DO NOT REPEAT)\n",
+            );
+            for m in recent_assistant {
+                let snippet: String = m.content.trim().chars().take(480).collect();
+                prompt.push_str(&format!("- [assistant a{}] {snippet}\n", m.seq));
+            }
+            prompt.push('\n');
+        }
     }
 
     if !ctx.scoped_project_goals.is_empty() {
@@ -1946,7 +2022,7 @@ fn build_outbound_composer_prompt(ctx: &OutboundComposeContext) -> String {
     }
 
     prompt.push_str(
-        "Return strict JSON `{ \"text\": ..., \"receipts\": [...] }`: preserve each source/project attribution and all blockers/questions without leaking internal IDs or implying uncompleted work is finished.",
+        "Return strict JSON `{ \"text\": ..., \"receipts\": [...], \"suppress\": false }`: preserve each source/project attribution and all blockers/questions without repeating already-delivered assistant messages, answering untriggered user questions, leaking internal IDs, or implying uncompleted work is finished.",
     );
     prompt
 }
@@ -2416,6 +2492,14 @@ async fn run_composer_and_deliver(
         verified_anchors: verified_anchors.clone(),
     };
 
+    let any_requires_reply = group.iter().any(|i| i.requires_reply);
+    let can_suppress = !any_requires_reply
+        && verified_anchors.is_empty()
+        && group.iter().all(|i| {
+            i.attached_widgets.is_empty()
+                && !matches!(i.kind, OutboundKind::Blocker | OutboundKind::Question)
+        });
+
     let model_started = Instant::now();
     let timeout_dur = Duration::from_millis(config.compose_timeout_ms.max(1));
     let compose_res: std::result::Result<ComposedOutboundOutput, (bool, String)> = match composer {
@@ -2425,6 +2509,7 @@ async fn run_composer_and_deliver(
         )
         .await
         {
+            Ok(Ok(out)) if out.suppress && can_suppress => Ok(out),
             Ok(Ok(out)) if !out.content.trim().is_empty() => Ok(out),
             Ok(Ok(_)) => Err((false, "outbound composer returned empty content".to_string())),
             Ok(Err(e)) => Err((false, e.to_string())),
@@ -2440,7 +2525,6 @@ async fn run_composer_and_deliver(
     };
     let model_ms = model_started.elapsed().as_millis() as u64;
 
-    let any_requires_reply = group.iter().any(|i| i.requires_reply);
     let (asking_project_id, pm_questions) = extract_pm_question_provenance(&group);
     let unique_project = {
         let first_pid = group.first().and_then(|i| i.project_id.clone());
@@ -2462,6 +2546,18 @@ async fn run_composer_and_deliver(
     match compose_res {
         Ok(composed) => {
             let actual_model = composed.model.or(configured_model);
+            if composed.suppress && can_suppress {
+                let _ = events.send(OutboundBusEvent::ComposeCompleted {
+                    batch_id: batch_id.clone(),
+                    call_id: call_id.clone(),
+                    model: actual_model,
+                    input_tokens: composed.input_tokens,
+                    output_tokens: composed.output_tokens,
+                    item_count: group.len(),
+                    output_preview: "[suppressed redundant outbound batch]".to_string(),
+                });
+                return None;
+            }
             let content = composed.content.trim().to_string();
             let (mut widgets, ledger_entries, anchors_rejected) =
                 validate_and_assemble_widgets(&verified_anchors, &composed.receipt_drafts);
@@ -3467,4 +3563,119 @@ fn strip_markdown_json_fence(raw: &str) -> &str {
         return inner.trim();
     }
     trimmed
+}
+
+#[cfg(test)]
+mod prompt_scoping_tests {
+    use super::*;
+    use anvil_messages::MessageId;
+
+    fn mk_msg(id: &str, seq: u64, sender: Sender, content: &str) -> StoredMessage {
+        StoredMessage {
+            id: MessageId::from(id.to_string()),
+            seq,
+            sender,
+            content: content.to_string(),
+            created_at: Utc::now(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn composer_prompt_scopes_triggering_user_messages_and_shows_recent_assistant_messages() {
+        let history = vec![
+            mk_msg("msg-58", 58, Sender::Assistant, "Earlier world-economy update."),
+            mk_msg(
+                "msg-59",
+                59,
+                Sender::User,
+                "Use smaller model for research and Neon+Astra for coding.",
+            ),
+            mk_msg(
+                "msg-60",
+                60,
+                Sender::User,
+                "Do you have the capability to do that?",
+            ),
+            mk_msg(
+                "msg-61",
+                61,
+                Sender::Assistant,
+                "Updated world-economy to split research and coding.",
+            ),
+        ];
+
+        // Burst 1 item strictly tied to msg-59 must NOT see newer msg-60 ("Do you have the capability?").
+        let burst1_item = OutboundItem::progress_report("project:world-economy", "Updated split")
+            .with_project("world-economy")
+            .with_source_message_ids(["msg-59"]);
+
+        let ctx = OutboundComposeContext {
+            destination: OutboundDestination::LocalChat,
+            items: vec![burst1_item],
+            history_tail: history.clone(),
+            scoped_project_goals: Vec::new(),
+            verified_anchors: Vec::new(),
+        };
+        let prompt = build_outbound_composer_prompt(&ctx);
+        assert!(
+            prompt.contains("Use smaller model for research"),
+            "triggering user msg-59 should be included:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("Do you have the capability to do that?"),
+            "unrelated newer user msg-60 must NOT leak into Burst 1's composer prompt:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Recently Sent Assistant Messages (Already Delivered In Chat — DO NOT REPEAT)"),
+            "recent assistant section should be present:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Updated world-economy to split research and coding."),
+            "recent assistant reply must be visible for delta-only dedup:\n{prompt}"
+        );
+
+        // Async/background update (empty source_message_ids) sees NO user questions at all.
+        let bg_item = OutboundItem::progress_report("worker:world-economy", "Build finished")
+            .with_project("world-economy");
+        let bg_ctx = OutboundComposeContext {
+            destination: OutboundDestination::LocalChat,
+            items: vec![bg_item],
+            history_tail: history,
+            scoped_project_goals: Vec::new(),
+            verified_anchors: Vec::new(),
+        };
+        let bg_prompt = build_outbound_composer_prompt(&bg_ctx);
+        assert!(
+            bg_prompt.contains("async/background update"),
+            "background update should declare no triggering user messages:\n{bg_prompt}"
+        );
+        assert!(
+            !bg_prompt.contains("Do you have the capability to do that?")
+                && !bg_prompt.contains("Use smaller model for research"),
+            "background update must not expose unrelated user messages:\n{bg_prompt}"
+        );
+        assert!(
+            bg_prompt.contains("Updated world-economy to split research and coding."),
+            "background update still sees recent assistant replies for dedup:\n{bg_prompt}"
+        );
+    }
+
+    #[test]
+    fn strict_outbound_compose_schema_includes_suppress_in_required() {
+        let schema = strict_openai_schema::<StrictOutboundCompose>();
+        let props = schema["properties"].as_object().expect("properties object");
+        assert!(props.contains_key("text"));
+        assert!(props.contains_key("receipts"));
+        assert!(props.contains_key("suppress"));
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("required array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(required.contains(&"text"));
+        assert!(required.contains(&"receipts"));
+        assert!(required.contains(&"suppress"));
+    }
 }

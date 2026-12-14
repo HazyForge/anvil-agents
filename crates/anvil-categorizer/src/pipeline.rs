@@ -1467,6 +1467,11 @@ impl BurstPipeline {
         // SINGLE ENFORCED DELIVERY PATH: every outbound update goes exclusively onto `OutboundChatBus`.
         // `BurstPipeline` has zero direct write access to assistant Chat history.
         for item in outbound_items {
+            let item = if item.source_message_ids.is_empty() && !message_ids.is_empty() {
+                item.with_source_message_ids(message_ids.to_vec())
+            } else {
+                item
+            };
             self.outbound_bus
                 .publish(item.with_destination(destination.clone()))
                 .await?;

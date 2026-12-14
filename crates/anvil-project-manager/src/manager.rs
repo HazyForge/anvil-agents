@@ -997,7 +997,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         if tool_scope.includes(ProjectManagerTool::SteerWork) {
             let reg = registry.clone();
             let pid = project_id.clone();
-            let src_msgs = source_message_ids;
+            let src_msgs = source_message_ids.clone();
             let accepted = Arc::clone(&accepted_mutations);
             builder = builder.tool_fn(
                 spec_for(
@@ -4742,6 +4742,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         if let Some(outbound) = self.outbound.clone() {
             let pid = project_id.clone();
             let bid = burst_id.to_string();
+            let src_msg_ids = source_message_ids.clone();
             let accepted = Arc::clone(&accepted_mutations);
             let completed_flag = Arc::clone(&completed_work_in_run);
             let completed_ids = Arc::clone(&completed_work_ids);
@@ -4800,6 +4801,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let outbound = Arc::clone(&outbound);
                     let pid = pid.clone();
                     let bid = bid.clone();
+                    let src_msg_ids = src_msg_ids.clone();
                     let accepted = Arc::clone(&accepted);
                     let completed_flag = Arc::clone(&completed_flag);
                     let completed_ids = Arc::clone(&completed_ids);
@@ -4927,6 +4929,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         .with_destination(pub_dest)
                         .with_project(pid.to_string())
                         .with_burst(bid)
+                        .with_source_message_ids(src_msg_ids)
                         .with_facts(facts)
                         .with_requires_reply(requires_reply)
                         .with_title(custom_title.unwrap_or_else(|| format!("Project Floor ({pid})")));
