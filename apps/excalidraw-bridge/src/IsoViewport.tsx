@@ -533,6 +533,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
     const hoveredRouteIdRef = useRef<string | null>(null);
     const hoveredContextIdRef = useRef<string | null>(null);
+    const hoveredNodeIdRef = useRef<string | null>(null);
     const routeLaunchAtRef = useRef<Map<string, number>>(new Map());
     const lastReplayRef = useRef<number>(replayNonce);
 
@@ -620,6 +621,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     hoveredRef.current = hovered;
     const [pinned, setPinned] = useState<InspectInfo | null>(null);
     const [pinnedNodeId, setPinnedNodeId] = useState<string | null>(null);
+    const pinnedNodeIdRef = useRef<string | null>(null);
+    pinnedNodeIdRef.current = pinnedNodeId;
+    useEffect(() => {
+      requestRenderRef.current();
+    }, [pinnedNodeId]);
     const [pinnedPrimId, setPinnedPrimId] = useState<string | null>(null);
     const [pinnedModelTargetId, setPinnedModelTargetId] = useState<string | null>(null);
     const [draftHarness, setDraftHarness] = useState<string>("pi");
@@ -1088,7 +1094,6 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               if (prim.animated) hasAnimatedPrimitives = true;
               connectors.push(prim);
             } else if (prim.kind === "context_wire") {
-              hasAnimatedPrimitives = true;
               contextWires.push(prim);
             } else if (prim.kind === "external_cable") {
               if (prim.flow !== "idle") hasAnimatedPrimitives = true;
@@ -2680,18 +2685,22 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           renderActionChips(ctx, hitRegions);
         }
 
-        // Overhead Composable Context Wires (`contexts_hub` -> Project Managers, Builder Bays,
-        // Specialist Agents, and System Ops). Drawn above nodes so every live line is unmistakable
-        // and stretches cleanly when either endpoint building is dragged.
+        // Overhead Composable Context / Law Wires (`contexts_hub` -> Project Managers, Builder Bays,
+        // Specialist Agents, and System Ops). Hidden by default to keep the factory map crisp and
+        // uncluttered; revealed immediately when hovering a specific law/context slab, hovering or
+        // pinning the Laws & Contexts hub itself, or spotlighting a context from the Contexts panel.
+        let anyContextWireVisible = false;
         if (contextWires.length > 0) {
           const activeContextId = hoveredContextIdRef.current ?? highlightedContextIdRef.current;
-          // Draw non-highlighted wires first so spotlighted/hovered wires always render crispest on top.
+          const contextsHubActive =
+            hoveredNodeIdRef.current === "contexts_hub" ||
+            pinnedNodeIdRef.current === "contexts_hub";
           const orderedWires = activeContextId
-            ? [
-                ...contextWires.filter((w) => w.context_id !== activeContextId),
-                ...contextWires.filter((w) => w.context_id === activeContextId),
-              ]
-            : contextWires;
+            ? contextWires.filter((w) => w.context_id === activeContextId)
+            : contextsHubActive
+              ? contextWires
+              : [];
+          anyContextWireVisible = orderedWires.length > 0;
 
           for (const wire of orderedWires) {
             const fromDx = activeDrag?.nodeId === wire.from_node_id ? dragIsoDelta.x : 0;
@@ -2881,6 +2890,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         lastThrottleMs = hasBriskMotion ? 16 : 48;
         const keepAnimating =
           hasBriskMotion ||
+          anyContextWireVisible ||
           cache.hasAnimatedPrimitives ||
           activeRoute !== null ||
           activeTrace !== null;
@@ -3041,13 +3051,16 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       const prevHoverId = hoveredIdRef.current;
       const prevRouteId = hoveredRouteIdRef.current;
       const prevContextId = hoveredContextIdRef.current;
+      const prevNodeId = hoveredNodeIdRef.current;
       hoveredIdRef.current = hit?.id ?? null;
       hoveredRouteIdRef.current = hit?.routeId ?? null;
       hoveredContextIdRef.current = hit?.contextId ?? null;
+      hoveredNodeIdRef.current = hit?.nodeId ?? null;
       if (
         hoveredIdRef.current !== prevHoverId ||
         hoveredRouteIdRef.current !== prevRouteId ||
-        hoveredContextIdRef.current !== prevContextId
+        hoveredContextIdRef.current !== prevContextId ||
+        hoveredNodeIdRef.current !== prevNodeId
       ) {
         requestRenderRef.current();
       }
@@ -3298,6 +3311,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         onPointerLeave={() => {
           hoveredIdRef.current = null;
           hoveredRouteIdRef.current = null;
+          hoveredContextIdRef.current = null;
+          hoveredNodeIdRef.current = null;
           hoverCardEnteredRef.current = false;
           cancelHoverClose();
           setHovered(null);
