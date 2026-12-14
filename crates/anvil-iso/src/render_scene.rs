@@ -11037,6 +11037,8 @@ Trigger: {trigger_summary}",
                     "list_files" => "files",
                     "grep" => "grep",
                     "run_check_command" => "check",
+                    "web_search" => "webS",
+                    "web_fetch" => "fetch",
                     "propose_work_item" => "propose",
                     "ask_project_manager" => "ask pm",
                     "tune_schedule" => "tune",
@@ -11049,7 +11051,7 @@ Trigger: {trigger_summary}",
                     IsoPalette::Red
                 } else if was_called {
                     match tname.as_str() {
-                        "propose_work_item" => IsoPalette::Purple,
+                        "propose_work_item" | "web_search" | "web_fetch" => IsoPalette::Purple,
                         "tune_schedule" | "submit_report" => IsoPalette::Green,
                         _ => IsoPalette::Cyan,
                     }

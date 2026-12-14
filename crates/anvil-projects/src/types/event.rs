@@ -1,7 +1,7 @@
 use anvil_tools::ComposableContext;
 use serde::{Deserialize, Serialize};
 
-use super::agent_profile::ScheduledTask;
+use super::agent_profile::{AgentProfile, ScheduledTask};
 use super::id::{ProjectId, WorkItemId};
 use super::project::Project;
 use super::work_item::{SteeringNote, WorkItem, WorkReviewStatus, WorkVerificationEvidence};
@@ -87,6 +87,10 @@ pub enum ProjectEvent {
     KbUpdated {
         project_id: ProjectId,
         slug: String,
+    },
+    AgentProfileChanged {
+        profile: AgentProfile,
+        action: String,
     },
     ScheduledTaskChanged {
         task: ScheduledTask,

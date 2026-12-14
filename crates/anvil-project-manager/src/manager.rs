@@ -12,11 +12,11 @@ use anvil_categorizer::{
 };
 use anvil_messages::{BurstId, DEFAULT_CHAT_DESTINATION, HistoryStore};
 use anvil_projects::{
-    AgentTrigger, ContextPolicy, DEFAULT_MASTER_PAIR_SPEC, HUMAN_TRIER_AGENT_NAME, HarnessKind,
-    LOCAL_WORKER_ID, LeaseAccess, LeaseState, MasterHarnessSpec, NewWorkItem,
-    NodePlacementDecision, ProjectId, ProjectRegistry, ProjectSignalPacket,
-    ProjectSignalSourceKind, PropertyState, ScheduleTarget, ScheduledTask, StackLease,
-    ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
+    AgentProfile, AgentTrigger, ContextPolicy, DEFAULT_MASTER_PAIR_SPEC, GLOBAL_AGENT_SCOPE,
+    HUMAN_TRIER_AGENT_NAME, HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseState,
+    MasterHarnessSpec, NewWorkItem, NodePlacementDecision, ProjectId, ProjectRegistry,
+    ProjectSignalPacket, ProjectSignalSourceKind, PropertyState, ScheduleTarget, ScheduledTask,
+    StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
     WorkspaceBinding, WorkspaceReplica, is_human_trier_agent, resolve_node_placement,
     resolve_node_placement_detailed,
 };
@@ -205,6 +205,7 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s.
    - Never set `required_harness`/`required_model` on `add_todo` unless explicitly demanded by the user/scheduler/proposal.
    - Keep linked worktrees <= `desired_worktree_limit` (default 3); consolidate merged worktrees back to the main branch with backup refs (`refs/anvil-backup/...`) and remove merged worktrees via `coordinate_worktrees(action="remove", delete_branch=true)`.
    - Review Specialist reports (`invoke_agent` / `on_agent_settled`) before settling; route concrete findings back to the builder.
+   - For continuous background web research, public-source discovery, or recurring monitoring (especially with a smaller model feeding findings to your Coding Builder), create a dedicated read-only Agent Hall profile via `manage_agent_profile(action="upsert", model=<smaller_model>, allowed_tools=["web_search", "web_fetch", "read_file"], triggers=["manual"] or ["on_stack_drained"], ...)` and arm a recurring `schedule_task(action="create", target_kind="run_agent", target_agent_id=..., interval_secs=...)` so it continuously researches and delivers structured `propose_work_item` packets back to your Docking Pad.
    - Use `human_trier` (`dispatch_human_trier` or batched `add_todo(..., agent_name="human_trier")`) only when live UI/UX verification is needed and not already proven by tests; never pass `human_trier` items to `feed_builder`, and strictly honor read-only/report-only user constraints.
    - On `BuilderQuestionRequested`, call `resolve_builder_question` (`answer` if KB/user already decided, else `proxy_to_user`).
 
@@ -270,6 +271,7 @@ impl PmToolScope {
                     | ProjectManagerTool::DismissProperty
                     | ProjectManagerTool::WriteKbDoc
                     | ProjectManagerTool::InvokeAgent
+                    | ProjectManagerTool::ManageAgentProfile
                     | ProjectManagerTool::ResolveBuilderQuestion
                     | ProjectManagerTool::BindWorkspace
                     | ProjectManagerTool::InitGitWorkspace
@@ -287,6 +289,7 @@ impl PmToolScope {
                     | ProjectManagerTool::WriteKbDoc
                     | ProjectManagerTool::ReadThreadEntries
                     | ProjectManagerTool::InvokeAgent
+                    | ProjectManagerTool::ManageAgentProfile
                     | ProjectManagerTool::ScheduleTask
                     | ProjectManagerTool::ResolveBuilderQuestion
                     | ProjectManagerTool::RecordWorkEvidence
@@ -2054,6 +2057,429 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         )
                         .await;
                         Ok(ToolOutput::text(report.render_for_pm()))
+                    }
+                },
+            );
+        }
+
+        // --- 2d. Manage Reusable Read-Only Specialist Agent Hall Profiles ---
+        if tool_scope.includes(ProjectManagerTool::ManageAgentProfile) {
+            let reg = registry.clone();
+            let pid = project_id.clone();
+            builder = builder.tool_fn(
+                spec_for(
+                    ProjectManagerTool::ManageAgentProfile,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["upsert", "list", "pause", "resume", "delete"],
+                                "description": "Create/update (`upsert`), list, pause, resume, or delete a reusable read-only Specialist Agent profile on the Shared Agent Hall."
+                            },
+                            "profile_id": {
+                                "type": ["string", "null"],
+                                "description": "Stable slug (e.g. 'web-researcher', 'source-scout', 'stack-planner'). Required for upsert/pause/resume/delete."
+                            },
+                            "name": {
+                                "type": ["string", "null"],
+                                "description": "Human-readable agent name shown on the Agent Hall (required when creating a new profile)."
+                            },
+                            "description": {
+                                "type": ["string", "null"],
+                                "description": "Concise 1-2 line description of this specialist's recurring job."
+                            },
+                            "job_instructions": {
+                                "type": ["string", "null"],
+                                "description": "Focused system instructions defining this specialist's job, evidence criteria, and how it should use `propose_work_item` and `submit_report`."
+                            },
+                            "model": {
+                                "type": ["string", "null"],
+                                "description": "Optional smaller/custom model override (e.g. 'gpt-5.4-mini', 'gpt-6.2-luna'); pass null to inherit default."
+                            },
+                            "allowed_tools": {
+                                "type": ["array", "null"],
+                                "items": {
+                                    "type": "string",
+                                    "enum": ["git_diff", "read_file", "list_files", "grep", "run_check_command", "web_search", "web_fetch"]
+                                },
+                                "description": "Strictly read-only tools enabled for this agent. Include 'web_search' and 'web_fetch' for public internet research agents."
+                            },
+                            "allowed_commands": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Optional safe command prefixes permitted for `run_check_command`."
+                            },
+                            "process_contexts": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Reusable Process Context IDs (e.g. ['project-stacks', 'pm-confer', 'schedule-self-tune']). Defaults to ['project-stacks', 'schedule-self-tune'] for new profiles."
+                            },
+                            "skills": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Optional curated skill names composed into this specialist's isolated context."
+                            },
+                            "triggers": {
+                                "type": ["array", "null"],
+                                "items": {
+                                    "type": "string",
+                                    "enum": ["manual", "on_stack_drained", "on_stack_drained_all", "on_agent_settled"]
+                                },
+                                "description": "Activation triggers: 'manual' (invoked via schedule_task or invoke_agent), 'on_stack_drained' (auto-runs whenever user work empties), 'on_stack_drained_all', or 'on_agent_settled'."
+                            },
+                            "scope": {
+                                "type": ["string", "null"],
+                                "enum": ["project", "global", null],
+                                "description": "'project' (default: hosted on Shared Agent Hall bound specifically to this project) or 'global' (reusable across all projects)."
+                            },
+                            "enabled": {
+                                "type": ["boolean", "null"],
+                                "description": "Whether the agent profile is enabled (default true)."
+                            }
+                        },
+                        "required": ["action"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx: RunContext| {
+                    let reg = reg.clone();
+                    let pid = pid.clone();
+                    async move {
+                        const VALID_SPECIALIST_TOOLS: [&str; 7] = [
+                            "git_diff",
+                            "read_file",
+                            "list_files",
+                            "grep",
+                            "run_check_command",
+                            "web_search",
+                            "web_fetch",
+                        ];
+                        let action = args["action"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        match action.as_str() {
+                            "list" => {
+                                match reg.list_agent_profiles(&pid).await {
+                                    Ok(profiles) => {
+                                        let rows: Vec<Value> = profiles
+                                            .into_iter()
+                                            .map(|p| {
+                                                json!({
+                                                    "profile_id": p.id,
+                                                    "name": p.name,
+                                                    "enabled": p.enabled,
+                                                    "model": p.model,
+                                                    "allowed_tools": p.allowed_tools,
+                                                    "process_contexts": p.process_contexts,
+                                                    "bound_projects": p.bound_projects,
+                                                    "description": p.description,
+                                                })
+                                            })
+                                            .collect();
+                                        Ok(ToolOutput::text(
+                                            serde_json::to_string_pretty(&json!({
+                                                "project_id": pid.as_str(),
+                                                "profiles": rows,
+                                            }))
+                                            .unwrap_or_else(|_| "[]".to_string()),
+                                        ))
+                                    }
+                                    Err(e) => Ok(ToolOutput::error(format!(
+                                        "manage_agent_profile list failed: {e}"
+                                    ))),
+                                }
+                            }
+                            "pause" | "resume" => {
+                                let profile_id =
+                                    args["profile_id"].as_str().unwrap_or("").trim().to_string();
+                                if profile_id.is_empty() {
+                                    return Ok(ToolOutput::error(format!(
+                                        "manage_agent_profile(action='{action}') requires `profile_id`"
+                                    )));
+                                }
+                                let Some(mut existing) = reg
+                                    .get_agent_profile(&pid, &profile_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                else {
+                                    return Ok(ToolOutput::error(format!(
+                                        "agent profile `{profile_id}` not found on `{pid}`"
+                                    )));
+                                };
+                                existing.enabled = action == "resume";
+                                existing.updated_at = chrono::Utc::now();
+                                match reg.upsert_agent_profile(existing).await {
+                                    Ok(saved) => Ok(ToolOutput::text(format!(
+                                        "{} agent profile `{}` ({}) [enabled={}]",
+                                        if saved.enabled { "Resumed" } else { "Paused" },
+                                        saved.id,
+                                        saved.name,
+                                        saved.enabled
+                                    ))),
+                                    Err(e) => Ok(ToolOutput::error(format!(
+                                        "manage_agent_profile {action} failed: {e}"
+                                    ))),
+                                }
+                            }
+                            "delete" => {
+                                let profile_id =
+                                    args["profile_id"].as_str().unwrap_or("").trim().to_string();
+                                if profile_id.is_empty() {
+                                    return Ok(ToolOutput::error(
+                                        "manage_agent_profile(action='delete') requires `profile_id`",
+                                    ));
+                                }
+                                let mut deleted = reg
+                                    .delete_agent_profile(&pid, &profile_id)
+                                    .await
+                                    .unwrap_or(false);
+                                if !deleted {
+                                    let global_pid = ProjectId::new(GLOBAL_AGENT_SCOPE);
+                                    let bound_here = reg
+                                        .get_agent_profile(&pid, &profile_id)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|p| p.project_id == global_pid);
+                                    if bound_here {
+                                        deleted = reg
+                                            .delete_agent_profile(&global_pid, &profile_id)
+                                            .await
+                                            .unwrap_or(false);
+                                    }
+                                }
+                                if deleted {
+                                    Ok(ToolOutput::text(format!(
+                                        "Deleted agent profile `{profile_id}`"
+                                    )))
+                                } else {
+                                    Ok(ToolOutput::error(format!(
+                                        "agent profile `{profile_id}` not found on `{pid}`"
+                                    )))
+                                }
+                            }
+                            "upsert" => {
+                                let raw_id = args["profile_id"].as_str().unwrap_or("").trim();
+                                let raw_name = args["name"].as_str().unwrap_or("").trim();
+                                let effective_id = if !raw_id.is_empty() {
+                                    raw_id.to_string()
+                                } else if !raw_name.is_empty() {
+                                    raw_name.to_string()
+                                } else {
+                                    return Ok(ToolOutput::error(
+                                        "manage_agent_profile(action='upsert') requires `profile_id` (or `name`)",
+                                    ));
+                                };
+
+                                let existing = reg
+                                    .get_agent_profile(&pid, &effective_id)
+                                    .await
+                                    .ok()
+                                    .flatten();
+
+                                let name = if !raw_name.is_empty() {
+                                    raw_name.to_string()
+                                } else if let Some(ref ex) = existing {
+                                    ex.name.clone()
+                                } else {
+                                    return Ok(ToolOutput::error(
+                                        "manage_agent_profile(action='upsert') requires non-empty `name` when creating a new profile",
+                                    ));
+                                };
+                                let raw_desc = args["description"].as_str().unwrap_or("").trim();
+                                let description = if !raw_desc.is_empty() {
+                                    raw_desc.to_string()
+                                } else if let Some(ref ex) = existing {
+                                    ex.description.clone()
+                                } else {
+                                    name.clone()
+                                };
+                                let raw_instr =
+                                    args["job_instructions"].as_str().unwrap_or("").trim();
+                                let job_instructions = if !raw_instr.is_empty() {
+                                    raw_instr.to_string()
+                                } else if let Some(ref ex) = existing {
+                                    ex.job_instructions.clone()
+                                } else {
+                                    return Ok(ToolOutput::error(
+                                        "manage_agent_profile(action='upsert') requires non-empty `job_instructions` when creating a new profile",
+                                    ));
+                                };
+
+                                let scope = args["scope"]
+                                    .as_str()
+                                    .unwrap_or("project")
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                let mut profile = AgentProfile::new_global(
+                                    &effective_id,
+                                    name,
+                                    description,
+                                    job_instructions,
+                                );
+                                if let Some(ref ex) = existing {
+                                    profile.created_at = ex.created_at;
+                                    profile.bound_projects = ex.bound_projects.clone();
+                                    profile.skills = ex.skills.clone();
+                                    profile.process_contexts = ex.process_contexts.clone();
+                                    profile.allowed_tools = ex.allowed_tools.clone();
+                                    profile.allowed_commands = ex.allowed_commands.clone();
+                                    profile.triggers = ex.triggers.clone();
+                                    profile.model = ex.model.clone();
+                                    profile.enabled = ex.enabled;
+                                } else {
+                                    profile.process_contexts = vec![
+                                        "project-stacks".to_string(),
+                                        "schedule-self-tune".to_string(),
+                                    ];
+                                }
+
+                                if scope == "global" {
+                                    profile.bound_projects.clear();
+                                } else if existing.is_none() || args.get("scope").and_then(|v| v.as_str()).is_some() {
+                                    profile.bound_projects = vec![pid.to_string()];
+                                }
+
+                                if let Some(tools_arr) =
+                                    args.get("allowed_tools").and_then(|v| v.as_array())
+                                {
+                                    let mut validated = Vec::new();
+                                    for item in tools_arr {
+                                        let Some(t) = item.as_str().map(str::trim) else {
+                                            continue;
+                                        };
+                                        if t.is_empty() {
+                                            continue;
+                                        }
+                                        let lower = t.to_ascii_lowercase();
+                                        if !VALID_SPECIALIST_TOOLS.contains(&lower.as_str()) {
+                                            return Ok(ToolOutput::error(format!(
+                                                "unsupported specialist tool `{t}` (allowed read-only tools: [{}])",
+                                                VALID_SPECIALIST_TOOLS.join(", ")
+                                            )));
+                                        }
+                                        if !validated.contains(&lower) {
+                                            validated.push(lower);
+                                        }
+                                    }
+                                    profile.allowed_tools = validated;
+                                }
+
+                                if let Some(cmds_arr) =
+                                    args.get("allowed_commands").and_then(|v| v.as_array())
+                                {
+                                    profile.allowed_commands = cmds_arr
+                                        .iter()
+                                        .filter_map(|v| v.as_str().map(str::trim))
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .collect();
+                                }
+
+                                if let Some(ctx_arr) =
+                                    args.get("process_contexts").and_then(|v| v.as_array())
+                                {
+                                    profile.process_contexts = ctx_arr
+                                        .iter()
+                                        .filter_map(|v| v.as_str().map(str::trim))
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .collect();
+                                }
+
+                                if let Some(skills_arr) =
+                                    args.get("skills").and_then(|v| v.as_array())
+                                {
+                                    profile.skills = skills_arr
+                                        .iter()
+                                        .filter_map(|v| v.as_str().map(str::trim))
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .collect();
+                                }
+
+                                if let Some(trig_arr) =
+                                    args.get("triggers").and_then(|v| v.as_array())
+                                {
+                                    let mut parsed_triggers = Vec::new();
+                                    for t in trig_arr {
+                                        match t.as_str().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                                            "manual" => parsed_triggers.push(AgentTrigger::Manual),
+                                            "on_stack_drained" => {
+                                                parsed_triggers.push(AgentTrigger::OnStackDrained {
+                                                    ignore_internal_work: true,
+                                                });
+                                            }
+                                            "on_stack_drained_all" => {
+                                                parsed_triggers.push(AgentTrigger::OnStackDrained {
+                                                    ignore_internal_work: false,
+                                                });
+                                            }
+                                            "on_agent_settled" => {
+                                                parsed_triggers.push(AgentTrigger::OnAgentSettled {
+                                                    harnesses: Vec::new(),
+                                                    path_globs: Vec::new(),
+                                                });
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    if !parsed_triggers.is_empty() {
+                                        profile.triggers = parsed_triggers;
+                                    }
+                                }
+
+                                if let Some(model_val) = args.get("model") {
+                                    if model_val.is_null() {
+                                        profile.model = None;
+                                    } else if let Some(m) = model_val.as_str() {
+                                        let trimmed = m.trim();
+                                        profile.model =
+                                            (!trimmed.is_empty()).then(|| trimmed.to_string());
+                                    }
+                                }
+
+                                if let Some(en) = args.get("enabled").and_then(|v| v.as_bool()) {
+                                    profile.enabled = en;
+                                }
+
+                                profile.access = LeaseAccess::ReadOnly;
+                                profile.context_policy = ContextPolicy::Strict;
+                                profile.updated_at = chrono::Utc::now();
+
+                                match reg.upsert_agent_profile(profile).await {
+                                    Ok(saved) => {
+                                        let tools_label = if saved.allowed_tools.is_empty() {
+                                            "default local read-only".to_string()
+                                        } else {
+                                            saved.allowed_tools.join(", ")
+                                        };
+                                        let model_label = saved
+                                            .model
+                                            .as_deref()
+                                            .unwrap_or("default");
+                                        Ok(ToolOutput::text(format!(
+                                            "Saved read-only Agent Hall profile `{}` ({}) [model={model_label} | tools=[{tools_label}] | enabled={}]. You can now run it via `invoke_agent(profile_id=\"{}\", ...)` or arm a recurring schedule via `schedule_task(action=\"create\", target_kind=\"run_agent\", target_agent_id=\"{}\", interval_secs=...)`.",
+                                            saved.id,
+                                            saved.name,
+                                            saved.enabled,
+                                            saved.id,
+                                            saved.id,
+                                        )))
+                                    }
+                                    Err(e) => Ok(ToolOutput::error(format!(
+                                        "manage_agent_profile upsert failed: {e}"
+                                    ))),
+                                }
+                            }
+                            other => Ok(ToolOutput::error(format!(
+                                "unsupported manage_agent_profile action '{other}' (expected upsert|list|pause|resume|delete)"
+                            ))),
+                        }
                     }
                 },
             );
@@ -5248,13 +5674,22 @@ pub(crate) async fn render_builder_context_snapshot(
                 } else {
                     format!(" | process_contexts=[{}]", p.process_contexts.join(", "))
                 };
+                let model_part = match p.model.as_deref() {
+                    Some(m) if !m.trim().is_empty() => format!(" | model={}", m.trim()),
+                    _ => String::new(),
+                };
+                let tools_part = if p.allowed_tools.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | tools=[{}]", p.allowed_tools.join(", "))
+                };
                 let cmds_part = if p.allowed_commands.is_empty() {
                     String::new()
                 } else {
                     format!(" | cmds=[{}]", p.allowed_commands.join(", "))
                 };
                 out.push_str(&format!(
-                    "- `{}` ({}) [access={} | triggers=[{}]{skills_part}{ctx_part}{cmds_part}] — {}\n",
+                    "- `{}` ({}) [access={} | triggers=[{}]{model_part}{tools_part}{skills_part}{ctx_part}{cmds_part}] — {}\n",
                     p.id,
                     p.name,
                     p.access.as_str(),

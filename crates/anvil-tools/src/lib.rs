@@ -595,6 +595,17 @@ pub enum ProjectManagerTool {
         desc = "Create or update a persistent Markdown document (e.g. ADR, API spec, architecture note) in this project's Knowledge Base (`slug`, `title`, `content`)."
     )]
     WriteKbDoc,
+    #[tool(
+        name = "manage_agent_profile",
+        label = "mkAgt",
+        group = Control,
+        target = SpecialistAgent,
+        row = 5,
+        col = 2,
+        mutates_stack = true,
+        desc = "Create, update, list, pause, resume, or delete a reusable read-only Specialist Agent profile on the Shared Agent Hall (supporting a smaller/custom model, opt-in public web tools `web_search`/`web_fetch`, repo inspection tools, process contexts like `project-stacks`/`schedule-self-tune`, and triggers like `on_stack_drained`). Pair with `schedule_task(target_kind='run_agent')` for continuous background research or monitoring."
+    )]
+    ManageAgentProfile,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -1207,7 +1218,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 32);
+        assert_eq!(ProjectManagerTool::ALL.len(), 33);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {

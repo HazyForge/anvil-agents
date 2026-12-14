@@ -513,9 +513,13 @@ impl ProjectRegistry {
         self.store.list_leases(project_id, limit).await
     }
 
-    /// Upsert a shared global (or legacy project-scoped) read-only Specialist [`AgentProfile`].
+    /// Upsert a shared global (or legacy project-scoped) read-only Specialist [`AgentProfile`] and broadcast `AgentProfileChanged`.
     pub async fn upsert_agent_profile(&self, profile: AgentProfile) -> Result<AgentProfile> {
         self.store.upsert_agent_profile(&profile).await?;
+        let _ = self.events.send(ProjectEvent::AgentProfileChanged {
+            profile: profile.clone(),
+            action: "upserted".to_string(),
+        });
         Ok(profile)
     }
 
@@ -573,15 +577,25 @@ impl ProjectRegistry {
         self.store.list_all_agent_profiles().await
     }
 
-    /// Delete an [`AgentProfile`] from `project_id` (or `"*"` for global profiles).
+    /// Delete an [`AgentProfile`] from `project_id` (or `"*"` for global profiles) and broadcast `AgentProfileChanged`.
     pub async fn delete_agent_profile(
         &self,
         project_id: &ProjectId,
         profile_id: &str,
     ) -> Result<bool> {
-        self.store
+        let existing = self.store.get_agent_profile(project_id, profile_id).await?;
+        let deleted = self
+            .store
             .delete_agent_profile(project_id, profile_id)
-            .await
+            .await?;
+        if deleted && let Some(mut profile) = existing {
+            profile.enabled = false;
+            let _ = self.events.send(ProjectEvent::AgentProfileChanged {
+                profile,
+                action: "deleted".to_string(),
+            });
+        }
+        Ok(deleted)
     }
 
     /// Insert or update a durable [`ScheduledTask`] on the Global Scheduler and broadcast `ScheduledTaskChanged`.

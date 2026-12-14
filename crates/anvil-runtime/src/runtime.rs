@@ -9704,34 +9704,10 @@ impl AnvilRuntime {
                 }
                 parsed.updated_at = Utc::now();
                 match self.registry().upsert_agent_profile(parsed).await {
-                    Ok(saved) => {
-                        let has_stack_drained = saved.stack_drained_trigger().is_some();
-                        let has_agent_settled = saved.triggers.iter().any(|t| {
-                            matches!(t, AgentTrigger::OnAgentSettled { .. })
-                        });
-                        let timer_secs = saved.timer_trigger().map(|(s, _)| s);
-                        let _ = self.emit_event(DaemonEvent::AgentProfileChanged {
-                            project_id: saved.project_id.to_string(),
-                            profile_id: saved.id.clone(),
-                            profile_name: saved.name.clone(),
-                            enabled: saved.enabled,
-                            action: "upserted".to_string(),
-                            has_stack_drained_listener: has_stack_drained,
-                            has_agent_settled_listener: has_agent_settled,
-                            timer_interval_secs: timer_secs,
-                            description: saved.description.clone(),
-                            access: saved.access.as_str().to_string(),
-                            skills: saved.skills.clone(),
-                            process_contexts: saved.process_contexts.clone(),
-                            allowed_tools: saved.allowed_tools.clone(),
-                            model: saved.model.clone(),
-                            profile_json: serde_json::to_value(&saved).ok(),
-                        });
-                        DaemonWireFrame::ok(
-                            req_id,
-                            ClientResponsePayload::Json(json!({ "profile": saved })),
-                        )
-                    }
+                    Ok(saved) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({ "profile": saved })),
+                    ),
                     Err(err) => DaemonWireFrame::err(
                         req_id,
                         WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
@@ -9772,35 +9748,14 @@ impl AnvilRuntime {
                     other => other,
                 };
                 match delete_res {
-                    Ok(deleted) => {
-                        if deleted {
-                            let _ = self.emit_event(DaemonEvent::AgentProfileChanged {
-                                project_id: effective_pid.to_string(),
-                                profile_id: profile_id.clone(),
-                                profile_name: profile_id.clone(),
-                                enabled: false,
-                                action: "deleted".to_string(),
-                                has_stack_drained_listener: false,
-                                has_agent_settled_listener: false,
-                                timer_interval_secs: None,
-                                description: String::new(),
-                                access: String::new(),
-                                skills: Vec::new(),
-                                process_contexts: Vec::new(),
-                                allowed_tools: Vec::new(),
-                                model: None,
-                                profile_json: None,
-                            });
-                        }
-                        DaemonWireFrame::ok(
-                            req_id,
-                            ClientResponsePayload::Json(json!({
-                                "deleted": deleted,
-                                "project_id": effective_pid.as_str(),
-                                "profile_id": profile_id,
-                            })),
-                        )
-                    }
+                    Ok(deleted) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "deleted": deleted,
+                            "project_id": effective_pid.as_str(),
+                            "profile_id": profile_id,
+                        })),
+                    ),
                     Err(err) => DaemonWireFrame::err(
                         req_id,
                         WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
@@ -15382,6 +15337,36 @@ impl AnvilRuntime {
                         content: doc.content,
                     });
                 }
+            }
+            ProjectEvent::AgentProfileChanged { profile, action } => {
+                let has_stack_drained = profile.stack_drained_trigger().is_some();
+                let has_agent_settled = profile
+                    .triggers
+                    .iter()
+                    .any(|t| matches!(t, AgentTrigger::OnAgentSettled { .. }));
+                let timer_secs = profile.timer_trigger().map(|(s, _)| s);
+                let profile_json = if action == "deleted" {
+                    None
+                } else {
+                    serde_json::to_value(&profile).ok()
+                };
+                let _ = self.emit_event(DaemonEvent::AgentProfileChanged {
+                    project_id: profile.project_id.to_string(),
+                    profile_id: profile.id,
+                    profile_name: profile.name,
+                    enabled: profile.enabled,
+                    action,
+                    has_stack_drained_listener: has_stack_drained,
+                    has_agent_settled_listener: has_agent_settled,
+                    timer_interval_secs: timer_secs,
+                    description: profile.description,
+                    access: profile.access.as_str().to_string(),
+                    skills: profile.skills,
+                    process_contexts: profile.process_contexts,
+                    allowed_tools: profile.allowed_tools,
+                    model: profile.model,
+                    profile_json,
+                });
             }
             ProjectEvent::ScheduledTaskChanged { task, action } => {
                 let task_json = serde_json::to_value(&task).ok();

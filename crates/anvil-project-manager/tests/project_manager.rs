@@ -4349,7 +4349,7 @@ async fn cn8_and_anv31_pm_tool_scoping_tdd_filter_rw_suppression_incremental_del
         .iter()
         .filter(|&&t| PmToolScope::StackDispatch.includes(t))
         .count();
-    assert_eq!(full_count, 32);
+    assert_eq!(full_count, 33);
     assert!(checkpoint_count <= 21, "Checkpoint scope should cut unused tools, got {checkpoint_count}");
     assert!(stack_count <= 19, "StackDispatch scope should cut unused tools, got {stack_count}");
 
@@ -4496,4 +4496,136 @@ async fn cn8_and_anv31_pm_tool_scoping_tdd_filter_rw_suppression_incremental_del
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn project_manager_creates_scheduled_web_research_agent_profile_and_emits_events() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let mut proj_rx = registry.subscribe();
+    let pid = ProjectId::new("world-economy");
+    registry
+        .register_project(Project::new("world-economy", "World Economy"))
+        .await
+        .unwrap();
+
+    // Scripted PM: creates a read-only web-research Specialist Agent using a smaller model,
+    // schedules it to run continuously every 900s, pauses and resumes it cleanly.
+    let mock = MockModel::new()
+        .with_tool_call(
+            "tc-mk-agent",
+            "manage_agent_profile",
+            json!({
+                "action": "upsert",
+                "profile_id": "global-source-scout",
+                "name": "Global Source Scout",
+                "description": "Continuously discovers and verifies public worldwide company registries and supply-chain datasets.",
+                "job_instructions": "Use web_search and web_fetch to verify official business registries and propose concrete ingestion work items via propose_work_item.",
+                "model": "gpt-5.4-mini",
+                "allowed_tools": ["web_search", "web_fetch", "read_file"],
+                "triggers": ["manual", "on_stack_drained"],
+                "scope": "project"
+            }),
+        )
+        .with_tool_call(
+            "tc-sched-agent",
+            "schedule_task",
+            json!({
+                "action": "create",
+                "title": "Continuous global registry research",
+                "prompt": "Verify the next batch of national company registries and propose ingestion work items.",
+                "interval_secs": 900,
+                "target_kind": "run_agent",
+                "target_agent_id": "global-source-scout"
+            }),
+        )
+        .with_tool_call(
+            "tc-pause-agent",
+            "manage_agent_profile",
+            json!({
+                "action": "pause",
+                "profile_id": "global-source-scout"
+            }),
+        )
+        .with_tool_call(
+            "tc-resume-agent",
+            "manage_agent_profile",
+            json!({
+                "action": "resume",
+                "profile_id": "global-source-scout"
+            }),
+        )
+        .with_text("Created Global Source Scout with web_search/web_fetch on gpt-5.4-mini and armed its 15m schedule.");
+
+    let organizer = HarnessProjectOrganizer::new(mock);
+    let (ev_tx, _) = broadcast::channel(64);
+    let _out = organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-mk-researcher".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::NewWork,
+                title: "Set up continuous web research agent".into(),
+                directive: "Create a continuous smaller-model internet research agent that feeds verified public company sources to the PM.".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("organize manage_agent_profile + schedule_task");
+
+    // 1. Verify persisted Agent Hall profile is strictly read-only, bound to world-economy,
+    //    carries smaller model + opt-in web tools + default process contexts + on_stack_drained trigger!
+    let saved = registry
+        .get_agent_profile(&pid, "global-source-scout")
+        .await
+        .unwrap()
+        .expect("global-source-scout profile persisted");
+    assert_eq!(saved.project_id.as_str(), "*");
+    assert_eq!(saved.bound_projects, vec!["world-economy".to_string()]);
+    assert_eq!(saved.model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(saved.access, LeaseAccess::ReadOnly);
+    assert!(saved.enabled);
+    assert_eq!(
+        saved.allowed_tools,
+        vec!["web_search".to_string(), "web_fetch".to_string(), "read_file".to_string()]
+    );
+    assert!(saved.process_contexts.iter().any(|c| c == "project-stacks"));
+    assert!(saved.process_contexts.iter().any(|c| c == "schedule-self-tune"));
+    assert!(saved.stack_drained_trigger().is_some());
+
+    // 2. Verify recurring schedule was armed targeting `run_agent(global-source-scout)`.
+    let tasks = registry.list_scheduled_tasks(Some(&pid)).await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0].target,
+        anvil_projects::ScheduleTarget::RunAgent {
+            profile_id: "global-source-scout".to_string()
+        }
+    );
+
+    // 3. Verify ProjectEvent::AgentProfileChanged fired cleanly for downstream DaemonEvent & Iso sync!
+    let mut saw_profile_upserted = false;
+    while let Ok(ev) = proj_rx.try_recv() {
+        if let anvil_projects::ProjectEvent::AgentProfileChanged { profile, action } = ev
+            && profile.id == "global-source-scout"
+            && action == "upserted"
+        {
+            saw_profile_upserted = true;
+        }
+    }
+    assert!(
+        saw_profile_upserted,
+        "expected ProjectEvent::AgentProfileChanged(action=upserted)"
+    );
 }

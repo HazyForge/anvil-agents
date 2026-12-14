@@ -10696,6 +10696,30 @@ fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
             slug,
             content: String::new(),
         },
+        ProjectEvent::AgentProfileChanged { profile, action } => {
+            let has_stack_drained = profile.stack_drained_trigger().is_some();
+            let has_agent_settled = profile
+                .triggers
+                .iter()
+                .any(|t| matches!(t, anvil_projects::AgentTrigger::OnAgentSettled { .. }));
+            let timer_secs = profile.timer_trigger().map(|(s, _)| s);
+            VizEvent::AgentProfileChanged {
+                project_id: profile.project_id.to_string(),
+                profile_id: profile.id,
+                profile_name: profile.name,
+                enabled: profile.enabled,
+                action,
+                has_stack_drained_listener: has_stack_drained,
+                has_agent_settled_listener: has_agent_settled,
+                timer_interval_secs: timer_secs,
+                description: profile.description,
+                access: profile.access.as_str().to_string(),
+                skills: profile.skills,
+                process_contexts: profile.process_contexts,
+                allowed_tools: profile.allowed_tools,
+                model: profile.model,
+            }
+        }
         ProjectEvent::ScheduledTaskChanged { task, action } => {
             let (schedule_kind, interval_secs, next_run_at) = match task.schedule {
                 anvil_projects::ScheduleKind::OneShot { run_at } => {
