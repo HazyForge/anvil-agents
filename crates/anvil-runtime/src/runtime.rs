@@ -3794,28 +3794,34 @@ impl AnvilRuntime {
             )));
         }
         let quotas = self.inspect_subscription_quotas(false).await;
-        let matching_window = quotas
+        let matching_sub = quotas
             .subscriptions
             .iter()
-            .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&provider))
-            .and_then(|s| {
-                if let Some(ref wid) = window_id {
-                    s.windows.iter().find(|w| w.id == *wid).or_else(|| s.windows.first())
-                } else {
-                    s.windows
-                        .iter()
-                        .find(|w| w.window == "weekly" || w.window == "7d")
-                        .or_else(|| s.windows.first())
-                }
-            });
-
-        if let Some(w) = matching_window
-            && w.metered
-            && w.remaining_percent < cfg.reserve_floor_percent
+            .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&provider));
+        let matching_window = matching_sub.and_then(|s| {
+            if let Some(ref wid) = window_id {
+                s.windows.iter().find(|w| w.id == *wid).or_else(|| s.windows.first())
+            } else {
+                s.windows
+                    .iter()
+                    .find(|w| w.window == "weekly" || w.window == "7d")
+                    .or_else(|| s.windows.first())
+            }
+        });
+        if let Some(sub) = matching_sub
+            && let Some(depleted) = sub
+                .windows
+                .iter()
+                .filter(|w| w.metered && w.remaining_percent < cfg.reserve_floor_percent)
+                .min_by(|a, b| {
+                    a.remaining_percent
+                        .partial_cmp(&b.remaining_percent)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
         {
             return Err(RuntimeError::InvalidArgument(format!(
                 "provider `{provider}` window `{}` is at {:.1}% remaining (below reserve floor {:.1}%)",
-                w.id, w.remaining_percent, cfg.reserve_floor_percent
+                depleted.id, depleted.remaining_percent, cfg.reserve_floor_percent
             )));
         }
 
@@ -4107,22 +4113,26 @@ impl AnvilRuntime {
                         .await;
                 }
             }
-            // Re-verify quota is still above reserve floor.
+            // Re-verify ALL metered windows on this provider remain above the reserve floor
+            // (so a healthy 5h window never bypasses a depleted weekly window).
             let quotas = self.inspect_subscription_quotas(false).await;
             if let Some(sub) = quotas
                 .subscriptions
                 .iter()
                 .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&latest.provider))
-                && let Some(w) = latest
-                    .window_id
-                    .as_deref()
-                    .and_then(|wid| sub.windows.iter().find(|w| w.id == wid))
-                    .or_else(|| sub.windows.first())
-                && w.remaining_percent < cfg.reserve_floor_percent
+                && let Some(depleted) = sub
+                    .windows
+                    .iter()
+                    .filter(|w| w.metered && w.remaining_percent < cfg.reserve_floor_percent)
+                    .min_by(|a, b| {
+                        a.remaining_percent
+                            .partial_cmp(&b.remaining_percent)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
             {
                 let skip_msg = format!(
-                    "Provider `{}` dropped to {:.1}% remaining (below {:.1}% reserve floor)",
-                    latest.provider, w.remaining_percent, cfg.reserve_floor_percent
+                    "Provider `{}` window `{}` dropped to {:.1}% remaining (below {:.1}% reserve floor)",
+                    latest.provider, depleted.id, depleted.remaining_percent, cfg.reserve_floor_percent
                 );
                 return self.mark_goal_dispatch_skipped(latest, skip_msg).await;
             }

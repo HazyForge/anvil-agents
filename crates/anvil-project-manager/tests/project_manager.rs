@@ -5777,3 +5777,175 @@ async fn pm_share_artifact_publishes_interactive_gallery_pins_and_purges() {
     // Verify `purge` invoked the storage sweeper!
     assert_eq!(port.purge_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn review_checkpoint_instructs_and_allows_auto_queue_and_dispatch_for_clear_bug_findings() {
+    use anvil_categorizer::{OutboundItem, OutboundPublisher, ProjectFloorTrigger};
+    use anvil_projects::{
+        HarnessKind, LeaseAccess, LeaseState, NewWorkItem, StackLease, WorkItemStatus, WorkerId,
+        WorkspaceBinding,
+    };
+
+    struct CaptureOutbound(std::sync::Mutex<Vec<OutboundItem>>);
+    #[async_trait::async_trait]
+    impl OutboundPublisher for CaptureOutbound {
+        async fn publish(&self, item: OutboundItem) -> anvil_categorizer::Result<String> {
+            self.0.lock().unwrap().push(item);
+            Ok("out-rev-1".to_string())
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(anvil_projects::NoopGitLogReader),
+    );
+    let pid = ProjectId::new("anvil-agents");
+    let mut proj = Project::new(pid.clone(), "Anvil Agents");
+    proj.properties.git_repo = anvil_projects::PropertyState::Acquired(WorkspaceBinding {
+        worker_id: WorkerId::local(),
+        path: std::env::temp_dir().to_string_lossy().into_owned(),
+        verified_git: true,
+        default_branch: Some("master".to_string()),
+        git_remote: None,
+    });
+    registry.register_project(proj).await.unwrap();
+
+    // Active read-only review item (`wi-1`) with a settled read-only lease.
+    let wi1 = registry
+        .enqueue(
+            &pid,
+            NewWorkItem {
+                title: "Review stale Studio data after project switches".into(),
+                prompt: "Trace A->B project switch in Studio Builders drawer.".into(),
+                priority: 5,
+                agent_name: Some("claude".into()),
+                required_harness: Some("claude".into()),
+                required_model: Some("claude-opus-5-5".into()),
+                origin: Some("internal:goal-review".into()),
+                original_request: None,
+                source_message_ids: Vec::new(),
+                depends_on: Vec::new(),
+                creation_reason: Some("Goal Director review".into()),
+                delivery_kind: Some(anvil_projects::WorkDeliveryKind::QaOnly),
+            },
+        )
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(
+            &pid,
+            &wi1.id,
+            WorkItemStatus::Active,
+            Some("running review".to_string()),
+        )
+        .await
+        .unwrap();
+    let mut ro_lease = StackLease::new(
+        "lease-ro-review",
+        pid.clone(),
+        "claude-anvil-agents",
+        WorkerId::local(),
+        HarnessKind::Claude,
+        1,
+        vec![wi1.id.clone()],
+    );
+    ro_lease.access = LeaseAccess::ReadOnly;
+    ro_lease.state = LeaseState::Active;
+    registry.upsert_lease(ro_lease).await.unwrap();
+
+    // PM receives the settled review checkpoint, closes wi-1, settles the read-only lease,
+    // IMMEDIATELY enqueues wi-2 ("Fix stale Studio data on project switch") via `add_todo`
+    // WITHOUT asking permission, and reports both the finding and the queued fix!
+    let mock = MockModel::new()
+        .with_tool_call(
+            "tc-complete-rev",
+            "sync_work_status",
+            json!({
+                "work_id": "wi-1",
+                "status": "completed",
+                "note": "Read-only review confirmed stale Project A logs/evidence overwrite Project B in App.tsx"
+            }),
+        )
+        .with_tool_call(
+            "tc-settle-ro",
+            "broker_lease",
+            json!({
+                "state": "settled",
+                "harness": "claude",
+                "claimed_work_ids": ["wi-1"],
+                "note": "Read-only review settled"
+            }),
+        )
+        .with_tool_call(
+            "tc-queue-fix",
+            "add_todo",
+            json!({
+                "title": "Fix stale Studio Builders data after project switches",
+                "prompt": "Clear piHarnessEvents/piEvidence/piLeaseData on activePiProjectId switch and add request-sequence guard in apps/excalidraw-bridge/src/App.tsx.",
+                "priority": 1,
+                "origin": "internal:review-followup"
+            }),
+        )
+        .with_tool_call(
+            "tc-pub-rev",
+            "publish_update",
+            json!({
+                "kind": "result",
+                "content": "Review wi-1 confirmed stale Studio project-switch data in App.tsx; queued immediate fix work item wi-2."
+            }),
+        )
+        .with_text("Completed wi-1 and scheduled fix wi-2 immediately without asking.");
+
+    let outbound = Arc::new(CaptureOutbound(std::sync::Mutex::new(Vec::new())));
+    let organizer = HarnessProjectOrganizer::new(mock.clone())
+        .with_outbound(Arc::clone(&outbound) as Arc<dyn OutboundPublisher>);
+
+    let (ev_tx, _) = broadcast::channel(64);
+    let _out = organizer
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid.clone(),
+                reason: "agent_settled:claude".into(),
+                delta_text: "Confirmed bug in apps/excalidraw-bridge/src/App.tsx: switching Project A -> Project B can display Project A logs/evidence/lease and late responses overwrite Project B.".into(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("checkpoint ran");
+
+    // 1. Verify the checkpoint prompt explicitly instructs auto-scheduling clear bugs without asking!
+    let recorded = mock.recorded_requests();
+    assert!(!recorded.is_empty());
+    let prompt_text: String = recorded[0]
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        prompt_text.contains("Actionable Review / Audit / Bug Findings (Auto-Schedule & Fix"),
+        "checkpoint prompt must explicitly direct PM to auto-schedule & fix clear bugs found in reviews"
+    );
+    assert!(
+        prompt_text.contains("NEVER ask the operator for permission to fix an obvious bug"),
+        "checkpoint prompt must forbid asking permission for obvious bug fixes"
+    );
+
+    // 2. Verify wi-1 completed and wi-2 fix item was immediately queued on the stack!
+    let stack = registry.project_stack(&pid).await.unwrap();
+    assert!(
+        stack
+            .recent_terminal
+            .iter()
+            .any(|w| w.id.as_str() == "wi-1" && w.status == WorkItemStatus::Completed),
+        "review item wi-1 must be completed"
+    );
+    let fix_item = stack
+        .queued
+        .iter()
+        .find(|w| w.title.contains("Fix stale Studio Builders data"))
+        .expect("concrete fix work item must be immediately queued on the stack");
+    assert_eq!(fix_item.origin, "internal:review-followup");
+}

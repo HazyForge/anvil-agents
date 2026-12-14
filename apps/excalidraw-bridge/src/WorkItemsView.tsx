@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bridgeApi } from "./client";
 import type {
   CheckpointRecoveryAssessmentDto,
@@ -173,12 +173,24 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
     }
   }, [onNotify, selected]);
 
+  const detailReqSeqRef = useRef(0);
+  const detailKeyRef = useRef<string | null>(null);
+
   const loadDetail = useCallback(
     async (sel: { projectId: string; workItemId: string }) => {
+      const reqSeq = ++detailReqSeqRef.current;
+      const key = `${sel.projectId}:${sel.workItemId}`;
+      const switched = detailKeyRef.current !== key;
+      detailKeyRef.current = key;
+      if (switched) {
+        setDetail(null);
+      }
       try {
         const res = await bridgeApi.getWorkItemDetail(sel.projectId, sel.workItemId);
+        if (reqSeq !== detailReqSeqRef.current) return;
         setDetail(res.detail);
       } catch (err) {
+        if (reqSeq !== detailReqSeqRef.current) return;
         onNotify(
           `Failed to load work item detail: ${err instanceof Error ? err.message : String(err)}`,
           true

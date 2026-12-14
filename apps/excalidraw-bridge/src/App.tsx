@@ -2550,13 +2550,27 @@ export default function App() {
     return ids[0] ?? null;
   }, [globalContext.projects, piSelectedProject]);
 
+  const piProtocolReqSeqRef = useRef(0);
+  const piProtocolProjectRef = useRef<string | null>(null);
+
   const refreshPiProtocol = useCallback(
     async (projectId: string | null) => {
+      const reqSeq = ++piProtocolReqSeqRef.current;
+      const projectSwitched = piProtocolProjectRef.current !== projectId;
+      piProtocolProjectRef.current = projectId;
       if (!projectId || !connectedToRustServer) {
         setPiHarnessEvents([]);
         setPiEvidence(null);
         setPiLeaseData(null);
+        setPiLoadingProtocol(false);
         return;
+      }
+      if (projectSwitched) {
+        // Clear previous project's logs, evidence, and lease immediately on switch so stale
+        // Project A data is never shown under Project B while Project B is loading.
+        setPiHarnessEvents([]);
+        setPiEvidence(null);
+        setPiLeaseData(null);
       }
       setPiLoadingProtocol(true);
       try {
@@ -2565,17 +2579,31 @@ export default function App() {
           bridgeApi.getProjectEvidence(projectId).catch(() => null),
           bridgeApi.getProjectLease(projectId, 12).catch(() => null),
         ]);
-        if (evRes?.events) setPiHarnessEvents(evRes.events);
-        if (diffRes) setPiEvidence(diffRes.evidence ?? null);
+        // Drop stale out-of-order responses from an earlier project or superseded poll.
+        if (reqSeq !== piProtocolReqSeqRef.current) return;
+        if (evRes?.events) {
+          setPiHarnessEvents(evRes.events);
+        } else if (projectSwitched) {
+          setPiHarnessEvents([]);
+        }
+        if (diffRes) {
+          setPiEvidence(diffRes.evidence ?? null);
+        } else if (projectSwitched) {
+          setPiEvidence(null);
+        }
         if (leaseRes) {
           setPiLeaseData({
             stack_revision: leaseRes.stack_revision,
             active_lease: leaseRes.active_lease ?? null,
             leases: leaseRes.leases ?? [],
           });
+        } else if (projectSwitched) {
+          setPiLeaseData(null);
         }
       } finally {
-        setPiLoadingProtocol(false);
+        if (reqSeq === piProtocolReqSeqRef.current) {
+          setPiLoadingProtocol(false);
+        }
       }
     },
     [connectedToRustServer]
