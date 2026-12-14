@@ -5595,3 +5595,128 @@ fn master_harness_renders_coupled_master_and_subordinate_reactors_with_driver_co
         "expected unified Master bay inspect card to show both harnesses and active driving playbooks"
     );
 }
+
+#[test]
+fn visual_project_mat_hiding_and_solo_focus_preserve_live_state() {
+    let mut engine =
+        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+
+    for (pid, name) in [
+        ("anvil-agents", "Anvil Agents"),
+        ("hazy-trade", "Hazy Trade"),
+        ("world-economy", "world-economy"),
+    ] {
+        iso_emit!(
+            engine,
+            ProjectUpserted {
+                project_id: pid.into(),
+                name: name.into(),
+                summary: format!("Summary for {name}"),
+                default_agent: "pi".into(),
+            }
+        );
+        iso_emit!(
+            engine,
+            ProjectPropertiesUpdated {
+                project_id: pid.into(),
+                git_repo_state: "acquired".into(),
+                worker_id: "local".into(),
+                workspace_path: Some(format!("/tmp/anvil-ws/{pid}")),
+                verified_git: true,
+                preferred_harness: "pi".into(),
+                preferred_model: "google-ai-ultra/gemini-4-neon".into(),
+                builder_paused: false,
+                desired_worktree_limit: 2,
+            }
+        );
+    }
+
+    let initial = engine.render_scene();
+    assert_eq!(initial.all_projects.len(), 3);
+    assert!(initial.hidden_projects.is_empty());
+    assert!(initial.nodes.iter().any(|n| n.node_id == "project:0"));
+    assert!(initial.nodes.iter().any(|n| n.node_id == "project:1"));
+    assert!(initial.nodes.iter().any(|n| n.node_id == "project:2"));
+
+    // Focus ONLY on `world-economy`: hides the other two mats, their node islands, and their branch belts.
+    engine.focus_only_project("world-economy");
+    let focused = engine.render_scene();
+    assert_eq!(
+        focused.hidden_projects,
+        vec!["anvil-agents".to_string(), "hazy-trade".to_string()]
+    );
+    assert_eq!(focused.all_projects.len(), 3);
+    assert!(focused.all_projects.iter().any(|p| p.id == "world-economy" && !p.hidden));
+    assert!(focused.all_projects.iter().any(|p| p.id == "anvil-agents" && p.hidden));
+    assert!(focused.all_projects.iter().any(|p| p.id == "hazy-trade" && p.hidden));
+
+    assert!(!focused.nodes.iter().any(|n| n.node_id == "project:0"));
+    assert!(!focused.nodes.iter().any(|n| n.node_id == "project:1"));
+    assert!(focused.nodes.iter().any(|n| n.node_id == "project:2"));
+    assert!(!focused.nodes.iter().any(|n| n.node_id.starts_with("fs:anvil-agents")));
+    assert!(!focused.nodes.iter().any(|n| n.node_id.starts_with("fs:hazy-trade")));
+    assert!(focused.nodes.iter().any(|n| n.node_id.starts_with("fs:world-economy")));
+    assert!(
+        focused.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::BeltRun { id, .. } if id == "belt_branch_proj_2"
+        )),
+        "focused project branch belt must stay visible"
+    );
+    assert!(
+        !focused.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::BeltRun { id, .. }
+                if id == "belt_branch_proj_0" || id == "belt_branch_proj_1"
+        )),
+        "hidden project branch belts must not emit"
+    );
+
+    // Live events for a hidden project MUST still update underlying state without re-showing its mat!
+    iso_emit!(
+        engine,
+        WorkQueued {
+            project_id: "hazy-trade".into(),
+            work_id: "wi-99".into(),
+            title: "Background queued task".into(),
+            priority: 1,
+            agent_name: "pi".into(),
+        }
+    );
+    let while_hidden = engine.render_scene();
+    assert!(!while_hidden.nodes.iter().any(|n| n.node_id == "project:1"));
+    assert!(
+        while_hidden
+            .all_projects
+            .iter()
+            .any(|p| p.id == "hazy-trade" && p.hidden && p.queued_count == 1),
+        "hidden project summary must reflect live queued work while mat remains visually hidden"
+    );
+
+    // Hiding the last visible project renders the hidden manifold stub cleanly without panicking.
+    assert!(engine.toggle_project_hidden("world-economy"));
+    let all_hidden = engine.render_scene();
+    assert!(
+        all_hidden.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::PortDock { id, stencil, .. }
+                if id == "proj_manifold_stub" && stencil == "HIDE"
+        )),
+        "hiding all project mats should show clean HIDE manifold stub"
+    );
+
+    // Show all restores all 3 mats AND the live work item accumulated while hazy-trade was hidden!
+    engine.show_all_projects();
+    let restored = engine.render_scene();
+    assert!(restored.hidden_projects.is_empty());
+    assert!(restored.nodes.iter().any(|n| n.node_id == "project:0"));
+    assert!(restored.nodes.iter().any(|n| n.node_id == "project:1"));
+    assert!(restored.nodes.iter().any(|n| n.node_id == "project:2"));
+    assert!(
+        restored.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, .. } if id == "pwork_hazy-trade_wi-99"
+        )),
+        "restoring a hidden project mat must immediately show live work accumulated while hidden"
+    );
+}

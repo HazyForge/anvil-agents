@@ -1752,6 +1752,11 @@ export default function App() {
   const [renderScene, setRenderScene] = useState<RenderScene | null>(null);
   const [showGrid, setShowGrid] = useState(initialLayoutPrefs.showGrid);
   const [showFsTree, setShowFsTree] = useState(initialLayoutPrefs.showFsTree);
+  const [hiddenProjects, setHiddenProjects] = useState<string[]>(
+    initialLayoutPrefs.hiddenProjects
+  );
+  const hiddenProjectsRef = useRef<string[]>(initialLayoutPrefs.hiddenProjects);
+  hiddenProjectsRef.current = hiddenProjects;
   const [conveyorMotion, setConveyorMotion] = useState<ConveyorMotionMode>(
     initialLayoutPrefs.conveyorMotion
   );
@@ -2281,6 +2286,16 @@ export default function App() {
     setFloatingZOrder(loaded.floatingZOrder);
     setShowGrid(loaded.showGrid);
     setShowFsTree(loaded.showFsTree);
+    setHiddenProjects(loaded.hiddenProjects);
+    const b = bridgeRef.current;
+    if (b) {
+      try {
+        const nextSceneJson = b.set_hidden_projects_json(JSON.stringify(loaded.hiddenProjects));
+        setRenderScene(JSON.parse(nextSceneJson) as RenderScene);
+      } catch {
+        // ignore if WASM bridge is not ready yet
+      }
+    }
     setConveyorMotion(loaded.conveyorMotion);
     setStackBuilderEvents(loaded.stackBuilderEvents);
     setShowParallelTracks(loaded.showParallelTracks);
@@ -2314,6 +2329,7 @@ export default function App() {
       floatingZOrder,
       showGrid,
       showFsTree,
+      hiddenProjects,
       conveyorMotion,
       stackBuilderEvents,
       showParallelTracks,
@@ -2351,6 +2367,7 @@ export default function App() {
     floatingZOrder,
     showGrid,
     showFsTree,
+    hiddenProjects,
     conveyorMotion,
     stackBuilderEvents,
     showParallelTracks,
@@ -3213,6 +3230,15 @@ export default function App() {
         await initWasm();
         if (cancelled) return;
         const bridge = new WasmIsoBridge();
+        if (!initialLayoutPrefs.showGrid) {
+          bridge.set_show_grid(false);
+        }
+        if (!initialLayoutPrefs.showFsTree) {
+          bridge.set_show_fs_tree(false);
+        }
+        if (hiddenProjectsRef.current.length > 0) {
+          bridge.set_hidden_projects_json(JSON.stringify(hiddenProjectsRef.current));
+        }
         bridgeRef.current = bridge;
         setParts(JSON.parse(bridge.part_catalog_json()) as PartCatalogEntry[]);
         setRenderScene(JSON.parse(bridge.render_scene_json()) as RenderScene);
@@ -3528,6 +3554,54 @@ export default function App() {
     }
     showToast(`Isometric FS Tree: ${next ? "ON" : "OFF"}`);
   };
+
+  const toggleProjectHidden = useCallback(
+    (projectId: string) => {
+      const b = bridgeRef.current;
+      if (!b) return;
+      const nextScene = JSON.parse(b.toggle_project_hidden(projectId)) as RenderScene;
+      setRenderScene(nextScene);
+      const nextHidden = nextScene.hidden_projects ?? [];
+      setHiddenProjects(nextHidden);
+      const isNowHidden = nextHidden.includes(projectId);
+      const label =
+        nextScene.all_projects?.find((p) => p.id === projectId)?.name ?? projectId;
+      showToast(
+        isNowHidden
+          ? `Hid "${label}" mat visually (still tracking live)`
+          : `Showing "${label}" mat`
+      );
+    },
+    [showToast]
+  );
+
+  const focusOnlyProject = useCallback(
+    (projectId: string, nodeId?: string) => {
+      const b = bridgeRef.current;
+      if (!b) return;
+      const nextScene = JSON.parse(b.focus_only_project(projectId)) as RenderScene;
+      setRenderScene(nextScene);
+      setHiddenProjects(nextScene.hidden_projects ?? []);
+      const proj = nextScene.all_projects?.find((p) => p.id === projectId);
+      const targetNodeId = nodeId ?? proj?.node_id;
+      if (targetNodeId) {
+        window.requestAnimationFrame(() => {
+          viewportRef.current?.focusNode(targetNodeId);
+        });
+      }
+      showToast(`Focused on "${proj?.name ?? projectId}" (other mats hidden visually)`);
+    },
+    [showToast]
+  );
+
+  const showAllProjects = useCallback(() => {
+    const b = bridgeRef.current;
+    if (!b) return;
+    const nextScene = JSON.parse(b.show_all_projects()) as RenderScene;
+    setRenderScene(nextScene);
+    setHiddenProjects([]);
+    showToast("Showing all project mats");
+  }, [showToast]);
 
   const openFileVisualDiff = useCallback(
     async (projectId: string, path: string, worktreePath?: string, workerId?: string) => {
@@ -5176,6 +5250,19 @@ export default function App() {
         keywords: ["fs", "tree", "filesystem", "files", "toggle", "iso"],
         onSelect: () => toggleFsTree(),
       },
+      ...(hiddenProjects.length > 0
+        ? [
+            {
+              id: "cluster:show-all-project-mats",
+              group: "Cluster & Diagnostics" as const,
+              label: "Show All Project Mats",
+              subtitle: "Restore all visually hidden project mats on the isometric floor",
+              badge: `${hiddenProjects.length} hidden`,
+              keywords: ["show", "all", "projects", "mats", "unhide", "focus", "iso"],
+              onSelect: () => showAllProjects(),
+            },
+          ]
+        : []),
       {
         id: "nav:inbox",
         group: "Navigation",
@@ -5287,6 +5374,7 @@ export default function App() {
     creatingChat,
     showGrid,
     showFsTree,
+    hiddenProjects,
     conveyorMotion,
     openChatWindow,
     refreshSavedRecordings,
@@ -5297,6 +5385,7 @@ export default function App() {
     handleCreateNewChat,
     toggleGrid,
     toggleFsTree,
+    showAllProjects,
     executionInbox?.total_count,
     capacityReport?.machines,
     timelineCursor,
@@ -5880,6 +5969,11 @@ export default function App() {
                   <button type="button" onClick={toggleFsTree}>
                     FS Tree: {showFsTree ? "ON" : "OFF"}
                   </button>
+                  {hiddenProjects.length > 0 && (
+                    <button type="button" onClick={showAllProjects}>
+                      Show All Project Mats ({hiddenProjects.length} hidden)
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() =>
@@ -6085,6 +6179,9 @@ export default function App() {
               onChangePreferredEditor={handleChangePreferredEditor}
               panOnly={liveIsoMode}
               profileResetKey={`${activeProfileId}:${profilesCatalog?.state_epoch ?? 0}`}
+              onToggleProjectHidden={toggleProjectHidden}
+              onFocusOnlyProject={focusOnlyProject}
+              onShowAllProjects={showAllProjects}
             />
           )}
 

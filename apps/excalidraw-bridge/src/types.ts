@@ -425,6 +425,16 @@ export interface BuildingModelTarget {
   linked_prim_ids?: string[];
 }
 
+export interface ProjectVisibilitySummary {
+  id: string;
+  name: string;
+  node_id: string;
+  accent: string;
+  active: boolean;
+  queued_count: number;
+  hidden: boolean;
+}
+
 export interface RenderScene {
   show_grid: boolean;
   show_fs_tree?: boolean;
@@ -435,6 +445,8 @@ export interface RenderScene {
   active_route_id?: string | null;
   courier_missions?: CourierMissionViz[];
   building_models?: BuildingModelTarget[];
+  hidden_projects?: string[];
+  all_projects?: ProjectVisibilitySummary[];
 }
 
 export interface FsTreeEntryViz {

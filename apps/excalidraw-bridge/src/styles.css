@@ -241,12 +241,175 @@ body,
 .viewport-footer-controls {
   position: absolute;
   left: 14px;
+  right: 14px;
   bottom: 14px;
   z-index: 15;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   pointer-events: none;
+}
+
+.project-mats-bar {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: calc(100% - 170px);
+  padding: 3px 6px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
+  backdrop-filter: blur(8px);
+  font-size: 11px;
+}
+
+.project-mats-bar.filtered {
+  border-color: #c084fc;
+  box-shadow: 0 2px 12px rgba(126, 34, 206, 0.14);
+}
+
+.project-mats-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  padding: 3px 5px;
+  border-radius: 5px;
+  cursor: pointer;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.project-mats-toggle:hover {
+  background: #f1f5f9;
+}
+
+.project-mats-count {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: #64748b;
+  font-weight: 600;
+}
+
+.project-mats-chevron {
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.project-mats-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.project-mat-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #f8fafc;
+  overflow: hidden;
+  transition: opacity 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.project-mat-chip.solo-mat {
+  border-color: #9333ea;
+  background: #faf5ff;
+}
+
+.project-mat-chip.hidden-mat {
+  border-style: dashed;
+  border-color: #cbd5e1;
+  background: rgba(248, 250, 252, 0.65);
+  opacity: 0.62;
+}
+
+.project-mat-chip.hidden-mat:hover {
+  opacity: 0.92;
+}
+
+.project-mat-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  padding: 3px 6px;
+  cursor: pointer;
+  color: #1e293b;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.project-mat-chip-main:hover {
+  background: rgba(15, 23, 42, 0.04);
+}
+
+.project-mat-chip.hidden-mat .project-mat-name {
+  text-decoration: line-through;
+  color: #64748b;
+}
+
+.project-mat-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  border: 1.5px solid currentColor;
+  flex-shrink: 0;
+}
+
+.project-mat-dot.active {
+  box-shadow: 0 0 0 2px rgba(234, 88, 12, 0.28);
+}
+
+.project-mat-q {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: #64748b;
+}
+
+.project-mat-solo-btn {
+  border: none;
+  border-left: 1px solid #e2e8f0;
+  background: transparent;
+  padding: 3px 5px;
+  cursor: pointer;
+  color: #64748b;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.project-mat-solo-btn:hover {
+  background: #f3e8ff;
+  color: #7e22ce;
+}
+
+.project-mat-solo-btn.active {
+  background: #7e22ce;
+  color: #ffffff;
+}
+
+.project-mats-show-all {
+  border: 1px solid #c084fc;
+  background: #faf5ff;
+  color: #6b21a8;
+  border-radius: 6px;
+  padding: 3px 8px;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.project-mats-show-all:hover {
+  background: #f3e8ff;
 }
 
 .zoom-pill {

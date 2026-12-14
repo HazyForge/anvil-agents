@@ -714,6 +714,19 @@ pub struct BuildingModelTarget {
     pub linked_prim_ids: Vec<String>,
 }
 
+/// Compact summary of one tracked project on the Iso floor for visual mat show/hide & solo-focus controls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectVisibilitySummary {
+    pub id: String,
+    pub name: String,
+    /// Primary node key on the Iso floor (`project:<slot>`), matching `DraggableNodeInfo.node_id`.
+    pub node_id: String,
+    pub accent: String,
+    pub active: bool,
+    pub queued_count: usize,
+    pub hidden: bool,
+}
+
 /// Complete scene frame emitted by `IsoSceneEngine::render_scene()` for our custom 60fps viewport.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderScene {
@@ -734,4 +747,10 @@ pub struct RenderScene {
     /// Interactive model/harness controls for every AI building on the isometric floor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub building_models: Vec<BuildingModelTarget>,
+    /// Project IDs currently hidden visually from the isometric floor (state remains tracked live).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_projects: Vec<String>,
+    /// All tracked projects (both visible and visually hidden) for Iso Studio focus/visibility controls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all_projects: Vec<ProjectVisibilitySummary>,
 }

@@ -220,6 +220,32 @@ impl WasmIsoBridge {
         self.render_scene_json()
     }
 
+    /// Replace the set of visually hidden project mat IDs (JSON array of strings) and return updated scene JSON.
+    pub fn set_hidden_projects_json(&mut self, hidden_json: &str) -> Result<String, JsValue> {
+        let ids: Vec<String> = serde_json::from_str(hidden_json)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.engine.set_hidden_projects(ids);
+        self.render_scene_json()
+    }
+
+    /// Toggle visual visibility for a single project mat on the isometric floor and return updated scene JSON.
+    pub fn toggle_project_hidden(&mut self, project_id: &str) -> Result<String, JsValue> {
+        self.engine.toggle_project_hidden(project_id);
+        self.render_scene_json()
+    }
+
+    /// Visually focus only on `project_id` by hiding all other project mats, and return updated scene JSON.
+    pub fn focus_only_project(&mut self, project_id: &str) -> Result<String, JsValue> {
+        self.engine.focus_only_project(project_id);
+        self.render_scene_json()
+    }
+
+    /// Restore visual visibility for all project mats and return updated scene JSON.
+    pub fn show_all_projects(&mut self) -> Result<String, JsValue> {
+        self.engine.show_all_projects();
+        self.render_scene_json()
+    }
+
     /// Fold or unfold an individual directory inside a project's node filesystem tree.
     pub fn toggle_fs_folder(
         &mut self,

@@ -56,6 +56,7 @@ export interface StudioLayoutPrefs {
   floatingZOrder: DetachedPanelId[];
   showGrid: boolean;
   showFsTree: boolean;
+  hiddenProjects: string[];
   conveyorMotion: "on" | "fast" | "off";
   stackBuilderEvents: boolean;
   showParallelTracks: boolean;
@@ -85,6 +86,7 @@ export function defaultStudioLayoutPrefs(): StudioLayoutPrefs {
     floatingZOrder: ["chat", "debugger", "trace", "stacks", "builder", "ops", "events", "time_travel"],
     showGrid: true,
     showFsTree: true,
+    hiddenProjects: [],
     conveyorMotion: "on",
     stackBuilderEvents: true,
     showParallelTracks: false,
@@ -147,6 +149,10 @@ export function loadStudioLayoutPrefs(userScope = "default"): StudioLayoutPrefs 
       ),
       detachedPanels: mergedPanels,
       floatingZOrder: zOrder,
+      hiddenProjects: Array.isArray(parsed.hiddenProjects)
+        ? parsed.hiddenProjects
+            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : base.hiddenProjects,
     };
   } catch {
     return base;

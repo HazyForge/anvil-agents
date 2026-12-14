@@ -16,8 +16,8 @@ use crate::grid::IsoCoord;
 use crate::parts::IsoPart;
 use crate::render_ir::{
     AnimHint, BeltChevronStyle, BeltRailStyle, BuildingModelTarget, CourierMissionViz,
-    DraggableNodeInfo, InspectInfo, IsoBounds, IsoDir, ParcelShape, RenderPrimitive, RenderScene,
-    RouteDecisionViz, SplitterExit,
+    DraggableNodeInfo, InspectInfo, IsoBounds, IsoDir, ParcelShape, ProjectVisibilitySummary,
+    RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
 };
 use crate::rules::BehaviorOp;
 use crate::scene::{
@@ -2199,12 +2199,34 @@ impl IsoSceneEngine {
             },
         );
 
+        let visible_projects_count = self
+            .projects
+            .iter()
+            .take(MAX_RENDERED_PROJECTS)
+            .filter(|p| !self.is_project_hidden(&p.id))
+            .count();
+        let hidden_projects_count = self
+            .projects
+            .iter()
+            .take(MAX_RENDERED_PROJECTS)
+            .count()
+            .saturating_sub(visible_projects_count);
+        let global_metric = if hidden_projects_count > 0 {
+            format!(
+                "{}/{} shown ({} hidden)",
+                visible_projects_count,
+                self.projects.len(),
+                hidden_projects_count
+            )
+        } else {
+            format!("{} projects", self.projects.len())
+        };
         primitives.push(RenderPrimitive::FloorCaption {
             id: "cap_global".into(),
             node_id: "global".into(),
             at: global_cell.add(0.4, 8.6, 0.0),
             title: "GLOBAL CONTEXT".into(),
-            metric: Some(format!("{} projects", self.projects.len())),
+            metric: Some(global_metric),
             color: "#1971c2".into(),
         });
 
@@ -2298,6 +2320,9 @@ impl IsoSceneEngine {
 
         let mut mounted_bay_coords: HashMap<(String, String), MountedBayCoords> = HashMap::new();
         for (pidx, proj) in self.projects.iter().take(MAX_RENDERED_PROJECTS).enumerate() {
+            if self.is_project_hidden(&proj.id) {
+                continue;
+            }
             let node_key = format!("project:{pidx}");
             let pcell = self.anchor(&node_key, project_fallback(pidx));
             let badge_pal = project_palette(pidx);
@@ -6213,10 +6238,13 @@ impl IsoSceneEngine {
             _ => "exit_project".to_string(),
         });
 
-        let has_proj_clauses = self
-            .routed_clauses
-            .iter()
-            .any(|c| c.lane == "project" || c.lane == "new_project");
+        let has_proj_clauses = self.routed_clauses.iter().any(|c| {
+            (c.lane == "project" || c.lane == "new_project")
+                && !c
+                    .project_id
+                    .as_deref()
+                    .is_some_and(|pid| self.is_project_hidden(pid))
+        });
         let has_fluff_clauses = self.routed_clauses.iter().any(|c| c.lane == "fluff");
 
         nodes.push(DraggableNodeInfo {
@@ -6590,12 +6618,47 @@ impl IsoSceneEngine {
 
         // 5. Auto-extending Project Distribution Belts (`shared_group = "project_manifold"`):
         //    Automatically share a clean procedural spine leaving `exit_proj_pt` and extend to
-        //    every registered or pending project floor (0..MAX_RENDERED_PROJECTS) around all obstacles!
+        //    every visible registered or pending project floor (0..MAX_RENDERED_PROJECTS) around all obstacles!
         let manifold_x = splitter_cell.x + 8.0;
         let total_project_slots =
             (self.projects.len() + self.pending_project_slots.len()).min(MAX_RENDERED_PROJECTS);
+        let visible_project_slots: Vec<(usize, Option<String>)> = (0..total_project_slots)
+            .filter_map(|pidx| {
+                let pid_opt = if pidx < self.projects.len() {
+                    Some(self.projects[pidx].id.clone())
+                } else {
+                    self.pending_project_slots
+                        .get(pidx - self.projects.len())
+                        .cloned()
+                };
+                if pid_opt
+                    .as_deref()
+                    .is_some_and(|pid| self.is_project_hidden(pid))
+                {
+                    None
+                } else {
+                    Some((pidx, pid_opt))
+                }
+            })
+            .collect();
 
-        if total_project_slots == 0 {
+        if visible_project_slots.is_empty() {
+            let all_hidden = total_project_slots > 0;
+            let trunk_badge = if all_hidden {
+                format!("{total_project_slots} hidden")
+            } else {
+                "0 projects".into()
+            };
+            let stub_badge = if all_hidden {
+                format!("{total_project_slots} HIDDEN")
+            } else {
+                "0 PROJECTS".into()
+            };
+            let trunk_subtitle = if all_hidden {
+                "All project mats are currently hidden visually — use the Projects filter bar to show them again."
+            } else {
+                "Auto-extends procedurally as tracked projects are registered on the floor"
+            };
             belt_router.add_belt(BeltSpec {
                 id: "belt_branch_proj_trunk".into(),
                 node_id: "router_splitter".into(),
@@ -6619,9 +6682,9 @@ impl IsoSceneEngine {
                 },
                 inspect: Some(InspectInfo {
                     title: "Project Branch Trunk".into(),
-                    badge: "0 projects".into(),
+                    badge: trunk_badge,
                     accent: "#7e22ce".into(),
-                    subtitle: Some("Auto-extends procedurally as tracked projects are registered on the floor".into()),
+                    subtitle: Some(trunk_subtitle.into()),
                     body: None,
                     fields: vec![],
                 }),
@@ -6636,34 +6699,31 @@ impl IsoSceneEngine {
                 w: 2.1,
                 d: 2.6,
                 facing: IsoDir::NegX,
-                stencil: "+PROJ".into(),
+                stencil: if all_hidden { "HIDE".into() } else { "+PROJ".into() },
                 palette: IsoPalette::Purple,
                 active: false,
                 queued_count: 0,
                 inspect: Some(InspectInfo {
-                    title: "Project Branch Manifold (Ready)".into(),
-                    badge: "0 PROJECTS".into(),
+                    title: if all_hidden {
+                        "Project Branch Manifold (Hidden)".into()
+                    } else {
+                        "Project Branch Manifold (Ready)".into()
+                    },
+                    badge: stub_badge,
                     accent: "#7e22ce".into(),
-                    subtitle: Some("Extends automatically as tracked projects are registered on the floor".into()),
+                    subtitle: Some(trunk_subtitle.into()),
                     body: None,
                     fields: vec![],
                 }),
             });
         } else {
-            for pidx in 0..total_project_slots {
+            for (pidx, pid_opt) in visible_project_slots {
                 let node_key = format!("project:{pidx}");
                 let pcell = self.anchor(&node_key, project_fallback(pidx));
                 let dock_entry_x = pcell.x - 2.1;
                 let dock_y = pcell.y + 6.2;
                 let pal = project_palette(pidx);
                 let letter = ((b'A' + (pidx as u8).min(25)) as char).to_string();
-                let pid_opt = if pidx < self.projects.len() {
-                    Some(self.projects[pidx].id.clone())
-                } else {
-                    self.pending_project_slots
-                        .get(pidx - self.projects.len())
-                        .cloned()
-                };
                 let spur_active = pid_opt.as_deref().is_some_and(|pid| {
                     self.routed_clauses
                         .iter()
@@ -7051,6 +7111,13 @@ impl IsoSceneEngine {
                     )
                 }
                 _ => {
+                    if clause
+                        .project_id
+                        .as_deref()
+                        .is_some_and(|pid| self.is_project_hidden(pid))
+                    {
+                        continue;
+                    }
                     let slot_opt = clause
                         .project_id
                         .as_deref()
@@ -7236,6 +7303,9 @@ impl IsoSceneEngine {
         // Driven by real LLM tool choices observed via `harness::Hook::before_tool` & `after_tool`!
         // -------------------------------------------------------------------
         for tc in self.project_tool_calls.iter().rev().take(6).rev() {
+            if self.is_project_hidden(&tc.project_id) {
+                continue;
+            }
             let Some(pidx) = self.projects.iter().position(|p| p.id == tc.project_id) else {
                 continue;
             };
@@ -7401,6 +7471,9 @@ impl IsoSceneEngine {
         // FEEDER DISPATCH & BUILDER CHECKPOINT ARCS (Project AI <-> Builder Station)
         // -------------------------------------------------------------------
         for flow in self.feeder_flows.iter().rev().take(6).rev() {
+            if self.is_project_hidden(&flow.project_id) {
+                continue;
+            }
             let Some(pidx) = self.projects.iter().position(|p| p.id == flow.project_id) else {
                 continue;
             };
@@ -7564,6 +7637,13 @@ impl IsoSceneEngine {
                     "System Ops & Cluster Gate".to_string(),
                 ),
                 "project" => {
+                    if ans
+                        .project_id
+                        .as_deref()
+                        .is_some_and(|pid| self.is_project_hidden(pid))
+                    {
+                        continue;
+                    }
                     let pidx_opt = ans
                         .project_id
                         .as_deref()
@@ -7653,6 +7733,7 @@ impl IsoSceneEngine {
                 );
             }
             if let Some(pid) = item.project_id.as_deref()
+                && !self.is_project_hidden(pid)
                 && let Some(pidx) = self.projects.iter().position(|p| p.id == pid)
                 && pidx < MAX_RENDERED_PROJECTS
             {
@@ -7883,6 +7964,31 @@ impl IsoSceneEngine {
 
         sync_node_group_bounds(&mut nodes, &primitives);
 
+        let all_projects: Vec<ProjectVisibilitySummary> = self
+            .projects
+            .iter()
+            .take(MAX_RENDERED_PROJECTS)
+            .enumerate()
+            .map(|(pidx, proj)| ProjectVisibilitySummary {
+                id: proj.id.clone(),
+                name: proj.name.clone(),
+                node_id: format!("project:{pidx}"),
+                accent: project_palette(pidx).colors().stroke.to_string(),
+                active: proj.active.is_some()
+                    || !proj.active_items.is_empty()
+                    || proj.builder_slots.values().any(|s| s.status == "busy"),
+                queued_count: proj.queued.len(),
+                hidden: self.is_project_hidden(&proj.id),
+            })
+            .collect();
+        let hidden_projects: Vec<String> = self
+            .projects
+            .iter()
+            .take(MAX_RENDERED_PROJECTS)
+            .filter(|p| self.is_project_hidden(&p.id))
+            .map(|p| p.id.clone())
+            .collect();
+
         RenderScene {
             show_grid: self.show_grid,
             show_fs_tree: self.show_fs_tree,
@@ -7893,6 +7999,8 @@ impl IsoSceneEngine {
             active_route_id: self.latest_route_id.clone(),
             courier_missions,
             building_models,
+            hidden_projects,
+            all_projects,
         }
     }
 
@@ -8103,6 +8211,9 @@ impl IsoSceneEngine {
 
         // Pass A: Every rendered project's Project Manager LLM + each Coding Builder Bay
         for (pidx, proj) in self.projects.iter().take(MAX_RENDERED_PROJECTS).enumerate() {
+            if self.is_project_hidden(&proj.id) {
+                continue;
+            }
             let node_key = format!("project:{pidx}");
             let pcell = self.anchor(&node_key, project_fallback(pidx));
             let (attached, disabled, default_skills) = self
@@ -9279,6 +9390,9 @@ impl IsoSceneEngine {
         // J. Live Machine-to-Node-Island conduits from Cluster Mesh Node Bays -> Matching Per-Node Platform Islands!
         // Projects live on the Leader; each Node Platform Island belongs directly to its machine in the Cluster Mesh.
         for (pidx, proj) in self.projects.iter().take(MAX_RENDERED_PROJECTS).enumerate() {
+            if self.is_project_hidden(&proj.id) {
+                continue;
+            }
             let node_keys = self.sorted_project_node_keys(proj);
             if node_keys.is_empty() {
                 continue;
@@ -9798,7 +9912,10 @@ impl IsoSceneEngine {
                 // 1. PM -> Global Scheduler registration wire (or fleet fan-out wire for global `*` schedules)
                 if is_global_scope {
                     if just_armed || just_fired {
-                        for (pidx, _) in self.projects.iter().enumerate() {
+                        for (pidx, proj) in self.projects.iter().enumerate() {
+                            if self.is_project_hidden(&proj.id) {
+                                continue;
+                            }
                             let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
                             primitives.push(RenderPrimitive::Connector {
                                 id: format!("conn_global_sched_{}_{}", task.task_id, pidx),
@@ -9810,11 +9927,12 @@ impl IsoSceneEngine {
                             });
                         }
                     }
-                } else if let Some((pidx, _)) = self
-                    .projects
-                    .iter()
-                    .enumerate()
-                    .find(|(_, p)| p.id == task.project_id)
+                } else if !self.is_project_hidden(&task.project_id)
+                    && let Some((pidx, _)) = self
+                        .projects
+                        .iter()
+                        .enumerate()
+                        .find(|(_, p)| p.id == task.project_id)
                 {
                     let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
                     if just_armed || task.enabled {
@@ -9950,11 +10068,12 @@ impl IsoSceneEngine {
             if age > 8 && !agent_running {
                 continue;
             }
-            if let Some((pidx, _)) = self
-                .projects
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.id == wake.project_id)
+            if !self.is_project_hidden(&wake.project_id)
+                && let Some((pidx, _)) = self
+                    .projects
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| p.id == wake.project_id)
                 && let Some(bidx) = agent_hall_ids.iter().position(|id| id == &wake.profile_id)
             {
                 let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
@@ -11016,7 +11135,9 @@ Trigger: {trigger_summary}",
             }
 
             // 6. Truthful Cross-Floor Context-Read Wires to the currently targeted project!
-            if let Some((pidx, proj)) = target_proj {
+            if let Some((pidx, proj)) = target_proj
+                && !self.is_project_hidden(&proj.id)
+            {
                 let pcell = self.anchor(&format!("project:{pidx}"), project_fallback(pidx));
                 let has_completed = proj
                     .recent_terminal

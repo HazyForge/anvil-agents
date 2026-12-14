@@ -1275,6 +1275,8 @@ pub struct IsoSceneEngine {
     pub(crate) mode: SceneMode,
     pub(crate) show_grid: bool,
     pub(crate) show_fs_tree: bool,
+    /// Project IDs hidden purely visually on the isometric floor (all live events still update state).
+    pub(crate) hidden_projects: BTreeSet<String>,
     pub(crate) fs_folded_by_project: BTreeMap<String, BTreeSet<String>>,
     pub(crate) worktree_scroll_by_project: BTreeMap<String, usize>,
     pub(crate) snap_step: f64,
@@ -1354,6 +1356,7 @@ impl IsoSceneEngine {
             mode: SceneMode::ProceduralGrid,
             show_grid: true,
             show_fs_tree: true,
+            hidden_projects: BTreeSet::new(),
             fs_folded_by_project: BTreeMap::new(),
             worktree_scroll_by_project: BTreeMap::new(),
             snap_step: 1.0,
@@ -1768,6 +1771,62 @@ impl IsoSceneEngine {
 
     pub fn set_show_fs_tree(&mut self, show: bool) {
         self.show_fs_tree = show;
+    }
+
+    pub fn hidden_projects(&self) -> Vec<String> {
+        self.hidden_projects.iter().cloned().collect()
+    }
+
+    pub fn is_project_hidden(&self, project_id: &str) -> bool {
+        self.hidden_projects.contains(project_id)
+    }
+
+    pub fn set_hidden_projects(&mut self, hidden: impl IntoIterator<Item = String>) {
+        self.hidden_projects = hidden
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+    }
+
+    /// Toggle visual visibility for one project mat on the isometric floor.
+    /// Returns `true` if the project is now hidden, `false` if visible.
+    pub fn toggle_project_hidden(&mut self, project_id: &str) -> bool {
+        let id = project_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        if self.hidden_projects.remove(id) {
+            false
+        } else {
+            self.hidden_projects.insert(id.to_string());
+            true
+        }
+    }
+
+    /// Focus visually on a single project mat by hiding all other tracked/pending projects.
+    pub fn focus_only_project(&mut self, project_id: &str) {
+        let target = project_id.trim();
+        if target.is_empty() {
+            return;
+        }
+        let mut next = BTreeSet::new();
+        for proj in &self.projects {
+            if proj.id != target {
+                next.insert(proj.id.clone());
+            }
+        }
+        for pending in &self.pending_project_slots {
+            if pending != target {
+                next.insert(pending.clone());
+            }
+        }
+        self.hidden_projects = next;
+    }
+
+    /// Unhide every project mat on the isometric floor.
+    pub fn show_all_projects(&mut self) {
+        self.hidden_projects.clear();
     }
 
     pub fn toggle_fs_folder(&mut self, project_id: &str, folder_path: &str) {

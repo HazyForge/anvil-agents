@@ -369,6 +369,10 @@ interface IsoViewportProps {
   panOnly?: boolean;
   /** Changes when the active runtime profile or state epoch switches; clears stale pinned inspectors. */
   profileResetKey?: string;
+  /** Visual-only project mat visibility controls (hidden mats still track all live state). */
+  onToggleProjectHidden?: (projectId: string) => void;
+  onFocusOnlyProject?: (projectId: string, nodeId?: string) => void;
+  onShowAllProjects?: () => void;
 }
 
 function findSceneNode(nodes: DraggableNodeInfo[], nodeId: string): DraggableNodeInfo | undefined {
@@ -441,9 +445,13 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       onChangePreferredEditor,
       panOnly = false,
       profileResetKey,
+      onToggleProjectHidden,
+      onFocusOnlyProject,
+      onShowAllProjects,
     },
     ref
   ) {
+    const [matsBarCollapsed, setMatsBarCollapsed] = useState(false);
     const containerRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const viewportSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
@@ -3317,8 +3325,12 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           </div>
         )}
 
-        {/* Subtle bottom-left zoom & gesture bar */}
-        <div className="viewport-footer-controls">
+        {/* Subtle bottom-left zoom, gesture & project mat visibility bar */}
+        <div
+          className="viewport-footer-controls"
+          onPointerDown={(e) => e.stopPropagation()}
+          onWheel={(e) => e.stopPropagation()}
+        >
           <div className="zoom-pill">
             <button onClick={() => zoomBy(0.85)} title="Zoom out">
               −
@@ -3331,6 +3343,113 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               Fit
             </button>
           </div>
+
+          {scene &&
+            scene.all_projects &&
+            scene.all_projects.length > 1 &&
+            (onToggleProjectHidden || onFocusOnlyProject || onShowAllProjects) && (() => {
+              const allProjs = scene.all_projects;
+              const hiddenCount = allProjs.filter((p) => p.hidden).length;
+              const visibleCount = allProjs.length - hiddenCount;
+              const soloProjectId =
+                visibleCount === 1 && hiddenCount > 0
+                  ? allProjs.find((p) => !p.hidden)?.id ?? null
+                  : null;
+              return (
+                <div className={`project-mats-bar ${hiddenCount > 0 ? "filtered" : ""}`}>
+                  <button
+                    type="button"
+                    className="project-mats-toggle"
+                    onClick={() => setMatsBarCollapsed((v) => !v)}
+                    title={
+                      matsBarCollapsed
+                        ? "Expand project mat visibility controls"
+                        : "Collapse project mat visibility controls"
+                    }
+                  >
+                    <span className="project-mats-title">Mats</span>
+                    <span className="project-mats-count">
+                      {visibleCount}/{allProjs.length}
+                    </span>
+                    <span className="project-mats-chevron">{matsBarCollapsed ? "▸" : "▾"}</span>
+                  </button>
+
+                  {!matsBarCollapsed && (
+                    <div className="project-mats-chips">
+                      {allProjs.map((proj) => {
+                        const isSolo = soloProjectId === proj.id;
+                        return (
+                          <div
+                            key={proj.id}
+                            className={`project-mat-chip ${proj.hidden ? "hidden-mat" : "visible-mat"} ${isSolo ? "solo-mat" : ""}`}
+                          >
+                            <button
+                              type="button"
+                              className="project-mat-chip-main"
+                              onClick={() => onToggleProjectHidden?.(proj.id)}
+                              onDoubleClick={() => {
+                                if (isSolo) {
+                                  onShowAllProjects?.();
+                                } else {
+                                  onFocusOnlyProject?.(proj.id, proj.node_id);
+                                }
+                              }}
+                              title={
+                                proj.hidden
+                                  ? `Show "${proj.name}" mat visually (double-click to solo)`
+                                  : `Hide "${proj.name}" mat visually (double-click to focus only this mat)`
+                              }
+                            >
+                              <span
+                                className={`project-mat-dot ${proj.active && !proj.hidden ? "active" : ""}`}
+                                style={{
+                                  background: proj.hidden ? "transparent" : proj.accent,
+                                  borderColor: proj.accent,
+                                }}
+                              />
+                              <span className="project-mat-name">{proj.name}</span>
+                              {proj.queued_count > 0 && (
+                                <span className="project-mat-q">+{proj.queued_count}</span>
+                              )}
+                            </button>
+                            {onFocusOnlyProject && (
+                              <button
+                                type="button"
+                                className={`project-mat-solo-btn ${isSolo ? "active" : ""}`}
+                                onClick={() => {
+                                  if (isSolo) {
+                                    onShowAllProjects?.();
+                                  } else {
+                                    onFocusOnlyProject(proj.id, proj.node_id);
+                                  }
+                                }}
+                                title={
+                                  isSolo
+                                    ? "Show all project mats"
+                                    : `Focus only on "${proj.name}" (hide other mats visually)`
+                                }
+                              >
+                                ◎
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                      {hiddenCount > 0 && onShowAllProjects && (
+                        <button
+                          type="button"
+                          className="project-mats-show-all"
+                          onClick={() => onShowAllProjects()}
+                          title="Show all hidden project mats"
+                        >
+                          Show all
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
         </div>
 
         {/* Floating Hover Inspector Tooltip (interactive when hovering an FS node or Worktree slab!) */}
@@ -3817,7 +3936,25 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                 </form>
               </div>
             )}
-            {pinnedNodeId && (onInspectBuilding || onOpenIntervention || onOpenCapacity) && (
+            {pinnedNodeId && (onInspectBuilding || onOpenIntervention || onOpenCapacity || onFocusOnlyProject || onToggleProjectHidden) && (() => {
+              const allProjs = scene?.all_projects ?? [];
+              const pinnedProject =
+                allProjs.length > 1
+                  ? allProjs.find(
+                      (p) =>
+                        p.node_id === pinnedNodeId ||
+                        pinnedNodeId === `project:${p.id}` ||
+                        pinnedNodeId === `proj:${p.id}` ||
+                        pinnedNodeId === `fs:${p.id}` ||
+                        pinnedNodeId.startsWith(`fs:${p.id}@`)
+                    ) ?? null
+                  : null;
+              const hiddenCount = allProjs.filter((p) => p.hidden).length;
+              const pinnedIsSolo =
+                Boolean(pinnedProject) &&
+                !pinnedProject!.hidden &&
+                hiddenCount === allProjs.length - 1;
+              return (
               <div className="pinned-workbench-actions">
                 {onInspectBuilding && (
                   <button
@@ -3828,6 +3965,42 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                     }
                   >
                     Execution Debugger
+                  </button>
+                )}
+                {pinnedProject && onFocusOnlyProject && (
+                  <button
+                    type="button"
+                    className="iso-tooltip-btn"
+                    onClick={() => {
+                      if (pinnedIsSolo) {
+                        onShowAllProjects?.();
+                      } else {
+                        onFocusOnlyProject(pinnedProject.id, pinnedProject.node_id);
+                      }
+                    }}
+                    title={
+                      pinnedIsSolo
+                        ? "Restore all hidden project mats"
+                        : `Hide all other project mats and focus on ${pinnedProject.name}`
+                    }
+                  >
+                    {pinnedIsSolo ? "Show All Mats" : "Focus Only Mat"}
+                  </button>
+                )}
+                {pinnedProject && onToggleProjectHidden && !pinnedProject.hidden && (
+                  <button
+                    type="button"
+                    className="iso-tooltip-btn"
+                    onClick={() => {
+                      onToggleProjectHidden(pinnedProject.id);
+                      setPinned(null);
+                      setPinnedNodeId(null);
+                      setPinnedPrimId(null);
+                      setPinnedModelTargetId(null);
+                    }}
+                    title={`Hide "${pinnedProject.name}" mat visually (live tracking continues)`}
+                  >
+                    Hide Mat
                   </button>
                 )}
                 {onOpenIntervention &&
@@ -3858,7 +4031,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                   </button>
                 )}
               </div>
-            )}
+              );
+            })()}
           </div>
         )}
       </div>

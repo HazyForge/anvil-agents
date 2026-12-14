@@ -54,7 +54,7 @@ pub use parts::{IsoPart, PartCatalogEntry};
 pub use render_ir::{
     AnimHint, BeltChevronStyle, BeltRailStyle, BuildingModelTarget, CourierMissionViz,
     DraggableNodeInfo, InspectInfo, IsoBounds, IsoDir, IsoInteraction, ParcelShape,
-    RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
+    ProjectVisibilitySummary, RenderPrimitive, RenderScene, RouteDecisionViz, SplitterExit,
 };
 pub use rules::{BehaviorOp, BehaviorRule, BehaviorRuleSet, IsoZone, default_behavior_rules};
 pub use scene::{
