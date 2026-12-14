@@ -2347,6 +2347,9 @@ impl DaemonStore {
                     continue;
                 }
                 for w in &sub.windows {
+                    if !w.metered {
+                        continue;
+                    }
                     tx.execute(
                         "INSERT INTO quota_usage_samples (
                             date_utc, sampled_at, provider, window_id, window_kind,
@@ -2654,45 +2657,57 @@ impl DaemonStore {
                 continue;
             }
             for w in &sub.windows {
-                let matching_7d: Vec<&DailyProviderUsageDto> = provider_daily
-                    .iter()
-                    .filter(|d| {
-                        d.provider == sub.provider
-                            && d.window_id == w.id
-                            && d.date >= last_7d_cutoff
-                    })
-                    .collect();
-                let today_burn = matching_7d
-                    .iter()
-                    .find(|d| d.date == today)
-                    .map(|d| d.estimated_used_delta_percent)
-                    .unwrap_or(0.0);
-                let avg_daily_burn = if matching_7d.is_empty() {
-                    // Cold-start estimate from the current window's used_percent when no multi-day history exists yet.
-                    if w.window == "weekly" || w.window == "7d" {
-                        if let Some(secs) = w.reset_after_secs {
-                            let elapsed_days =
-                                ((7.0 * 86_400.0 - secs as f64).max(3600.0)) / 86_400.0;
-                            ((w.used_percent / elapsed_days) * 10.0).round() / 10.0
-                        } else {
-                            ((w.used_percent / 7.0) * 10.0).round() / 10.0
-                        }
+                let (today_burn, avg_daily_burn, projected_unspent, above_reserve_floor) =
+                    if !w.metered {
+                        (0.0, 0.0, None, w.remaining_percent > 0.0)
                     } else {
-                        (today_burn * 10.0).round() / 10.0
-                    }
-                } else {
-                    let sum: f64 = matching_7d
-                        .iter()
-                        .map(|d| d.estimated_used_delta_percent)
-                        .sum();
-                    ((sum / matching_7d.len() as f64) * 10.0).round() / 10.0
-                };
+                        let matching_7d: Vec<&DailyProviderUsageDto> = provider_daily
+                            .iter()
+                            .filter(|d| {
+                                d.provider == sub.provider
+                                    && d.window_id == w.id
+                                    && d.date >= last_7d_cutoff
+                            })
+                            .collect();
+                        let today_burn = matching_7d
+                            .iter()
+                            .find(|d| d.date == today)
+                            .map(|d| d.estimated_used_delta_percent)
+                            .unwrap_or(0.0);
+                        let avg_daily_burn = if matching_7d.is_empty() {
+                            // Cold-start estimate from the current window's used_percent when no multi-day history exists yet.
+                            if w.window == "weekly" || w.window == "7d" {
+                                if let Some(secs) = w.reset_after_secs {
+                                    let elapsed_days = ((7.0 * 86_400.0 - secs as f64).max(3600.0))
+                                        / 86_400.0;
+                                    ((w.used_percent / elapsed_days) * 10.0).round() / 10.0
+                                } else {
+                                    ((w.used_percent / 7.0) * 10.0).round() / 10.0
+                                }
+                            } else {
+                                (today_burn * 10.0).round() / 10.0
+                            }
+                        } else {
+                            let sum: f64 = matching_7d
+                                .iter()
+                                .map(|d| d.estimated_used_delta_percent)
+                                .sum();
+                            ((sum / matching_7d.len() as f64) * 10.0).round() / 10.0
+                        };
 
-                let projected_unspent = w.reset_after_secs.map(|secs| {
-                    let days_left = secs as f64 / 86_400.0;
-                    let expected_more_burn = avg_daily_burn * days_left;
-                    (((w.remaining_percent - expected_more_burn).max(0.0)) * 10.0).round() / 10.0
-                });
+                        let projected_unspent = w.reset_after_secs.map(|secs| {
+                            let days_left = secs as f64 / 86_400.0;
+                            let expected_more_burn = avg_daily_burn * days_left;
+                            (((w.remaining_percent - expected_more_burn).max(0.0)) * 10.0).round()
+                                / 10.0
+                        });
+                        (
+                            (today_burn * 10.0).round() / 10.0,
+                            avg_daily_burn,
+                            projected_unspent,
+                            w.remaining_percent > reserve_floor_percent,
+                        )
+                    };
 
                 pace_insights.push(ProviderPaceInsightDto {
                     provider: sub.provider.clone(),
@@ -2703,12 +2718,13 @@ impl DaemonStore {
                     window_kind: w.window.clone(),
                     remaining_percent: w.remaining_percent,
                     used_percent: w.used_percent,
+                    metered: w.metered,
                     resets_at: w.resets_at.clone(),
                     reset_after_secs: w.reset_after_secs,
-                    today_burn_percent: (today_burn * 10.0).round() / 10.0,
+                    today_burn_percent: today_burn,
                     avg_daily_burn_percent_7d: avg_daily_burn,
                     projected_unspent_at_reset_percent: projected_unspent,
-                    above_reserve_floor: w.remaining_percent > reserve_floor_percent,
+                    above_reserve_floor,
                 });
             }
         }
@@ -3468,30 +3484,59 @@ fn goal_status_rank(status: anvil_protocol::GlobalGoalStatus) -> u8 {
 pub fn infer_provider_from_harness_or_model(harness: &str, model: &str) -> &'static str {
     let h = harness.trim().to_ascii_lowercase();
     let m = model.trim().to_ascii_lowercase();
-    if h == "claude"
-        || m.contains("claude")
-        || m.contains("sonnet")
-        || m.contains("opus")
-        || m.contains("haiku")
-    {
-        "anthropic-claude"
-    } else if h == "agy"
-        || m.contains("gemini")
-        || m.contains("google-ai")
-        || m.contains("google/")
-        || m.contains("neon")
-    {
-        "google-ai-ultra"
-    } else if h == "codex"
-        || m.contains("gpt")
+    let is_claude_model =
+        m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("haiku");
+    let is_openai_model = m.contains("gpt")
         || m.contains("codex")
         || m.contains("openai")
         || m.contains("sol")
         || m.contains("astra")
+        || m.contains("luna")
         || m.starts_with("o1")
         || m.starts_with("o3")
-        || m.starts_with("o4")
-    {
+        || m.starts_with("o4");
+    let is_gemini_model = m.contains("gemini")
+        || m.contains("google-ai")
+        || m.contains("google/")
+        || m.contains("neon")
+        || m.contains("carbon")
+        || m.contains("hydrogen");
+
+    // Harness-first attribution prevents mischarging Antigravity 3P Claude/GPT models to direct
+    // Anthropic/OpenAI subscriptions, or Pi external-harness Gemini runs to Antigravity weekly limits.
+    if h == "agy" {
+        if is_claude_model || is_openai_model {
+            return "antigravity-3p";
+        }
+        return "google-ai-ultra";
+    }
+    if h == "pi" {
+        if m.starts_with("openai-codex/") || (is_openai_model && !m.starts_with("google-ai-ultra/"))
+        {
+            return "openai-codex";
+        }
+        if m.starts_with("google-ai-ultra/") || is_gemini_model {
+            return "google-ai-ultra-external";
+        }
+        if is_claude_model {
+            return "anthropic-claude";
+        }
+        return "google-ai-ultra-external";
+    }
+    if h == "claude" {
+        return "anthropic-claude";
+    }
+    if h == "codex" {
+        return "openai-codex";
+    }
+
+    if m.starts_with("google-ai-ultra/") {
+        "google-ai-ultra-external"
+    } else if is_claude_model {
+        "anthropic-claude"
+    } else if is_gemini_model {
+        "google-ai-ultra"
+    } else if is_openai_model {
         "openai-codex"
     } else {
         "other"

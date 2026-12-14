@@ -447,12 +447,15 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         if let Some(ref effort) = agy_effort {
             cmd.arg("--effort").arg(effort);
         }
-        if scope.context_policy != ContextPolicy::HostDefault {
-            cmd.arg("--disable-slash-commands");
-        }
         if scope.access == LeaseAccess::ReadOnly {
+            // Note: `agy` ignores `--mode plan` if `--disable-slash-commands` is also passed,
+            // so read-only leases use `--mode plan --sandbox` (enforcing read-only sandbox +
+            // keeping native `search_web` available for internet research).
             cmd.arg("--mode").arg("plan").arg("--sandbox");
         } else {
+            if scope.context_policy != ContextPolicy::HostDefault {
+                cmd.arg("--disable-slash-commands");
+            }
             if let Some(ref mode) = self.mode {
                 cmd.arg("--mode").arg(mode);
             }
@@ -1359,11 +1362,44 @@ pub fn normalize_agy_model_and_effort(raw: &str) -> (String, Option<String>) {
         ("neon-xhigh" | "gemini 4 neon xhigh", _) => "gemini-4-neon-xhigh".to_string(),
         ("neon-medium" | "gemini 4 neon medium", _) => "gemini-4-neon-medium".to_string(),
         ("neon-low" | "gemini 4 neon low", _) => "gemini-4-neon-low".to_string(),
+        ("carbon" | "gemini-4-carbon" | "gemini 4 carbon", Some("medium")) => {
+            "gemini-4-carbon-medium".to_string()
+        }
+        ("carbon" | "gemini-4-carbon" | "gemini 4 carbon", Some("low")) => {
+            "gemini-4-carbon-low".to_string()
+        }
         ("carbon" | "carbon-high" | "gemini-4-carbon" | "gemini 4 carbon", _) => {
             "gemini-4-carbon-high".to_string()
         }
+        ("hydrogen" | "gemini-4-hydrogen" | "gemini 4 hydrogen", Some("xhigh" | "max")) => {
+            "gemini-4-hydrogen-xhigh".to_string()
+        }
+        ("hydrogen" | "gemini-4-hydrogen" | "gemini 4 hydrogen", Some("medium")) => {
+            "gemini-4-hydrogen-medium".to_string()
+        }
+        ("hydrogen" | "gemini-4-hydrogen" | "gemini 4 hydrogen", Some("low")) => {
+            "gemini-4-hydrogen-low".to_string()
+        }
         ("hydrogen" | "hydrogen-high" | "gemini-4-hydrogen" | "gemini 4 hydrogen", _) => {
             "gemini-4-hydrogen-high".to_string()
+        }
+        ("claude-sonnet-5-5" | "claude sonnet 5.5" | "sonnet", Some("low")) => {
+            "claude-sonnet-5-5-low".to_string()
+        }
+        ("claude-sonnet-5-5" | "claude sonnet 5.5" | "sonnet", Some("medium")) => {
+            "claude-sonnet-5-5-medium".to_string()
+        }
+        ("claude-sonnet-5-5" | "claude sonnet 5.5" | "sonnet", _) => {
+            "claude-sonnet-5-5-high".to_string()
+        }
+        ("claude-opus-5-5" | "claude opus 5.5" | "opus", Some("low")) => {
+            "claude-opus-5-5-low".to_string()
+        }
+        ("claude-opus-5-5" | "claude opus 5.5" | "opus", Some("medium")) => {
+            "claude-opus-5-5-medium".to_string()
+        }
+        ("claude-opus-5-5" | "claude opus 5.5" | "opus", _) => {
+            "claude-opus-5-5-high".to_string()
         }
         _ => bare.to_string(),
     };

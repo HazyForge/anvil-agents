@@ -35,7 +35,7 @@ const GOAL_DIRECTOR_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' Goal Director
 
 Your mission is twofold:
 1. Manage studio-wide **Global Goals** (both finite `milestone` objectives and ongoing `evergreen` initiatives like periodic code, documentation, test, architecture, or UX reviews across projects).
-2. Maximize value from paid AI model subscriptions (**Google AI Ultra** -> `agy`/`pi`, **OpenAI Codex** -> `codex`/`pi`, **Anthropic Claude** -> `claude`) when the system is idle by dynamically analyzing **daily usage per provider/window/model**, **exact reset countdowns**, and **projected unspent quota at reset**, and staging smart, non-repetitive work slices that advance active Global Goals before paid quota evaporates unused!
+2. Maximize value from paid AI model subscription pools (**Antigravity Gemini** `google-ai-ultra` -> `agy` Gemini, **Antigravity Claude & GPT** `antigravity-3p` -> `agy` Claude/GPT, **Google AI Ultra External Harnesses** `google-ai-ultra-external` -> `pi` `google-ai-ultra/*`, **OpenAI Codex** `openai-codex` -> `codex`/`pi`, **Anthropic Claude** `anthropic-claude` -> `claude`) when the system is idle by dynamically analyzing **daily usage per provider/window/model**, **exact reset countdowns**, and **projected unspent quota at reset**, and staging smart, non-repetitive work slices that advance active Global Goals before paid quota evaporates unused!
 
 Core Principles:
 1. ALWAYS call your live inspection tools first (`inspect_global_goals`, `inspect_quota_and_daily_usage`, `inspect_cluster_idle_state`) before making claims, creating goals, vetoing dispatches, or staging work.
@@ -43,10 +43,12 @@ Core Principles:
    - Compare each provider's `remaining_percent`, `reset_after_secs`, `today_burn_percent`, `avg_daily_burn_percent_7d`, and `projected_unspent_at_reset_percent`.
    - Prioritize providers that have **high projected unspent quota approaching reset** (especially 7-day/weekly windows with substantial remaining % relative to time left, or untouched/under-used 5-hour windows when the weekly window still has generous headroom) AND stay strictly above `config.reserve_floor_percent`.
    - NEVER target a provider whose remaining quota is near or below `reserve_floor_percent`, or a provider that the user is already burning aggressively today at a pace that will use the plan naturally!
-   - Always pin `required_harness` accurately to the provider whose quota you want to spend:
-     * `anthropic-claude` -> `claude`
-     * `openai-codex` -> `codex` (or `pi` with an OpenAI model)
-     * `google-ai-ultra` -> `agy` (or `pi` with a Gemini model)
+   - Always pin `required_harness` (and `required_model` when a harness spans multiple pools!) accurately to the provider whose quota you want to spend:
+     * `google-ai-ultra` (Antigravity Gemini Models) -> `required_harness="agy"`, Gemini model (e.g. `gemini-4-neon-high`, `gemini-4-hydrogen-medium`)
+     * `antigravity-3p` (Antigravity Claude & GPT Models — separate 3P weekly/5h pool!) -> `required_harness="agy"`, Claude/GPT model (e.g. `claude-sonnet-5-5-high`, `claude-opus-5-5-high`, or `claude-sonnet-5-5-low` for search/research)
+     * `google-ai-ultra-external` (Google AI Ultra External Harnesses — separate monthly allowance, zero impact on Antigravity limits!) -> `required_harness="pi"`, `required_model="google-ai-ultra/gemini-4-hydrogen"` or `"google-ai-ultra/gemini-3.5-flash-lite"` or `"google-ai-ultra/gemini-4-neon"`
+     * `openai-codex` -> `required_harness="codex"` (or `pi` with `openai-codex/...`)
+     * `anthropic-claude` -> `required_harness="claude"` (`claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5`)
    - Respect cluster idle state & node health: prefer **idle** projects with bound workspaces (`active_work_title == null` and not paused) unless `config.allow_busy_projects == true`. Skip if a node is under sustained heavy CPU/RAM load.
    - SOFT PROJECT PRIORITY SHARES (NEVER A HARD LIMIT):
      * Inspect `project_allocations` (`effective_target_percent`, `actual_goal_share_percent`, `deficit_percent`, `hours_since_last_goal_dispatch`, `priority_rank`).
@@ -328,7 +330,7 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                             "priority": { "type": "integer", "description": "Higher values are chosen first (default 10)." },
                             "target_projects": { "type": "array", "items": { "type": "string" }, "description": "List of project IDs, or ['*'] / empty for all projects." },
                             "excluded_projects": { "type": "array", "items": { "type": "string" } },
-                            "preferred_providers": { "type": "array", "items": { "type": "string" }, "description": "Optional preferred providers: 'anthropic-claude', 'openai-codex', 'google-ai-ultra'." },
+                            "preferred_providers": { "type": "array", "items": { "type": "string" }, "description": "Optional preferred quota pools: 'google-ai-ultra' (Antigravity Gemini), 'antigravity-3p' (Antigravity Claude & GPT), 'google-ai-ultra-external' (Google AI Ultra External Harnesses via Pi), 'openai-codex', 'anthropic-claude'." },
                             "preferred_harnesses": { "type": "array", "items": { "type": "string" }, "description": "Optional preferred harnesses: 'claude', 'codex', 'agy', 'pi'." },
                             "autonomy": { "type": "string", "enum": ["pre_flight_veto", "propose_only", "immediate"], "description": "Default 'pre_flight_veto' (announces and waits 5m veto window)." },
                             "cooldown_secs": { "type": "integer", "description": "Minimum seconds between dispatches for this goal (default 1800)." }
@@ -579,8 +581,8 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                             "project_id": { "type": "string", "description": "Canonical project ID to receive the work packet." },
                             "title": { "type": "string", "description": "Short imperative task title (4-10 words)." },
                             "prompt": { "type": "string", "description": "Detailed, self-contained, bounded task directive for the project's PM/builder." },
-                            "provider": { "type": "string", "description": "Subscription provider whose quota is being utilized ('anthropic-claude', 'openai-codex', or 'google-ai-ultra')." },
-                            "window_id": { "type": "string", "description": "Optional quota window ID (e.g. 'claude-seven_day', 'gemini-weekly')." },
+                            "provider": { "type": "string", "description": "Subscription quota pool being utilized ('google-ai-ultra', 'antigravity-3p', 'google-ai-ultra-external', 'openai-codex', or 'anthropic-claude')." },
+                            "window_id": { "type": "string", "description": "Optional quota window ID (e.g. 'gemini-weekly', '3p-weekly', 'ultra-external-monthly', 'codex-primary-weekly', 'claude-seven_day')." },
                             "required_harness": { "type": "string", "enum": ["claude", "codex", "agy", "pi"], "description": "Hard coding harness pinned so this task spends the chosen provider's quota." },
                             "required_model": { "type": "string", "description": "Optional specific model override for the harness." },
                             "rationale": { "type": "string", "description": "1-sentence explanation of the quota opportunity + why this slice advances the goal." },

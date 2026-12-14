@@ -2640,26 +2640,42 @@ impl LiveBridge {
             })
         };
         let summarize_quotas = |cap: Option<&anvil_protocol::MachineCapacityDto>| -> Option<String> {
+            fn short_label(q: &anvil_protocol::SubscriptionQuotaDto) -> &str {
+                match q.provider.as_str() {
+                    "google-ai-ultra" => "AGY-G",
+                    "antigravity-3p" => "AGY-3P",
+                    "google-ai-ultra-external" => "EXT",
+                    "openai-codex" => "Codex",
+                    "anthropic-claude" => "Claude",
+                    _ => q.display_name.as_str(),
+                }
+            }
             let parts: Vec<String> = cap?
                 .provider_quotas
                 .iter()
                 .filter_map(|q| {
+                    let lbl = short_label(q);
                     if q.status == "ok" {
                         let min_pct = q
                             .windows
                             .iter()
+                            .filter(|w| w.metered)
                             .map(|w| w.remaining_percent)
                             .fold(f64::INFINITY, f64::min);
                         if min_pct.is_finite() {
-                            Some(format!("{} {:.0}%", q.display_name, min_pct))
+                            Some(format!("{lbl} {:.0}%", min_pct))
+                        } else if q.windows.iter().any(|w| !w.metered) {
+                            Some(format!("{lbl} active"))
                         } else {
-                            Some(format!("{} ok", q.display_name))
+                            Some(format!("{lbl} ok"))
                         }
+                    } else if q.status == "error" {
+                        Some(format!("{lbl} (err)"))
                     } else {
-                        Some(format!("{} ({})", q.display_name, q.status))
+                        None
                     }
                 })
-                .take(3)
+                .take(5)
                 .collect();
             (!parts.is_empty()).then(|| parts.join(" · "))
         };

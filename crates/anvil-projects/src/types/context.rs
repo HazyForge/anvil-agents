@@ -1154,6 +1154,12 @@ pub struct GlobalProjectContext {
     pub projects: Vec<ProjectSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<ClusterNodeSummary>,
+    /// Compact read-only summary of live subscription quota pools across the cluster (e.g.
+    /// Antigravity Gemini, Antigravity Claude & GPT, Google AI Ultra External Harnesses,
+    /// OpenAI Codex, Anthropic Claude) so PMs and cluster agents can distribute work/research
+    /// intelligently across separate quota pools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_summary: Option<String>,
 }
 
 impl GlobalProjectContext {
@@ -1182,6 +1188,13 @@ impl GlobalProjectContext {
             for node in &self.nodes {
                 out.push_str(&node.render_compact());
             }
+        }
+        if let Some(ref qs) = self.quota_summary
+            && !qs.trim().is_empty()
+        {
+            out.push_str("\n### Subscription Quota Pools\n");
+            out.push_str(qs.trim());
+            out.push('\n');
         }
 
         out

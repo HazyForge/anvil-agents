@@ -439,6 +439,10 @@ pub struct ProviderPaceInsightDto {
     pub window_kind: String,
     pub remaining_percent: f64,
     pub used_percent: f64,
+    /// Whether `remaining_percent` is a live provider-reported percentage (`true`) vs. an active
+    /// unmetered external-harness allowance (`false`).
+    #[serde(default = "default_true")]
+    pub metered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1914,6 +1914,7 @@ impl ProjectStore for SqliteProjectStore {
             Ok(GlobalProjectContext {
                 projects: snapshots,
                 nodes: Vec::new(),
+                quota_summary: None,
             })
         })
         .await

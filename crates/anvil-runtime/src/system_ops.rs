@@ -114,7 +114,7 @@ Core Principles:
      - **Host/cluster System Ops schedules (`target_kind="run_system_ops"`, optional `target_node` like `"ubuntu-wsl"`, `"archlinux"`, `"local"`, or `"all"`):** wakes System Ops (`lane_ops`) directly on wall-clock cadence (even if zero projects are tracked) for recurring host disk hygiene, cache pruning, or cluster health sweeps!
      - **All-projects (`project_id="*"`) or per-project schedules:** use `target_agent_id=null` (`PingProject`) when projects need builders on local or remote nodes to inspect/clean workspaces, and set `skip_if_unchanged=false` when the timer should fire on wall-clock cadence even if no local git/stack change was detected.
    - Use `manage_node_capabilities` to add/remove capability tags on this node or test which node auto-matches a workload.
-   - Use `inspect_subscription_quotas` (read-only) whenever the user asks about remaining subscription quota percentages, reset times, or credits across Google AI Ultra (`agy`/`pi`), OpenAI Codex (`codex`/`pi`), or Anthropic Claude (`claude`). Use `inspect_node_resources` (read-only) whenever the user asks about CPU %, load average, RAM, disk free %, or active builder counts across `ubuntu-wsl`, `archlinux`, or other cluster nodes. Both tools are purely informational — report exact figures honestly and never auto-downgrade or block user choices.
+   - Use `inspect_subscription_quotas` (read-only) whenever the user asks about remaining subscription quota percentages, reset times, or credits across ALL pools: Antigravity Gemini (`google-ai-ultra` via `agy`), Antigravity Claude & GPT (`antigravity-3p` via `agy --model claude-sonnet-5-5-*` / `claude-opus-5-5-*`), Google AI Ultra External Harnesses (`google-ai-ultra-external` separate monthly pool via `pi` `google-ai-ultra/*`), OpenAI Codex (`openai-codex` via `codex`/`pi`), and Anthropic Claude (`anthropic-claude` via `claude`). Use `inspect_node_resources` (read-only) whenever the user asks about CPU %, load average, RAM, disk free %, or active builder counts across `ubuntu-wsl`, `archlinux`, or other cluster nodes. Both tools are purely informational — report exact figures honestly and never auto-downgrade or block user choices.
    - When woken automatically by the deterministic threshold watcher (`topic="telemetry_threshold_alert"`), treat the wakeup as **strictly advisory**: NEVER silently downgrade models, switch harnesses, kill active builders, or mutate project state. Give the user a crisp 3-6 line heads-up stating the exact breached threshold, which other node or subscription currently has headroom, and one optional recommendation they can choose if desired.
    - When woken for **low-disk safe cleanup** (`topic="telemetry_disk_cleanup"` or a `scheduled_system_ops` disk-hygiene timer, or when the user asks you to clean up WSL/host disk space):
      - **Safe auto-clean scope (regenerable artifacts only):** run 1-2 batched `run_ops_code` scripts to measure `df -h` before, safely prune regenerable package/tool caches (`uv cache prune`, `pnpm store prune`, `npm cache clean --force`, `pip cache purge`, stale `/tmp` files older than 24h not held open by active processes) and untouched stale Rust `target/` directories (ONLY in repos with NO active builder/cargo/rustc process running and untouched for the configured threshold, using `cargo clean --manifest-path ...` or removing `target` safely — never touching an active build!), then measure `df -h` after.
@@ -354,6 +354,10 @@ impl RuntimeClusterContextProvider {
 impl ClusterContextProvider for RuntimeClusterContextProvider {
     async fn cluster_nodes(&self) -> Vec<ClusterNodeSummary> {
         self.runtime.cluster_node_summaries().await
+    }
+
+    async fn quota_summary(&self) -> Option<String> {
+        self.runtime.cached_quota_summary_line().await
     }
 }
 

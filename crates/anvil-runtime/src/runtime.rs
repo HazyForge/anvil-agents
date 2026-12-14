@@ -3004,6 +3004,49 @@ impl AnvilRuntime {
             .0
     }
 
+    /// Non-blocking 1-line summary of the most recently cached subscription quota pools so
+    /// Project Managers and cluster agents can distribute read-only research and work across
+    /// distinct pools (Antigravity Gemini, Antigravity Claude & GPT, Google AI Ultra External
+    /// Harnesses, OpenAI Codex, Anthropic Claude) without extra network latency.
+    pub async fn cached_quota_summary_line(&self) -> Option<String> {
+        let guard = self.quota_cache.read().await;
+        let (_, snap) = guard.as_ref()?;
+        let mut parts = Vec::new();
+        for sub in &snap.subscriptions {
+            if sub.status != "ok" {
+                continue;
+            }
+            let route_hint = match sub.provider.as_str() {
+                "google-ai-ultra" => "agy: gemini-4-neon/hydrogen",
+                "antigravity-3p" => "agy: claude-sonnet-5-5-low / claude-opus-5-5-high",
+                "google-ai-ultra-external" => "pi: google-ai-ultra/gemini-3.5-flash-lite or gemini-4-hydrogen (separate monthly pool)",
+                "openai-codex" => "codex / pi: openai-codex/*",
+                "anthropic-claude" => "claude: claude-haiku-5-5 / sonnet / opus",
+                _ => sub.harnesses.first().map(String::as_str).unwrap_or("auto"),
+            };
+            let metered_windows: Vec<String> = sub
+                .windows
+                .iter()
+                .filter(|w| w.metered)
+                .map(|w| format!("{} {:.0}%", w.window, w.remaining_percent))
+                .collect();
+            if !metered_windows.is_empty() {
+                parts.push(format!(
+                    "{} [{}] ({})",
+                    sub.display_name,
+                    route_hint,
+                    metered_windows.join(", ")
+                ));
+            } else if sub.windows.iter().any(|w| !w.metered) {
+                parts.push(format!(
+                    "{} [{}] (active monthly pool)",
+                    sub.display_name, route_hint
+                ));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" | "))
+    }
+
     /// Inspect live read-only CPU, load average, RAM, disk, and active builder counts across the
     /// local node and online cluster peers (optionally filtered to one `target_node`).
     pub async fn inspect_node_resources(
@@ -3660,12 +3703,36 @@ impl AnvilRuntime {
             });
 
         if let Some(w) = matching_window
+            && w.metered
             && w.remaining_percent < cfg.reserve_floor_percent
         {
             return Err(RuntimeError::InvalidArgument(format!(
                 "provider `{provider}` window `{}` is at {:.1}% remaining (below reserve floor {:.1}%)",
                 w.id, w.remaining_percent, cfg.reserve_floor_percent
             )));
+        }
+
+        let norm_provider = provider.trim().to_ascii_lowercase();
+        let mut norm_harness = required_harness.trim().to_ascii_lowercase();
+        let mut norm_model = required_model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        // Ensure pool-specific dispatches actually hit the intended quota pool even when the
+        // model argument was omitted!
+        if norm_provider == "antigravity-3p" {
+            if norm_harness.is_empty() || norm_harness == "claude" || norm_harness == "codex" {
+                norm_harness = "agy".to_string();
+            }
+            if norm_model.is_none() {
+                norm_model = Some("claude-sonnet-5-5-high".to_string());
+            }
+        } else if norm_provider == "google-ai-ultra-external" {
+            if norm_harness.is_empty() || norm_harness == "agy" {
+                norm_harness = "pi".to_string();
+            }
+            if norm_model.is_none() {
+                norm_model = Some("google-ai-ultra/gemini-4-hydrogen".to_string());
+            }
         }
 
         let now = Utc::now();
@@ -3693,10 +3760,8 @@ impl AnvilRuntime {
             prompt: prompt.trim().to_string(),
             provider: provider.trim().to_string(),
             window_id: window_id.or_else(|| matching_window.map(|w| w.id.clone())),
-            required_harness: required_harness.trim().to_ascii_lowercase(),
-            required_model: required_model
-                .map(|m| m.trim().to_string())
-                .filter(|m| !m.is_empty()),
+            required_harness: norm_harness,
+            required_model: norm_model,
             rationale: rationale.trim().to_string(),
             status,
             created_at: now,
@@ -3706,7 +3771,7 @@ impl AnvilRuntime {
             resolution_note: None,
             signal_id: None,
             work_item_id: None,
-            remaining_percent_at_plan: matching_window.map(|w| w.remaining_percent),
+            remaining_percent_at_plan: matching_window.filter(|w| w.metered).map(|w| w.remaining_percent),
             reset_after_secs_at_plan: matching_window.and_then(|w| w.reset_after_secs),
         };
 
@@ -4687,6 +4752,7 @@ impl AnvilRuntime {
                 .await
                 .unwrap_or_default();
             global_context.nodes = self.cluster_node_summaries().await;
+            global_context.quota_summary = self.cached_quota_summary_line().await;
             let history_tail = self.history().recent(6).await.unwrap_or_default();
 
             let burst_id = anvil_messages::BurstId::generate();
@@ -4885,7 +4951,8 @@ impl AnvilRuntime {
                         .unwrap_or_else(|| match provider {
                             "anthropic-claude" => vec!["claude"],
                             "openai-codex" => vec!["codex", "pi"],
-                            "google-ai-ultra" => vec!["agy", "pi"],
+                            "google-ai-ultra" | "antigravity-3p" => vec!["agy"],
+                            "google-ai-ultra-external" => vec!["pi"],
                             _ => vec![],
                         });
                     matching_harnesses
@@ -8452,6 +8519,7 @@ impl AnvilRuntime {
             ClientRequest::GetGlobalContext => match self.registry().global_context().await {
                 Ok(mut ctx) => {
                     ctx.nodes = self.cluster_node_summaries().await;
+                    ctx.quota_summary = self.cached_quota_summary_line().await;
                     let prompt = ctx.render_for_prompt();
                     let val = serde_json::to_value(&ctx).unwrap_or_else(|_| json!({}));
                     DaemonWireFrame::ok(
@@ -15753,6 +15821,7 @@ impl AnvilRuntime {
                         let mut global_context =
                             rt.registry().global_context().await.unwrap_or_default();
                         global_context.nodes = rt.cluster_node_summaries().await;
+                        global_context.quota_summary = rt.cached_quota_summary_line().await;
                         let history_tail = rt.history().recent(6).await.unwrap_or_default();
                         let burst_id = anvil_messages::BurstId::generate();
                         let configured_model = trier_agent.resolved_model_name();
@@ -15946,6 +16015,7 @@ impl AnvilRuntime {
 
                 let mut global_context = rt.registry().global_context().await.unwrap_or_default();
                 global_context.nodes = rt.cluster_node_summaries().await;
+                global_context.quota_summary = rt.cached_quota_summary_line().await;
                 let history_tail = rt.history().recent(6).await.unwrap_or_default();
                 let resources = rt.inspect_node_resources(target_node.as_deref()).await;
                 let node_lines: Vec<String> = resources
@@ -17282,6 +17352,7 @@ impl RuntimeProjectSystemOpsBridge {
             .await
             .unwrap_or_default();
         global_context.nodes = runtime.cluster_node_summaries().await;
+        global_context.quota_summary = runtime.cached_quota_summary_line().await;
         let history_tail = runtime
             .history()
             .recent(8)

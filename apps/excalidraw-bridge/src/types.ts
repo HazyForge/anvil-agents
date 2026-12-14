@@ -1758,6 +1758,7 @@ export interface QuotaWindowDto {
   window: string;
   remaining_percent: number;
   used_percent: number;
+  metered?: boolean;
   resets_at?: string | null;
   reset_after_secs?: number | null;
   limit_dollars?: number | null;
@@ -1777,6 +1778,7 @@ export interface SubscriptionQuotaDto {
   windows: QuotaWindowDto[];
   credits_balance?: number | null;
   model_availability?: Record<string, boolean>;
+  pool_note?: string | null;
   error?: string | null;
   fetched_at: string;
 }
@@ -2002,6 +2004,7 @@ export interface ProviderPaceInsightDto {
   window_kind: string;
   remaining_percent: number;
   used_percent: number;
+  metered?: boolean;
   resets_at?: string | null;
   reset_after_secs?: number | null;
   today_burn_percent: number;

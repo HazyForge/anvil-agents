@@ -5852,6 +5852,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         // by a stale pre-lock view.
         req.project_context = render_project_plinth(registry, &req.project_id).await;
         let mut preserved_nodes = std::mem::take(&mut req.global_context.nodes);
+        let preserved_quota = req.global_context.quota_summary.take();
         if preserved_nodes.is_empty()
             && let Some(ref w) = self.workers
         {
@@ -5863,9 +5864,11 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         }
         if let Ok(mut live_global) = registry.global_context().await {
             live_global.nodes = preserved_nodes;
+            live_global.quota_summary = preserved_quota;
             req.global_context = live_global;
         } else {
             req.global_context.nodes = preserved_nodes;
+            req.global_context.quota_summary = preserved_quota;
         }
 
         let requested_worker = req
@@ -9222,6 +9225,14 @@ fn build_user_directive_prompt(req: &ProjectOrganizeRequest, builder_ctx: &str) 
                 ));
             }
         }
+    }
+    if let Some(ref qs) = req.global_context.quota_summary
+        && !qs.trim().is_empty()
+    {
+        prompt.push_str(&format!(
+            "- Live Subscription Quota Pools (read-only research/search & non-locked work can be distributed across separate pools with headroom): {}\n",
+            qs.trim()
+        ));
     }
     prompt.push_str(
         "\nInspect the live stack, workspace properties, and builder state, call the right tool(s), and then summarize concisely.",

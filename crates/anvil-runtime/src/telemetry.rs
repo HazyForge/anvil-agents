@@ -1,16 +1,21 @@
 //! Read-only subscription quota & cluster node resource telemetry.
 //!
 //! Strictly observational and secret-safe:
-//! - Reads live remaining quota percentages and reset windows across configured AI subscriptions
-//!   (`google-ai-ultra` via `agy usage --json`, `openai-codex` via ChatGPT WHAM usage API, and
-//!   `anthropic-claude` via Anthropic OAuth usage API).
+//! - Reads live remaining quota percentages and reset windows across configured AI subscriptions:
+//!   * `google-ai-ultra` (Antigravity Gemini Models via `agy usage --json`)
+//!   * `antigravity-3p` (Antigravity Claude & GPT Models via `agy usage --json`, plus any additional
+//!     Antigravity quota groups dynamically reported by `agy usage --json`)
+//!   * `google-ai-ultra-external` (Google AI Ultra External Harnesses monthly pool via Pi / OpenCode OAuth)
+//!   * `openai-codex` (ChatGPT / Codex subscription via WHAM usage API)
+//!   * `anthropic-claude` (Anthropic Claude subscription via OAuth usage API with 429 cooldown caching)
 //! - Samples live CPU %, load average, RAM, swap, disk usage, and active builder counts.
 //! - NEVER leaks OAuth access/refresh tokens in responses or logs, and NEVER applies automatic
 //!   downgrades or hidden throttling.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use anvil_protocol::{
     ClusterResourcesSnapshot, NodeResourceSnapshot, QuotaWindowDto, SubscriptionQuotaDto,
@@ -21,6 +26,24 @@ use serde_json::Value;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 const CLI_TIMEOUT: Duration = Duration::from_secs(6);
+/// Minimum interval between live Anthropic OAuth `/api/oauth/usage` HTTP requests so repeated
+/// Studio / Goal Director / Doctor refreshes never trigger HTTP 429 storms.
+const ANTHROPIC_LIVE_POLL_MIN_INTERVAL: Duration = Duration::from_secs(180);
+/// Default cooldown when Anthropic returns HTTP 429 without a `Retry-After` header.
+const ANTHROPIC_429_DEFAULT_COOLDOWN: Duration = Duration::from_secs(300);
+/// Maximum age of a cached Anthropic `"ok"` snapshot served during a transient HTTP 429 cooldown.
+const ANTHROPIC_STALE_OK_MAX_AGE: Duration = Duration::from_secs(4 * 3600);
+
+#[derive(Default)]
+struct AnthropicQuotaCache {
+    last_ok: Option<(Instant, SubscriptionQuotaDto)>,
+    cooldown_until: Option<Instant>,
+}
+
+fn anthropic_quota_cache() -> &'static tokio::sync::Mutex<AnthropicQuotaCache> {
+    static CACHE: OnceLock<tokio::sync::Mutex<AnthropicQuotaCache>> = OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::Mutex::new(AnthropicQuotaCache::default()))
+}
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
@@ -84,25 +107,41 @@ pub async fn probe_local_subscription_quotas(source_node: &str) -> Vec<Subscript
                 windows: Vec::new(),
                 credits_balance: None,
                 model_availability: BTreeMap::new(),
+                pool_note: None,
                 error: Some(format!("failed to initialize HTTP client: {err}")),
                 fetched_at: now,
             }];
         }
     };
 
-    let (google, codex, claude) = tokio::join!(
-        probe_google_ai_ultra_quota(source_node),
+    let (antigravity_pools, ultra_external, codex, claude) = tokio::join!(
+        probe_antigravity_quotas(source_node),
+        probe_google_ai_ultra_external_quota(source_node),
         probe_openai_codex_quota(&http, source_node),
         probe_anthropic_claude_quota(&http, source_node),
     );
-    vec![google, codex, claude]
+    let mut out = antigravity_pools;
+    // Only emit the dedicated external-harness pool card when not already reported natively by
+    // `agy usage --json` under an identical provider key.
+    if !out
+        .iter()
+        .any(|s| s.provider == ultra_external.provider && s.status == "ok")
+    {
+        out.push(ultra_external);
+    }
+    out.push(codex);
+    out.push(claude);
+    out
 }
 
 fn provider_sort_rank(provider: &str) -> u8 {
     match provider {
         "google-ai-ultra" => 0,
-        "openai-codex" => 1,
-        "anthropic-claude" => 2,
+        "antigravity-3p" => 1,
+        "google-ai-ultra-external" => 2,
+        "openai-codex" => 3,
+        "anthropic-claude" => 4,
+        p if p.starts_with("antigravity-") => 5,
         _ => 10,
     }
 }
@@ -187,14 +226,122 @@ fn find_agy_binary() -> Option<PathBuf> {
     None
 }
 
-async fn probe_google_ai_ultra_quota(source_node: &str) -> SubscriptionQuotaDto {
+fn slugify_group_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "extra".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Extract model identifiers from an Antigravity group description such as
+/// `"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5"` into canonical availability keys.
+fn parse_agy_group_models(description: Option<&str>) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty()) else {
+        return out;
+    };
+    let list_part = desc
+        .split_once(':')
+        .map(|(_, rhs)| rhs)
+        .unwrap_or(desc)
+        .trim();
+    for raw_item in list_part.split(',') {
+        let item = raw_item.trim().trim_end_matches('.');
+        if item.is_empty() {
+            continue;
+        }
+        let lower = item.to_ascii_lowercase();
+        let slug = match lower.as_str() {
+            "gemini 4 neon" => "gemini-4-neon".to_string(),
+            "gemini 4 carbon" => "gemini-4-carbon".to_string(),
+            "gemini 4 hydrogen" => "gemini-4-hydrogen".to_string(),
+            "orchestrator (neon)" => "gemini-pro-orchestrator-neon".to_string(),
+            "orchestrator (carbon)" => "gemini-pro-orchestrator".to_string(),
+            "orchestrator (argon)" => "gemini-pro-orchestrator-argon".to_string(),
+            "claude opus 5.5" => "claude-opus-5-5".to_string(),
+            "claude sonnet 5.5" => "claude-sonnet-5-5".to_string(),
+            _ => slugify_group_name(item),
+        };
+        if !slug.is_empty() {
+            out.insert(slug, true);
+        }
+    }
+    out
+}
+
+fn classify_agy_group(
+    group_name: &str,
+    bucket_ids: &[String],
+) -> (String, String, Vec<String>, Option<String>) {
+    let lower = group_name.to_ascii_lowercase();
+    let has_gemini_id = bucket_ids
+        .iter()
+        .any(|id| id.to_ascii_lowercase().starts_with("gemini"));
+    let has_3p_id = bucket_ids
+        .iter()
+        .any(|id| id.to_ascii_lowercase().starts_with("3p"));
+    let has_ext_id = bucket_ids.iter().any(|id| {
+        let l = id.to_ascii_lowercase();
+        l.contains("external") || l.contains("harness") || l.contains("third-party-app")
+    });
+
+    if has_gemini_id || (lower.contains("gemini") && !lower.contains("external")) {
+        (
+            "google-ai-ultra".to_string(),
+            "Antigravity · Gemini Models".to_string(),
+            vec!["agy".to_string()],
+            Some("Antigravity native Gemini pool — run via `agy` (e.g. `gemini-4-neon-xhigh`, `gemini-4-hydrogen-low` for search).".to_string()),
+        )
+    } else if has_3p_id
+        || lower.contains("claude")
+        || lower.contains("gpt")
+        || lower.contains("codex")
+        || lower.contains("partner")
+    {
+        (
+            "antigravity-3p".to_string(),
+            "Antigravity · Claude & GPT Models".to_string(),
+            vec!["agy".to_string()],
+            Some("Separate Antigravity 3P Claude/GPT quota pool — run via `agy --model claude-sonnet-5-5-low` (search/research) or `claude-opus-5-5-high`.".to_string()),
+        )
+    } else if has_ext_id || lower.contains("external") || lower.contains("harness") {
+        (
+            "google-ai-ultra-external".to_string(),
+            format!("Antigravity · {group_name}"),
+            vec!["pi".to_string()],
+            Some("Separate Google AI Ultra external-harness pool — run via `pi` (does not consume Antigravity weekly pools).".to_string()),
+        )
+    } else {
+        (
+            format!("antigravity-{}", slugify_group_name(group_name)),
+            format!("Antigravity · {group_name}"),
+            vec!["agy".to_string()],
+            None,
+        )
+    }
+}
+
+async fn probe_antigravity_quotas(source_node: &str) -> Vec<SubscriptionQuotaDto> {
     let now = Utc::now();
     let fetched_at = now.to_rfc3339();
     let Some(bin) = find_agy_binary() else {
-        return SubscriptionQuotaDto {
+        return vec![SubscriptionQuotaDto {
             provider: "google-ai-ultra".to_string(),
-            display_name: "Google AI Ultra (Antigravity / Gemini)".to_string(),
-            harnesses: vec!["agy".to_string(), "pi".to_string()],
+            display_name: "Antigravity · Gemini Models".to_string(),
+            harnesses: vec!["agy".to_string()],
             plan: None,
             account: None,
             source_node: source_node.to_string(),
@@ -202,9 +349,10 @@ async fn probe_google_ai_ultra_quota(source_node: &str) -> SubscriptionQuotaDto 
             windows: Vec::new(),
             credits_balance: None,
             model_availability: BTreeMap::new(),
+            pool_note: None,
             error: Some("agy CLI not installed on this node".to_string()),
             fetched_at,
-        };
+        }];
     };
 
     let output = tokio::time::timeout(
@@ -219,10 +367,10 @@ async fn probe_google_ai_ultra_quota(source_node: &str) -> SubscriptionQuotaDto 
     let out = match output {
         Ok(Ok(o)) => o,
         Ok(Err(err)) => {
-            return SubscriptionQuotaDto {
+            return vec![SubscriptionQuotaDto {
                 provider: "google-ai-ultra".to_string(),
-                display_name: "Google AI Ultra (Antigravity / Gemini)".to_string(),
-                harnesses: vec!["agy".to_string(), "pi".to_string()],
+                display_name: "Antigravity · Gemini Models".to_string(),
+                harnesses: vec!["agy".to_string()],
                 plan: None,
                 account: None,
                 source_node: source_node.to_string(),
@@ -230,15 +378,16 @@ async fn probe_google_ai_ultra_quota(source_node: &str) -> SubscriptionQuotaDto 
                 windows: Vec::new(),
                 credits_balance: None,
                 model_availability: BTreeMap::new(),
+                pool_note: None,
                 error: Some(format!("failed to run agy usage: {err}")),
                 fetched_at,
-            };
+            }];
         }
         Err(_) => {
-            return SubscriptionQuotaDto {
+            return vec![SubscriptionQuotaDto {
                 provider: "google-ai-ultra".to_string(),
-                display_name: "Google AI Ultra (Antigravity / Gemini)".to_string(),
-                harnesses: vec!["agy".to_string(), "pi".to_string()],
+                display_name: "Antigravity · Gemini Models".to_string(),
+                harnesses: vec!["agy".to_string()],
                 plan: None,
                 account: None,
                 source_node: source_node.to_string(),
@@ -246,9 +395,10 @@ async fn probe_google_ai_ultra_quota(source_node: &str) -> SubscriptionQuotaDto 
                 windows: Vec::new(),
                 credits_balance: None,
                 model_availability: BTreeMap::new(),
+                pool_note: None,
                 error: Some("agy usage --json timed out".to_string()),
                 fetched_at,
-            };
+            }];
         }
     };
 
@@ -261,10 +411,10 @@ async fn probe_google_ai_ultra_quota(source_node: &str) -> SubscriptionQuotaDto 
         } else {
             "error"
         };
-        return SubscriptionQuotaDto {
+        return vec![SubscriptionQuotaDto {
             provider: "google-ai-ultra".to_string(),
-            display_name: "Google AI Ultra (Antigravity / Gemini)".to_string(),
-            harnesses: vec!["agy".to_string(), "pi".to_string()],
+            display_name: "Antigravity · Gemini Models".to_string(),
+            harnesses: vec!["agy".to_string()],
             plan: None,
             account: None,
             source_node: source_node.to_string(),
@@ -272,32 +422,36 @@ async fn probe_google_ai_ultra_quota(source_node: &str) -> SubscriptionQuotaDto 
             windows: Vec::new(),
             credits_balance: None,
             model_availability: BTreeMap::new(),
+            pool_note: None,
             error: Some(if stderr.is_empty() {
                 format!("agy usage exited with {}", out.status)
             } else {
                 stderr.chars().take(240).collect()
             }),
             fetched_at,
-        };
+        }];
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_agy_usage_json(&stdout, source_node, now)
 }
 
+/// Parse `agy usage --json` into one distinct [`SubscriptionQuotaDto`] per Antigravity quota group
+/// (e.g. `"google-ai-ultra"` for Gemini Models, `"antigravity-3p"` for Claude & GPT models, plus
+/// any additional groups returned by Antigravity).
 pub(crate) fn parse_agy_usage_json(
     raw: &str,
     source_node: &str,
     now: DateTime<Utc>,
-) -> SubscriptionQuotaDto {
+) -> Vec<SubscriptionQuotaDto> {
     let fetched_at = now.to_rfc3339();
     let parsed: Value = match serde_json::from_str(raw.trim()) {
         Ok(v) => v,
         Err(err) => {
-            return SubscriptionQuotaDto {
+            return vec![SubscriptionQuotaDto {
                 provider: "google-ai-ultra".to_string(),
-                display_name: "Google AI Ultra (Antigravity / Gemini)".to_string(),
-                harnesses: vec!["agy".to_string(), "pi".to_string()],
+                display_name: "Antigravity · Gemini Models".to_string(),
+                harnesses: vec!["agy".to_string()],
                 plan: None,
                 account: None,
                 source_node: source_node.to_string(),
@@ -305,13 +459,15 @@ pub(crate) fn parse_agy_usage_json(
                 windows: Vec::new(),
                 credits_balance: None,
                 model_availability: BTreeMap::new(),
+                pool_note: None,
                 error: Some(format!("invalid JSON from agy usage: {err}")),
                 fetched_at,
-            };
+            }];
         }
     };
 
-    let mut windows = Vec::new();
+    let account = read_google_account_email();
+    let mut pools = Vec::new();
     if let Some(groups) = parsed
         .pointer("/command/data/groups")
         .and_then(|v| v.as_array())
@@ -320,19 +476,29 @@ pub(crate) fn parse_agy_usage_json(
             let group_name = group
                 .get("name")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("Models");
+            let group_desc = group
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut windows = Vec::new();
+            let mut bucket_ids = Vec::new();
             if let Some(buckets) = group.get("buckets").and_then(|v| v.as_array()) {
                 for b in buckets {
-                    let Some(frac) = b.get("remaining_fraction").and_then(|v| v.as_f64()) else {
-                        continue;
-                    };
-                    let remaining_percent = clamp_pct(frac * 100.0);
-                    let used_percent = clamp_pct(100.0 - remaining_percent);
                     let id = b
                         .get("id")
                         .and_then(|v| v.as_str())
                         .unwrap_or("bucket")
                         .to_string();
+                    bucket_ids.push(id.clone());
+                    let Some(frac) = b.get("remaining_fraction").and_then(|v| v.as_f64()) else {
+                        continue;
+                    };
+                    let remaining_percent = clamp_pct(frac * 100.0);
+                    let used_percent = clamp_pct(100.0 - remaining_percent);
                     let window = b
                         .get("window")
                         .and_then(|v| v.as_str())
@@ -341,6 +507,7 @@ pub(crate) fn parse_agy_usage_json(
                     let short_win = match window.as_str() {
                         "5h" => "5h",
                         "weekly" => "Weekly",
+                        "monthly" => "Monthly",
                         other => other,
                     };
                     let resets_at = b
@@ -360,6 +527,7 @@ pub(crate) fn parse_agy_usage_json(
                         window,
                         remaining_percent,
                         used_percent,
+                        metered: true,
                         resets_at,
                         reset_after_secs,
                         limit_dollars: None,
@@ -369,29 +537,216 @@ pub(crate) fn parse_agy_usage_json(
                     });
                 }
             }
+            if windows.is_empty() {
+                continue;
+            }
+            let (provider, display_name, harnesses, routing_hint) =
+                classify_agy_group(group_name, &bucket_ids);
+            let model_availability = parse_agy_group_models(group_desc);
+            let pool_note = match (group_desc, routing_hint) {
+                (Some(d), Some(h)) => Some(format!("{d}. {h}")),
+                (Some(d), None) => Some(d.to_string()),
+                (None, Some(h)) => Some(h),
+                (None, None) => None,
+            };
+            pools.push(SubscriptionQuotaDto {
+                provider,
+                display_name,
+                harnesses,
+                plan: Some("Google AI Ultra".to_string()),
+                account: account.clone(),
+                source_node: source_node.to_string(),
+                status: "ok".to_string(),
+                windows,
+                credits_balance: None,
+                model_availability,
+                pool_note,
+                error: None,
+                fetched_at: fetched_at.clone(),
+            });
         }
     }
 
-    let account = read_google_account_email();
-    let status = if windows.is_empty() { "error" } else { "ok" };
+    if pools.is_empty() {
+        return vec![SubscriptionQuotaDto {
+            provider: "google-ai-ultra".to_string(),
+            display_name: "Antigravity · Gemini Models".to_string(),
+            harnesses: vec!["agy".to_string()],
+            plan: Some("Google AI Ultra".to_string()),
+            account,
+            source_node: source_node.to_string(),
+            status: "error".to_string(),
+            windows: Vec::new(),
+            credits_balance: None,
+            model_availability: BTreeMap::new(),
+            pool_note: None,
+            error: Some("agy usage returned no quota buckets".to_string()),
+            fetched_at,
+        }];
+    }
+    pools
+}
+
+fn has_google_ai_ultra_oauth_entry(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let Some(entry) = val.get("google-ai-ultra") else {
+        return false;
+    };
+    let has_token = |k: &str| {
+        entry
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    };
+    has_token("access") || has_token("access_token") || has_token("refresh") || has_token("refresh_token")
+}
+
+/// Pure constructor for the Google AI Ultra External Harnesses monthly quota pool (`pi`, `opencode`,
+/// etc. — separate monthly allowance with zero impact on Antigravity Gemini or Claude/GPT limits).
+pub(crate) fn build_google_ai_ultra_external_quota(
+    pi_auth_json: Option<&str>,
+    opencode_auth_json: Option<&str>,
+    has_pi_web_access: bool,
+    account: Option<String>,
+    source_node: &str,
+    now: DateTime<Utc>,
+) -> SubscriptionQuotaDto {
+    let fetched_at = now.to_rfc3339();
+    let pi_ok = has_google_ai_ultra_oauth_entry(pi_auth_json);
+    let opencode_ok = has_google_ai_ultra_oauth_entry(opencode_auth_json);
+
+    let mut harnesses = Vec::new();
+    if pi_ok {
+        harnesses.push("pi".to_string());
+    }
+    if opencode_ok {
+        harnesses.push("opencode".to_string());
+    }
+
+    if harnesses.is_empty() {
+        return SubscriptionQuotaDto {
+            provider: "google-ai-ultra-external".to_string(),
+            display_name: "Google AI Ultra · External Harnesses".to_string(),
+            harnesses: vec!["pi".to_string()],
+            plan: None,
+            account,
+            source_node: source_node.to_string(),
+            status: "unconfigured".to_string(),
+            windows: Vec::new(),
+            credits_balance: None,
+            model_availability: BTreeMap::new(),
+            pool_note: Some(
+                "Sign in via `pi` (`/login google-ai-ultra`) to unlock Google AI Ultra's separate monthly external-harness allowance."
+                    .to_string(),
+            ),
+            error: Some(
+                "no `google-ai-ultra` OAuth entry in ~/.pi/agent/auth.json".to_string(),
+            ),
+            fetched_at,
+        };
+    }
+
+    // Known Google AI Ultra external-harness models (Pi / eligible third-party coding agents).
+    let mut model_availability = BTreeMap::new();
+    for m in [
+        "google-ai-ultra/gemini-4-neon",
+        "google-ai-ultra/gemini-4-carbon",
+        "google-ai-ultra/gemini-4-hydrogen",
+        "google-ai-ultra/gemini-3.5-flash-lite",
+    ] {
+        model_availability.insert(m.to_string(), true);
+    }
+
+    // Official Google AI Ultra External Harnesses pilot window runs through 2027-01-09T23:59:59Z;
+    // omit reset date automatically once past that date.
+    let pilot_end_iso = "2027-01-09T23:59:59Z";
+    let (resets_at, reset_after_secs) =
+        if let Some(secs) = reset_after_from_iso(Some(pilot_end_iso), now).filter(|s| *s > 0) {
+            (Some(pilot_end_iso.to_string()), Some(secs))
+        } else {
+            (None, None)
+        };
+
+    let web_note = if has_pi_web_access {
+        " `pi-web-access` is installed for read-only web searching."
+    } else {
+        ""
+    };
+
     SubscriptionQuotaDto {
-        provider: "google-ai-ultra".to_string(),
-        display_name: "Google AI Ultra (Antigravity / Gemini)".to_string(),
-        harnesses: vec!["agy".to_string(), "pi".to_string()],
-        plan: Some("Google AI Ultra".to_string()),
+        provider: "google-ai-ultra-external".to_string(),
+        display_name: "Google AI Ultra · External Harnesses".to_string(),
+        harnesses,
+        plan: Some("Google AI Ultra · External Pool".to_string()),
         account,
         source_node: source_node.to_string(),
-        status: status.to_string(),
-        windows,
+        status: "ok".to_string(),
+        windows: vec![QuotaWindowDto {
+            id: "ultra-external-monthly".to_string(),
+            label: "External Harnesses (Monthly Pool)".to_string(),
+            window: "monthly".to_string(),
+            remaining_percent: 100.0,
+            used_percent: 0.0,
+            metered: false,
+            resets_at,
+            reset_after_secs,
+            limit_dollars: None,
+            used_dollars: None,
+            remaining_dollars: None,
+            note: Some(
+                "Separate pooled monthly allowance for eligible external harnesses (Pi, OpenCode, etc.) — zero impact on Antigravity Gemini or Claude/GPT limits. Exact % is not exposed by Google's API; Anvil tracks runs & tokens locally."
+                    .to_string(),
+            ),
+        }],
         credits_balance: None,
-        model_availability: BTreeMap::new(),
-        error: if status == "ok" {
-            None
-        } else {
-            Some("agy usage returned no quota buckets".to_string())
-        },
+        model_availability,
+        pool_note: Some(format!(
+            "Separate monthly pool independent from Antigravity — run via `pi` (`google-ai-ultra/gemini-3.5-flash-lite`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-neon`).{web_note}"
+        )),
+        error: None,
         fetched_at,
     }
+}
+
+async fn probe_google_ai_ultra_external_quota(source_node: &str) -> SubscriptionQuotaDto {
+    let now = Utc::now();
+    let home = home_dir();
+    let pi_auth = home
+        .as_ref()
+        .and_then(|h| std::fs::read_to_string(h.join(".pi").join("agent").join("auth.json")).ok());
+    let opencode_auth = home.as_ref().and_then(|h| {
+        std::fs::read_to_string(
+            h.join(".local")
+                .join("share")
+                .join("opencode")
+                .join("auth.json"),
+        )
+        .ok()
+    });
+    let has_pi_web_access = home.as_ref().is_some_and(|h| {
+        h.join(".pi")
+            .join("agent")
+            .join("npm")
+            .join("node_modules")
+            .join("pi-web-access")
+            .join("index.ts")
+            .is_file()
+    });
+    let account = read_google_account_email();
+    build_google_ai_ultra_external_quota(
+        pi_auth.as_deref(),
+        opencode_auth.as_deref(),
+        has_pi_web_access,
+        account,
+        source_node,
+        now,
+    )
 }
 
 fn read_google_account_email() -> Option<String> {
@@ -459,6 +814,7 @@ async fn probe_openai_codex_quota(http: &reqwest::Client, source_node: &str) -> 
             windows: Vec::new(),
             credits_balance: None,
             model_availability: BTreeMap::new(),
+            pool_note: None,
             error: Some("no ~/.codex/auth.json or ~/.pi/agent/auth.json openai-codex OAuth token".to_string()),
             fetched_at,
         };
@@ -487,6 +843,7 @@ async fn probe_openai_codex_quota(http: &reqwest::Client, source_node: &str) -> 
                 windows: Vec::new(),
                 credits_balance: None,
                 model_availability: BTreeMap::new(),
+                pool_note: None,
                 error: Some(format!("ChatGPT usage request failed: {err}")),
                 fetched_at,
             };
@@ -506,6 +863,7 @@ async fn probe_openai_codex_quota(http: &reqwest::Client, source_node: &str) -> 
             windows: Vec::new(),
             credits_balance: None,
             model_availability: BTreeMap::new(),
+            pool_note: None,
             error: Some(format!("ChatGPT usage endpoint returned HTTP {code}")),
             fetched_at,
         };
@@ -524,6 +882,7 @@ async fn probe_openai_codex_quota(http: &reqwest::Client, source_node: &str) -> 
             windows: Vec::new(),
             credits_balance: None,
             model_availability: BTreeMap::new(),
+            pool_note: None,
             error: Some(format!("invalid ChatGPT usage JSON: {err}")),
             fetched_at,
         },
@@ -580,6 +939,7 @@ pub(crate) fn parse_codex_wham_usage_json(
             window,
             remaining_percent,
             used_percent,
+            metered: true,
             resets_at,
             reset_after_secs,
             limit_dollars: None,
@@ -607,6 +967,33 @@ pub(crate) fn parse_codex_wham_usage_json(
     {
         windows.push(w);
     }
+    if let Some(extra_limits) = val
+        .get("additional_rate_limits")
+        .and_then(|v| v.as_array())
+    {
+        for (idx, item) in extra_limits.iter().enumerate() {
+            let name = item
+                .get("limit_name")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Additional");
+            let slug = slugify_group_name(name);
+            let rl = item.get("rate_limit").unwrap_or(item);
+            if let Some(primary) = rl.get("primary_window").filter(|v| v.is_object())
+                && let Some(w) = parse_win(primary, &format!("codex-extra-{idx}-{slug}"), name)
+            {
+                windows.push(w);
+            }
+            if let Some(secondary) = rl.get("secondary_window").filter(|v| v.is_object())
+                && let Some(w) =
+                    parse_win(secondary, &format!("codex-extra-{idx}-{slug}-2"), name)
+            {
+                windows.push(w);
+            }
+        }
+    }
 
     let credits_balance = val.pointer("/credits/balance").and_then(|v| {
         v.as_f64()
@@ -633,6 +1020,7 @@ pub(crate) fn parse_codex_wham_usage_json(
         windows,
         credits_balance: credits_balance.map(|c| (c * 100.0).round() / 100.0),
         model_availability,
+        pool_note: None,
         error: None,
         fetched_at,
     }
@@ -674,10 +1062,58 @@ async fn probe_anthropic_claude_quota(
             windows: Vec::new(),
             credits_balance: None,
             model_availability: BTreeMap::new(),
+            pool_note: None,
             error: Some("no ~/.claude/.credentials.json claudeAiOauth token".to_string()),
             fetched_at,
         };
     };
+
+    // Guard against Anthropic's strict `/api/oauth/usage` rate limit: serve fresh cached results
+    // within `ANTHROPIC_LIVE_POLL_MIN_INTERVAL`, and honor active 429 cooldowns without hammering.
+    {
+        let cache = anthropic_quota_cache().lock().await;
+        let now_inst = Instant::now();
+        if let Some((at, ref prev)) = cache.last_ok
+            && now_inst.saturating_duration_since(at) < ANTHROPIC_LIVE_POLL_MIN_INTERVAL
+        {
+            let mut cached = prev.clone();
+            cached.source_node = source_node.to_string();
+            return cached;
+        }
+        if let Some(until) = cache.cooldown_until
+            && now_inst < until
+        {
+            let wait_secs = until.saturating_duration_since(now_inst).as_secs().max(1);
+            if let Some((at, ref prev)) = cache.last_ok
+                && now_inst.saturating_duration_since(at) < ANTHROPIC_STALE_OK_MAX_AGE
+            {
+                let mut cached = prev.clone();
+                cached.source_node = source_node.to_string();
+                cached.pool_note = Some(format!(
+                    "Cached Anthropic snapshot (usage API rate-limited HTTP 429; next live check in {}s)",
+                    wait_secs
+                ));
+                return cached;
+            }
+            return SubscriptionQuotaDto {
+                provider: "anthropic-claude".to_string(),
+                display_name: "Anthropic Claude".to_string(),
+                harnesses: vec!["claude".to_string()],
+                plan,
+                account: None,
+                source_node: source_node.to_string(),
+                status: "error".to_string(),
+                windows: Vec::new(),
+                credits_balance: None,
+                model_availability: BTreeMap::new(),
+                pool_note: None,
+                error: Some(format!(
+                    "Anthropic OAuth usage API rate-limited (HTTP 429); retrying in {wait_secs}s"
+                )),
+                fetched_at,
+            };
+        }
+    }
 
     let resp = match http
         .get("https://api.anthropic.com/api/oauth/usage")
@@ -701,6 +1137,7 @@ async fn probe_anthropic_claude_quota(
                 windows: Vec::new(),
                 credits_balance: None,
                 model_availability: BTreeMap::new(),
+                pool_note: None,
                 error: Some(format!("Anthropic OAuth usage request failed: {err}")),
                 fetched_at,
             };
@@ -708,6 +1145,45 @@ async fn probe_anthropic_claude_quota(
     };
 
     let code = resp.status();
+    if code == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_secs = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|s| s.clamp(120, 900))
+            .unwrap_or(ANTHROPIC_429_DEFAULT_COOLDOWN.as_secs());
+        let now_inst = Instant::now();
+        let mut cache = anthropic_quota_cache().lock().await;
+        cache.cooldown_until = Some(now_inst + Duration::from_secs(retry_secs));
+        if let Some((at, ref prev)) = cache.last_ok
+            && now_inst.saturating_duration_since(at) < ANTHROPIC_STALE_OK_MAX_AGE
+        {
+            let mut cached = prev.clone();
+            cached.source_node = source_node.to_string();
+            cached.pool_note = Some(format!(
+                "Cached Anthropic snapshot (usage API returned HTTP 429; next live check in {retry_secs}s)"
+            ));
+            return cached;
+        }
+        return SubscriptionQuotaDto {
+            provider: "anthropic-claude".to_string(),
+            display_name: "Anthropic Claude".to_string(),
+            harnesses: vec!["claude".to_string()],
+            plan,
+            account: None,
+            source_node: source_node.to_string(),
+            status: "error".to_string(),
+            windows: Vec::new(),
+            credits_balance: None,
+            model_availability: BTreeMap::new(),
+            pool_note: None,
+            error: Some(format!(
+                "Anthropic OAuth usage endpoint returned HTTP 429 Too Many Requests (cooling down {retry_secs}s)"
+            )),
+            fetched_at,
+        };
+    }
     if !code.is_success() {
         return SubscriptionQuotaDto {
             provider: "anthropic-claude".to_string(),
@@ -720,13 +1196,20 @@ async fn probe_anthropic_claude_quota(
             windows: Vec::new(),
             credits_balance: None,
             model_availability: BTreeMap::new(),
+            pool_note: None,
             error: Some(format!("Anthropic OAuth usage endpoint returned HTTP {code}")),
             fetched_at,
         };
     }
 
     match resp.json::<Value>().await {
-        Ok(val) => parse_claude_oauth_usage_json(&val, plan, source_node, now),
+        Ok(val) => {
+            let parsed = parse_claude_oauth_usage_json(&val, plan, source_node, now);
+            let mut cache = anthropic_quota_cache().lock().await;
+            cache.last_ok = Some((Instant::now(), parsed.clone()));
+            cache.cooldown_until = None;
+            parsed
+        }
         Err(err) => SubscriptionQuotaDto {
             provider: "anthropic-claude".to_string(),
             display_name: "Anthropic Claude".to_string(),
@@ -738,6 +1221,7 @@ async fn probe_anthropic_claude_quota(
             windows: Vec::new(),
             credits_balance: None,
             model_availability: BTreeMap::new(),
+            pool_note: None,
             error: Some(format!("invalid Anthropic usage JSON: {err}")),
             fetched_at,
         },
@@ -786,6 +1270,7 @@ pub(crate) fn parse_claude_oauth_usage_json(
             window: win_kind.to_string(),
             remaining_percent,
             used_percent,
+            metered: true,
             resets_at,
             reset_after_secs,
             limit_dollars: obj.get("limit_dollars").and_then(|v| v.as_f64()),
@@ -814,6 +1299,7 @@ pub(crate) fn parse_claude_oauth_usage_json(
             window: "monthly".to_string(),
             remaining_percent,
             used_percent,
+            metered: true,
             resets_at: None,
             reset_after_secs: None,
             limit_dollars: extra.get("monthly_limit").and_then(|v| v.as_f64()),
@@ -834,6 +1320,7 @@ pub(crate) fn parse_claude_oauth_usage_json(
         windows,
         credits_balance: None,
         model_availability: BTreeMap::new(),
+        pool_note: None,
         error: None,
         fetched_at,
     }
@@ -1623,6 +2110,9 @@ impl TelemetryThresholdWatcher {
                 continue;
             }
             for w in &sub.windows {
+                if !w.metered {
+                    continue;
+                }
                 let key = format!("quota_low:{}:{}", sub.provider, w.id);
                 let breached = w.remaining_percent < cfg.quota_remaining_warn_percent;
                 let recovered = w.remaining_percent >= cfg.quota_remaining_warn_percent + buf;
@@ -1674,21 +2164,76 @@ mod tests {
                     "groups":[
                         {
                             "name":"Gemini Models",
+                            "description":"Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen",
                             "buckets":[
                                 {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9267,"reset_time":"2026-12-16T22:21:18Z"},
                                 {"id":"gemini-5h","window":"5h","remaining_fraction":0.9879,"reset_time":"2026-12-11T09:49:27Z"}
+                            ]
+                        },
+                        {
+                            "name":"Claude and GPT models",
+                            "description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                            "buckets":[
+                                {"id":"3p-weekly","window":"weekly","remaining_fraction":1.0},
+                                {"id":"3p-5h","window":"5h","remaining_fraction":0.995}
                             ]
                         }
                     ]
                 }
             }
         }"#;
-        let g = parse_agy_usage_json(agy_raw, "ubuntu-wsl", now);
+        let pools = parse_agy_usage_json(agy_raw, "ubuntu-wsl", now);
+        assert_eq!(pools.len(), 2);
+        let g = &pools[0];
+        assert_eq!(g.provider, "google-ai-ultra");
         assert_eq!(g.status, "ok");
+        assert_eq!(g.harnesses, vec!["agy"]);
         assert_eq!(g.windows.len(), 2);
         assert_eq!(g.windows[0].remaining_percent, 92.7);
         assert_eq!(g.windows[0].used_percent, 7.3);
         assert_eq!(g.windows[1].remaining_percent, 98.8);
+        assert_eq!(g.model_availability.get("gemini-4-neon"), Some(&true));
+
+        let agy_3p = &pools[1];
+        assert_eq!(agy_3p.provider, "antigravity-3p");
+        assert_eq!(agy_3p.status, "ok");
+        assert_eq!(agy_3p.harnesses, vec!["agy"]);
+        assert_eq!(agy_3p.windows.len(), 2);
+        assert_eq!(agy_3p.windows[0].id, "3p-weekly");
+        assert_eq!(agy_3p.windows[0].remaining_percent, 100.0);
+        assert_eq!(agy_3p.windows[1].remaining_percent, 99.5);
+        assert_eq!(agy_3p.model_availability.get("claude-opus-5-5"), Some(&true));
+        assert_eq!(agy_3p.model_availability.get("claude-sonnet-5-5"), Some(&true));
+
+        let ext = build_google_ai_ultra_external_quota(
+            Some(r#"{"google-ai-ultra":{"type":"oauth","access":"redacted","refresh":"redacted"}}"#),
+            None,
+            true,
+            Some("user@gmail.com".into()),
+            "ubuntu-wsl",
+            now,
+        );
+        assert_eq!(ext.provider, "google-ai-ultra-external");
+        assert_eq!(ext.status, "ok");
+        assert_eq!(ext.harnesses, vec!["pi"]);
+        assert_eq!(ext.windows.len(), 1);
+        assert!(!ext.windows[0].metered);
+        assert_eq!(
+            ext.model_availability
+                .get("google-ai-ultra/gemini-3.5-flash-lite"),
+            Some(&true)
+        );
+        assert!(
+            ext.pool_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("pi-web-access")
+        );
+
+        let ext_unconf =
+            build_google_ai_ultra_external_quota(Some(r#"{}"#), None, false, None, "archlinux", now);
+        assert_eq!(ext_unconf.provider, "google-ai-ultra-external");
+        assert_eq!(ext_unconf.status, "unconfigured");
 
         let codex_val: Value = serde_json::json!({
             "email": "user@example.com",
@@ -1739,6 +2284,7 @@ mod tests {
             windows: vec![],
             credits_balance: None,
             model_availability: BTreeMap::new(),
+            pool_note: None,
             error: Some("no creds".into()),
             fetched_at: now.clone(),
         };
@@ -1751,6 +2297,7 @@ mod tests {
                 window: "weekly".into(),
                 remaining_percent: 82.7,
                 used_percent: 17.3,
+                metered: true,
                 resets_at: None,
                 reset_after_secs: None,
                 limit_dollars: None,
@@ -2058,6 +2605,7 @@ mod tests {
                     window: "weekly".into(),
                     remaining_percent: rem,
                     used_percent: 100.0 - rem,
+                    metered: true,
                     resets_at: Some("2026-12-12T20:00:00Z".into()),
                     reset_after_secs: Some(36000),
                     limit_dollars: None,
@@ -2067,6 +2615,7 @@ mod tests {
                 }],
                 credits_balance: None,
                 model_availability: BTreeMap::new(),
+                pool_note: None,
                 error: None,
                 fetched_at: Utc::now().to_rfc3339(),
             }],

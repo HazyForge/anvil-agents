@@ -916,7 +916,7 @@ pub enum SystemOpsTool {
         row = 3,
         col = 2,
         mutates_stack = false,
-        desc = "Read-only: inspect live remaining quota percentages, reset windows, plan tiers, and credits across all configured AI subscriptions (Google AI Ultra / Antigravity, OpenAI Codex, Anthropic Claude) across the cluster."
+        desc = "Read-only: inspect live remaining quota percentages, reset windows, plan tiers, and credits across all configured AI subscription pools (Antigravity Gemini, Antigravity Claude & GPT, Google AI Ultra External Harnesses, OpenAI Codex, Anthropic Claude) across the cluster."
     )]
     InspectSubscriptionQuotas,
     #[tool(
@@ -972,7 +972,7 @@ pub enum GoalDirectorTool {
         row = 0,
         col = 1,
         mutates_stack = false,
-        desc = "Inspect live subscription quotas across providers (Google AI Ultra, OpenAI Codex, Anthropic Claude), reset countdowns, 7-day daily burn rates, projected unspent quota at reset, and daily per-model token/run usage."
+        desc = "Inspect live subscription quotas across all pools (Antigravity Gemini, Antigravity Claude & GPT, Google AI Ultra External Harnesses, OpenAI Codex, Anthropic Claude), reset countdowns, 7-day daily burn rates, projected unspent quota at reset, and daily per-model token/run usage."
     )]
     InspectQuotaAndDailyUsage,
     #[tool(

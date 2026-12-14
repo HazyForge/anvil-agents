@@ -1911,6 +1911,7 @@ async fn daily_quota_usage_rollup_tracks_burn_deltas_resets_and_model_tokens() {
                 window: "weekly".into(),
                 remaining_percent: rem,
                 used_percent: 100.0 - rem,
+                metered: true,
                 resets_at: Some((chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339()),
                 reset_after_secs: Some(86_400),
                 limit_dollars: None,
@@ -1920,6 +1921,7 @@ async fn daily_quota_usage_rollup_tracks_burn_deltas_resets_and_model_tokens() {
             }],
             credits_balance: None,
             model_availability: BTreeMap::new(),
+            pool_note: None,
             error: None,
             fetched_at: chrono::Utc::now().to_rfc3339(),
         }],
@@ -1978,6 +1980,36 @@ async fn daily_quota_usage_rollup_tracks_burn_deltas_resets_and_model_tokens() {
     assert_eq!(m.runs_count, 1);
     assert_eq!(m.input_tokens, 12_000);
     assert_eq!(m.output_tokens, 3_500);
+
+    // Multi-pool attribution: Antigravity Gemini vs Antigravity 3P Claude/GPT vs External Pi Ultra!
+    assert_eq!(
+        anvil_runtime::infer_provider_from_harness_or_model("agy", "gemini-4-neon-xhigh"),
+        "google-ai-ultra"
+    );
+    assert_eq!(
+        anvil_runtime::infer_provider_from_harness_or_model("agy", "claude-sonnet-5-5-low"),
+        "antigravity-3p"
+    );
+    assert_eq!(
+        anvil_runtime::infer_provider_from_harness_or_model("agy", "claude-opus-5-5-high"),
+        "antigravity-3p"
+    );
+    assert_eq!(
+        anvil_runtime::infer_provider_from_harness_or_model("pi", "google-ai-ultra/gemini-3.5-flash-lite"),
+        "google-ai-ultra-external"
+    );
+    assert_eq!(
+        anvil_runtime::infer_provider_from_harness_or_model("pi", "openai-codex/gpt-6-luna"),
+        "openai-codex"
+    );
+    assert_eq!(
+        anvil_runtime::infer_provider_from_harness_or_model("claude", "claude-haiku-5-5"),
+        "anthropic-claude"
+    );
+    assert_eq!(
+        anvil_runtime::infer_provider_from_harness_or_model("codex", "gpt-6.3-astra:xhigh"),
+        "openai-codex"
+    );
 }
 
 #[tokio::test]

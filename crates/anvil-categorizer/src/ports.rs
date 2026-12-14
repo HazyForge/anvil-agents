@@ -175,4 +175,10 @@ pub trait WorkspaceAdopter: Send + Sync {
 #[async_trait]
 pub trait ClusterContextProvider: Send + Sync {
     async fn cluster_nodes(&self) -> Vec<ClusterNodeSummary>;
+
+    /// Optional compact read-only summary of live subscription quota pools across the cluster
+    /// (cached, non-blocking) so PMs and cluster agents can distribute work and research cleanly.
+    async fn quota_summary(&self) -> Option<String> {
+        None
+    }
 }

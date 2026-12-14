@@ -377,6 +377,7 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
             window_kind: "weekly".into(),
             remaining_percent: 80.2,
             used_percent: 19.8,
+            metered: true,
             resets_at: None,
             reset_after_secs: Some(97_000),
             today_burn_percent: 2.0,

@@ -748,6 +748,7 @@ impl ProjectStore for InMemoryProjectStore {
         Ok(GlobalProjectContext {
             projects,
             nodes: Vec::new(),
+            quota_summary: None,
         })
     }
 }

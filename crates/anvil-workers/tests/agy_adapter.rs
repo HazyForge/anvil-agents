@@ -672,3 +672,23 @@ async fn live_agy_cli_smoke_test_side_consult_and_stream_json() {
     adapter.shutdown_project(&pid).await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn normalizes_antigravity_3p_claude_and_gemini_effort_slugs() {
+    assert_eq!(
+        anvil_workers::normalize_agy_model_and_effort("claude-sonnet-5-5:low"),
+        ("claude-sonnet-5-5-low".to_string(), Some("low".to_string()))
+    );
+    assert_eq!(
+        anvil_workers::normalize_agy_model_and_effort("claude-sonnet-5-5"),
+        ("claude-sonnet-5-5-high".to_string(), Some("high".to_string()))
+    );
+    assert_eq!(
+        anvil_workers::normalize_agy_model_and_effort("claude-opus-5-5:medium"),
+        ("claude-opus-5-5-medium".to_string(), Some("medium".to_string()))
+    );
+    assert_eq!(
+        anvil_workers::normalize_agy_model_and_effort("gemini-4-hydrogen:low"),
+        ("gemini-4-hydrogen-low".to_string(), Some("low".to_string()))
+    );
+}

@@ -41,17 +41,24 @@ export function formatCompactQuotaPill(quotas: SubscriptionQuotasSnapshot | null
   const parts: string[] = [];
   const labelFor = (sub: SubscriptionQuotaDto): string => {
     if (sub.provider === "google-ai-ultra") return "G";
+    if (sub.provider === "antigravity-3p") return "3P";
+    if (sub.provider === "google-ai-ultra-external") return "EXT";
     if (sub.provider === "openai-codex") return "O";
     if (sub.provider === "anthropic-claude") return "C";
-    return sub.provider.slice(0, 1).toUpperCase();
+    return sub.provider.slice(0, 3).toUpperCase();
   };
   for (const sub of quotas.subscriptions) {
     if (sub.status !== "ok" || sub.windows.length === 0) continue;
-    const minRem = sub.windows.reduce(
-      (acc, w) => Math.min(acc, w.remaining_percent),
-      100
-    );
-    parts.push(`${labelFor(sub)} ${Math.round(minRem)}%`);
+    const meteredWindows = sub.windows.filter((w) => w.metered !== false);
+    if (meteredWindows.length > 0) {
+      const minRem = meteredWindows.reduce(
+        (acc, w) => Math.min(acc, w.remaining_percent),
+        100
+      );
+      parts.push(`${labelFor(sub)} ${Math.round(minRem)}%`);
+    } else {
+      parts.push(`${labelFor(sub)} ✓`);
+    }
   }
   return parts.length > 0 ? `Quota: ${parts.join(" · ")}` : "Quotas";
 }
@@ -201,8 +208,14 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                     </div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {sub.pool_note && (
+                        <div style={{ fontSize: 11, color: "#475569", lineHeight: 1.35 }}>
+                          {sub.pool_note}
+                        </div>
+                      )}
                       {sub.windows.map((w) => {
-                        const tone = quotaTone(w.remaining_percent);
+                        const isMetered = w.metered !== false;
+                        const tone = isMetered ? quotaTone(w.remaining_percent) : "#0284c7";
                         const resetStr = formatResetCountdown(w.reset_after_secs, w.resets_at);
                         return (
                           <div key={w.id}>
@@ -216,7 +229,7 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                             >
                               <span style={{ color: "#334155", fontWeight: 600 }}>{w.label}</span>
                               <span style={{ color: tone, fontWeight: 700 }}>
-                                {w.remaining_percent.toFixed(1)}% left
+                                {isMetered ? `${w.remaining_percent.toFixed(1)}% left` : "Separate Pool · Active"}
                                 {resetStr && (
                                   <span style={{ color: "#64748b", fontWeight: 400, marginLeft: 6 }}>
                                     ({resetStr})
@@ -224,26 +237,62 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                                 )}
                               </span>
                             </div>
-                            <div
-                              style={{
-                                height: 6,
-                                borderRadius: 999,
-                                background: "#e2e8f0",
-                                overflow: "hidden",
-                              }}
-                            >
+                            {isMetered ? (
                               <div
                                 style={{
-                                  width: `${Math.max(0, Math.min(100, w.remaining_percent))}%`,
-                                  height: "100%",
-                                  background: tone,
+                                  height: 6,
                                   borderRadius: 999,
+                                  background: "#e2e8f0",
+                                  overflow: "hidden",
                                 }}
-                              />
-                            </div>
+                              >
+                                <div
+                                  style={{
+                                    width: `${Math.max(0, Math.min(100, w.remaining_percent))}%`,
+                                    height: "100%",
+                                    background: tone,
+                                    borderRadius: 999,
+                                  }}
+                                />
+                              </div>
+                            ) : (
+                              w.note && (
+                                <div style={{ fontSize: 10.5, color: "#64748b", lineHeight: 1.35 }}>
+                                  {w.note}
+                                </div>
+                              )
+                            )}
                           </div>
                         );
                       })}
+                      {sub.model_availability && Object.keys(sub.model_availability).length > 0 && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            gap: 4,
+                            marginTop: 2,
+                          }}
+                        >
+                          {Object.entries(sub.model_availability)
+                            .filter(([, ok]) => ok)
+                            .map(([modelName]) => (
+                              <span
+                                key={modelName}
+                                style={{
+                                  fontSize: 10,
+                                  padding: "1px 6px",
+                                  borderRadius: 999,
+                                  background: "#e2e8f0",
+                                  color: "#334155",
+                                  fontFamily: "monospace",
+                                }}
+                              >
+                                {modelName}
+                              </span>
+                            ))}
+                        </div>
+                      )}
                       {typeof sub.credits_balance === "number" && (
                         <div style={{ fontSize: 11, color: "#475569", marginTop: 2 }}>
                           Credits balance: <strong>{sub.credits_balance.toLocaleString()}</strong>

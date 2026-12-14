@@ -226,6 +226,7 @@ impl BurstPipeline {
         let mut global_context = self.registry.global_context().await?;
         if let Some(ref provider) = self.cluster_context_provider {
             global_context.nodes = provider.cluster_nodes().await;
+            global_context.quota_summary = provider.quota_summary().await;
         }
 
         // Deterministic PM asking-question re-routing FIRST:
@@ -297,6 +298,7 @@ impl BurstPipeline {
         let mut global_context_mid = self.registry.global_context().await?;
         if let Some(ref provider) = self.cluster_context_provider {
             global_context_mid.nodes = provider.cluster_nodes().await;
+            global_context_mid.quota_summary = provider.quota_summary().await;
         }
 
         // Build real outbound assistant replies / invoke tool-calling Project Organizer & System Ops Agents,
@@ -315,6 +317,7 @@ impl BurstPipeline {
         let mut global_context_after = self.registry.global_context().await?;
         if let Some(ref provider) = self.cluster_context_provider {
             global_context_after.nodes = provider.cluster_nodes().await;
+            global_context_after.quota_summary = provider.quota_summary().await;
         }
 
         Ok(ProcessedBurst {
@@ -386,8 +389,14 @@ impl BurstPipeline {
                             .unwrap_or_else(|_| fallback_global.clone());
                         if let Some(ref provider) = cluster_provider {
                             live_global.nodes = provider.cluster_nodes().await;
-                        } else if live_global.nodes.is_empty() {
-                            live_global.nodes = fallback_global.nodes.clone();
+                            live_global.quota_summary = provider.quota_summary().await;
+                        } else {
+                            if live_global.nodes.is_empty() {
+                                live_global.nodes = fallback_global.nodes.clone();
+                            }
+                            if live_global.quota_summary.is_none() {
+                                live_global.quota_summary = fallback_global.quota_summary.clone();
+                            }
                         }
                         let project_context = match registry.project_plinth(&project_id, 1500, 3).await {
                             Ok(plinth) => {
@@ -731,8 +740,14 @@ impl BurstPipeline {
                         .unwrap_or_else(|_| global_context.clone());
                     if let Some(ref provider) = self.cluster_context_provider {
                         live_global.nodes = provider.cluster_nodes().await;
-                    } else if live_global.nodes.is_empty() {
-                        live_global.nodes = global_context.nodes.clone();
+                        live_global.quota_summary = provider.quota_summary().await;
+                    } else {
+                        if live_global.nodes.is_empty() {
+                            live_global.nodes = global_context.nodes.clone();
+                        }
+                        if live_global.quota_summary.is_none() {
+                            live_global.quota_summary = global_context.quota_summary.clone();
+                        }
                     }
                     let project_context = match self.registry.project_plinth(project_id, 1500, 3).await {
                         Ok(plinth) => {

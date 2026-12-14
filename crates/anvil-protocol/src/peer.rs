@@ -693,12 +693,17 @@ pub struct PeerFsDiffResponse {
 pub struct QuotaWindowDto {
     pub id: String,
     pub label: String,
-    /// Short window identifier such as `"5h"`, `"weekly"`, `"7d"`, or `"custom"`.
+    /// Short window identifier such as `"5h"`, `"weekly"`, `"7d"`, `"monthly"`, or `"custom"`.
     pub window: String,
-    /// Remaining percentage in `0.0..=100.0`.
+    /// Remaining percentage in `0.0..=100.0` (only exact when `metered == true`).
     pub remaining_percent: f64,
-    /// Used percentage in `0.0..=100.0`.
+    /// Used percentage in `0.0..=100.0` (only exact when `metered == true`).
     pub used_percent: f64,
+    /// Whether `remaining_percent` is a live provider-reported percentage (`true`) vs. an active
+    /// unmetered allowance whose exact % is not exposed by the upstream API (`false`, e.g. Google
+    /// AI Ultra external-harness monthly pilot pool).
+    #[serde(default = "default_true")]
+    pub metered: bool,
     /// Optional ISO-8601 UTC timestamp when this window resets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
@@ -715,13 +720,19 @@ pub struct QuotaWindowDto {
     pub note: Option<String>,
 }
 
-/// Live read-only quota snapshot for one signed-in AI subscription provider (strictly secret-safe).
+/// Live read-only quota snapshot for one signed-in AI subscription pool (strictly secret-safe).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubscriptionQuotaDto {
-    /// Canonical provider key: `"google-ai-ultra"`, `"openai-codex"`, `"anthropic-claude"`.
+    /// Canonical provider/pool key:
+    /// - `"google-ai-ultra"` (Antigravity Gemini Models -> `agy`)
+    /// - `"antigravity-3p"` (Antigravity Claude & GPT Models -> `agy` with Claude/GPT models)
+    /// - `"antigravity-<slug>"` (any additional Antigravity quota group reported by `agy usage`)
+    /// - `"google-ai-ultra-external"` (Google AI Ultra External Harnesses monthly pool -> `pi`/`opencode`)
+    /// - `"openai-codex"` (OpenAI Codex / ChatGPT subscription -> `codex`, `pi`)
+    /// - `"anthropic-claude"` (Direct Anthropic Claude subscription -> `claude`)
     pub provider: String,
     pub display_name: String,
-    /// Harnesses powered by this subscription (e.g. `["codex", "pi"]`, `["claude"]`, `["agy", "pi"]`).
+    /// Harnesses powered by this quota pool (e.g. `["agy"]`, `["pi"]`, `["codex", "pi"]`, `["claude"]`).
     #[serde(default)]
     pub harnesses: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -739,6 +750,9 @@ pub struct SubscriptionQuotaDto {
     pub credits_balance: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_availability: BTreeMap<String, bool>,
+    /// Optional pool description / eligible models or routing note for operators and AI orchestrators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub fetched_at: String,

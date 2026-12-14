@@ -529,10 +529,18 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             }
             ContextPolicy::HostDefault => {}
         }
+        let mut web_ext_loaded = false;
+        if desired_scope.access.is_read_only()
+            && let Some(web_ext) = discover_pi_web_access_extension()
+        {
+            cmd.arg("--extension").arg(web_ext);
+            web_ext_loaded = true;
+        }
         for skill in resolve_skill_sources(Some(&ws_path), &desired_scope.skills) {
             cmd.arg("--skill").arg(skill.path);
         }
-        let enforced_allowed_tools = pi_effective_allowed_tools(&desired_scope);
+        let enforced_allowed_tools =
+            pi_effective_allowed_tools_with_web(&desired_scope, web_ext_loaded);
         if !enforced_allowed_tools.is_empty() {
             cmd.arg("--tools").arg(enforced_allowed_tools.join(","));
         }
@@ -1013,8 +1021,28 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
 fn is_pi_read_only_tool(tool: &str) -> bool {
     matches!(
         tool.trim().to_ascii_lowercase().as_str(),
-        "read" | "grep" | "find" | "ls"
+        "read"
+            | "grep"
+            | "find"
+            | "ls"
+            | "web_search"
+            | "fetch_content"
+            | "get_search_content"
+            | "code_search"
     )
+}
+
+fn discover_pi_web_access_extension() -> Option<PathBuf> {
+    let base = std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".pi/agent"))
+        })?;
+    let cand = base.join("npm/node_modules/pi-web-access/index.ts");
+    cand.is_file().then_some(cand)
 }
 
 fn validate_pi_launch_scope(scope: &BuilderLaunchScope) -> Result<()> {
@@ -1030,10 +1058,25 @@ fn validate_pi_launch_scope(scope: &BuilderLaunchScope) -> Result<()> {
     Ok(())
 }
 
-fn pi_effective_allowed_tools(scope: &BuilderLaunchScope) -> Vec<String> {
+fn pi_effective_allowed_tools_with_web(
+    scope: &BuilderLaunchScope,
+    web_ext_loaded: bool,
+) -> Vec<String> {
     if scope.access.is_read_only() {
         if scope.allowed_tools.is_empty() {
-            vec!["read".into(), "grep".into(), "find".into()]
+            let mut defaults = vec!["read".into(), "grep".into(), "find".into()];
+            if web_ext_loaded {
+                for web_tool in ["web_search", "fetch_content"] {
+                    if !scope
+                        .disallowed_tools
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(web_tool))
+                    {
+                        defaults.push(web_tool.into());
+                    }
+                }
+            }
+            defaults
         } else {
             scope
                 .allowed_tools

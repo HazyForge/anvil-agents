@@ -669,16 +669,22 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
               />
             </label>
             <div>
-              <div style={{ marginBottom: 3 }}>Preferred Providers (optional — empty = any):</div>
+              <div style={{ marginBottom: 3 }}>Preferred Quota Pools (optional — empty = any):</div>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                {["anthropic-claude", "openai-codex", "google-ai-ultra"].map((prov) => (
-                  <label key={prov} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                {[
+                  { id: "google-ai-ultra", label: "Antigravity · Gemini" },
+                  { id: "antigravity-3p", label: "Antigravity · Claude & GPT" },
+                  { id: "google-ai-ultra-external", label: "Google AI Ultra · External (Pi)" },
+                  { id: "openai-codex", label: "OpenAI Codex" },
+                  { id: "anthropic-claude", label: "Anthropic Claude" },
+                ].map((prov) => (
+                  <label key={prov.id} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                     <input
                       type="checkbox"
-                      checked={preferredProviders.includes(prov)}
-                      onChange={() => toggleProviderPref(prov)}
+                      checked={preferredProviders.includes(prov.id)}
+                      onChange={() => toggleProviderPref(prov.id)}
                     />
-                    <span>{prov}</span>
+                    <span>{prov.label}</span>
                   </label>
                 ))}
               </div>
@@ -1109,7 +1115,9 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                     {p.display_name} · {p.window_label}
                   </strong>
                   <span style={{ textAlign: "right", whiteSpace: "nowrap", flexShrink: 0 }}>
-                    <strong>{Math.round(p.remaining_percent)}% left</strong>
+                    <strong>
+                      {p.metered === false ? "Active Pool" : `${Math.round(p.remaining_percent)}% left`}
+                    </strong>
                     {typeof p.reset_after_secs === "number" && p.reset_after_secs > 0 && (
                       <div style={{ fontSize: 10, color: "#64748b" }}>
                         resets in {fmtSecs(p.reset_after_secs)}
@@ -1118,22 +1126,28 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   </span>
                 </div>
                 <div style={{ color: "#475569", marginTop: 2 }}>
-                  Today: <strong>{p.today_burn_percent.toFixed(1)}%</strong> · 7d avg:{" "}
-                  <strong>{p.avg_daily_burn_percent_7d.toFixed(1)}%/d</strong>
-                  {typeof p.projected_unspent_at_reset_percent === "number" && (
+                  {p.metered === false ? (
+                    <>Separate monthly external-harness allowance (unmetered by API; tracked in token ledger)</>
+                  ) : (
                     <>
-                      {" "}
-                      · Est. unused at reset:{" "}
-                      <strong
-                        style={{
-                          color:
-                            p.projected_unspent_at_reset_percent >= 25
-                              ? "#d97706"
-                              : "#059669",
-                        }}
-                      >
-                        {p.projected_unspent_at_reset_percent.toFixed(1)}%
-                      </strong>
+                      Today: <strong>{p.today_burn_percent.toFixed(1)}%</strong> · 7d avg:{" "}
+                      <strong>{p.avg_daily_burn_percent_7d.toFixed(1)}%/d</strong>
+                      {typeof p.projected_unspent_at_reset_percent === "number" && (
+                        <>
+                          {" "}
+                          · Est. unused at reset:{" "}
+                          <strong
+                            style={{
+                              color:
+                                p.projected_unspent_at_reset_percent >= 25
+                                  ? "#d97706"
+                                  : "#059669",
+                            }}
+                          >
+                            {p.projected_unspent_at_reset_percent.toFixed(1)}%
+                          </strong>
+                        </>
+                      )}
                     </>
                   )}
                 </div>

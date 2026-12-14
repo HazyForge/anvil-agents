@@ -34,7 +34,7 @@ pub use capabilities::{
     probe_local_toolchains,
 };
 pub use error::{Result, RuntimeError};
-pub use event_log::DaemonStore;
+pub use event_log::{DaemonStore, infer_provider_from_harness_or_model};
 pub use goal_director::HarnessGoalDirectorAgent;
 pub use human_trier::{
     HarnessHumanTrierAgent, is_allowed_user_doc_path, render_feedback_packet_markdown,
