@@ -38,6 +38,15 @@ import {
 } from "./OpsCodeStreamPanel";
 import { BuildingDebuggerPanel, type DebuggerSubTab } from "./BuildingDebuggerPanel";
 import { MessageTracePanel } from "./MessageTracePanel";
+import {
+  type BuilderProtocolSnapshot,
+  createBuilderProtocolGate,
+  emptyBuilderProtocolSnapshot,
+  invalidateBuilderProtocolRequests,
+  runBuilderProtocolRefresh,
+  selectScopedBuilderProtocol,
+  syncBuilderProtocolProject,
+} from "./builderProtocolState";
 import { ExecutionInboxView } from "./ExecutionInboxView";
 import { WorkItemsView } from "./WorkItemsView";
 import { ClusterCapacityView } from "./ClusterCapacityView";
@@ -83,7 +92,6 @@ import type {
   GoalDirectorOverviewDto,
   GoalDispatchStatus,
   HarnessCapabilitiesSnapshot,
-  HarnessEventRecordSnapshot,
   InspectInfo,
   IsoTraceHighlight,
   LlmProviderStatus,
@@ -107,10 +115,8 @@ import type {
   ServerWireMsg,
   SimulationStatus,
   SubscriptionQuotasSnapshot,
-  StackLeaseSnapshot,
   TrackedThreadSnapshot,
   VizEvent,
-  WorkspaceEvidenceSnapshot,
   WorktreeHoverMeta,
 } from "./types";
 
@@ -2375,15 +2381,11 @@ export default function App() {
   const [openThreadsFor, setOpenThreadsFor] = useState<string | null>(null);
   const [piSelectedProject, setPiSelectedProject] = useState<string | null>(null);
   const [piViewMode, setPiViewMode] = useState<"milestones" | "verbatim">("milestones");
-  const [piHarnessEvents, setPiHarnessEvents] = useState<HarnessEventRecordSnapshot[]>([]);
-  const [piEvidence, setPiEvidence] = useState<WorkspaceEvidenceSnapshot | null>(null);
-  const [piLeaseData, setPiLeaseData] = useState<{
-    stack_revision: number;
-    active_lease: StackLeaseSnapshot | null;
-    leases: StackLeaseSnapshot[];
-  } | null>(null);
+  const [piProtocolSnapshot, setPiProtocolSnapshot] = useState<BuilderProtocolSnapshot>(() =>
+    emptyBuilderProtocolSnapshot(null)
+  );
   const [piLoadingProtocol, setPiLoadingProtocol] = useState(false);
-  const [expandedVerbatimSeqs, setExpandedVerbatimSeqs] = useState<Record<number, boolean>>({});
+  const [expandedVerbatimSeqs, setExpandedVerbatimSeqs] = useState<Record<string, boolean>>({});
   const [registeredHarnesses, setRegisteredHarnesses] = useState<HarnessCapabilitiesSnapshot[]>([]);
   const [daemonAttached, setDaemonAttached] = useState(false);
   const [daemonHealth, setDaemonHealth] = useState<DaemonHealthSnapshot | null>(null);
@@ -2673,66 +2675,66 @@ export default function App() {
     return ids[0] ?? null;
   }, [globalContext.projects, piSelectedProject]);
 
-  const piProtocolReqSeqRef = useRef(0);
-  const piProtocolProjectRef = useRef<string | null>(null);
+  const scopedPiProtocol = useMemo(
+    () => selectScopedBuilderProtocol(piProtocolSnapshot, activePiProjectId),
+    [piProtocolSnapshot, activePiProjectId]
+  );
+  const piHarnessEvents = scopedPiProtocol.events;
+  const piEvidence = scopedPiProtocol.evidence;
+  const piLeaseData = scopedPiProtocol.leaseData;
+
+  const piProtocolGateRef = useRef(createBuilderProtocolGate(null));
+  const lastBuilderRefreshNonceRef = useRef(builderRefreshNonce);
 
   const refreshPiProtocol = useCallback(
     async (projectId: string | null) => {
-      const reqSeq = ++piProtocolReqSeqRef.current;
-      const projectSwitched = piProtocolProjectRef.current !== projectId;
-      piProtocolProjectRef.current = projectId;
-      if (!projectId || !connectedToRustServer) {
-        setPiHarnessEvents([]);
-        setPiEvidence(null);
-        setPiLeaseData(null);
-        setPiLoadingProtocol(false);
-        return;
-      }
-      if (projectSwitched) {
-        // Clear previous project's logs, evidence, and lease immediately on switch so stale
-        // Project A data is never shown under Project B while Project B is loading.
-        setPiHarnessEvents([]);
-        setPiEvidence(null);
-        setPiLeaseData(null);
-      }
-      setPiLoadingProtocol(true);
-      try {
-        const [evRes, diffRes, leaseRes] = await Promise.all([
-          bridgeApi.getProjectHarnessEvents(projectId, 0, 250).catch(() => null),
-          bridgeApi.getProjectEvidence(projectId).catch(() => null),
-          bridgeApi.getProjectLease(projectId, 12).catch(() => null),
-        ]);
-        // Drop stale out-of-order responses from an earlier project or superseded poll.
-        if (reqSeq !== piProtocolReqSeqRef.current) return;
-        if (evRes?.events) {
-          setPiHarnessEvents(evRes.events);
-        } else if (projectSwitched) {
-          setPiHarnessEvents([]);
-        }
-        if (diffRes) {
-          setPiEvidence(diffRes.evidence ?? null);
-        } else if (projectSwitched) {
-          setPiEvidence(null);
-        }
-        if (leaseRes) {
-          setPiLeaseData({
-            stack_revision: leaseRes.stack_revision,
-            active_lease: leaseRes.active_lease ?? null,
-            leases: leaseRes.leases ?? [],
-          });
-        } else if (projectSwitched) {
-          setPiLeaseData(null);
-        }
-      } finally {
-        if (reqSeq === piProtocolReqSeqRef.current) {
-          setPiLoadingProtocol(false);
-        }
-      }
+      await runBuilderProtocolRefresh({
+        gate: piProtocolGateRef.current,
+        projectId,
+        connected: connectedToRustServer,
+        fetcher: bridgeApi,
+        setSnapshot: setPiProtocolSnapshot,
+        setLoading: setPiLoadingProtocol,
+      });
     },
     [connectedToRustServer]
   );
 
+  // Immediately invalidate in-flight requests and clear stale snapshot whenever
+  // the selected project changes or the server disconnects, even off the Builders tab.
   useEffect(() => {
+    const switched = syncBuilderProtocolProject(piProtocolGateRef.current, activePiProjectId);
+    if (switched) {
+      if (pendingBuilderHttpTimerRef.current !== null) {
+        window.clearTimeout(pendingBuilderHttpTimerRef.current);
+        pendingBuilderHttpTimerRef.current = null;
+      }
+      setPiProtocolSnapshot(emptyBuilderProtocolSnapshot(activePiProjectId));
+      setPiLoadingProtocol(false);
+    }
+    if (!connectedToRustServer) {
+      invalidateBuilderProtocolRequests(piProtocolGateRef.current);
+      setPiProtocolSnapshot(emptyBuilderProtocolSnapshot(activePiProjectId));
+      setPiLoadingProtocol(false);
+    }
+  }, [activePiProjectId, connectedToRustServer]);
+
+  // Immediate refresh whenever the user switches to the Builders tab or selects another project
+  useEffect(() => {
+    if (tab !== "builder" || !connectedToRustServer) return;
+    if (pendingBuilderHttpTimerRef.current !== null) {
+      window.clearTimeout(pendingBuilderHttpTimerRef.current);
+      pendingBuilderHttpTimerRef.current = null;
+    }
+    lastBuilderHttpRefreshRef.current = Date.now();
+    lastBuilderRefreshNonceRef.current = builderRefreshNonce;
+    void refreshPiProtocol(activePiProjectId);
+  }, [tab, connectedToRustServer, activePiProjectId, refreshPiProtocol]);
+
+  // Throttled refresh on incoming builder events while viewing the Builders tab
+  useEffect(() => {
+    if (builderRefreshNonce === lastBuilderRefreshNonceRef.current) return;
+    lastBuilderRefreshNonceRef.current = builderRefreshNonce;
     if (tab !== "builder" || !connectedToRustServer) return;
     const now = Date.now();
     const elapsed = now - lastBuilderHttpRefreshRef.current;
@@ -2756,13 +2758,6 @@ export default function App() {
       }
     };
   }, [tab, connectedToRustServer, activePiProjectId, builderRefreshNonce, refreshPiProtocol]);
-
-  // Immediate refresh whenever the user switches to the Builders tab or selects another project
-  useEffect(() => {
-    if (tab !== "builder" || !connectedToRustServer) return;
-    lastBuilderHttpRefreshRef.current = Date.now();
-    void refreshPiProtocol(activePiProjectId);
-  }, [tab, connectedToRustServer, activePiProjectId, refreshPiProtocol]);
 
   const showToast = useCallback((msg: string, isError = false) => {
     setSnapToast(msg);
@@ -9421,7 +9416,9 @@ export default function App() {
                               [];
                             const leaseRev =
                               ts?.leaseRev ??
-                              (isSelected ? piLeaseData?.stack_revision : project.stack_revision);
+                              (isSelected
+                                ? (piLeaseData?.stack_revision ?? project.stack_revision)
+                                : project.stack_revision);
                             const leaseRound =
                               ts?.leaseRound ??
                               (isSelected ? piLeaseData?.active_lease?.negotiation_round : 0) ??
@@ -10221,7 +10218,8 @@ export default function App() {
                           </div>
                         ) : (
                           [...piHarnessEvents].reverse().map((rec) => {
-                            const isOpen = Boolean(expandedVerbatimSeqs[rec.seq]);
+                            const verbatimKey = `${rec.project_id}:${rec.seq}`;
+                            const isOpen = Boolean(expandedVerbatimSeqs[verbatimKey]);
                             const evColor =
                               rec.event_type.includes("error") || rec.summary.includes("ERROR")
                                 ? "#dc2626"
@@ -10242,7 +10240,7 @@ export default function App() {
                                 onClick={() =>
                                   setExpandedVerbatimSeqs((prev) => ({
                                     ...prev,
-                                    [rec.seq]: !prev[rec.seq],
+                                    [verbatimKey]: !prev[verbatimKey],
                                   }))
                                 }
                                 title="Click to expand/collapse full verbatim JSON emitted by pi"
