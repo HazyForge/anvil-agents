@@ -345,13 +345,26 @@ impl ProjectRegistry {
         self.update_properties(project_id, props).await
     }
 
-    /// Switch this project's preferred coding builder harness (`pi`, `codex`, `claude`, `opencode`)
+    /// Switch this project's preferred coding builder harness (`pi`, `codex`, `claude`, `agy`, `master`)
     /// and optionally its preferred model, emitting [`ProjectEvent::ProjectPropertiesUpdated`].
     pub async fn set_preferred_builder(
         &self,
         project_id: &ProjectId,
         harness: HarnessKind,
         model: Option<String>,
+    ) -> Result<Project> {
+        self.set_preferred_builder_with_lock(project_id, harness, model, None)
+            .await
+    }
+
+    /// Switch this project's preferred coding builder harness/model and optionally set or clear
+    /// `strict_model_lock` (fail-closed no-substitution enforcement for read-write coding dispatches).
+    pub async fn set_preferred_builder_with_lock(
+        &self,
+        project_id: &ProjectId,
+        harness: HarnessKind,
+        model: Option<String>,
+        strict_model_lock: Option<bool>,
     ) -> Result<Project> {
         let project = self
             .store
@@ -364,6 +377,9 @@ impl ProjectRegistry {
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| harness.default_model().to_string());
+        if let Some(lock) = strict_model_lock {
+            props.strict_model_lock = lock;
+        }
         self.update_properties(project_id, props).await
     }
 

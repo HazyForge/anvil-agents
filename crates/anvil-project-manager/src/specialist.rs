@@ -194,36 +194,6 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-                    && let Ok(val) = u8::from_str_radix(hex, 16)
-                {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-                out.push(b'%');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn decode_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -368,114 +338,6 @@ fn html_to_readable_text(html: &str) -> String {
     lines.join("\n")
 }
 
-fn extract_attr_value(tag_fragment: &str, attr: &str) -> Option<String> {
-    let lower = tag_fragment.to_ascii_lowercase();
-    for quote in ['"', '\''] {
-        let needle = format!("{attr}={quote}");
-        if let Some(idx) = lower.find(&needle) {
-            let start = idx + needle.len();
-            if let Some(end) = tag_fragment[start..].find(quote) {
-                return Some(tag_fragment[start..start + end].to_string());
-            }
-        }
-    }
-    None
-}
-
-fn resolve_duckduckgo_href(raw_href: &str) -> Option<String> {
-    let decoded_href = decode_html_entities(raw_href.trim());
-    if decoded_href.is_empty() || decoded_href.contains("duckduckgo.com/y.js") {
-        return None;
-    }
-    if let Some(idx) = decoded_href.find("uddg=") {
-        let rest = &decoded_href[idx + 5..];
-        let end = rest.find('&').unwrap_or(rest.len());
-        let url = percent_decode(&rest[..end]);
-        if url.starts_with("http://") || url.starts_with("https://") {
-            return Some(url);
-        }
-    }
-    if decoded_href.starts_with("http://") || decoded_href.starts_with("https://") {
-        return Some(decoded_href);
-    }
-    None
-}
-
-fn parse_duckduckgo_html_results(html: &str, limit: usize) -> Vec<WebSearchHit> {
-    let mut hits = Vec::new();
-    let mut seen_urls = std::collections::BTreeSet::new();
-    let mut pos = 0;
-
-    while hits.len() < limit && pos < html.len() {
-        let Some(rel_a) = html[pos..].find("<a ") else {
-            break;
-        };
-        let a_start = pos + rel_a;
-        let Some(rel_gt) = html[a_start..].find('>') else {
-            break;
-        };
-        let tag_end = a_start + rel_gt;
-        let open_tag = &html[a_start..tag_end];
-        let is_result_anchor = open_tag.contains("result__a") || open_tag.contains("result-link");
-        pos = tag_end + 1;
-        if !is_result_anchor {
-            continue;
-        }
-        let Some(raw_href) = extract_attr_value(open_tag, "href") else {
-            continue;
-        };
-        let Some(url) = resolve_duckduckgo_href(&raw_href) else {
-            continue;
-        };
-        if !seen_urls.insert(url.clone()) {
-            continue;
-        }
-        let Some(close_a) = html[pos..].find("</a>") else {
-            break;
-        };
-        let title_raw = &html[pos..pos + close_a];
-        let title = html_to_readable_text(title_raw)
-            .lines()
-            .collect::<Vec<_>>()
-            .join(" ");
-        pos += close_a + 4;
-        if title.is_empty() {
-            continue;
-        }
-
-        // Look ahead within a bounded window for the matching snippet element.
-        let lookahead_end = (pos + 2400).min(html.len());
-        let window = &html[pos..lookahead_end];
-        let snippet = ["result__snippet", "result-snippet"]
-            .iter()
-            .find_map(|cls| {
-                let idx = window.find(cls)?;
-                let after = &window[idx..];
-                let gt = after.find('>')?;
-                let body = &after[gt + 1..];
-                let close = body
-                    .find("</a>")
-                    .or_else(|| body.find("</td>"))
-                    .or_else(|| body.find("</div>"))
-                    .or_else(|| body.find("</span>"))?;
-                let text = html_to_readable_text(&body[..close])
-                    .lines()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                (!text.is_empty()).then_some(text)
-            })
-            .unwrap_or_default();
-
-        hits.push(WebSearchHit {
-            title,
-            url,
-            snippet: truncate_chars(&snippet, 320),
-        });
-    }
-
-    hits
-}
-
 async fn read_bounded_response_text(mut resp: reqwest::Response) -> std::result::Result<String, String> {
     let mut buf = Vec::new();
     while let Some(chunk) = resp
@@ -504,34 +366,56 @@ async fn run_web_search(query: &str, limit: usize) -> std::result::Result<(Strin
     }
     let limit = limit.clamp(1, 10);
     let client = build_safe_web_client()?;
-    let encoded = percent_encode_query(trimmed);
 
-    for (provider, endpoint) in [
-        (
-            "duckduckgo-html",
-            format!("https://html.duckduckgo.com/html/?q={encoded}"),
-        ),
-        (
-            "duckduckgo-lite",
-            format!("https://lite.duckduckgo.com/lite/?q={encoded}"),
-        ),
-    ] {
+    // 1. Primary: sanctioned OpenAI / Codex Responses API native `web_search` tool using the
+    //    operator's already-configured Codex OAuth (`~/.codex/auth.json`) or `OPENAI_API_KEY`.
+    if let Some((provider, hits)) = run_openai_responses_web_search(&client, trimmed, limit).await
+        && !hits.is_empty()
+    {
+        return Ok((provider, hits));
+    }
+
+    // 2. Optional Brave Search API when explicitly configured via `BRAVE_SEARCH_API_KEY`.
+    if let Ok(brave_key) = std::env::var("BRAVE_SEARCH_API_KEY")
+        && !brave_key.trim().is_empty()
+    {
+        let encoded = percent_encode_query(trimmed);
+        let url = format!("https://api.search.brave.com/res/v1/web/search?q={encoded}&count={limit}");
         if let Ok(resp) = client
-            .get(&endpoint)
-            .header("Accept", "text/html,application/xhtml+xml")
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("X-Subscription-Token", brave_key.trim())
             .send()
             .await
             && resp.status().is_success()
             && let Ok(body) = read_bounded_response_text(resp).await
+            && let Ok(val) = serde_json::from_str::<Value>(&body)
+            && let Some(items) = val["web"]["results"].as_array()
         {
-            let hits = parse_duckduckgo_html_results(&body, limit);
+            let mut hits = Vec::new();
+            for item in items.iter().take(limit) {
+                let raw_url = item["url"].as_str().unwrap_or("").trim();
+                let title = item["title"].as_str().unwrap_or("").trim();
+                let snippet = item["description"].as_str().unwrap_or("").trim();
+                if !raw_url.is_empty()
+                    && !title.is_empty()
+                    && validate_public_http_url(raw_url).is_ok()
+                {
+                    hits.push(WebSearchHit {
+                        title: truncate_chars(title, 180),
+                        url: raw_url.to_string(),
+                        snippet: truncate_chars(snippet, 320),
+                    });
+                }
+            }
             if !hits.is_empty() {
-                return Ok((provider.to_string(), hits));
+                return Ok(("brave-search-api".to_string(), hits));
             }
         }
     }
 
-    // Fallback: Wikipedia public API search so encyclopedia/registry references still resolve cleanly.
+    // 3. Fallback: Wikipedia public API search so encyclopedia/registry references still resolve cleanly.
+    let encoded = percent_encode_query(trimmed);
     let wiki_url = format!(
         "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={encoded}&format=json&srlimit={limit}"
     );
@@ -560,7 +444,253 @@ async fn run_web_search(query: &str, limit: usize) -> std::result::Result<(Strin
         }
     }
 
-    Ok(("duckduckgo".to_string(), Vec::new()))
+    Ok(("no-search-backend".to_string(), Vec::new()))
+}
+
+fn load_codex_oauth_credentials() -> Option<(String, Option<String>)> {
+    let auth_path = std::env::var_os("CODEX_AUTH_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("CODEX_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|d| PathBuf::from(d).join("auth.json"))
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".codex").join("auth.json"))
+        })?;
+    let raw = std::fs::read_to_string(auth_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let token = val
+        .get("tokens")
+        .and_then(|t| t.get("access_token"))
+        .or_else(|| val.get("access_token"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let account_id = val
+        .get("tokens")
+        .and_then(|t| t.get("account_id"))
+        .or_else(|| val.get("account_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((token, account_id))
+}
+
+async fn run_openai_responses_web_search(
+    client: &reqwest::Client,
+    query: &str,
+    limit: usize,
+) -> Option<(String, Vec<WebSearchHit>)> {
+    let instructions = format!(
+        "You are a factual web search index helper. Run web_search for the user's query and return ONLY a raw JSON array (no markdown fences, no commentary) of up to {limit} verified results, each with keys \"title\", \"url\" (full https:// URL from search results), and \"snippet\" (1-2 concise sentences including any licensing/date details seen)."
+    );
+
+    let (provider, endpoint, token, account_id, model, use_stream) =
+        if let Some((tok, acct)) = load_codex_oauth_credentials() {
+            let m = std::env::var("ANVIL_WEB_SEARCH_MODEL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "gpt-6-luna".to_string());
+            (
+                "codex-responses-web-search".to_string(),
+                "https://chatgpt.com/backend-api/codex/responses".to_string(),
+                tok,
+                acct,
+                m,
+                true,
+            )
+        } else if let Ok(api_key) = std::env::var("OPENAI_API_KEY")
+            && !api_key.trim().is_empty()
+        {
+            let m = std::env::var("ANVIL_WEB_SEARCH_MODEL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "gpt-5.4-mini".to_string());
+            (
+                "openai-responses-web-search".to_string(),
+                "https://api.openai.com/v1/responses".to_string(),
+                api_key.trim().to_string(),
+                None,
+                m,
+                false,
+            )
+        } else {
+            return None;
+        };
+
+    let body = json!({
+        "model": model,
+        "instructions": instructions,
+        "input": [{
+            "role": "user",
+            "content": [{ "type": "input_text", "text": query }]
+        }],
+        "tools": [{ "type": "web_search" }],
+        "stream": use_stream,
+        "store": false
+    });
+
+    let mut req = client
+        .post(&endpoint)
+        .timeout(Duration::from_secs(25))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/json");
+    if let Some(acct) = account_id {
+        req = req.header("ChatGPT-Account-Id", acct);
+    }
+    if use_stream {
+        req = req.header("Accept", "text/event-stream");
+    }
+
+    let resp = req.json(&body).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let raw = read_bounded_response_text(resp).await.ok()?;
+    let hits = parse_openai_responses_web_search_output(&raw, limit);
+    if hits.is_empty() {
+        None
+    } else {
+        Some((provider, hits))
+    }
+}
+
+fn parse_openai_responses_web_search_output(raw: &str, limit: usize) -> Vec<WebSearchHit> {
+    let mut final_text = String::new();
+    let mut citation_hits: Vec<WebSearchHit> = Vec::new();
+
+    // Parse either an SSE stream (`data: {...}`) or a single JSON Responses payload.
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            extract_responses_text_and_citations(&val, &mut final_text, &mut citation_hits);
+        }
+    } else {
+        for line in raw.lines() {
+            let line = line.trim();
+            let Some(json_str) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if json_str.is_empty() || json_str == "[DONE]" {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<Value>(json_str) else {
+                continue;
+            };
+            let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if ev_type == "response.output_text.done"
+                && let Some(text) = ev.get("text").and_then(|v| v.as_str())
+                && !text.trim().is_empty()
+            {
+                final_text = text.trim().to_string();
+            } else if ev_type == "response.completed"
+                && let Some(resp) = ev.get("response")
+            {
+                extract_responses_text_and_citations(resp, &mut final_text, &mut citation_hits);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen_urls = std::collections::BTreeSet::new();
+
+    // Try extracting structured JSON array from `final_text`.
+    let candidate_json = final_text
+        .trim()
+        .strip_prefix("```json")
+        .or_else(|| final_text.trim().strip_prefix("```"))
+        .map(|s| s.trim().strip_suffix("```").unwrap_or(s).trim())
+        .unwrap_or_else(|| final_text.trim());
+    let array_slice = candidate_json
+        .find('[')
+        .and_then(|start| candidate_json.rfind(']').map(|end| &candidate_json[start..=end]))
+        .unwrap_or(candidate_json);
+
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(array_slice) {
+        for item in items {
+            let url = item["url"].as_str().unwrap_or("").trim();
+            let title = item["title"].as_str().unwrap_or("").trim();
+            let snippet = item["snippet"]
+                .as_str()
+                .or_else(|| item["description"].as_str())
+                .unwrap_or("")
+                .trim();
+            if url.is_empty()
+                || validate_public_http_url(url).is_err()
+                || !seen_urls.insert(url.to_string())
+            {
+                continue;
+            }
+            out.push(WebSearchHit {
+                title: truncate_chars(if title.is_empty() { url } else { title }, 180),
+                url: url.to_string(),
+                snippet: truncate_chars(snippet, 320),
+            });
+            if out.len() >= limit {
+                return out;
+            }
+        }
+    }
+
+    for hit in citation_hits {
+        if validate_public_http_url(&hit.url).is_ok() && seen_urls.insert(hit.url.clone()) {
+            out.push(hit);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn extract_responses_text_and_citations(
+    resp: &Value,
+    final_text: &mut String,
+    citations: &mut Vec<WebSearchHit>,
+) {
+    let Some(outputs) = resp.get("output").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for item in outputs {
+        let Some(contents) = item.get("content").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for part in contents {
+            if final_text.is_empty()
+                && let Some(text) = part.get("text").and_then(|v| v.as_str())
+                && !text.trim().is_empty()
+            {
+                *final_text = text.trim().to_string();
+            }
+            if let Some(anns) = part.get("annotations").and_then(|v| v.as_array()) {
+                for ann in anns {
+                    if let Some(url) = ann.get("url").and_then(|v| v.as_str()).map(str::trim)
+                        && !url.is_empty()
+                    {
+                        let title = ann
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(url);
+                        citations.push(WebSearchHit {
+                            title: truncate_chars(title, 180),
+                            url: url.to_string(),
+                            snippet: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn run_web_fetch(url_str: &str, max_chars: usize) -> std::result::Result<String, String> {
@@ -1993,7 +2123,7 @@ mod tests {
     }
 
     #[test]
-    fn strips_html_boilerplate_and_parses_duckduckgo_results() {
+    fn strips_html_boilerplate_cleanly() {
         let sample = r#"
             <html><head><title>GLEIF API</title><style>body{color:red}</style></head>
             <body>
@@ -2007,21 +2137,6 @@ mod tests {
         assert!(text.contains("Free & open CC0 business registry data."));
         assert!(!text.contains("__secret"));
         assert!(!text.contains("color:red"));
-
-        let ddg = r#"
-            <div class="result">
-              <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.gleif.org%2Fen%2Flei-data&amp;rut=abc">GLEIF &mdash; LEI Data</a>
-              <a class="result__snippet">Global Legal Entity Identifier Foundation bulk open downloads.</a>
-            </div>
-            <div class="result">
-              <a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=spam">Ad Result</a>
-            </div>
-        "#;
-        let hits = parse_duckduckgo_html_results(ddg, 5);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].title, "GLEIF — LEI Data");
-        assert_eq!(hits[0].url, "https://www.gleif.org/en/lei-data");
-        assert!(hits[0].snippet.contains("bulk open downloads"));
     }
 
     #[test]
@@ -2037,5 +2152,23 @@ mod tests {
         assert!(profile_allows_tool(&web_profile, "web_fetch"));
         assert!(profile_allows_tool(&web_profile, "read_file"));
         assert!(!profile_allows_tool(&web_profile, "git_diff"));
+    }
+
+    #[test]
+    fn parses_openai_responses_sse_web_search_results_and_filters_unsafe_urls() {
+        let sse = concat!(
+            "event: response.web_search_call.completed\n",
+            "data: {\"type\":\"response.web_search_call.completed\"}\n",
+            "data: {\"type\":\"response.output_text.done\",\"text\":\"[{\\\"title\\\":\\\"Brreg Enhetsregisteret API\\\",\\\"url\\\":\\\"https://data.brreg.no/enhetsregisteret/api/docs/index.html\\\",\\\"snippet\\\":\\\"Official NLOD 2.0 open business registry API.\\\"},{\\\"title\\\":\\\"Blocked Local\\\",\\\"url\\\":\\\"http://127.0.0.1:4180/v1/health\\\",\\\"snippet\\\":\\\"must be rejected\\\"}]\"}\n",
+            "event: response.completed\n"
+        );
+        let hits = parse_openai_responses_web_search_output(sse, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Brreg Enhetsregisteret API");
+        assert_eq!(
+            hits[0].url,
+            "https://data.brreg.no/enhetsregisteret/api/docs/index.html"
+        );
+        assert!(hits[0].snippet.contains("NLOD 2.0"));
     }
 }

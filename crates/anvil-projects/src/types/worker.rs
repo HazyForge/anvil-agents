@@ -186,9 +186,9 @@ pub const BUILTIN_MASTER_PAIR_PRESETS: &[MasterPairPreset] = &[
     },
     MasterPairPreset {
         id: "neon-xhigh-astra",
-        label: "Neon XHigh (Agy) → GPT-6.3 Astra",
-        spec: "agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra",
-        description: "Gemini 4 Neon XHigh in Antigravity driving GPT-6.3 Astra in Codex for deep architecture/review",
+        label: "Neon XHigh (Agy) → GPT-6.3 Astra XHigh",
+        spec: "agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra:xhigh",
+        description: "Gemini 4 Neon XHigh in Antigravity driving GPT-6.3 Astra at XHigh reasoning in Codex",
     },
     MasterPairPreset {
         id: "pi-neon-astra",
@@ -279,12 +279,15 @@ impl MasterHarnessSpec {
             }
         }
         match lower_pair.as_str() {
-            "neon-xhigh->astra" | "neon-xhigh-drives-astra" => {
+            "neon-xhigh->astra"
+            | "neon-xhigh-drives-astra"
+            | "neon-xhigh->astra-xhigh"
+            | "neon-xhigh-astra-xhigh" => {
                 return Ok(Self {
                     master_harness: HarnessKind::Agy,
                     master_model: "gemini-4-neon-xhigh".to_string(),
                     subordinate_harness: HarnessKind::Codex,
-                    subordinate_model: "gpt-6.3-astra".to_string(),
+                    subordinate_model: "gpt-6.3-astra:xhigh".to_string(),
                     master_access: access_mode,
                 });
             }
@@ -425,6 +428,9 @@ fn parse_pair_endpoint(raw: &str, is_master: bool) -> std::result::Result<(Harne
     if lower == "neon-xhigh" {
         return Ok((HarnessKind::Agy, "gemini-4-neon-xhigh".to_string()));
     }
+    if lower == "astra-xhigh" || lower == "gpt-6.3-astra-xhigh" || lower == "gpt-astra-6.3-xhigh" {
+        return Ok((HarnessKind::Codex, "gpt-6.3-astra:xhigh".to_string()));
+    }
     if lower == "astra" || lower == "gpt-astra-6.3" || lower == "gpt-6.3-astra" || lower.starts_with("gpt-") {
         let model = if lower == "astra" || lower == "gpt-astra-6.3" {
             "gpt-6.3-astra".to_string()
@@ -464,6 +470,31 @@ fn shorten_model_slug(model: &str) -> String {
         .or_else(|| bare.strip_prefix("claude-"))
         .unwrap_or(bare)
         .to_string()
+}
+
+/// Canonical reasoning-effort levels recognized across Codex, Agy, Claude, and Pi harnesses.
+pub fn is_valid_reasoning_effort(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
+    )
+}
+
+/// Split an optional trailing `:<effort>` suffix from a model string
+/// (e.g. `"gpt-6.3-astra:xhigh"` -> `("gpt-6.3-astra", Some("xhigh"))`),
+/// while preserving provider prefixes (`"openai-codex/gpt-6.3-astra:xhigh"`).
+pub fn split_model_and_effort(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some((lhs, rhs)) = trimmed.rsplit_once(':')
+        && !lhs.trim().is_empty()
+        && is_valid_reasoning_effort(rhs)
+    {
+        return (
+            lhs.trim().to_string(),
+            Some(rhs.trim().to_ascii_lowercase()),
+        );
+    }
+    (trimmed.to_string(), None)
 }
 
 /// Live dual-harness telemetry attached to a `HarnessKind::Master` thread snapshot so Iso Studio
@@ -735,6 +766,10 @@ pub struct ProjectProperties {
     pub preferred_harness: HarnessKind,
     #[serde(default = "default_builder_model")]
     pub preferred_model: String,
+    /// When `true`, NO read-write coding lease or builder dispatch on this project may substitute
+    /// a different harness or model (read-only research leases remain permitted on smaller models).
+    #[serde(default)]
+    pub strict_model_lock: bool,
     /// When `true`, the Project Floor Agent will not dispatch new prompts to the builder until resumed.
     #[serde(default)]
     pub builder_paused: bool,
@@ -831,6 +866,7 @@ impl Default for ProjectProperties {
             git_repo: PropertyState::Missing,
             preferred_harness: HarnessKind::Pi,
             preferred_model: default_builder_model(),
+            strict_model_lock: false,
             builder_paused: false,
             desired_worktree_limit: default_desired_worktree_limit(),
             consecutive_worktree_overrides: 0,

@@ -277,7 +277,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         if !ws_path.is_dir() {
             return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
         }
-        let agy_model = normalize_agy_model(model);
+        let (agy_model, agy_effort) = normalize_agy_model_and_effort(model);
         let mut cmd = Command::new(&self.agy_binary);
         cmd.arg("-p")
             .arg(question)
@@ -286,8 +286,11 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .arg("--mode")
             .arg("plan")
             .arg("--model")
-            .arg(&agy_model)
-            .arg("--disable-slash-commands")
+            .arg(&agy_model);
+        if let Some(ref effort) = agy_effort {
+            cmd.arg("--effort").arg(effort);
+        }
+        cmd.arg("--disable-slash-commands")
             .current_dir(&ws_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -349,7 +352,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         binding: &WorkspaceBinding,
         model: &str,
     ) -> Result<TrackedThread> {
-        let agy_model = normalize_agy_model(model);
+        let (agy_model, agy_effort) = normalize_agy_model_and_effort(model);
         let scope = self
             .launch_scopes
             .read()
@@ -441,6 +444,9 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .arg("stream-json")
             .arg("--model")
             .arg(&agy_model);
+        if let Some(ref effort) = agy_effort {
+            cmd.arg("--effort").arg(effort);
+        }
         if scope.context_policy != ContextPolicy::HostDefault {
             cmd.arg("--disable-slash-commands");
         }
@@ -513,14 +519,36 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
 
         let mut runtime_state = ManagedRuntimeState::new(
             HarnessKind::Agy,
-            initial_tid,
+            initial_tid.clone(),
             resume_session_id.unwrap_or_else(|| binding.path.clone()),
             agy_model.clone(),
             binding.path.clone(),
         );
-        runtime_state.requested_model = Some(agy_model);
+        runtime_state.requested_model = Some(agy_model.clone());
         runtime_state.effective_permissions = Some(effective_permissions);
         let state = Arc::new(RwLock::new(runtime_state));
+
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id: initial_tid,
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Agy,
+            event_type: "anvil_thread_confirmed".to_string(),
+            summary: format!(
+                "confirmed model={} reasoning_effort={} access={}",
+                agy_model,
+                agy_effort.as_deref().unwrap_or("default"),
+                scope.access.as_str()
+            ),
+            raw_json: json!({
+                "type": "anvil_thread_confirmed",
+                "harness": "agy",
+                "confirmed_model": agy_model,
+                "confirmed_reasoning_effort": agy_effort,
+                "access": scope.access.as_str(),
+            })
+            .to_string(),
+        });
 
         let contract_path = self.project_contract_path(project_id);
         let reader_task = spawn_agy_stdout_reader(
@@ -1299,30 +1327,61 @@ fn extract_agy_conversation_id(val: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Normalize an Antigravity CLI model string into an exact `agy models` slug (defaults to `gemini-4-neon-high`).
-pub fn normalize_agy_model(raw: &str) -> String {
-    let trimmed = raw.trim();
+/// Split an Antigravity CLI model string into `(exact_agy_model_slug, optional_cli_effort)`.
+pub fn normalize_agy_model_and_effort(raw: &str) -> (String, Option<String>) {
+    let (without_effort, explicit_effort) = anvil_projects::split_model_and_effort(raw);
+    let trimmed = without_effort.trim();
     if trimmed.is_empty() {
-        return DEFAULT_AGY_MODEL.to_string();
+        return (
+            DEFAULT_AGY_MODEL.to_string(),
+            explicit_effort.or_else(|| Some("high".to_string())),
+        );
     }
     let bare = trimmed
         .split_once('/')
         .map(|(_, right)| right.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or(trimmed);
-    match bare.to_ascii_lowercase().as_str() {
-        "neon" | "neon-high" | "gemini-4-neon" | "gemini 4 neon" => DEFAULT_AGY_MODEL.to_string(),
-        "neon-xhigh" | "gemini 4 neon xhigh" => "gemini-4-neon-xhigh".to_string(),
-        "neon-medium" | "gemini 4 neon medium" => "gemini-4-neon-medium".to_string(),
-        "neon-low" | "gemini 4 neon low" => "gemini-4-neon-low".to_string(),
-        "carbon" | "carbon-high" | "gemini-4-carbon" | "gemini 4 carbon" => {
+    let lower = bare.to_ascii_lowercase();
+    let slug = match (lower.as_str(), explicit_effort.as_deref()) {
+        ("neon" | "gemini-4-neon" | "gemini 4 neon", Some("xhigh" | "max")) => {
+            "gemini-4-neon-xhigh".to_string()
+        }
+        ("neon" | "gemini-4-neon" | "gemini 4 neon", Some("medium")) => {
+            "gemini-4-neon-medium".to_string()
+        }
+        ("neon" | "gemini-4-neon" | "gemini 4 neon", Some("low")) => {
+            "gemini-4-neon-low".to_string()
+        }
+        ("neon" | "neon-high" | "gemini-4-neon" | "gemini 4 neon", _) => {
+            DEFAULT_AGY_MODEL.to_string()
+        }
+        ("neon-xhigh" | "gemini 4 neon xhigh", _) => "gemini-4-neon-xhigh".to_string(),
+        ("neon-medium" | "gemini 4 neon medium", _) => "gemini-4-neon-medium".to_string(),
+        ("neon-low" | "gemini 4 neon low", _) => "gemini-4-neon-low".to_string(),
+        ("carbon" | "carbon-high" | "gemini-4-carbon" | "gemini 4 carbon", _) => {
             "gemini-4-carbon-high".to_string()
         }
-        "hydrogen" | "hydrogen-high" | "gemini-4-hydrogen" | "gemini 4 hydrogen" => {
+        ("hydrogen" | "hydrogen-high" | "gemini-4-hydrogen" | "gemini 4 hydrogen", _) => {
             "gemini-4-hydrogen-high".to_string()
         }
         _ => bare.to_string(),
-    }
+    };
+    let inferred_effort = explicit_effort.or_else(|| {
+        let sl = slug.to_ascii_lowercase();
+        for lvl in ["xhigh", "high", "medium", "low"] {
+            if sl.ends_with(&format!("-{lvl}")) {
+                return Some(lvl.to_string());
+            }
+        }
+        None
+    });
+    (slug, inferred_effort)
+}
+
+/// Normalize an Antigravity CLI model string into an exact `agy models` slug (defaults to `gemini-4-neon-high`).
+pub fn normalize_agy_model(raw: &str) -> String {
+    normalize_agy_model_and_effort(raw).0
 }
 
 /// Normalize Antigravity CLI tool names to match Anvil's canonical tool naming (`edit`, `write`, `bash`, ...),

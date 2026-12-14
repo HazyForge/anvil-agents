@@ -59,6 +59,8 @@ struct ManagedCodexProcess {
     pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     pending_user_input: Arc<Mutex<HashMap<String, PendingCodexInput>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
+    base_model: String,
+    desired_effort: Option<String>,
     launch_scope: BuilderLaunchScope,
     reader_task: tokio::task::JoinHandle<()>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
@@ -449,7 +451,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         if !ws_path.is_dir() {
             return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
         }
-        let codex_model = normalize_codex_model(model);
+        let (codex_base_model, codex_effort) = normalize_codex_model_and_effort(model);
         let mut cmd = Command::new(&self.codex_binary);
         cmd.arg("exec")
             .arg("--json")
@@ -460,8 +462,12 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             .arg("-C")
             .arg(&ws_path)
             .arg("-m")
-            .arg(codex_model)
-            .arg(question)
+            .arg(&codex_base_model);
+        if let Some(ref effort) = codex_effort {
+            cmd.arg("-c")
+                .arg(format!("model_reasoning_effort=\"{effort}\""));
+        }
+        cmd.arg(question)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -518,6 +524,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         binding: &WorkspaceBinding,
         model: &str,
     ) -> Result<TrackedThread> {
+        let (codex_base_model, codex_effort) = normalize_codex_model_and_effort(model);
         let codex_model = normalize_codex_model(model);
 
         let desired_scope = self
@@ -657,6 +664,8 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             pending_user_input: Arc::clone(&pending_user_input),
             req_seq: Arc::clone(&req_seq),
             state: Arc::clone(&state),
+            base_model: codex_base_model.clone(),
+            desired_effort: codex_effort.clone(),
             launch_scope: desired_scope.clone(),
             events_tx: self.events_tx.clone(),
             raw_events_tx: self.raw_events_tx.clone(),
@@ -715,6 +724,8 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             pending_rpc,
             pending_user_input,
             state: Arc::clone(&state),
+            base_model: codex_base_model.clone(),
+            desired_effort: codex_effort.clone(),
             launch_scope: desired_scope.clone(),
             reader_task,
             stderr_task,
@@ -757,11 +768,21 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         };
         let mut start_params = json!({
             "cwd": binding.path,
-            "model": codex_model,
+            "model": codex_base_model,
             "approvalPolicy": "never",
             "sandbox": sandbox_mode,
             "ephemeral": !self.persist_sessions(),
         });
+        if let Some(ref effort) = codex_effort
+            && let Some(obj) = start_params.as_object_mut()
+        {
+            obj.insert(
+                "config".to_string(),
+                json!({
+                    "model_reasoning_effort": effort,
+                }),
+            );
+        }
         if let Some(ref contract) = initial_contract
             && let Some(obj) = start_params.as_object_mut()
         {
@@ -773,6 +794,37 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
 
         match proc_handle.send_rpc("thread/start", start_params).await {
             Ok(result) => {
+                let confirmed_model = result
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let confirmed_effort = result
+                    .get("reasoningEffort")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                // Fail-closed no-substitution check: never silently accept a downgraded model or effort.
+                if !model.trim().is_empty()
+                    && let Some(actual_m) = confirmed_model
+                    && !actual_m.eq_ignore_ascii_case(&codex_base_model)
+                {
+                    proc_handle.shutdown().await;
+                    return Err(WorkerError::Process(format!(
+                        "codex substituted model `{actual_m}` instead of requested `{codex_base_model}` — refusing silent model substitution"
+                    )));
+                }
+                if let Some(ref want_effort) = codex_effort
+                    && let Some(actual_effort) = confirmed_effort
+                    && !actual_effort.eq_ignore_ascii_case(want_effort)
+                {
+                    proc_handle.shutdown().await;
+                    return Err(WorkerError::Process(format!(
+                        "codex confirmed reasoningEffort `{actual_effort}` instead of requested `{want_effort}` for `{codex_base_model}` — refusing silent reasoning downgrade"
+                    )));
+                }
+
                 let mut st = state.write().await;
                 if let Some(tid) = result
                     .get("thread")
@@ -792,12 +844,39 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 } else {
                     st.session_ref = st.thread_id.clone();
                 }
-                if let Some(m) = result.get("model").and_then(|v| v.as_str())
-                    && !m.trim().is_empty()
-                {
-                    st.model = m.to_string();
-                }
+                let base_confirmed = confirmed_model.unwrap_or(&codex_base_model);
+                st.model = match (codex_effort.as_deref(), confirmed_effort) {
+                    (Some(_), Some(eff)) => format!("{base_confirmed}:{}", eff.to_ascii_lowercase()),
+                    (Some(eff), None) => format!("{base_confirmed}:{eff}"),
+                    (None, _) => base_confirmed.to_string(),
+                };
                 st.last_injected_contract = initial_contract;
+
+                let _ = self.raw_events_tx.send(RawHarnessEmit {
+                    project_id: project_id.clone(),
+                    thread_id: st.thread_id.clone(),
+                    worker_id: self.worker_id.clone(),
+                    harness_kind: HarnessKind::Codex,
+                    event_type: "anvil_thread_confirmed".to_string(),
+                    summary: format!(
+                        "confirmed model={} reasoning_effort={} sandbox={}",
+                        base_confirmed,
+                        confirmed_effort
+                            .or(codex_effort.as_deref())
+                            .unwrap_or("default"),
+                        sandbox_mode
+                    ),
+                    raw_json: json!({
+                        "type": "anvil_thread_confirmed",
+                        "harness": "codex",
+                        "requested_model": codex_model,
+                        "confirmed_model": base_confirmed,
+                        "requested_effort": codex_effort,
+                        "confirmed_reasoning_effort": confirmed_effort,
+                        "sandbox": sandbox_mode,
+                    })
+                    .to_string(),
+                });
             }
             Err(err) => {
                 warn!(project = %project_id, "codex thread/start failed: {err}");
@@ -928,15 +1007,17 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                         truncate_line(message, 140)
                     ));
                 }
-                let result = proc_handle
-                    .send_rpc(
-                        "turn/start",
-                        json!({
-                            "threadId": thread_id,
-                            "input": [{ "type": "text", "text": message }],
-                        }),
-                    )
-                    .await;
+                let mut turn_params = json!({
+                    "threadId": thread_id,
+                    "input": [{ "type": "text", "text": message }],
+                    "model": proc_handle.base_model,
+                });
+                if let Some(ref effort) = proc_handle.desired_effort
+                    && let Some(obj) = turn_params.as_object_mut()
+                {
+                    obj.insert("effort".to_string(), Value::String(effort.clone()));
+                }
+                let result = proc_handle.send_rpc("turn/start", turn_params).await;
                 match result {
                     Ok(val) => {
                         if let Some(tid) = val
@@ -1173,18 +1254,40 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
     }
 }
 
-/// Normalize a provider-qualified model string (`openai-codex/gpt-6.2-sol`) into a bare Codex CLI model ID (`gpt-6.2-sol`).
-pub fn normalize_codex_model(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return DEFAULT_CODEX_MODEL.to_string();
+/// Split a Codex model string (e.g. `openai-codex/gpt-6.3-astra:xhigh` or `gpt-6.3-astra-xhigh`)
+/// into `(base_model_id, optional_reasoning_effort)`.
+pub fn normalize_codex_model_and_effort(raw: &str) -> (String, Option<String>) {
+    let (without_effort, explicit_effort) = anvil_projects::split_model_and_effort(raw);
+    let bare = without_effort
+        .split_once('/')
+        .map(|(_, id)| id.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(without_effort.trim());
+    if bare.is_empty() {
+        return (DEFAULT_CODEX_MODEL.to_string(), explicit_effort);
     }
-    if let Some((_, id)) = trimmed.split_once('/')
-        && !id.trim().is_empty()
+    let lower = bare.to_ascii_lowercase();
+    if explicit_effort.is_none()
+        && let Some(prefix) = lower.strip_suffix("-xhigh")
+        && !prefix.is_empty()
     {
-        return id.trim().to_string();
+        return (prefix.to_string(), Some("xhigh".to_string()));
     }
-    trimmed.to_string()
+    let normalized = match lower.as_str() {
+        "astra" | "gpt-astra-6.3" => "gpt-6.3-astra".to_string(),
+        _ => bare.to_string(),
+    };
+    (normalized, explicit_effort)
+}
+
+/// Normalize a provider-qualified model string (`openai-codex/gpt-6.2-sol`) into a canonical Codex
+/// model ID, preserving any explicit `:<effort>` suffix (e.g. `gpt-6.3-astra:xhigh`).
+pub fn normalize_codex_model(raw: &str) -> String {
+    let (base, effort) = normalize_codex_model_and_effort(raw);
+    match effort {
+        Some(e) => format!("{base}:{e}"),
+        None => base,
+    }
 }
 
 /// Extract the final assistant message from `codex exec --json` JSONL stdout.
@@ -1723,6 +1826,8 @@ struct CodexReaderCtx {
     pending_user_input: Arc<Mutex<HashMap<String, PendingCodexInput>>>,
     req_seq: Arc<AtomicU64>,
     state: Arc<RwLock<ManagedRuntimeState>>,
+    base_model: String,
+    desired_effort: Option<String>,
     launch_scope: BuilderLaunchScope,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
@@ -2291,16 +2396,25 @@ fn spawn_codex_stdout_reader(
                 let state_c = Arc::clone(&ctx.state);
                 let events_tx_c = ctx.events_tx.clone();
                 let pid_c = ctx.project_id.clone();
+                let base_model_c = ctx.base_model.clone();
+                let desired_effort_c = ctx.desired_effort.clone();
                 tokio::spawn(async move {
+                    let mut turn_params = json!({
+                        "threadId": tid,
+                        "input": [{ "type": "text", "text": next_msg }],
+                        "model": base_model_c,
+                    });
+                    if let Some(ref effort) = desired_effort_c
+                        && let Some(obj) = turn_params.as_object_mut()
+                    {
+                        obj.insert("effort".to_string(), Value::String(effort.clone()));
+                    }
                     match send_codex_jsonrpc(
                         &stdin_c,
                         &pending_c,
                         &req_seq_c,
                         "turn/start",
-                        json!({
-                            "threadId": tid,
-                            "input": [{ "type": "text", "text": next_msg }],
-                        }),
+                        turn_params,
                     )
                     .await
                     {

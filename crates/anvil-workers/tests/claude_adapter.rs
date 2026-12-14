@@ -618,3 +618,107 @@ for raw in sys.stdin:
     adapter.shutdown_project(&pid).await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn claude_read_only_enables_web_search_and_web_fetch_with_effort_and_refuses_model_substitution() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-claude-web-effort-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ws = tmp.join("repo");
+    let contracts = tmp.join("contracts");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+
+    let argv_log = tmp.join("argv.json");
+    let mock_bin = tmp.join("mock-claude-web");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+argv = sys.argv[1:]
+with open({argv_log:?}, "w", encoding="utf-8") as f:
+    json.dump(argv, f)
+
+model = "claude-haiku-5-5"
+for i, a in enumerate(argv):
+    if a == "--model" and i + 1 < len(argv):
+        model = argv[i + 1]
+
+reported = "claude-sonnet-4-wrong" if model == "force-substitute-claude" else model
+print(json.dumps({{"type":"system","subtype":"init","session_id":"sess-web-1","model":reported,"permissionMode":"plan","tools":["Read","Grep","Glob","WebSearch","WebFetch"]}}), flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    print(json.dumps({{"type":"result","subtype":"success","session_id":"sess-web-1","result":"verified"}}), flush=True)
+"#,
+        argv_log = argv_log.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = ClaudeLocalAdapter::new(contracts).with_claude_binary(&mock_bin);
+    let pid = ProjectId::new("world-economy");
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    // 1. Read-only Claude Haiku 5.5 receives Read,Grep,Glob,WebSearch,WebFetch + --effort low!
+    adapter
+        .configure_launch_scope(
+            &pid,
+            anvil_workers::BuilderLaunchScope {
+                access: anvil_projects::LeaseAccess::ReadOnly,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let snap = adapter
+        .ensure_managed_thread(&pid, &binding, "haiku 5.5:low")
+        .await
+        .expect("start read-only Haiku 5.5");
+    assert_eq!(snap.requested_model.as_deref(), Some("claude-haiku-5-5:low"));
+    let perms = snap.effective_permissions.expect("effective permissions");
+    assert!(perms.enforced_allowed_tools.iter().any(|t| t == "WebSearch"));
+    assert!(perms.enforced_allowed_tools.iter().any(|t| t == "WebFetch"));
+    assert!(!perms.enforced_allowed_tools.iter().any(|t| t == "Edit" || t == "Write" || t == "Bash"));
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let argv: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&argv_log).unwrap()).unwrap();
+    let tools_idx = argv.iter().position(|a| a == "--tools").expect("--tools passed");
+    assert_eq!(argv[tools_idx + 1], "Read,Grep,Glob,WebSearch,WebFetch");
+    let effort_idx = argv.iter().position(|a| a == "--effort").expect("--effort passed");
+    assert_eq!(argv[effort_idx + 1], "low");
+    let model_idx = argv.iter().position(|a| a == "--model").expect("--model passed");
+    assert_eq!(argv[model_idx + 1], "claude-haiku-5-5");
+
+    adapter.shutdown_project(&pid).await.unwrap();
+
+    // 2. Silent model substitution in system.init MUST emit CanonicalThreadEvent::Error!
+    let mut rx = adapter.subscribe();
+    let _ = adapter
+        .ensure_managed_thread(&pid, &binding, "force-substitute-claude")
+        .await
+        .unwrap();
+    let mut saw_sub_error = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(CanonicalThreadEvent::Error { message, .. })) =
+            tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+            && message.contains("refusing silent model substitution")
+        {
+            saw_sub_error = true;
+            break;
+        }
+    }
+    assert!(
+        saw_sub_error,
+        "expected CanonicalThreadEvent::Error when Claude silently substitutes model"
+    );
+
+    adapter.shutdown_project(&pid).await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

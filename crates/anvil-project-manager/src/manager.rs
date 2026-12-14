@@ -202,7 +202,7 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s.
    - When woken by a `READY:` System Ops packet with queued work and no busy builder, immediately call `feed_builder` (using the live-verified harness).
 
 5. Harnesses, Worktrees, Specialists & Human Trier QA:
-   - Never set `required_harness`/`required_model` on `add_todo` unless explicitly demanded by the user/scheduler/proposal.
+   - Never set `required_harness`/`required_model` on `add_todo` unless explicitly demanded by the user/scheduler/proposal. Use `<model>:<effort>` (e.g. `codex:gpt-6.3-astra:xhigh`, `agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra:xhigh`) when explicit reasoning effort is requested, and set `strict_model_lock=true` via `set_builder_harness` whenever the user forbids coding-model substitutions (read-only research leases remain permitted on smaller models).
    - Keep linked worktrees <= `desired_worktree_limit` (default 3); consolidate merged worktrees back to the main branch with backup refs (`refs/anvil-backup/...`) and remove merged worktrees via `coordinate_worktrees(action="remove", delete_branch=true)`.
    - Review Specialist reports (`invoke_agent` / `on_agent_settled`) before settling; route concrete findings back to the builder.
    - For continuous background web research, public-source discovery, or recurring monitoring (especially with a smaller model feeding findings to your Coding Builder), create a dedicated read-only Agent Hall profile via `manage_agent_profile(action="upsert", model=<smaller_model>, allowed_tools=["web_search", "web_fetch", "read_file"], triggers=["manual"] or ["on_stack_drained"], ...)` and arm a recurring `schedule_task(action="create", target_kind="run_agent", target_agent_id=..., interval_secs=...)` so it continuously researches and delivers structured `propose_work_item` packets back to your Docking Pad.
@@ -1762,6 +1762,31 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             _ => None,
                         };
+                        let is_coding_lease = !access_arg.is_some_and(|a| a.is_read_only());
+                        if state.is_open()
+                            && is_coding_lease
+                            && proj.properties.strict_model_lock
+                        {
+                            if harness != proj.properties.preferred_harness {
+                                return Ok(ToolOutput::error(format!(
+                                    "HARD NO-SUBSTITUTION LOCK VIOLATION: project `{pid}` is strictly locked to coding harness `{}` (`{}`) — refusing to broker `{harness}` for read-write coding work (read-only research leases remain allowed).",
+                                    proj.properties.preferred_harness,
+                                    proj.properties.preferred_model
+                                )));
+                            }
+                            if let Some(explicit_m) = requested_model
+                                && !models_equivalent_for_harness(
+                                    harness,
+                                    explicit_m,
+                                    &proj.properties.preferred_model,
+                                )
+                            {
+                                return Ok(ToolOutput::error(format!(
+                                    "HARD NO-SUBSTITUTION LOCK VIOLATION: project `{pid}` is strictly locked to model `{}` — refusing to broker `{explicit_m}`.",
+                                    proj.properties.preferred_model
+                                )));
+                            }
+                        }
                         let skills_arg: Option<Vec<String>> = args["skills"].as_array().map(|a| {
                             a.iter()
                                 .filter_map(|v| v.as_str())
@@ -3682,7 +3707,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "type": "object",
                             "properties": {
                                 "harness": { "type": "string", "enum": ["pi", "codex", "claude", "agy", "master"] },
-                                "model": { "type": ["string", "null"], "description": "Optional model override; null uses harness default (e.g. google-ai-ultra/gemini-4-neon for pi, claude-opus-5-5 for claude, gpt-6.3-astra for codex, gemini-4-neon-high for agy, or 'agy:gemini-4-neon-high -> codex:gpt-6.3-astra' / 'neon->astra' for master)" }
+                                "model": { "type": ["string", "null"], "description": "Optional model override with optional `:<effort>` suffix; null uses harness default (e.g. google-ai-ultra/gemini-4-neon for pi, claude-opus-5-5:xhigh for claude, gpt-6.3-astra:xhigh for codex, gemini-4-neon-xhigh for agy, or 'agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra:xhigh' for master)" },
+                                "strict_model_lock": { "type": ["boolean", "null"], "description": "Set true to hard-enforce zero coding-model/harness substitutions across all read-write dispatches and retries (read-only research leases remain permitted on smaller models)." }
                             },
                             "required": ["harness"],
                             "additionalProperties": false
@@ -3698,13 +3724,36 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "unsupported builder harness '{raw_h}' (supported: pi, codex, claude, agy, master)"
                                 )));
                             };
-                            let model = args["model"].as_str().map(str::to_string);
-                            match reg.set_preferred_builder(&pid, harness, model).await {
-                                Ok(updated) => Ok(ToolOutput::text(format!(
-                                    "Set default builder harness on {pid} to {} ({}). Other running builder threads were preserved undisturbed.",
-                                    updated.properties.preferred_harness,
-                                    updated.properties.preferred_model
-                                ))),
+                            let model = args["model"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            if harness.is_master()
+                                && let Some(ref raw_spec) = model
+                                && let Err(err) = MasterHarnessSpec::parse(raw_spec)
+                            {
+                                return Ok(ToolOutput::error(format!(
+                                    "invalid master harness spec `{raw_spec}`: {err}"
+                                )));
+                            }
+                            let strict_lock = args["strict_model_lock"].as_bool();
+                            match reg
+                                .set_preferred_builder_with_lock(&pid, harness, model, strict_lock)
+                                .await
+                            {
+                                Ok(updated) => {
+                                    let lock_tag = if updated.properties.strict_model_lock {
+                                        " [STRICT NO-SUBSTITUTION LOCK ACTIVE]"
+                                    } else {
+                                        ""
+                                    };
+                                    Ok(ToolOutput::text(format!(
+                                        "Set default builder harness on {pid} to {} ({}){lock_tag}. Other running builder threads were preserved undisturbed.",
+                                        updated.properties.preferred_harness,
+                                        updated.properties.preferred_model
+                                    )))
+                                }
                                 Err(e) => Ok(ToolOutput::error(format!(
                                     "set_builder_harness failed: {e}"
                                 ))),
@@ -5353,8 +5402,13 @@ pub(crate) async fn render_builder_context_snapshot(
             ));
         }
     }
+    let lock_tag = if proj.properties.strict_model_lock {
+        " | strict_model_lock=true (NO CODING-MODEL SUBSTITUTIONS)"
+    } else {
+        ""
+    };
     out.push_str(&format!(
-        "- preferred_builder: {} ({}) | paused={} | stack_rev=r{}\n",
+        "- preferred_builder: {} ({}){lock_tag} | paused={} | stack_rev=r{}\n",
         proj.properties.preferred_harness,
         proj.properties.preferred_model,
         proj.properties.builder_paused,
@@ -7607,11 +7661,20 @@ pub async fn try_fast_dispatch_next_queued_item(
         .signed_duration_since(next_item.created_at)
         .num_milliseconds()
         .max(0) as u64;
-    let target_harness = next_item
-        .required_harness
-        .as_deref()
-        .and_then(HarnessKind::parse_loose)
-        .unwrap_or(harness);
+    let target_harness = if proj.properties.strict_model_lock {
+        proj.properties.preferred_harness
+    } else {
+        next_item
+            .required_harness
+            .as_deref()
+            .and_then(HarnessKind::parse_loose)
+            .unwrap_or(harness)
+    };
+    let target_model = if proj.properties.strict_model_lock {
+        Some(proj.properties.preferred_model.clone())
+    } else {
+        next_item.required_model.clone()
+    };
     let mut dispatch_prompt = format!(
         "Continue queued work item `{}` — **{}**\n\n{}",
         next_item.id, next_item.title, next_item.prompt
@@ -7625,7 +7688,7 @@ pub async fn try_fast_dispatch_next_queued_item(
     let target = BuilderDispatchTarget {
         worker_id: None,
         harness: Some(target_harness),
-        model: next_item.required_model.clone(),
+        model: target_model,
         role: None,
         owned_paths: None,
         worktree_path: None,
@@ -7951,6 +8014,7 @@ async fn dispatch_to_builder(
             }
         }
     }
+    let requested_read_only = target.access.is_some_and(|a| a.is_read_only());
     let harness = enforced_harness
         .or(target.harness)
         .or(work_item_harness)
@@ -7964,6 +8028,31 @@ async fn dispatch_to_builder(
                 harness.default_model().to_string()
             }
         });
+
+    // Enforce project-wide fail-closed `strict_model_lock` across ALL read-write coding dispatches
+    // (including retries, follow-ups, and recovery), while still permitting read-only research leases
+    // on smaller models.
+    if proj.properties.strict_model_lock && !requested_read_only {
+        if harness != proj.properties.preferred_harness {
+            return Ok(ToolOutput::error(format!(
+                "HARD NO-SUBSTITUTION LOCK VIOLATION: project `{pid}` is strictly locked to coding harness `{}` (`{}`) — refusing to substitute `{harness}` for read-write coding work (pass `access=\"read_only\"` for research leases).",
+                proj.properties.preferred_harness, proj.properties.preferred_model
+            )));
+        }
+        if !models_equivalent_for_harness(harness, &model, &proj.properties.preferred_model) {
+            return Ok(ToolOutput::error(format!(
+                "HARD NO-SUBSTITUTION LOCK VIOLATION: project `{pid}` is strictly locked to coding model `{}` — refusing to substitute `{model}`.",
+                proj.properties.preferred_model
+            )));
+        }
+    }
+    if harness.is_master()
+        && let Err(err) = MasterHarnessSpec::parse(&model)
+    {
+        return Ok(ToolOutput::error(format!(
+            "invalid master harness spec `{model}` (refusing silent default fallback): {err}"
+        )));
+    }
 
     if mode != DispatchMode::Steer
         && let Ok(Some(existing_lease)) = reg.get_active_lease_for_harness(pid, harness).await
@@ -8329,6 +8418,7 @@ async fn dispatch_to_builder(
                 .is_none_or(|l| !l.access.is_read_only());
             if is_rw_dispatch
                 && let Ok(Some(proj_now)) = reg.get_project(pid).await
+                && !proj_now.properties.strict_model_lock
                 && proj_now.properties.preferred_harness != harness
             {
                 let mut next_props = proj_now.properties.clone();
@@ -9200,6 +9290,20 @@ fn format_worktree_line(wt: &WorktreeInfo) -> String {
         wt.path,
         areas
     )
+}
+
+pub(crate) fn models_equivalent_for_harness(harness: HarnessKind, a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if harness.is_master()
+        && let (Ok(sa), Ok(sb)) = (MasterHarnessSpec::parse(a), MasterHarnessSpec::parse(b))
+    {
+        return sa.canonical_spec().eq_ignore_ascii_case(&sb.canonical_spec());
+    }
+    false
 }
 
 pub(crate) fn find_matching_worktree(list: &[WorktreeInfo], query: &str) -> Option<WorktreeInfo> {

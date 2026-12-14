@@ -4629,3 +4629,331 @@ async fn project_manager_creates_scheduled_web_research_agent_profile_and_emits_
         "expected ProjectEvent::AgentProfileChanged(action=upserted)"
     );
 }
+
+#[tokio::test]
+async fn strict_model_lock_blocks_coding_substitutions_while_allowing_readonly_research() {
+    use anvil_projects::{ThreadOwnership, ThreadStatus, TrackedThread};
+    use anvil_workers::{
+        CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
+        RawHarnessEmit, ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult,
+        WorkspaceEvidence,
+    };
+    use async_trait::async_trait;
+
+    struct StubLockAdapter {
+        harness: HarnessKind,
+        dispatches: Arc<std::sync::Mutex<Vec<String>>>,
+        ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+        last_scope: std::sync::Mutex<Option<anvil_workers::BuilderLaunchScope>>,
+    }
+
+    impl StubLockAdapter {
+        fn new(harness: HarnessKind) -> Self {
+            let (ev_tx, _) = broadcast::channel(16);
+            let (raw_tx, _) = broadcast::channel(16);
+            Self {
+                harness,
+                dispatches: Arc::new(std::sync::Mutex::new(Vec::new())),
+                ev_tx,
+                raw_tx,
+                last_scope: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for StubLockAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            static LOCAL: std::sync::OnceLock<WorkerId> = std::sync::OnceLock::new();
+            LOCAL.get_or_init(WorkerId::local)
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            self.harness
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: self.harness,
+                transport: "stub".into(),
+                contract_injection: "stub".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "stub".into(),
+                default_model: self.harness.default_model().to_string(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult {
+                exists: !path.is_empty(),
+                is_git_repo: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: path.to_string(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: Some("abc1234".into()),
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                recent_commits: Vec::new(),
+                worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::local(path).with_git_verified(true))
+        }
+        async fn sync_stack_contract(
+            &self,
+            _project_id: &ProjectId,
+            _contract_markdown: &str,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(
+            &self,
+            _project_id: &ProjectId,
+            scope: anvil_workers::BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            *self.last_scope.lock().unwrap() = Some(scope);
+            Ok(())
+        }
+        async fn consult_side_thread(
+            &self,
+            _binding: &WorkspaceBinding,
+            _model: &str,
+            _question: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("ok".into())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _project_id: &ProjectId,
+            _binding: &WorkspaceBinding,
+            _max_sessions: usize,
+        ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            project_id: &ProjectId,
+            binding: &WorkspaceBinding,
+            model: &str,
+        ) -> anvil_workers::Result<TrackedThread> {
+            let scope = self.last_scope.lock().unwrap().clone().unwrap_or_default();
+            Ok(TrackedThread {
+                thread_id: format!("{}-{project_id}", self.harness.as_str()),
+                project_id: project_id.clone(),
+                worker_id: WorkerId::local(),
+                harness_kind: self.harness,
+                session_ref: binding.path.clone(),
+                model: model.to_string(),
+                requested_model: Some(model.to_string()),
+                effective_permissions: Some(anvil_projects::EffectiveLaunchPermissions {
+                    requested_access: scope.access,
+                    effective_access: scope.access,
+                    sandbox_mode: if scope.access.is_read_only() { "read-only" } else { "read-write" }.into(),
+                    permission_mode: "stub".into(),
+                    enforced_allowed_tools: scope.allowed_tools,
+                    enforced_disallowed_tools: scope.disallowed_tools,
+                    enforced_context_policy: scope.context_policy,
+                    enforced_owned_paths: scope.owned_paths,
+                    enforced_by_worker_id: "local".into(),
+                    acknowledged_at: chrono::Utc::now(),
+                }),
+                ownership: ThreadOwnership::Managed,
+                status: ThreadStatus::Idle,
+                active_tool: None,
+                active_turn_id: None,
+                provider_backoff: None,
+                paired_state: None,
+                cursor: 0,
+                rolling_summary: String::new(),
+                active_work_ids: Vec::new(),
+                updated_at: chrono::Utc::now(),
+            })
+        }
+        async fn dispatch(
+            &self,
+            _project_id: &ProjectId,
+            _mode: DispatchMode,
+            message: &str,
+        ) -> anvil_workers::Result<String> {
+            self.dispatches.lock().unwrap().push(message.to_string());
+            Ok("started".into())
+        }
+        async fn abort(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.ev_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+        async fn shutdown_project(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("world-economy");
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-strict-lock-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    registry
+        .register_project(
+            Project::new("world-economy", "World Economy")
+                .with_workspace(
+                    WorkspaceBinding::local(tmp.to_string_lossy().to_string())
+                        .with_git_verified(true),
+                )
+                .with_preferred_harness(
+                    HarnessKind::Master,
+                    "agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra:xhigh",
+                ),
+        )
+        .await
+        .unwrap();
+    registry
+        .enqueue(&pid, NewWorkItem::new("Build globe", "Implement Three.js globe"))
+        .await
+        .unwrap();
+
+    let workers = WorkerRegistry::new(tmp.clone());
+    let fake_master = Arc::new(StubLockAdapter::new(HarnessKind::Master));
+    let fake_codex = Arc::new(StubLockAdapter::new(HarnessKind::Codex));
+    let fake_claude = Arc::new(StubLockAdapter::new(HarnessKind::Claude));
+    workers.register(fake_master.clone()).await;
+    workers.register(fake_codex.clone()).await;
+    workers.register(fake_claude.clone()).await;
+
+    let mock = MockModel::new()
+        .with_tool_call(
+            "tc-lock",
+            "set_builder_harness",
+            json!({
+                "harness": "master",
+                "model": "agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra:xhigh",
+                "strict_model_lock": true
+            }),
+        )
+        .with_tool_call(
+            "tc-sub-harness",
+            "feed_builder",
+            json!({
+                "mode": "prompt",
+                "harness": "codex",
+                "model": "gpt-6.3-astra:xhigh",
+                "work_ids": ["wi-1"],
+                "prompt": "Try substituting codex for coding"
+            }),
+        )
+        .with_tool_call(
+            "tc-sub-model",
+            "feed_builder",
+            json!({
+                "mode": "prompt",
+                "harness": "master",
+                "model": "agy:gemini-4-neon-high -> codex:gpt-6.3-astra",
+                "work_ids": ["wi-1"],
+                "prompt": "Try downgrading reasoning effort"
+            }),
+        )
+        .with_tool_call(
+            "tc-ro-research",
+            "feed_builder",
+            json!({
+                "mode": "prompt",
+                "harness": "claude",
+                "model": "claude-haiku-5-5",
+                "access": "read_only",
+                "work_ids": ["wi-1"],
+                "prompt": "Read-only public business source research"
+            }),
+        )
+        .with_text("Strict model lock enforced; read-only research allowed.");
+
+    let organizer = HarnessProjectOrganizer::new(mock).with_workers(workers);
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+    let _out = organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-strict-lock".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::Steer,
+                title: "Lock coding models".into(),
+                directive: "Lock coding to Neon XHigh -> Astra XHigh with zero substitutions; allow Haiku 5.5 for read-only research.".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("organize strict_model_lock test");
+
+    let proj = registry.get_project(&pid).await.unwrap().unwrap();
+    assert!(proj.properties.strict_model_lock);
+    assert_eq!(proj.properties.preferred_harness, HarnessKind::Master);
+    assert_eq!(
+        proj.properties.preferred_model,
+        "agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra:xhigh"
+    );
+
+    assert_eq!(fake_codex.dispatches.lock().unwrap().len(), 0);
+    assert_eq!(fake_master.dispatches.lock().unwrap().len(), 0);
+    assert_eq!(fake_claude.dispatches.lock().unwrap().len(), 1);
+
+    let mut lock_violations = 0usize;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            success,
+            result_summary,
+            ..
+        } = ev
+            && !success
+            && result_summary.contains("HARD NO-SUBSTITUTION LOCK VIOLATION")
+        {
+            lock_violations += 1;
+        }
+    }
+    assert_eq!(
+        lock_violations, 2,
+        "expected 2 HARD NO-SUBSTITUTION LOCK VIOLATION rejections (harness + model downgrade)"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

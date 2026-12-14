@@ -26,8 +26,8 @@ pub mod workspace_sync;
 
 pub use agy_local::{
     AgyLocalAdapter, AgyStreamParserState, DEFAULT_AGY_MODEL, extract_agy_result_usage,
-    normalize_agy_model, normalize_agy_tool_name, parse_agy_json_result, parse_agy_stream_events,
-    summarize_agy_raw_event,
+    normalize_agy_model, normalize_agy_model_and_effort, normalize_agy_tool_name,
+    parse_agy_json_result, parse_agy_stream_events, summarize_agy_raw_event,
 };
 pub use agy_sessions::{
     default_agy_summaries_db, discover_agy_external_sessions, parse_agy_timestamp,
@@ -35,8 +35,8 @@ pub use agy_sessions::{
 };
 pub use claude_local::{
     ClaudeLocalAdapter, DEFAULT_CLAUDE_MODEL, extract_claude_result_usage, normalize_claude_model,
-    normalize_claude_tool_name, parse_claude_ask_user_question, parse_claude_stream_events,
-    parse_claude_stream_last_result, summarize_claude_raw_event,
+    normalize_claude_model_and_effort, normalize_claude_tool_name, parse_claude_ask_user_question,
+    parse_claude_stream_events, parse_claude_stream_last_result, summarize_claude_raw_event,
 };
 pub use claude_sessions::{
     default_claude_projects_root, discover_claude_external_sessions,
@@ -44,8 +44,8 @@ pub use claude_sessions::{
 };
 pub use codex_local::{
     CodexLocalAdapter, DEFAULT_CODEX_MODEL, extract_codex_token_usage, normalize_codex_model,
-    parse_codex_exec_last_agent_message, parse_codex_notification, parse_codex_user_input_request,
-    summarize_codex_raw_event,
+    normalize_codex_model_and_effort, parse_codex_exec_last_agent_message,
+    parse_codex_notification, parse_codex_user_input_request, summarize_codex_raw_event,
 };
 pub use codex_sessions::{
     default_codex_sessions_root, discover_codex_external_sessions, summarize_codex_session_file,

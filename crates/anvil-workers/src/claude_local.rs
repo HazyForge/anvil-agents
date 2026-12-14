@@ -279,15 +279,18 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         if !ws_path.is_dir() {
             return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
         }
-        let claude_model = normalize_claude_model(model);
+        let (claude_base_model, claude_effort) = normalize_claude_model_and_effort(model);
         let mut cmd = Command::new(&self.claude_binary);
         cmd.arg("-p")
             .arg("--output-format")
             .arg("stream-json")
             .arg("--verbose")
             .arg("--model")
-            .arg(&claude_model)
-            .arg("--permission-mode")
+            .arg(&claude_base_model);
+        if let Some(ref effort) = claude_effort {
+            cmd.arg("--effort").arg(effort);
+        }
+        cmd.arg("--permission-mode")
             .arg("plan")
             .arg("--tools")
             .arg("Read,Grep,Glob")
@@ -355,6 +358,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         binding: &WorkspaceBinding,
         model: &str,
     ) -> Result<TrackedThread> {
+        let (claude_base_model, claude_effort) = normalize_claude_model_and_effort(model);
         let claude_model = normalize_claude_model(model);
 
         let desired_scope = self
@@ -461,8 +465,11 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .arg("--permission-prompt-tool")
             .arg("stdio")
             .arg("--model")
-            .arg(&claude_model)
-            .arg("--permission-mode")
+            .arg(&claude_base_model);
+        if let Some(ref effort) = claude_effort {
+            cmd.arg("--effort").arg(effort);
+        }
+        cmd.arg("--permission-mode")
             .arg(&effective_permission_mode);
         if !desired_scope.access.is_read_only() && effective_permission_mode == "bypassPermissions" {
             cmd.arg("--allow-dangerously-skip-permissions");
@@ -559,9 +566,33 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             binding.path.clone(),
         );
         runtime_state.requested_model = Some(claude_model.clone());
-        runtime_state.effective_permissions = Some(effective_permissions);
+        runtime_state.effective_permissions = Some(effective_permissions.clone());
         runtime_state.last_injected_contract = initial_contract;
         let state = Arc::new(RwLock::new(runtime_state));
+
+        let _ = self.raw_events_tx.send(RawHarnessEmit {
+            project_id: project_id.clone(),
+            thread_id: initial_tid,
+            worker_id: self.worker_id.clone(),
+            harness_kind: HarnessKind::Claude,
+            event_type: "anvil_thread_confirmed".to_string(),
+            summary: format!(
+                "confirmed model={} reasoning_effort={} tools=[{}]",
+                claude_base_model,
+                claude_effort.as_deref().unwrap_or("default"),
+                effective_permissions.enforced_allowed_tools.join(",")
+            ),
+            raw_json: json!({
+                "type": "anvil_thread_confirmed",
+                "harness": "claude",
+                "requested_model": claude_model,
+                "confirmed_model": claude_base_model,
+                "confirmed_reasoning_effort": claude_effort,
+                "access": desired_scope.access.as_str(),
+                "tools": effective_permissions.enforced_allowed_tools,
+            })
+            .to_string(),
+        });
 
         let contract_path = self.project_contract_path(project_id);
         let reader_task = spawn_claude_stdout_reader(
@@ -571,6 +602,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 stdin: Arc::clone(&stdin_arc),
                 pending_user_input: Arc::clone(&pending_user_input),
                 state: Arc::clone(&state),
+                requested_base_model: (!model.trim().is_empty()).then_some(claude_base_model.clone()),
                 launch_scope: desired_scope.clone(),
                 aborted_flag: Arc::clone(&aborted_flag),
                 last_session_ids: Arc::clone(&self.last_session_ids),
@@ -1055,8 +1087,14 @@ fn validate_claude_launch_scope(scope: &BuilderLaunchScope) -> Result<()> {
 
 fn claude_effective_allowed_tools(scope: &BuilderLaunchScope) -> Vec<String> {
     if scope.access.is_read_only() {
-        if scope.allowed_tools.is_empty() {
-            vec!["Read".into(), "Grep".into(), "Glob".into()]
+        let mut tools: Vec<String> = if scope.allowed_tools.is_empty() {
+            vec![
+                "Read".into(),
+                "Grep".into(),
+                "Glob".into(),
+                "WebSearch".into(),
+                "WebFetch".into(),
+            ]
         } else {
             scope
                 .allowed_tools
@@ -1064,7 +1102,14 @@ fn claude_effective_allowed_tools(scope: &BuilderLaunchScope) -> Vec<String> {
                 .filter(|t| is_claude_read_only_tool(t))
                 .cloned()
                 .collect()
-        }
+        };
+        tools.retain(|t| {
+            !scope
+                .disallowed_tools
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(t))
+        });
+        tools
     } else {
         scope.allowed_tools.clone()
     }
@@ -1076,6 +1121,7 @@ struct ClaudeReaderCtx {
     stdin: Arc<Mutex<ChildStdin>>,
     pending_user_input: Arc<Mutex<HashMap<String, PendingClaudeQuestion>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
+    requested_base_model: Option<String>,
     launch_scope: BuilderLaunchScope,
     aborted_flag: Arc<AtomicBool>,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
@@ -1272,6 +1318,25 @@ fn spawn_claude_stdout_reader(
                     .and_then(|v| v.as_str())
                     && !m.trim().is_empty()
                 {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("system")
+                        && val.get("subtype").and_then(|v| v.as_str()) == Some("init")
+                        && let Some(ref req_base) = ctx.requested_base_model
+                        && !claude_reported_model_matches(req_base, m)
+                    {
+                        st.is_busy = false;
+                        let err_msg = format!(
+                            "claude substituted model `{}` instead of requested `{req_base}` — refusing silent model substitution",
+                            m.trim()
+                        );
+                        st.push_note(err_msg.clone());
+                        ctx.aborted_flag.store(true, Ordering::SeqCst);
+                        let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {
+                            project_id: ctx.project_id.clone(),
+                            thread_id: st.thread_id.clone(),
+                            message: err_msg,
+                        });
+                        break;
+                    }
                     st.model = m.to_string();
                     if let Some((_, _, ref mut model_slot)) = changed_thread {
                         *model_slot = st.model.clone();
@@ -1670,11 +1735,13 @@ fn spawn_claude_stdout_reader(
     })
 }
 
-/// Normalize a Claude model string into the exact CLI model ID (defaults to `claude-opus-5-5`).
-pub fn normalize_claude_model(raw: &str) -> String {
-    let trimmed = raw.trim();
+/// Split a Claude model string (e.g. `claude-opus-5-5:xhigh`, `haiku 5.5`) into
+/// `(exact_claude_model_id, optional_cli_effort)`.
+pub fn normalize_claude_model_and_effort(raw: &str) -> (String, Option<String>) {
+    let (without_effort, explicit_effort) = anvil_projects::split_model_and_effort(raw);
+    let trimmed = without_effort.trim();
     if trimmed.is_empty() {
-        return DEFAULT_CLAUDE_MODEL.to_string();
+        return (DEFAULT_CLAUDE_MODEL.to_string(), explicit_effort);
     }
     let bare = trimmed
         .split_once('/')
@@ -1682,11 +1749,43 @@ pub fn normalize_claude_model(raw: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or(trimmed);
     let lower = bare.to_ascii_lowercase();
-    match lower.as_str() {
+    let normalized = match lower.as_str() {
         "opus" | "claude-opus" | "opus-5-5" | "opus 5.5" | "claude opus 5.5" | "claude-opus-5.5" => {
             DEFAULT_CLAUDE_MODEL.to_string()
         }
+        "sonnet"
+        | "claude-sonnet"
+        | "sonnet-5-5"
+        | "sonnet 5.5"
+        | "claude sonnet 5.5"
+        | "claude-sonnet-5.5" => "claude-sonnet-5-5".to_string(),
+        "haiku"
+        | "claude-haiku"
+        | "haiku-5-5"
+        | "haiku 5.5"
+        | "claude haiku 5.5"
+        | "claude-haiku-5.5" => "claude-haiku-5-5".to_string(),
         _ => bare.to_string(),
+    };
+    (normalized, explicit_effort)
+}
+
+fn claude_reported_model_matches(requested_base: &str, reported: &str) -> bool {
+    let req = requested_base.trim().to_ascii_lowercase();
+    let rep = reported.trim().to_ascii_lowercase();
+    if req.is_empty() || rep.is_empty() {
+        return true;
+    }
+    rep == req || rep.starts_with(&format!("{req}-")) || req.starts_with(&format!("{rep}-"))
+}
+
+/// Normalize a Claude model string into the exact CLI model ID (defaults to `claude-opus-5-5`),
+/// preserving any explicit `:<effort>` suffix (e.g. `claude-opus-5-5:xhigh`).
+pub fn normalize_claude_model(raw: &str) -> String {
+    let (base, effort) = normalize_claude_model_and_effort(raw);
+    match effort {
+        Some(e) => format!("{base}:{e}"),
+        None => base,
     }
 }
 

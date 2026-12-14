@@ -38,6 +38,7 @@ pub use types::{
     WorkItemStatus, WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, WorkerId,
     WorkloadSizeClass, WorkspaceBinding, WorkspaceReplica, classify_workload_size,
     infer_required_capabilities, infer_work_delivery_kind, is_human_trier_agent,
-    lease_scope_paths_overlap, normalize_lease_scope_path, resolve_node_placement,
-    resolve_node_placement_detailed, sanitize_profile_id,
+    is_valid_reasoning_effort, lease_scope_paths_overlap, normalize_lease_scope_path,
+    resolve_node_placement, resolve_node_placement_detailed, sanitize_profile_id,
+    split_model_and_effort,
 };

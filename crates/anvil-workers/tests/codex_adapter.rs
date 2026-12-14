@@ -635,3 +635,121 @@ for raw in sys.stdin:
     adapter.shutdown_project(&pid).await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn codex_enforces_reasoning_effort_and_refuses_silent_model_or_effort_substitution() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-codex-effort-lock-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ws = tmp.join("repo");
+    let contracts = tmp.join("contracts");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+
+    let rpc_log = tmp.join("rpc_log.jsonl");
+    let mock_bin = tmp.join("mock-codex-effort");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+rpc_log = {rpc_log:?}
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    with open(rpc_log, "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"serverInfo":{{"name":"mock-codex","version":"1.0"}}}}}}), flush=True)
+    elif method == "thread/start":
+        model = params.get("model") or "gpt-6.3-astra"
+        cfg = params.get("config") or {{}}
+        effort = cfg.get("model_reasoning_effort") or "medium"
+        if model == "force-substitute-model":
+            print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"thread":{{"id":"thr-sub"}},"model":"gpt-5.4","reasoningEffort":effort}}}}), flush=True)
+        elif model == "force-downgrade-effort":
+            print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"thread":{{"id":"thr-down"}},"model":model,"reasoningEffort":"medium"}}}}), flush=True)
+        else:
+            print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"thread":{{"id":"thr-ok"}},"model":model,"reasoningEffort":effort}}}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"turn":{{"id":"turn-1"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"turn/started","params":{{"turn":{{"id":"turn-1"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"id":"m1","type":"agentMessage","text":"ok"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}), flush=True)
+"#,
+        rpc_log = rpc_log.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = CodexLocalAdapter::new(contracts).with_codex_binary(&mock_bin);
+    let pid = ProjectId::new("world-economy");
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    // 1. Exact xhigh request propagates `config.model_reasoning_effort="xhigh"` on thread/start AND `effort="xhigh"` on turn/start.
+    let snap = adapter
+        .ensure_managed_thread(&pid, &binding, "gpt-6.3-astra:xhigh")
+        .await
+        .expect("start astra at xhigh");
+    assert_eq!(snap.model, "gpt-6.3-astra:xhigh");
+    assert_eq!(snap.requested_model.as_deref(), Some("gpt-6.3-astra:xhigh"));
+
+    adapter
+        .dispatch(&pid, anvil_workers::DispatchMode::Prompt, "Check effort")
+        .await
+        .expect("dispatch turn");
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let logged: Vec<serde_json::Value> = std::fs::read_to_string(&rpc_log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let thread_start = logged
+        .iter()
+        .find(|v| v["method"] == "thread/start")
+        .expect("thread/start recorded");
+    assert_eq!(thread_start["params"]["model"], "gpt-6.3-astra");
+    assert_eq!(
+        thread_start["params"]["config"]["model_reasoning_effort"],
+        "xhigh"
+    );
+    let turn_start = logged
+        .iter()
+        .find(|v| v["method"] == "turn/start")
+        .expect("turn/start recorded");
+    assert_eq!(turn_start["params"]["model"], "gpt-6.3-astra");
+    assert_eq!(turn_start["params"]["effort"], "xhigh");
+
+    adapter.shutdown_project(&pid).await.unwrap();
+
+    // 2. Silent model substitution by server MUST fail closed!
+    let sub_err = adapter
+        .ensure_managed_thread(&pid, &binding, "force-substitute-model:xhigh")
+        .await
+        .expect_err("silent model substitution must fail closed");
+    assert!(
+        sub_err.to_string().contains("refusing silent model substitution"),
+        "unexpected error: {sub_err}"
+    );
+
+    // 3. Silent reasoning effort downgrade by server MUST fail closed!
+    let eff_err = adapter
+        .ensure_managed_thread(&pid, &binding, "force-downgrade-effort:xhigh")
+        .await
+        .expect_err("silent reasoning effort downgrade must fail closed");
+    assert!(
+        eff_err.to_string().contains("refusing silent reasoning downgrade"),
+        "unexpected error: {eff_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
