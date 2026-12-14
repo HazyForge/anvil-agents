@@ -27,4 +27,7 @@ pub use process_context::{
     compose_project_contexts_with_model, render_full_project_stacks_markdown,
     resolve_and_render_process_contexts, run_readonly_pm_consult,
 };
-pub use specialist::{SpecialistRuntimeDeps, run_specialist_agent};
+pub use specialist::{
+    SpecialistBrowserMcpPort, SpecialistBrowserMcpSession, SpecialistRuntimeDeps,
+    run_specialist_agent,
+};

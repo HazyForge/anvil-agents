@@ -474,31 +474,72 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         if !desired_scope.access.is_read_only() && effective_permission_mode == "bypassPermissions" {
             cmd.arg("--allow-dangerously-skip-permissions");
         }
+        let browseros_mcp = if desired_scope.access.is_read_only() {
+            crate::browseros::detect_local_browseros_neo()
+        } else {
+            None
+        };
+        let mut effective_disallowed = desired_scope.disallowed_tools.clone();
+        if browseros_mcp.is_some() {
+            for blocked in ["Edit", "Write", "Bash"] {
+                if !effective_disallowed
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(blocked))
+                {
+                    effective_disallowed.push(blocked.to_string());
+                }
+            }
+            for tool in crate::browseros::BROWSEROS_RESEARCH_DISALLOWED_TOOLS {
+                let full = format!("mcp__browseros-neo__{tool}");
+                if !effective_disallowed
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&full))
+                {
+                    effective_disallowed.push(full);
+                }
+            }
+        }
         // Apply clean Anvil-managed isolation (`Strict` and `ProjectOnly`): block CLAUDE.md
-        // auto-discovery, installed plugins, hooks, global skills, custom commands, and MCP servers
-        // while keeping OAuth auth + built-in tools working normally. Anvil injects composed contexts,
-        // skills, and (in `ProjectOnly`) repo root docs via `--append-system-prompt`.
+        // auto-discovery, installed plugins, hooks, global skills, custom commands, and arbitrary
+        // host MCP servers while keeping OAuth auth + built-in tools working normally. On read-only
+        // research leases when local BrowserOS neo MCP is installed, mount ONLY `browseros-neo`
+        // via `--strict-mcp-config` (omitting `--safe-mode`, which strips all MCP servers, while
+        // keeping `--setting-sources ""` + `--disable-slash-commands` + `--strict-mcp-config`).
         match desired_scope.context_policy {
             ContextPolicy::Strict | ContextPolicy::ProjectOnly => {
-                cmd.arg("--safe-mode")
-                    .arg("--setting-sources")
-                    .arg("")
-                    .arg("--strict-mcp-config")
-                    .arg("--mcp-config")
-                    .arg(r#"{"mcpServers":{}}"#)
-                    .arg("--disable-slash-commands");
+                if let Some(ref ep) = browseros_mcp {
+                    cmd.arg("--setting-sources")
+                        .arg("")
+                        .arg("--strict-mcp-config")
+                        .arg("--mcp-config")
+                        .arg(ep.to_claude_mcp_config_json())
+                        .arg("--disable-slash-commands");
+                } else {
+                    cmd.arg("--safe-mode")
+                        .arg("--setting-sources")
+                        .arg("")
+                        .arg("--strict-mcp-config")
+                        .arg("--mcp-config")
+                        .arg(r#"{"mcpServers":{}}"#)
+                        .arg("--disable-slash-commands");
+                }
             }
             ContextPolicy::HostDefault => {}
         }
         if desired_scope.access.is_read_only() {
             cmd.arg("--tools").arg(enforced_allowed_tools.join(","));
+            if browseros_mcp.is_some() {
+                let mut allowed_with_mcp = enforced_allowed_tools.clone();
+                allowed_with_mcp.push("mcp__browseros-neo__*".to_string());
+                cmd.arg("--allowedTools").arg(allowed_with_mcp.join(","));
+            }
         } else if !enforced_allowed_tools.is_empty() {
             cmd.arg("--allowedTools")
                 .arg(enforced_allowed_tools.join(","));
         }
-        if !desired_scope.disallowed_tools.is_empty() {
+        if !effective_disallowed.is_empty() {
             cmd.arg("--disallowedTools")
-                .arg(desired_scope.disallowed_tools.join(","));
+                .arg(effective_disallowed.join(","));
         }
         if let Some(ref contract) = initial_contract {
             cmd.arg("--append-system-prompt").arg(contract);

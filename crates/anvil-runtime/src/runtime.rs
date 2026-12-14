@@ -16412,6 +16412,9 @@ fn build_pipeline_on_existing_bus(
                             .with_workers(workers)
                             .with_history(Arc::clone(&history))
                             .with_builder_questions(Arc::clone(&pm_builder_q_bridge))
+                            .with_browser_mcp(Arc::new(
+                                crate::browser::RuntimeSpecialistBrowserMcpPort,
+                            ))
                             .with_outbound(
                                 Arc::new(outbound_bus.clone()) as Arc<dyn OutboundPublisher>
                             );

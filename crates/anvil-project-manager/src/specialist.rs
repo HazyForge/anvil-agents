@@ -30,10 +30,57 @@ use crate::process_context::{
     resolve_and_render_process_contexts_with_history, run_readonly_pm_consult,
 };
 
+/// Live read-only/research BrowserOS neo MCP session attached for the duration of a single
+/// Specialist Agent run (dropping `_keepalive` tears down the MCP connection cleanly on return).
+pub struct SpecialistBrowserMcpSession {
+    pub backend_label: String,
+    pub tools: Vec<Arc<dyn Tool>>,
+    pub hooks: Vec<Arc<dyn Hook>>,
+    pub _keepalive: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+/// Pluggable bridge connecting Agent Hall research specialists to local signed-in BrowserOS neo
+/// MCP (implemented canonically in `anvil-runtime` reusing `connect_local_browseros_neo()` +
+/// `BrowserOsSessionHook`, strictly filtering out sensitive credential/payment/upload tools).
+#[async_trait]
+pub trait SpecialistBrowserMcpPort: Send + Sync {
+    async fn attach_research_browser(
+        &self,
+        profile_id: &str,
+        project_id: &str,
+    ) -> std::result::Result<SpecialistBrowserMcpSession, String>;
+}
+
+struct ArcHookAdapter(Arc<dyn Hook>);
+
+#[async_trait]
+impl Hook for ArcHookAdapter {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    async fn before_tool(
+        &self,
+        call: &mut ToolCall,
+        ctx: &RunContext,
+    ) -> harness::Result<ToolHookAction> {
+        self.0.before_tool(call, ctx).await
+    }
+
+    async fn after_tool(
+        &self,
+        call: &ToolCall,
+        output: &mut ToolOutput,
+        ctx: &RunContext,
+    ) -> harness::Result<HookAction> {
+        self.0.after_tool(call, output, ctx).await
+    }
+}
+
 /// Runtime dependencies passed to [`run_specialist_agent`] so attached reusable Process Contexts
 /// (`"project-stacks"`, `"pm-confer"`, `"schedule-self-tune"`, `"chat-archive"`, ...) can inject
 /// live project state / archived chat index and auto-register tools (`ask_project_manager`,
-/// `tune_schedule`, `search_past_chats`, ...).
+/// `tune_schedule`, `search_past_chats`, ...), and research specialists can drive BrowserOS neo MCP.
 #[derive(Clone)]
 pub struct SpecialistRuntimeDeps {
     pub registry: ProjectRegistry,
@@ -41,6 +88,7 @@ pub struct SpecialistRuntimeDeps {
     pub calling_schedule_id: Option<String>,
     pub history: Option<Arc<dyn HistoryStore>>,
     pub active_destination: Option<String>,
+    pub browser_mcp: Option<Arc<dyn SpecialistBrowserMcpPort>>,
 }
 
 impl SpecialistRuntimeDeps {
@@ -51,6 +99,7 @@ impl SpecialistRuntimeDeps {
             calling_schedule_id: None,
             history: None,
             active_destination: None,
+            browser_mcp: None,
         }
     }
 
@@ -71,6 +120,14 @@ impl SpecialistRuntimeDeps {
 
     pub fn with_active_destination(mut self, destination: Option<String>) -> Self {
         self.active_destination = destination;
+        self
+    }
+
+    pub fn with_browser_mcp(
+        mut self,
+        browser_mcp: Option<Arc<dyn SpecialistBrowserMcpPort>>,
+    ) -> Self {
+        self.browser_mcp = browser_mcp;
         self
     }
 }
@@ -1085,12 +1142,45 @@ where
     );
     let has_web_tools =
         profile_allows_tool(profile, "web_search") || profile_allows_tool(profile, "web_fetch");
-    if has_web_tools {
+    let wants_browser_mcp = profile_allows_tool(profile, "browseros")
+        || profile_allows_tool(profile, "browseros_neo")
+        || profile_allows_tool(profile, "browser")
+        || has_web_tools;
+
+    let mut attached_browser_session: Option<SpecialistBrowserMcpSession> = None;
+    if wants_browser_mcp
+        && let Some(port) = runtime_deps
+            .as_ref()
+            .and_then(|d| d.browser_mcp.as_ref())
+            .cloned()
+    {
+        match port
+            .attach_research_browser(&profile.id, target_project_id.as_str())
+            .await
+        {
+            Ok(session) if !session.tools.is_empty() => {
+                attached_browser_session = Some(session);
+            }
+            Ok(_) | Err(_) => {
+                // Gracefully fall back to standard web_search/web_fetch when BrowserOS neo
+                // is offline or not installed on this node.
+            }
+        }
+    }
+    let has_browser_mcp = attached_browser_session.is_some();
+
+    if has_web_tools || has_browser_mcp {
         system_prompt.push_str(
-            "\n## Web Research Evidence Rules\n\
-             - You have read-only public web tools (`web_search` / `web_fetch`).\n\
-             - Always cite exact primary URLs, fetch dates, and verified licensing/access terms directly from fetched pages.\n\
+            "\n## Web & Browser Research Evidence Rules\n\
+             - Always cite exact primary URLs, fetch dates, and verified licensing/access terms directly from fetched/viewed pages.\n\
              - Explicitly separate verified facts from unverified claims or gaps — never fabricate endpoints, coverage counts, or license URLs.\n",
+        );
+    }
+    if has_browser_mcp {
+        system_prompt.push_str(
+            "- You have live **BrowserOS neo** real-browser MCP tools (`neo_*`) available whenever plain `web_fetch` is blocked by browser checks, requires JS rendering, or needs interactive exploration of public registries/portals.\n\
+             - Browser etiquette: call `neo_name_session` early with a short task label, open your own tab (`neo_tabs` action `\"new\"`), prefer `neo_run` or `neo_navigate` + `neo_read`/`neo_snapshot`/`neo_grep`, and leave other users' tabs untouched.\n\
+             - Safety: NEVER attempt to solve or bypass a CAPTCHA/anti-bot verification gate, and NEVER attempt to access passwords, credentials, or payment methods. If a portal is gated behind a CAPTCHA or login wall, record that blocker honestly in `submit_report` and move on to open sources.\n",
         );
     }
     if !skills_md.is_empty() {
@@ -1166,11 +1256,23 @@ where
             Arc::clone(&acc_out_tokens),
             Arc::clone(&last_model_seen),
         ))
-        .max_turns(if has_web_tools {
-            MAX_SPECIALIST_WEB_TURNS
+        .max_turns(if has_web_tools || has_browser_mcp {
+            MAX_SPECIALIST_WEB_TURNS + if has_browser_mcp { 2 } else { 0 }
         } else {
             MAX_SPECIALIST_TURNS
         });
+
+    let _browser_mcp_keepalive = if let Some(session) = attached_browser_session {
+        for hook in session.hooks {
+            builder = builder.hook(ArcHookAdapter(hook));
+        }
+        for tool in session.tools {
+            builder = builder.tool_arc(tool);
+        }
+        Some(session._keepalive)
+    } else {
+        None
+    };
 
     let ws_opt: Option<PathBuf> = workspace_path.map(Path::to_path_buf);
 
@@ -2145,11 +2247,13 @@ mod tests {
         assert!(profile_allows_tool(&default_profile, "read_file"));
         assert!(!profile_allows_tool(&default_profile, "web_search"));
         assert!(!profile_allows_tool(&default_profile, "web_fetch"));
+        assert!(!profile_allows_tool(&default_profile, "browseros"));
 
         let web_profile = AgentProfile::new_global("researcher", "Researcher", "Web research", "Research")
-            .with_allowed_tools(["web_search", "web_fetch", "read_file"]);
+            .with_allowed_tools(["web_search", "web_fetch", "browseros", "read_file"]);
         assert!(profile_allows_tool(&web_profile, "web_search"));
         assert!(profile_allows_tool(&web_profile, "web_fetch"));
+        assert!(profile_allows_tool(&web_profile, "browseros"));
         assert!(profile_allows_tool(&web_profile, "read_file"));
         assert!(!profile_allows_tool(&web_profile, "git_diff"));
     }

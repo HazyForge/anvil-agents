@@ -7,6 +7,7 @@
 
 pub mod agy_local;
 pub mod agy_sessions;
+pub mod browseros;
 pub mod claude_local;
 pub mod claude_sessions;
 pub mod codex_local;
@@ -32,6 +33,10 @@ pub use agy_local::{
 pub use agy_sessions::{
     default_agy_summaries_db, discover_agy_external_sessions, parse_agy_timestamp,
     workspace_uris_match,
+};
+pub use browseros::{
+    BROWSEROS_RESEARCH_ALLOWED_TOOLS, BROWSEROS_RESEARCH_DISALLOWED_TOOLS,
+    LocalBrowserOsEndpoint, detect_local_browseros_neo,
 };
 pub use claude_local::{
     ClaudeLocalAdapter, DEFAULT_CLAUDE_MODEL, extract_claude_result_usage, normalize_claude_model,
@@ -80,7 +85,7 @@ pub use skills::{
     AvailableSkillInfo, BuilderLaunchScope, ResolvedSkill, apply_launch_scope_extra_env,
     describe_harness_isolation, discover_available_skills, read_project_root_instructions,
     render_composed_skills_markdown, resolve_skill_sources, stage_codex_ephemeral_isolated_home,
-    stage_codex_isolated_home, stage_pi_isolated_agent_dir,
+    stage_codex_isolated_home, stage_pi_isolated_agent_dir, stage_pi_isolated_agent_dir_with_mcp,
 };
 pub use types::{
     BuilderQuestionAnswer, BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution,

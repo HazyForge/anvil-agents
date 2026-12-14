@@ -35,7 +35,9 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::process_context::{compose_project_contexts, compose_project_contexts_with_model};
-use crate::specialist::{SpecialistRuntimeDeps, run_specialist_agent};
+use crate::specialist::{
+    SpecialistBrowserMcpPort, SpecialistRuntimeDeps, run_specialist_agent,
+};
 
 const MAX_NEGOTIATION_ROUNDS: u8 = 2;
 const PROJECT_FLOOR_MAX_TURNS: usize = 12;
@@ -504,6 +506,7 @@ pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
     system_ops: Option<Arc<dyn ProjectSystemOpsPort>>,
     human_trier: Option<Arc<dyn ProjectHumanTrierPort>>,
     builder_questions: Option<Arc<dyn ProjectBuilderQuestionPort>>,
+    browser_mcp: Option<Arc<dyn SpecialistBrowserMcpPort>>,
     history: Option<Arc<dyn HistoryStore>>,
     last_chat_destination: Mutex<HashMap<ProjectId, String>>,
     pm_inboxes: Mutex<HashMap<ProjectId, Arc<PmInboxState>>>,
@@ -522,6 +525,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             system_ops: None,
             human_trier: None,
             builder_questions: None,
+            browser_mcp: None,
             history: None,
             last_chat_destination: Mutex::new(HashMap::new()),
             pm_inboxes: Mutex::new(HashMap::new()),
@@ -673,6 +677,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
 
     pub fn with_human_trier(mut self, human_trier: Arc<dyn ProjectHumanTrierPort>) -> Self {
         self.human_trier = Some(human_trier);
+        self
+    }
+
+    pub fn with_browser_mcp(mut self, browser_mcp: Arc<dyn SpecialistBrowserMcpPort>) -> Self {
+        self.browser_mcp = Some(browser_mcp);
         self
     }
 
@@ -1972,6 +1981,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let spec_building_models = self.building_models.clone();
             let w_opt = self.workers.clone();
             let hist_opt = self.history.clone();
+            let browser_mcp_opt = self.browser_mcp.clone();
             let spec_dest = active_chat_dest.clone();
             let ev_tx = events.clone();
             builder = builder.tool_fn(
@@ -2005,6 +2015,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let spec_building_models = spec_building_models.clone();
                     let w_opt = w_opt.clone();
                     let hist_opt = hist_opt.clone();
+                    let browser_mcp_opt = browser_mcp_opt.clone();
                     let spec_dest = spec_dest.clone();
                     let ev_tx = ev_tx.clone();
                     async move {
@@ -2076,7 +2087,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 SpecialistRuntimeDeps::new(reg.clone())
                                     .with_workers(w_opt.clone())
                                     .with_history(hist_opt.clone())
-                                    .with_active_destination(Some(spec_dest.clone())),
+                                    .with_active_destination(Some(spec_dest.clone()))
+                                    .with_browser_mcp(browser_mcp_opt.clone()),
                             ),
                             &ev_tx,
                         )
@@ -2126,9 +2138,9 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "type": ["array", "null"],
                                 "items": {
                                     "type": "string",
-                                    "enum": ["git_diff", "read_file", "list_files", "grep", "run_check_command", "web_search", "web_fetch"]
+                                    "enum": ["git_diff", "read_file", "list_files", "grep", "run_check_command", "web_search", "web_fetch", "browseros"]
                                 },
-                                "description": "Strictly read-only tools enabled for this agent. Include 'web_search' and 'web_fetch' for public internet research agents."
+                                "description": "Strictly read-only tools enabled for this agent. Include 'web_search', 'web_fetch', and/or 'browseros' for public internet & BrowserOS neo real-browser MCP research agents."
                             },
                             "allowed_commands": {
                                 "type": ["array", "null"],
@@ -2171,7 +2183,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let reg = reg.clone();
                     let pid = pid.clone();
                     async move {
-                        const VALID_SPECIALIST_TOOLS: [&str; 7] = [
+                        const VALID_SPECIALIST_TOOLS: [&str; 8] = [
                             "git_diff",
                             "read_file",
                             "list_files",
@@ -2179,6 +2191,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "run_check_command",
                             "web_search",
                             "web_fetch",
+                            "browseros",
                         ];
                         let action = args["action"]
                             .as_str()
@@ -6163,7 +6176,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                                         .with_history(self.history.clone())
                                         .with_active_destination(Some(
                                             self.active_destination_for(&project_id),
-                                        )),
+                                        ))
+                                        .with_browser_mcp(self.browser_mcp.clone()),
                                 ),
                                 events,
                             )
@@ -7027,7 +7041,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             .with_workers(self.workers.clone())
             .with_calling_schedule_id(calling_schedule.as_ref().map(|t| t.id.clone()))
             .with_history(self.history.clone())
-            .with_active_destination(Some(self.active_destination_for(&req.project_id)));
+            .with_active_destination(Some(self.active_destination_for(&req.project_id)))
+            .with_browser_mcp(self.browser_mcp.clone());
 
         let spec_ctx = format!(
             "Wake Ping From Global Scheduler / Hook: source=`{}` ({}) | reason=`{}`\n\

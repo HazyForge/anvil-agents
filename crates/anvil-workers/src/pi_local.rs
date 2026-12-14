@@ -27,7 +27,7 @@ use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
 use crate::skills::{
     BuilderLaunchScope, apply_launch_scope_extra_env, resolve_skill_sources,
-    stage_pi_isolated_agent_dir,
+    stage_pi_isolated_agent_dir, stage_pi_isolated_agent_dir_with_mcp,
 };
 use crate::types::{
     BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution, CanonicalThreadEvent,
@@ -514,18 +514,31 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .arg(&ext_path)
             .arg("--name")
             .arg(format!("anvil-{project_id}"));
+        let browseros_ep = if desired_scope.access.is_read_only() {
+            crate::browseros::detect_local_browseros_neo()
+        } else {
+            None
+        };
+        let mut browseros_mcp_loaded = false;
         match desired_scope.context_policy {
             ContextPolicy::Strict | ContextPolicy::ProjectOnly => {
-                if let Ok(agent_dir) =
-                    stage_pi_isolated_agent_dir(&self.managed_sessions_root, project_id.as_str())
-                {
+                if let Ok((agent_dir, mcp_written)) = stage_pi_isolated_agent_dir_with_mcp(
+                    &self.managed_sessions_root,
+                    project_id.as_str(),
+                    browseros_ep.as_ref(),
+                ) {
                     cmd.arg("--agent-dir").arg(agent_dir);
+                    browseros_mcp_loaded = mcp_written;
                 }
                 cmd.arg("--no-context-files")
                     .arg("--no-skills")
-                    .arg("--no-mcp")
                     .arg("--no-extensions")
                     .arg("--no-prompt-templates");
+                if browseros_mcp_loaded {
+                    cmd.arg("--extension").arg("builtin:mcp");
+                } else {
+                    cmd.arg("--no-mcp");
+                }
             }
             ContextPolicy::HostDefault => {}
         }
@@ -539,8 +552,11 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         for skill in resolve_skill_sources(Some(&ws_path), &desired_scope.skills) {
             cmd.arg("--skill").arg(skill.path);
         }
-        let enforced_allowed_tools =
-            pi_effective_allowed_tools_with_web(&desired_scope, web_ext_loaded);
+        let enforced_allowed_tools = pi_effective_allowed_tools_with_web(
+            &desired_scope,
+            web_ext_loaded,
+            browseros_mcp_loaded,
+        );
         if !enforced_allowed_tools.is_empty() {
             cmd.arg("--tools").arg(enforced_allowed_tools.join(","));
         }
@@ -1019,8 +1035,9 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
 }
 
 fn is_pi_read_only_tool(tool: &str) -> bool {
-    matches!(
-        tool.trim().to_ascii_lowercase().as_str(),
+    let lower = tool.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
         "read"
             | "grep"
             | "find"
@@ -1029,7 +1046,18 @@ fn is_pi_read_only_tool(tool: &str) -> bool {
             | "fetch_content"
             | "get_search_content"
             | "code_search"
-    )
+    ) {
+        return true;
+    }
+    if let Some(rest) = lower
+        .strip_prefix("mcp__browseros_neo__")
+        .or_else(|| lower.strip_prefix("mcp__browseros-neo__"))
+    {
+        return !crate::browseros::BROWSEROS_RESEARCH_DISALLOWED_TOOLS
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(rest));
+    }
+    false
 }
 
 fn discover_pi_web_access_extension() -> Option<PathBuf> {
@@ -1061,6 +1089,7 @@ fn validate_pi_launch_scope(scope: &BuilderLaunchScope) -> Result<()> {
 fn pi_effective_allowed_tools_with_web(
     scope: &BuilderLaunchScope,
     web_ext_loaded: bool,
+    browseros_mcp_loaded: bool,
 ) -> Vec<String> {
     if scope.access.is_read_only() {
         if scope.allowed_tools.is_empty() {
@@ -1075,6 +1104,9 @@ fn pi_effective_allowed_tools_with_web(
                         defaults.push(web_tool.into());
                     }
                 }
+            }
+            if browseros_mcp_loaded {
+                defaults.push("mcp__browseros_neo__*".into());
             }
             defaults
         } else {

@@ -468,6 +468,40 @@ pub async fn connect_local_browseros_neo() -> std::result::Result<McpClient, Str
     Ok(client.with_prefix("neo_"))
 }
 
+/// Canonical runtime implementation of [`anvil_project_manager::SpecialistBrowserMcpPort`] that
+/// attaches safe, research-scoped BrowserOS neo MCP tools (`neo_*`) + [`BrowserOsSessionHook`]
+/// to Agent Hall specialists while excluding sensitive credential/payment/upload tools.
+pub struct RuntimeSpecialistBrowserMcpPort;
+
+#[async_trait]
+impl anvil_project_manager::SpecialistBrowserMcpPort for RuntimeSpecialistBrowserMcpPort {
+    async fn attach_research_browser(
+        &self,
+        _profile_id: &str,
+        _project_id: &str,
+    ) -> std::result::Result<anvil_project_manager::SpecialistBrowserMcpSession, String> {
+        let client = connect_local_browseros_neo().await?;
+        let tools: Vec<Arc<dyn Tool>> = client
+            .tools()
+            .iter()
+            .filter(|t| {
+                let rn = t.remote_name().trim().to_ascii_lowercase();
+                anvil_workers::BROWSEROS_RESEARCH_ALLOWED_TOOLS
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&rn))
+            })
+            .map(|t| Arc::new(t.clone()) as Arc<dyn Tool>)
+            .collect();
+        let keepalive: Arc<dyn std::any::Any + Send + Sync> = Arc::new(client);
+        Ok(anvil_project_manager::SpecialistBrowserMcpSession {
+            backend_label: "browseros-neo".to_string(),
+            tools,
+            hooks: vec![Arc::new(BrowserOsSessionHook::new("neo_")) as Arc<dyn Hook>],
+            _keepalive: keepalive,
+        })
+    }
+}
+
 struct ManagedBrowserProcess {
     browser_path: String,
     cdp_port: u16,

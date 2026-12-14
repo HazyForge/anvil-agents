@@ -10,16 +10,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anvil_protocol::{NodePlatform, ToolchainInfo};
-
-/// Detected local BrowserOS neo MCP connection endpoint (HTTP or WSL stdio bridge).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LocalBrowserOsEndpoint {
-    Http(String),
-    WslStdioBridge {
-        node_exe: String,
-        bridge_path: String,
-    },
-}
+pub use anvil_workers::{LocalBrowserOsEndpoint, detect_local_browseros_neo};
 
 /// Probe this machine's OS, architecture, environment (e.g. `wsl`, `archlinux`, `ubuntu`, `macos`),
 /// installed toolchains/capabilities (e.g. `ios`, `xcode`, `swift`, `rust`, `docker`, `gpu`,
@@ -517,37 +508,6 @@ pub fn detect_local_xvfb_binary() -> Option<String> {
 }
 
 /// Detect whether signed-in BrowserOS neo MCP is configured or reachable via WSL bridge on this host.
-pub fn detect_local_browseros_neo() -> Option<LocalBrowserOsEndpoint> {
-    if let Ok(url) = std::env::var("BROWSEROS_MCP_URL") {
-        let trimmed = url.trim();
-        if !trimmed.is_empty() {
-            return Some(LocalBrowserOsEndpoint::Http(trimmed.to_string()));
-        }
-    }
-
-    if let Ok(home) = std::env::var("HOME") {
-        let bridge = PathBuf::from(&home).join(".local/share/browseros-neo-mcp/windows-bridge.cjs");
-        if bridge.is_file() {
-            let node_candidates = [
-                "/mnt/c/nvm4w/nodejs/node.exe",
-                "/mnt/c/Program Files/nodejs/node.exe",
-            ];
-            let node_exe = node_candidates
-                .iter()
-                .find(|p| Path::new(p).is_file())
-                .map(|s| (*s).to_string())
-                .or_else(|| find_binary_on_path("node.exe"));
-            if let Some(node_exe) = node_exe {
-                return Some(LocalBrowserOsEndpoint::WslStdioBridge {
-                    node_exe,
-                    bridge_path: bridge.to_string_lossy().into_owned(),
-                });
-            }
-        }
-    }
-    None
-}
-
 /// Apply operator add/remove mutations onto a [`NodePlatform`], returning the updated platform.
 pub fn apply_capability_updates(
     mut platform: NodePlatform,

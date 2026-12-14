@@ -518,6 +518,11 @@ fn stage_codex_isolated_home_at(
         cfg.push_str("apps = false\n");
         cfg.push_str("skip_host_skill_discovery = true\n");
     }
+    if scope.access.is_read_only()
+        && let Some(browseros) = crate::browseros::detect_local_browseros_neo()
+    {
+        cfg.push_str(&browseros.to_codex_config_toml_section(true));
+    }
     std::fs::write(staged.join("config.toml"), cfg).map_err(WorkerError::Io)?;
 
     Ok(staged.to_path_buf())
@@ -527,6 +532,16 @@ fn stage_codex_isolated_home_at(
 /// catalogs from `~/.pi/agent`, with an empty `settings.json` (`{}`) and zero host `AGENTS.md`,
 /// `SYSTEM.md`, global npm packages, global extensions, or global skills.
 pub fn stage_pi_isolated_agent_dir(managed_root: &Path, bucket: &str) -> Result<PathBuf> {
+    stage_pi_isolated_agent_dir_with_mcp(managed_root, bucket, None).map(|(p, _)| p)
+}
+
+/// Stage an isolated `PI_CODING_AGENT_DIR` optionally writing an Anvil-vetted `mcp.json` containing
+/// ONLY local BrowserOS neo MCP (with credentials/payments/upload hidden) for read-only research.
+pub fn stage_pi_isolated_agent_dir_with_mcp(
+    managed_root: &Path,
+    bucket: &str,
+    browseros_endpoint: Option<&crate::browseros::LocalBrowserOsEndpoint>,
+) -> Result<(PathBuf, bool)> {
     let staged = managed_root.join(bucket).join("pi-agent-dir");
     std::fs::create_dir_all(&staged)?;
 
@@ -543,7 +558,16 @@ pub fn stage_pi_isolated_agent_dir(managed_root: &Path, bucket: &str) -> Result<
 
     // Empty settings.json prevents auto-loading user-level pi npm packages/extensions.
     std::fs::write(staged.join("settings.json"), "{}\n").map_err(WorkerError::Io)?;
-    Ok(staged)
+
+    let mcp_path = staged.join("mcp.json");
+    let mcp_written = if let Some(ep) = browseros_endpoint {
+        std::fs::write(&mcp_path, ep.to_pi_mcp_json(true)).map_err(WorkerError::Io)?;
+        true
+    } else {
+        let _ = std::fs::remove_file(&mcp_path);
+        false
+    };
+    Ok((staged, mcp_written))
 }
 
 #[cfg(test)]
