@@ -59,15 +59,15 @@ export const SearchPalette: React.FC<SearchPaletteProps> = ({
   const matchingChats = snapshot.chats.filter(
     (c) =>
       !qLower ||
-      c.title.toLowerCase().includes(qLower) ||
-      c.last_preview.toLowerCase().includes(qLower)
+      (c.title ?? "").toLowerCase().includes(qLower) ||
+      (c.last_preview ?? "").toLowerCase().includes(qLower)
   );
   const matchingProjects = snapshot.projects.filter(
     (p) =>
       !qLower ||
-      p.name.toLowerCase().includes(qLower) ||
-      p.project_id.toLowerCase().includes(qLower) ||
-      p.summary.toLowerCase().includes(qLower)
+      (p.name ?? "").toLowerCase().includes(qLower) ||
+      (p.project_id ?? "").toLowerCase().includes(qLower) ||
+      (p.summary ?? "").toLowerCase().includes(qLower)
   );
 
   return (

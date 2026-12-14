@@ -97,8 +97,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   const supersededStatusByKey = useMemo(() => {
     const map = new Map<string, string>();
-    for (const msg of snapshot.messages) {
-      for (const w of msg.widgets) {
+    for (const msg of snapshot.messages ?? []) {
+      for (const w of msg.widgets ?? []) {
         if (w.widget === "queue_receipt" && w.supersedes_key) {
           map.set(w.supersedes_key, w.status.toLowerCase());
         }
@@ -117,8 +117,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   const inlineOpenPromptIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const msg of snapshot.messages) {
-      for (const w of msg.widgets) {
+    for (const msg of snapshot.messages ?? []) {
+      for (const w of msg.widgets ?? []) {
         if (w.widget === "question_prompt" && w.status === "pending") {
           ids.add(w.prompt_id);
         }
@@ -156,7 +156,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         value: snapshot.cluster.self_node.node_id,
         label: `${snapshot.cluster.self_node.label} (this daemon)`,
       });
-      for (const peer of snapshot.cluster.peers) {
+      for (const peer of snapshot.cluster.peers ?? []) {
         opts.push({
           value: peer.node_id,
           label: `${peer.label}${peer.online ? "" : " (offline)"}`,
@@ -490,9 +490,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           <ChatMarkdown content={msg.content} />
                         </div>
 
-                        {msg.widgets.length > 0 && (
+                        {(msg.widgets ?? []).length > 0 && (
                           <div className="assistant-widgets">
-                            {msg.widgets.map((w) =>
+                            {(msg.widgets ?? []).map((w) =>
                               w.widget === "queue_receipt" ? (
                                 <QueueReceiptCard
                                   key={w.receipt_key}
@@ -646,7 +646,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     </span>
                   </div>
                   <div className="pending-banner-actions">
-                    {item.choices.slice(0, 4).map((choice, idx) => (
+                    {(item.choices ?? []).slice(0, 4).map((choice, idx) => (
                       <button
                         key={choice}
                         type="button"

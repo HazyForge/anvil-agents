@@ -93,11 +93,11 @@ export const QuotasModal: React.FC<QuotasModalProps> = ({
         <div className="modal-body">
           <div className="modal-stack">
             <div className="section-label">Subscription Quotas</div>
-            {!quotas || quotas.subscriptions.length === 0 ? (
+            {!quotas || (quotas.subscriptions ?? []).length === 0 ? (
               <div className="drawer-empty">No subscription telemetry reported yet.</div>
             ) : (
               <div className="quota-grid">
-                {quotas.subscriptions.map((sub) => (
+                {(quotas.subscriptions ?? []).map((sub) => (
                   <div key={sub.provider} className="telemetry-card">
                     <div className="telemetry-head">
                       <div>
@@ -112,7 +112,7 @@ export const QuotasModal: React.FC<QuotasModalProps> = ({
                       </span>
                     </div>
                     {sub.error && <div className="probe-line warn">{sub.error}</div>}
-                    {sub.windows.map((w) => {
+                    {(sub.windows ?? []).map((w) => {
                       const rem = Math.max(0, Math.min(100, w.remaining_percent));
                       return (
                         <div key={w.id} className="meter-row">
@@ -140,11 +140,11 @@ export const QuotasModal: React.FC<QuotasModalProps> = ({
             )}
 
             <div className="section-label">Cluster Nodes</div>
-            {!resources || resources.nodes.length === 0 ? (
+            {!resources || (resources.nodes ?? []).length === 0 ? (
               <div className="drawer-empty">No cluster node telemetry reported yet.</div>
             ) : (
               <div className="quota-grid">
-                {resources.nodes.map((node) => (
+                {(resources.nodes ?? []).map((node) => (
                   <div key={node.node_id} className="telemetry-card">
                     <div className="telemetry-head">
                       <div className="peer-tile-head">

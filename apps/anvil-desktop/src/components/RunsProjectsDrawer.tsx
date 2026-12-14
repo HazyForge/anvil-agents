@@ -160,9 +160,9 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
 
                       {run.summary && <p className="run-summary">{run.summary}</p>}
 
-                      {run.plan_items.length > 0 && (
+                      {(run.plan_items ?? []).length > 0 && (
                         <ul className="run-plan-list">
-                          {run.plan_items.slice(0, 5).map((item, idx) => (
+                          {(run.plan_items ?? []).slice(0, 5).map((item, idx) => (
                             <li key={idx}>{item}</li>
                           ))}
                         </ul>
@@ -528,7 +528,7 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
                   </div>
                   <p className="inbox-card-body">{item.question || item.content}</p>
                   <div className="inbox-card-actions">
-                    {item.choices.map((c, idx) => (
+                    {(item.choices ?? []).map((c, idx) => (
                       <button
                         key={c}
                         type="button"
@@ -538,7 +538,7 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
                         {c}
                       </button>
                     ))}
-                    {item.choices.length === 0 && (
+                    {(item.choices ?? []).length === 0 && (
                       <div className="work-item-steer" style={{ width: "100%" }}>
                         <input
                           type="text"

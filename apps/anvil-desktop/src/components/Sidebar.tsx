@@ -25,11 +25,13 @@ interface SidebarProps {
 }
 
 function formatCompactQuota(quotas?: SubscriptionQuotasSnapshot | null): string {
-  if (!quotas || quotas.subscriptions.length === 0) return "Quotas & Nodes";
+  const subs = quotas?.subscriptions ?? [];
+  if (subs.length === 0) return "Quotas & Nodes";
   const parts: string[] = [];
-  for (const sub of quotas.subscriptions) {
-    if (sub.status !== "ok" || sub.windows.length === 0) continue;
-    const minRem = sub.windows.reduce((acc, w) => Math.min(acc, w.remaining_percent), 100);
+  for (const sub of subs) {
+    const windows = sub.windows ?? [];
+    if (sub.status !== "ok" || windows.length === 0) continue;
+    const minRem = windows.reduce((acc, w) => Math.min(acc, w.remaining_percent), 100);
     const short =
       sub.provider === "google-ai-ultra"
         ? "G"

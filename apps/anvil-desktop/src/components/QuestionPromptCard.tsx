@@ -78,10 +78,11 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
 
   const collectAnswers = (): { answers: QuestionAnswerDto[]; missing: number } => {
     let missing = 0;
-    const answers: QuestionAnswerDto[] = prompt.questions.map((q) => {
+    const answers: QuestionAnswerDto[] = (prompt.questions ?? []).map((q) => {
       const selected = selections[q.id] ?? [];
+      const options = q.options ?? [];
       const useOther =
-        q.options.length === 0 ||
+        options.length === 0 ||
         Boolean(otherActive[q.id]) ||
         Boolean((otherInputs[q.id] ?? "").trim());
       const otherTrimmed = useOther ? (otherInputs[q.id] ?? "").trim() : "";
@@ -108,7 +109,7 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
       setErrorText(
         missing === 1
           ? "Please select an option or enter a custom answer."
-          : `Please answer all ${prompt.questions.length} questions before submitting.`
+          : `Please answer all ${(prompt.questions ?? []).length} questions before submitting.`
       );
       return;
     }
@@ -137,7 +138,7 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
   };
 
   const resolvedMap = new Map<string, QuestionAnswerDto>();
-  for (const ans of prompt.answers) {
+  for (const ans of prompt.answers ?? []) {
     resolvedMap.set(ans.question_id, ans);
   }
 
@@ -175,16 +176,17 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
       {prompt.summary && <div className="qp-summary">{prompt.summary}</div>}
 
       <div className="qp-questions">
-        {prompt.questions.map((q, qIdx) => {
+        {(prompt.questions ?? []).map((q, qIdx) => {
+          const options = q.options ?? [];
           const chosen = selections[q.id] ?? [];
           const isOtherOn =
-            q.options.length === 0 ||
+            options.length === 0 ||
             Boolean(otherActive[q.id]) ||
-            (q.multi_select && Boolean((otherInputs[q.id] ?? "").trim()));
+            (Boolean(q.multi_select) && Boolean((otherInputs[q.id] ?? "").trim()));
           const resolvedAns = resolvedMap.get(q.id);
           const resolvedVals = resolvedAns
             ? [
-                ...resolvedAns.selected,
+                ...(resolvedAns.selected ?? []),
                 ...(resolvedAns.other_text ? [resolvedAns.other_text] : []),
               ]
             : [];
@@ -196,7 +198,7 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
                 <span className="qp-q-text">{q.question}</span>
                 {isPending && (
                   <span className="qp-q-hint">
-                    {q.options.length === 0
+                    {options.length === 0
                       ? q.is_secret
                         ? "Secret input"
                         : "Free response"
@@ -209,7 +211,7 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
 
               {isPending ? (
                 <div className="qp-options">
-                  {q.options.map((opt) => {
+                  {options.map((opt) => {
                     const selected = chosen.includes(opt.label);
                     return (
                       <button
@@ -241,9 +243,9 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
                     );
                   })}
 
-                  {(q.allow_other || q.options.length === 0) && (
+                  {(q.allow_other || options.length === 0) && (
                     <div className="qp-other-wrap">
-                      {q.options.length > 0 && (
+                      {options.length > 0 && (
                         <button
                           type="button"
                           className={`qp-option${isOtherOn ? " selected" : ""}`}
@@ -268,7 +270,7 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
                             placeholder={
                               q.is_secret
                                 ? "Enter secret value…"
-                                : q.options.length > 0
+                                : options.length > 0
                                   ? "Type custom answer…"
                                   : "Type your answer…"
                             }
@@ -342,7 +344,7 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
           >
             {busyAction === "dismiss" ? "Dismissing…" : "Dismiss"}
           </button>
-          {draftAnswers.some((a) => a.selected.length > 0 || a.other_text) &&
+          {draftAnswers.some((a) => (a.selected ?? []).length > 0 || a.other_text) &&
             missingCount > 0 && (
               <span className="qp-remaining">{missingCount} remaining</span>
             )}

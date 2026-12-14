@@ -117,7 +117,8 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
     setKind(g.kind);
     setAutonomy(g.autonomy);
     setPriority(g.priority);
-    setTargetScope(g.target_projects.length === 0 ? "*" : g.target_projects.join(", "));
+    const tp = g.target_projects ?? [];
+    setTargetScope(tp.length === 0 ? "*" : tp.join(", "));
     setShowForm(true);
   };
 
@@ -385,7 +386,10 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                         <div className="telemetry-title">{g.title}</div>
                         <div className="telemetry-sub">
                           {g.kind} · scope{" "}
-                          {g.target_projects.length === 0 ? "*" : g.target_projects.join(",")} ·{" "}
+                          {(g.target_projects ?? []).length === 0
+                            ? "*"
+                            : (g.target_projects ?? []).join(",")}{" "}
+                          ·{" "}
                           {g.dispatch_count} runs · {g.completed_count} done · {g.vetoed_count}{" "}
                           vetoed
                         </div>

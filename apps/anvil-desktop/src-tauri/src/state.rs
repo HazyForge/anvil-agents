@@ -840,11 +840,13 @@ impl DesktopStateStore {
                 preferred_model,
                 builder_paused,
                 stack_revision,
+                ..
             } => {
                 let existing = self.projects.get(&project_id);
                 let active_work_title = existing.and_then(|p| p.active_work_title.clone());
                 let queued_count = existing.map(|p| p.queued_count).unwrap_or(0);
                 let replicas = existing.map(|p| p.replicas.clone()).unwrap_or_default();
+                let recovery_assessment = existing.and_then(|p| p.recovery_assessment.clone());
                 self.projects.insert(
                     project_id.clone(),
                     ProjectOverviewDto {
@@ -862,6 +864,7 @@ impl DesktopStateStore {
                         active_work_title,
                         queued_count,
                         replicas,
+                        recovery_assessment,
                     },
                 );
             }
@@ -885,6 +888,7 @@ impl DesktopStateStore {
                 prompt,
                 agent_name,
                 origin,
+                ..
             } => {
                 let items = self.work_items.entry(project_id.clone()).or_default();
                 items.insert(
@@ -1861,6 +1865,7 @@ mod tests {
                 model: None,
                 input_tokens: 0,
                 output_tokens: 0,
+                metadata_json: None,
             },
         ));
         assert!(replay_notifs.is_empty());
@@ -1888,6 +1893,7 @@ mod tests {
                 model: None,
                 input_tokens: 0,
                 output_tokens: 0,
+                metadata_json: None,
             },
         ));
         assert_eq!(live_notifs.len(), 1);
@@ -1941,6 +1947,9 @@ mod tests {
                 status: "running".into(),
                 active_tool: Some("cargo test".into()),
                 rolling_summary: "Running tests".into(),
+                active_turn_id: None,
+                provider_backoff: None,
+                thread_json: None,
             },
         ));
         let done_notifs = store.apply_envelope(make_env(
@@ -1957,6 +1966,9 @@ mod tests {
                 status: "completed".into(),
                 active_tool: None,
                 rolling_summary: "All 14 tests passed".into(),
+                active_turn_id: None,
+                provider_backoff: None,
+                thread_json: None,
             },
         ));
         assert_eq!(done_notifs.len(), 1);

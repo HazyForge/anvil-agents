@@ -407,7 +407,7 @@ export const ConnectionsModal: React.FC<ConnectionsModalProps> = ({
                       <div className="peer-addr">{snapshot.cluster.self_advertise_addr}</div>
                     </div>
 
-                    {snapshot.cluster.peers.map((peer) => (
+                    {(snapshot.cluster.peers ?? []).map((peer) => (
                       <div key={peer.node_id} className="peer-tile">
                         <div className="peer-tile-head">
                           <span className={`proj-dot ${peer.online ? "online" : "offline"}`} />

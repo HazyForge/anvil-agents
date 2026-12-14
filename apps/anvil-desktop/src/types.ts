@@ -108,7 +108,7 @@ export interface ClusterStatus {
   leader_addr?: string | null;
   head_cursor: EventCursor;
   failover_policy: string;
-  peers: PeerInfo[];
+  peers?: PeerInfo[];
 }
 
 export interface DiscoveredMeshPeer {
@@ -184,15 +184,15 @@ export interface StructuredQuestionDto {
   id: string;
   header?: string | null;
   question: string;
-  options: QuestionOptionDto[];
-  multi_select: boolean;
-  allow_other: boolean;
-  is_secret: boolean;
+  options?: QuestionOptionDto[];
+  multi_select?: boolean;
+  allow_other?: boolean;
+  is_secret?: boolean;
 }
 
 export interface QuestionAnswerDto {
   question_id: string;
-  selected: string[];
+  selected?: string[];
   other_text?: string | null;
 }
 
@@ -206,9 +206,9 @@ export interface QuestionPromptDto {
   worker_id?: string | null;
   thread_id?: string | null;
   destination?: string | null;
-  questions: StructuredQuestionDto[];
+  questions?: StructuredQuestionDto[];
   status: QuestionPromptStatus;
-  answers: QuestionAnswerDto[];
+  answers?: QuestionAnswerDto[];
   resolved_by?: string | null;
   created_at: string;
   resolved_at?: string | null;
@@ -256,7 +256,7 @@ export interface PendingReplyItem {
   title?: string | null;
   content: string;
   question?: string | null;
-  choices: string[];
+  choices?: string[];
   question_prompt?: QuestionPromptDto | null;
   created_at: string;
   resolved: boolean;
@@ -332,7 +332,7 @@ export interface ProjectOverviewDto {
   project_id: string;
   name: string;
   summary: string;
-  aliases: string[];
+  aliases?: string[];
   workspace_host?: string | null;
   workspace_path?: string | null;
   host_status: WorkspaceHostStatus;
@@ -420,7 +420,7 @@ export interface RuntimeProfileDto {
   profile_id?: string;
   name: string;
   description: string;
-  tags: string[];
+  tags?: string[];
   is_active?: boolean;
 }
 
@@ -443,20 +443,20 @@ export interface QuotaWindowDto {
 export interface SubscriptionQuotaDto {
   provider: string;
   display_name: string;
-  harnesses: string[];
+  harnesses?: string[];
   status: string;
   account?: string | null;
   plan?: string | null;
   source_node: string;
   error?: string | null;
-  windows: QuotaWindowDto[];
+  windows?: QuotaWindowDto[];
   fetched_at: string;
 }
 
 export interface SubscriptionQuotasSnapshot {
   fetched_at: string;
   cached: boolean;
-  subscriptions: SubscriptionQuotaDto[];
+  subscriptions?: SubscriptionQuotaDto[];
 }
 
 export interface NodeResourceSnapshot {
@@ -480,14 +480,14 @@ export interface NodeResourceSnapshot {
   disk_reserved_bytes?: number;
   active_builders: number;
   active_builders_known?: boolean;
-  active_harnesses: string[];
+  active_harnesses?: string[];
   sampled_at: string;
   error?: string | null;
 }
 
 export interface ClusterResourcesSnapshot {
   sampled_at: string;
-  nodes: NodeResourceSnapshot[];
+  nodes?: NodeResourceSnapshot[];
 }
 
 export type GlobalGoalKind = "milestone" | "evergreen";
@@ -520,7 +520,7 @@ export interface GlobalGoalDto {
   kind: GlobalGoalKind;
   status: GlobalGoalStatus;
   priority: number;
-  target_projects: string[];
+  target_projects?: string[];
   excluded_projects?: string[];
   preferred_providers?: string[];
   preferred_harnesses?: string[];
