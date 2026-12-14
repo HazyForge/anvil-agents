@@ -14906,6 +14906,18 @@ impl AnvilRuntime {
                     input_tokens: *input_tokens,
                     output_tokens: *output_tokens,
                 });
+                if status != "running" && (*input_tokens > 0 || *output_tokens > 0) {
+                    let _ = self.emit_event(DaemonEvent::LlmUsageRecorded {
+                        call_id: format!("spec:{profile_id}:{}", uuid::Uuid::new_v4().simple()),
+                        lane: "agent_hall".to_string(),
+                        project_id: Some(project_id.clone()),
+                        source_label: format!("Agent Hall · {profile_name}"),
+                        model: model.clone(),
+                        input_tokens: *input_tokens,
+                        output_tokens: *output_tokens,
+                        cached_input_tokens: 0,
+                    });
+                }
                 return;
             }
             CategorizerEvent::SchedulerPingedAgent {

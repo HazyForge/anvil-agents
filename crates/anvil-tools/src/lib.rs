@@ -603,7 +603,7 @@ pub enum ProjectManagerTool {
         row = 5,
         col = 2,
         mutates_stack = true,
-        desc = "Create, update, list, pause, resume, or delete a reusable read-only Specialist Agent profile on the Shared Agent Hall (supporting a smaller/custom model, opt-in public web & browser tools `web_search`/`web_fetch`/`browseros`, repo inspection tools, process contexts like `project-stacks`/`schedule-self-tune`, and triggers like `on_stack_drained`). Pair with `schedule_task(target_kind='run_agent')` for continuous background research or monitoring."
+        desc = "Create, update, list, pause, resume, or delete a reusable read-only Specialist Agent profile on the Shared Agent Hall on ANY harness (`claude`, `agy`, `pi`, `codex`, `master`, or `native`) and ANY model, with opt-in public web & browser tools (`web_search`/`web_fetch`/`browseros`), repo inspection tools, process contexts (`project-stacks`/`schedule-self-tune`), and triggers (`on_stack_drained`). Pair with `schedule_task(target_kind='run_agent')` for continuous background research or monitoring across all quota pools."
     )]
     ManageAgentProfile,
 }

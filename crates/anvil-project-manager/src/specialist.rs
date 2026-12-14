@@ -15,10 +15,13 @@ use anvil_categorizer::{
 };
 use anvil_messages::HistoryStore;
 use anvil_projects::{
-    AgentProfile, LeaseAccess, ProjectId, ProjectRegistry, ProposedWorkItem, ScheduleKind,
-    ScheduleTarget, SpecialistAgentReport, SpecialistCommandOutcome,
+    AgentProfile, HarnessKind, LeaseAccess, ProjectId, ProjectRegistry, ProposedWorkItem,
+    ScheduleKind, ScheduleTarget, SpecialistAgentReport, SpecialistCommandOutcome, WorkerId,
+    WorkspaceBinding,
 };
-use anvil_workers::{WorkerRegistry, render_composed_skills_markdown, resolve_skill_sources};
+use anvil_workers::{
+    EphemeralHarnessRunSpec, WorkerRegistry, render_composed_skills_markdown, resolve_skill_sources,
+};
 use async_trait::async_trait;
 use harness::openai::response_model;
 use harness::prelude::*;
@@ -1040,9 +1043,631 @@ fn profile_allows_tool(profile: &AgentProfile, name: &str) -> bool {
         .any(|t| t.trim().eq_ignore_ascii_case(name))
 }
 
+#[derive(Debug, Clone, Default)]
+struct ParsedEphemeralVerdict {
+    outcome: String,
+    summary: String,
+    findings: Vec<String>,
+    suggested_next_step: Option<String>,
+    proposed_work_items: Vec<ProposedWorkItem>,
+    tune_schedule_interval_secs: Option<u64>,
+    tune_schedule_reason: Option<String>,
+}
+
+fn extract_last_json_object_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 1. Prefer the last fenced ```json ... ``` (or generic ``` ... ```) block containing a JSON object.
+    let mut best_fenced: Option<String> = None;
+    let mut rest = trimmed;
+    while let Some(start) = rest.find("```") {
+        let after_ticks = &rest[start + 3..];
+        let body_start = after_ticks.find('\n').map(|i| i + 1).unwrap_or(0);
+        let body_slice = &after_ticks[body_start..];
+        if let Some(end) = body_slice.find("```") {
+            let candidate = body_slice[..end].trim();
+            if candidate.starts_with('{') && candidate.ends_with('}') {
+                best_fenced = Some(candidate.to_string());
+            }
+            rest = &body_slice[end + 3..];
+        } else {
+            break;
+        }
+    }
+    if best_fenced.is_some() {
+        return best_fenced;
+    }
+    // 2. Fall back to a raw JSON object when the whole reply or trailing block is JSON.
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        return Some(trimmed.to_string());
+    }
+    if let (Some(open), Some(close)) = (trimmed.rfind("\n{"), trimmed.rfind('}'))
+        && close > open
+    {
+        let candidate = trimmed[open + 1..=close].trim();
+        if candidate.starts_with('{') && candidate.ends_with('}') {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn parse_ephemeral_specialist_verdict(raw: &str) -> ParsedEphemeralVerdict {
+    if let Some(json_str) = extract_last_json_object_str(raw)
+        && let Ok(val) = serde_json::from_str::<Value>(&json_str)
+        && let Some(obj) = val.as_object()
+    {
+        let raw_outcome = obj
+            .get("outcome")
+            .and_then(|v| v.as_str())
+            .unwrap_or("findings")
+            .trim()
+            .to_ascii_lowercase();
+        let outcome = match raw_outcome.as_str() {
+            "noop" | "pass" | "findings" | "escalate" | "error" => raw_outcome,
+            _ => "findings".to_string(),
+        };
+        let summary = obj
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| truncate_chars(raw.trim(), 600));
+        let findings: Vec<String> = obj
+            .get("findings")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let suggested_next_step = obj
+            .get("suggested_next_step")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut proposed_work_items = Vec::new();
+        if let Some(arr) = obj.get("proposed_work_items").and_then(|v| v.as_array()) {
+            for item in arr {
+                let title = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let prompt = item
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if title.is_empty() || prompt.is_empty() {
+                    continue;
+                }
+                let priority = item
+                    .get("priority")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(5)
+                    .clamp(0, 10) as i32;
+                let target_harness = item
+                    .get("harness")
+                    .or_else(|| item.get("target_harness"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let required_model = item
+                    .get("model")
+                    .or_else(|| item.get("required_model"))
+                    .or_else(|| item.get("target_model"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let access = item
+                    .get("access")
+                    .and_then(|v| v.as_str())
+                    .and_then(LeaseAccess::parse_loose);
+                let skills: Vec<String> = item
+                    .get("skills")
+                    .and_then(|v| v.as_array())
+                    .map(|sarr| {
+                        sarr.iter()
+                            .filter_map(|v| v.as_str().map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let owned_paths: Vec<String> = item
+                    .get("owned_paths")
+                    .and_then(|v| v.as_array())
+                    .map(|parr| {
+                        parr.iter()
+                            .filter_map(|v| v.as_str().map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let role = item
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                proposed_work_items.push(ProposedWorkItem {
+                    title: title.to_string(),
+                    prompt: prompt.to_string(),
+                    priority,
+                    target_harness,
+                    required_model,
+                    access,
+                    skills,
+                    owned_paths,
+                    role,
+                });
+            }
+        }
+        let tune_schedule_interval_secs = obj
+            .get("tune_schedule_interval_secs")
+            .and_then(|v| v.as_u64())
+            .filter(|&s| s >= 30);
+        let tune_schedule_reason = obj
+            .get("tune_schedule_reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let final_outcome = if outcome == "noop" && !proposed_work_items.is_empty() {
+            "findings".to_string()
+        } else {
+            outcome
+        };
+        return ParsedEphemeralVerdict {
+            outcome: final_outcome,
+            summary,
+            findings,
+            suggested_next_step,
+            proposed_work_items,
+            tune_schedule_interval_secs,
+            tune_schedule_reason,
+        };
+    }
+
+    // Graceful plain-prose fallback: preserve the harness's findings verbatim.
+    let cleaned = raw.trim();
+    let findings = if cleaned.is_empty() {
+        Vec::new()
+    } else {
+        vec![truncate_chars(cleaned, 2400)]
+    };
+    ParsedEphemeralVerdict {
+        outcome: if cleaned.is_empty() {
+            "pass".to_string()
+        } else {
+            "findings".to_string()
+        },
+        summary: if cleaned.is_empty() {
+            "Specialist completed with no text output.".to_string()
+        } else {
+            truncate_chars(cleaned, 600)
+        },
+        findings,
+        suggested_next_step: None,
+        proposed_work_items: Vec::new(),
+        tune_schedule_interval_secs: None,
+        tune_schedule_reason: None,
+    }
+}
+
+/// Execute a Specialist [`AgentProfile`] backed by an external worker harness (`claude`, `codex`,
+/// `agy`, `pi`, `master`) in ephemeral, isolated read-only mode so PMs can create agents on ANY
+/// harness and ANY model across all subscription quota pools without colliding with active coding leases.
+#[allow(clippy::too_many_arguments)]
+async fn run_specialist_via_worker_harness(
+    exec_harness: HarnessKind,
+    target_project_id: &ProjectId,
+    profile: &AgentProfile,
+    workspace_path: Option<&Path>,
+    trigger: &str,
+    task_context: &str,
+    target_harness: Option<String>,
+    runtime_deps: Option<&SpecialistRuntimeDeps>,
+    calling_schedule: Option<&anvil_projects::ScheduledTask>,
+    rendered_process_contexts: &crate::process_context::RenderedProcessContexts,
+    loaded_skill_names: &[String],
+    skills_md: &str,
+    events_tx: &broadcast::Sender<CategorizerEvent>,
+) -> SpecialistAgentReport {
+    let effective_access = LeaseAccess::ReadOnly;
+    let requested_model = profile.effective_model_for_harness(exec_harness);
+    let model_badge = format!("{exec_harness}:{requested_model}");
+    let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+        project_id: target_project_id.to_string(),
+        profile_id: profile.id.clone(),
+        profile_name: profile.name.clone(),
+        trigger: trigger.to_string(),
+        access: effective_access.as_str().to_string(),
+        status: "running".to_string(),
+        target_harness: target_harness.clone(),
+        skills: loaded_skill_names.to_vec(),
+        summary: format!(
+            "Running {} on {} via `{exec_harness}` ({requested_model}) ({trigger})…",
+            profile.name, target_project_id
+        ),
+        findings: Vec::new(),
+        model: Some(model_badge.clone()),
+        input_tokens: 0,
+        output_tokens: 0,
+    });
+
+    let Some(workers) = runtime_deps.and_then(|d| d.workers.as_ref()) else {
+        let report = SpecialistAgentReport {
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            project_id: target_project_id.clone(),
+            trigger: trigger.to_string(),
+            access: effective_access,
+            target_harness,
+            outcome: "error".to_string(),
+            summary: format!(
+                "Specialist `{}` requires harness `{exec_harness}` (`{requested_model}`), but no WorkerRegistry is attached.",
+                profile.id
+            ),
+            findings: vec![format!("missing WorkerRegistry for harness `{exec_harness}`")],
+            suggested_next_step: Some(
+                "Ensure the daemon runtime attaches WorkerRegistry to specialist execution."
+                    .to_string(),
+            ),
+            commands_run: Vec::new(),
+            skills_loaded: loaded_skill_names.to_vec(),
+            proposed_work_items: Vec::new(),
+            model: Some(model_badge),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+            project_id: target_project_id.to_string(),
+            profile_id: report.profile_id.clone(),
+            profile_name: report.profile_name.clone(),
+            trigger: report.trigger.clone(),
+            access: effective_access.as_str().to_string(),
+            status: report.outcome.clone(),
+            target_harness: report.target_harness.clone(),
+            skills: report.skills_loaded.clone(),
+            summary: report.summary.clone(),
+            findings: report.findings.clone(),
+            model: report.model.clone(),
+            input_tokens: 0,
+            output_tokens: 0,
+        });
+        return report;
+    };
+
+    // Resolve target workspace binding on a worker host that actually hosts `exec_harness`.
+    let project_binding = if let Some(deps) = runtime_deps {
+        deps.registry
+            .get_project(target_project_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|p| p.properties.git_repo.as_acquired().cloned())
+    } else {
+        None
+    };
+
+    let fallback_dir = workspace_path
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().to_string());
+
+    let mut chosen_binding: Option<WorkspaceBinding> = None;
+    if let Some(ref b) = project_binding
+        && workers.has_adapter(&b.worker_id, exec_harness).await
+    {
+        chosen_binding = Some(b.clone());
+    }
+    if chosen_binding.is_none() && workers.has_adapter(&WorkerId::local(), exec_harness).await {
+        chosen_binding = Some(WorkspaceBinding::local(
+            project_binding
+                .as_ref()
+                .map(|b| b.path.clone())
+                .filter(|p| Path::new(p).is_dir())
+                .unwrap_or_else(|| fallback_dir.clone()),
+        ));
+    }
+    if chosen_binding.is_none() {
+        for host in workers.list_worker_hosts().await {
+            if host.online
+                && host.harnesses.contains(&exec_harness)
+                && workers.has_adapter(&host.worker_id, exec_harness).await
+            {
+                let path = project_binding
+                    .as_ref()
+                    .filter(|b| b.worker_id == host.worker_id)
+                    .map(|b| b.path.clone())
+                    .unwrap_or_else(|| "/tmp".to_string());
+                chosen_binding = Some(WorkspaceBinding::on_worker(host.worker_id, path));
+                break;
+            }
+        }
+    }
+
+    let Some(binding) = chosen_binding else {
+        let report = SpecialistAgentReport {
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            project_id: target_project_id.clone(),
+            trigger: trigger.to_string(),
+            access: effective_access,
+            target_harness,
+            outcome: "error".to_string(),
+            summary: format!(
+                "Specialist `{}` requested harness `{exec_harness}` (`{requested_model}`), which is not available on any online worker node (refusing silent substitution).",
+                profile.id
+            ),
+            findings: vec![format!("no online worker adapter found for harness `{exec_harness}`")],
+            suggested_next_step: Some(format!(
+                "Check `{exec_harness}` CLI/auth readiness or switch this agent profile to an online harness."
+            )),
+            commands_run: Vec::new(),
+            skills_loaded: loaded_skill_names.to_vec(),
+            proposed_work_items: Vec::new(),
+            model: Some(model_badge),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+            project_id: target_project_id.to_string(),
+            profile_id: report.profile_id.clone(),
+            profile_name: report.profile_name.clone(),
+            trigger: report.trigger.clone(),
+            access: effective_access.as_str().to_string(),
+            status: report.outcome.clone(),
+            target_harness: report.target_harness.clone(),
+            skills: report.skills_loaded.clone(),
+            summary: report.summary.clone(),
+            findings: report.findings.clone(),
+            model: report.model.clone(),
+            input_tokens: 0,
+            output_tokens: 0,
+        });
+        return report;
+    };
+
+    let has_web_tools =
+        profile_allows_tool(profile, "web_search") || profile_allows_tool(profile, "web_fetch");
+    let wants_browser_mcp = profile_allows_tool(profile, "browseros")
+        || profile_allows_tool(profile, "browseros_neo")
+        || profile_allows_tool(profile, "browser")
+        || has_web_tools;
+
+    let mut full_prompt = format!(
+        "You are a focused, strictly READ-ONLY Floor Specialist Agent inside Anvil Agents running on harness `{exec_harness}` (`{requested_model}`).\n\
+         - Profile ID: `{}`\n\
+         - Name: {}\n\
+         - Job: {}\n\
+         - Workspace Access: `read_only` (NEVER edit, create, or modify files; return structured findings & optional follow-up work proposals for the Project Manager)\n\n\
+         ## Your Job Instructions\n{}\n",
+        profile.id, profile.name, profile.description, profile.job_instructions,
+    );
+    if has_web_tools || wants_browser_mcp {
+        full_prompt.push_str(
+            "\n## Web & Browser Research Evidence Rules\n\
+             - **Top-Down Prioritization:** Work top-down by impact & scale — prioritize authoritative bulk registries, official open-data catalogs, and highest-impact top-tier entities before drilling down into regional/mid-tier and city-level long-tail sources.\n\
+             - **Avoid Redundant Research:** Check existing project KB/stack context or workspace docs first so each pass discovers net-new verified sources, advances the next tier, or resolves concrete open gaps instead of repeating already-documented findings.\n\
+             - Always cite exact primary URLs, fetch dates, and verified licensing/access terms directly from fetched/viewed pages.\n\
+             - Explicitly separate verified facts from unverified claims or gaps — never fabricate endpoints, coverage counts, or license URLs.\n",
+        );
+    }
+    if wants_browser_mcp {
+        full_prompt.push_str(
+            "- If BrowserOS neo MCP tools (`browseros-neo` / `mcp__browseros*`) are available in this session, use them whenever plain web fetches hit browser checks or JS-heavy portals. Open your own tab, leave user tabs untouched, NEVER attempt to solve/bypass CAPTCHAs or access credentials/payment methods.\n",
+        );
+    }
+    if !skills_md.is_empty() {
+        full_prompt.push('\n');
+        full_prompt.push_str(skills_md);
+    }
+    if !rendered_process_contexts.directives_markdown.is_empty() {
+        full_prompt.push('\n');
+        full_prompt.push_str(&rendered_process_contexts.directives_markdown);
+    }
+    full_prompt.push_str(&format!(
+        "\n## Trigger: {trigger}\n\
+         Project: `{target_project_id}`\n\
+         Target builder harness: {}\n\n\
+         ## Context / Request From Project Manager\n{}\n",
+        target_harness.as_deref().unwrap_or("(unspecified)"),
+        task_context.trim()
+    ));
+    if !rendered_process_contexts.live_context_markdown.is_empty() {
+        full_prompt.push('\n');
+        full_prompt.push_str(&rendered_process_contexts.live_context_markdown);
+    }
+    full_prompt.push_str(
+        "\n## Required Final Output Contract (JSON Block)\n\
+         Conclude your response with ONE fenced ```json block strictly matching this schema so the Project Manager can parse your verdict automatically:\n\
+         ```json\n\
+         {\n\
+           \"outcome\": \"noop\" | \"pass\" | \"findings\" | \"escalate\",\n\
+           \"summary\": \"crisp 1-3 sentence summary\",\n\
+           \"findings\": [\"concrete evidence bullets with exact URLs, file paths, or gaps\"],\n\
+           \"suggested_next_step\": \"concise recommendation for the Project Manager (or null)\",\n\
+           \"proposed_work_items\": [\n\
+             {\n\
+               \"title\": \"concise actionable work title\",\n\
+               \"prompt\": \"concrete directive for the PM/builder\",\n\
+               \"priority\": 5,\n\
+               \"harness\": \"codex\" | \"claude\" | \"agy\" | \"pi\" | \"master\" | null,\n\
+               \"model\": \"optional model slug or null\",\n\
+               \"access\": \"read_only\" | \"read_write\",\n\
+               \"skills\": []\n\
+             }\n\
+           ],\n\
+           \"tune_schedule_interval_secs\": null,\n\
+           \"tune_schedule_reason\": null\n\
+         }\n\
+         ```\n\
+         Use `outcome=\"noop\"` (with empty `proposed_work_items`) ONLY if nothing actionable changed and the PM should stay quiet.\n",
+    );
+
+    let call_id = format!(
+        "spec-{}-{}",
+        profile.id,
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    let factory_id = format!("agent_hall:{}", profile.id);
+    let run_inv_id = format!("{call_id}:ephemeral_{exec_harness}");
+    let _ = events_tx.send(CategorizerEvent::FactoryCapabilityStarted {
+        factory_id: factory_id.clone(),
+        call_id: call_id.clone(),
+        invocation_id: run_inv_id.clone(),
+        capability_name: format!("harness:{exec_harness}"),
+        capability_kind: "tool".to_string(),
+        arguments_summary: format!(
+            "project={target_project_id} · model={requested_model} · web={has_web_tools} · browseros={wants_browser_mcp}"
+        ),
+    });
+
+    let run_spec = EphemeralHarnessRunSpec {
+        model: requested_model.clone(),
+        prompt: full_prompt,
+        allow_web_research: has_web_tools || wants_browser_mcp,
+        allow_browseros: wants_browser_mcp,
+        timeout_secs: if has_web_tools || wants_browser_mcp {
+            210
+        } else {
+            120
+        },
+    };
+
+    let report = match workers
+        .run_ephemeral_specialist(&binding, exec_harness, &run_spec)
+        .await
+    {
+        Ok(out) => {
+            let parsed = parse_ephemeral_specialist_verdict(&out.final_text);
+            // Honor optional schedule self-tuning if woken by a calling interval schedule.
+            if let (Some(deps), Some(sched), Some(new_secs)) =
+                (runtime_deps, calling_schedule, parsed.tune_schedule_interval_secs)
+                && matches!(sched.schedule, ScheduleKind::Interval { .. })
+            {
+                let mut updated = sched.clone();
+                let clamped = new_secs.clamp(30, 86_400);
+                updated.schedule = ScheduleKind::Interval {
+                    interval_secs: clamped,
+                    next_run_at: chrono::Utc::now() + chrono::Duration::seconds(clamped as i64),
+                };
+                updated.last_tuned_reason = parsed.tune_schedule_reason.clone();
+                updated.updated_at = chrono::Utc::now();
+                let _ = deps.registry.upsert_scheduled_task(updated).await;
+            }
+            let final_model_str = format!(
+                "{exec_harness}:{}",
+                out.resolved_model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&requested_model)
+            );
+            let _ = events_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
+                factory_id,
+                call_id,
+                invocation_id: run_inv_id,
+                capability_name: format!("harness:{exec_harness}"),
+                capability_kind: "tool".to_string(),
+                success: true,
+                result_summary: format!(
+                    "outcome={} · {} finding(s) · {} proposal(s)",
+                    parsed.outcome,
+                    parsed.findings.len(),
+                    parsed.proposed_work_items.len()
+                ),
+            });
+            SpecialistAgentReport {
+                profile_id: profile.id.clone(),
+                profile_name: profile.name.clone(),
+                project_id: target_project_id.clone(),
+                trigger: trigger.to_string(),
+                access: effective_access,
+                target_harness,
+                outcome: parsed.outcome,
+                summary: parsed.summary,
+                findings: parsed.findings,
+                suggested_next_step: parsed.suggested_next_step,
+                commands_run: Vec::new(),
+                skills_loaded: loaded_skill_names.to_vec(),
+                proposed_work_items: parsed.proposed_work_items,
+                model: Some(final_model_str),
+                input_tokens: out.input_tokens,
+                output_tokens: out.output_tokens,
+            }
+        }
+        Err(err) => {
+            let _ = events_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
+                factory_id,
+                call_id,
+                invocation_id: run_inv_id,
+                capability_name: format!("harness:{exec_harness}"),
+                capability_kind: "tool".to_string(),
+                success: false,
+                result_summary: truncate_chars(&err.to_string(), 180),
+            });
+            SpecialistAgentReport {
+                profile_id: profile.id.clone(),
+                profile_name: profile.name.clone(),
+                project_id: target_project_id.clone(),
+                trigger: trigger.to_string(),
+                access: effective_access,
+                target_harness,
+                outcome: "error".to_string(),
+                summary: format!(
+                    "Specialist `{}` failed on harness `{exec_harness}` (`{requested_model}`): {err}",
+                    profile.id
+                ),
+                findings: vec![err.to_string()],
+                suggested_next_step: Some(
+                    "Inspect harness error/auth or retry specialist run.".to_string(),
+                ),
+                commands_run: Vec::new(),
+                skills_loaded: loaded_skill_names.to_vec(),
+                proposed_work_items: Vec::new(),
+                model: Some(model_badge),
+                input_tokens: 0,
+                output_tokens: 0,
+            }
+        }
+    };
+
+    let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+        project_id: target_project_id.to_string(),
+        profile_id: report.profile_id.clone(),
+        profile_name: report.profile_name.clone(),
+        trigger: report.trigger.clone(),
+        access: effective_access.as_str().to_string(),
+        status: report.outcome.clone(),
+        target_harness: report.target_harness.clone(),
+        skills: report.skills_loaded.clone(),
+        summary: report.summary.clone(),
+        findings: report.findings.clone(),
+        model: report.model.clone(),
+        input_tokens: report.input_tokens,
+        output_tokens: report.output_tokens,
+    });
+    report
+}
+
 /// Execute a shared read-only Specialist [`AgentProfile`] inside an isolated `harness-core` loop
-/// strictly scoped to `target_project_id` and return its structured [`SpecialistAgentReport`] back
-/// to that project's Project Manager (never editing code directly).
+/// (or on any configured worker harness: `claude`, `codex`, `agy`, `pi`, `master`) strictly scoped
+/// to `target_project_id` and return its structured [`SpecialistAgentReport`] back to that
+/// project's Project Manager (never editing code directly).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_specialist_agent<M>(
     model: M,
@@ -1091,6 +1716,29 @@ where
     let resolved_skills = resolve_skill_sources(workspace_path, &merged_skills);
     let loaded_skill_names: Vec<String> = resolved_skills.iter().map(|s| s.name.clone()).collect();
     let skills_md = render_composed_skills_markdown(&resolved_skills);
+
+    // If this Specialist Agent targets a native worker harness (`claude`, `codex`, `agy`, `pi`,
+    // `master`) — either explicitly via `profile.harness` or inferred from a non-OpenAI model slug —
+    // execute an isolated ephemeral read-only run on that harness so it taps that harness's native
+    // subscription quota pool, web search, and BrowserOS neo MCP without touching active coding leases.
+    if let Some(exec_harness) = profile.effective_harness() {
+        return run_specialist_via_worker_harness(
+            exec_harness,
+            target_project_id,
+            profile,
+            workspace_path,
+            trigger,
+            task_context,
+            target_harness,
+            runtime_deps.as_ref(),
+            calling_schedule.as_ref(),
+            &rendered_process_contexts,
+            &loaded_skill_names,
+            &skills_md,
+            events_tx,
+        )
+        .await;
+    }
 
     // Enforce strict read-only execution for reusable Specialist Agents: they inspect one target
     // project and send a message/proposal back to its Project Manager (never editing code directly).
@@ -2276,5 +2924,87 @@ mod tests {
             "https://data.brreg.no/enhetsregisteret/api/docs/index.html"
         );
         assert!(hits[0].snippet.contains("NLOD 2.0"));
+    }
+
+    #[test]
+    fn agent_profile_resolves_any_harness_and_model_cleanly() {
+        let p_claude = AgentProfile::new_global("scout-eu", "EU Scout", "EU registries", "Check EU")
+            .with_harness(Some(HarnessKind::Claude));
+        assert_eq!(p_claude.effective_harness(), Some(HarnessKind::Claude));
+        assert_eq!(
+            p_claude.effective_model_for_harness(HarnessKind::Claude),
+            "claude-haiku-5-5"
+        );
+
+        let p_agy_3p = AgentProfile::new_global("scout-3p", "3P Scout", "3P research", "Research")
+            .with_model("claude-sonnet-5-5-low");
+        assert_eq!(p_agy_3p.effective_harness(), Some(HarnessKind::Agy));
+        assert_eq!(
+            p_agy_3p.effective_model_for_harness(HarnessKind::Agy),
+            "claude-sonnet-5-5-low"
+        );
+
+        let p_pi = AgentProfile::new_global("scout-ext", "Ultra Ext", "APAC research", "Research")
+            .with_model("google-ai-ultra/gemini-3.5-flash-lite");
+        assert_eq!(p_pi.effective_harness(), Some(HarnessKind::Pi));
+        assert_eq!(
+            p_pi.effective_model_for_harness(HarnessKind::Pi),
+            "google-ai-ultra/gemini-3.5-flash-lite"
+        );
+
+        let p_prefixed =
+            AgentProfile::new_global("scout-pref", "Prefixed", "Claude research", "Research")
+                .with_model("claude:claude-opus-5-5:high");
+        assert_eq!(p_prefixed.effective_harness(), Some(HarnessKind::Claude));
+        assert_eq!(
+            p_prefixed.effective_model_for_harness(HarnessKind::Claude),
+            "claude-opus-5-5:high"
+        );
+
+        let p_native =
+            AgentProfile::new_global("scout-native", "Native", "OpenAI research", "Research")
+                .with_model("gpt-6-luna");
+        assert_eq!(p_native.effective_harness(), None);
+    }
+
+    #[test]
+    fn parses_ephemeral_specialist_json_verdict_and_prose_fallback() {
+        let raw = r#"Checked primary sources via BrowserOS neo.
+
+```json
+{
+  "outcome": "findings",
+  "summary": "Verified UK Companies House bulk CSV under OGL v3.0.",
+  "findings": ["https://download.companieshouse.gov.uk/en_output.html (OGL v3.0)"],
+  "suggested_next_step": "Ingest UK Tier 1-2 corporate groups.",
+  "proposed_work_items": [
+    {
+      "title": "Ingest UK Companies House bulk snapshot",
+      "prompt": "Wire OGL v3.0 UK Companies House CSV into world-economy-ingest.",
+      "priority": 7,
+      "harness": "master",
+      "access": "read_write"
+    }
+  ],
+  "tune_schedule_interval_secs": 1800,
+  "tune_schedule_reason": "Calm cadence after bulk source discovery"
+}
+```
+"#;
+        let parsed = parse_ephemeral_specialist_verdict(raw);
+        assert_eq!(parsed.outcome, "findings");
+        assert!(parsed.summary.contains("UK Companies House"));
+        assert_eq!(parsed.findings.len(), 1);
+        assert_eq!(parsed.proposed_work_items.len(), 1);
+        assert_eq!(
+            parsed.proposed_work_items[0].target_harness.as_deref(),
+            Some("master")
+        );
+        assert_eq!(parsed.tune_schedule_interval_secs, Some(1800));
+
+        let prose = parse_ephemeral_specialist_verdict("Found 2 new public registries in Japan.");
+        assert_eq!(prose.outcome, "findings");
+        assert!(prose.summary.contains("Japan"));
+        assert_eq!(prose.findings.len(), 1);
     }
 }

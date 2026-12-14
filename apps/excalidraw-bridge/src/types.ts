@@ -911,6 +911,7 @@ export interface AgentProfileSnapshot {
     | { kind: "on_stack_drained"; ignore_internal_work?: boolean }
     | { kind: "timer"; interval_secs: number; prompt?: string | null }
   >;
+  harness?: string | null;
   model?: string | null;
   enabled: boolean;
   created_at?: string;

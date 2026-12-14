@@ -203,7 +203,7 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s.
    - Leave `required_harness`/`required_model` null on `add_todo` unless explicitly demanded. Use `<model>:<effort>` (e.g. `codex:gpt-6.3-astra:xhigh`, `agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra:xhigh`) for explicit effort, and set `strict_model_lock=true` via `set_builder_harness` when coding-model substitutions are forbidden (read-only research on smaller models stays allowed).
    - Keep linked worktrees <= `desired_worktree_limit` (default 3); consolidate merged worktrees with backup refs (`refs/anvil-backup/...`) and remove via `coordinate_worktrees(action="remove", delete_branch=true)`.
    - Review Specialist reports (`invoke_agent`/`on_agent_settled`) before settling and route findings back to the builder.
-   - For continuous web/browser research or monitoring, upsert a read-only Agent Hall specialist (`manage_agent_profile(action="upsert", model=<smaller_model>, allowed_tools=["web_search","web_fetch","browseros","read_file"], triggers=["manual"]|["on_stack_drained"])`) + recurring `schedule_task(action="create", target_kind="run_agent", ...)` delivering `propose_work_item` packets to your Docking Pad.
+   - For continuous web/browser research or monitoring, upsert read-only Agent Hall specialists on ANY harness (`claude`, `agy`, `pi`, `codex`, `master`, or `native`) & model (`manage_agent_profile(action="upsert", harness=..., model=..., allowed_tools=["web_search","web_fetch","browseros","read_file"], triggers=["manual"]|["on_stack_drained"])`) + recurring `schedule_task(action="create", target_kind="run_agent", ...)` delivering `propose_work_item` packets to your Docking Pad.
    - Use `human_trier` (`dispatch_human_trier` or `add_todo(..., agent_name="human_trier")`) only for live UI/UX verification not proven by tests; never pass `human_trier` to `feed_builder`.
    - On `BuilderQuestionRequested`, call `resolve_builder_question` (`answer` if KB/user already decided, else `proxy_to_user`).
 
@@ -2130,9 +2130,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "type": ["string", "null"],
                                 "description": "Focused system instructions defining this specialist's job, evidence criteria, and how it should use `propose_work_item` and `submit_report`."
                             },
+                            "harness": {
+                                "type": ["string", "null"],
+                                "enum": ["native", "codex", "claude", "agy", "pi", "master", null],
+                                "description": "Optional execution harness for this Specialist Agent: 'claude' (Anthropic pool, e.g. 'claude-haiku-5-5'), 'agy' (Antigravity 3P/Gemini, e.g. 'claude-sonnet-5-5-low', 'gemini-4-hydrogen-low'), 'pi' (Google AI Ultra External, e.g. 'google-ai-ultra/gemini-3.5-flash-lite'), 'codex' (OpenAI Codex, e.g. 'gpt-6-luna'), 'master' (paired spec), or 'native'/null (built-in in-process loop). Lets you create specialists on ANY harness and ANY model across all quota pools."
+                            },
                             "model": {
                                 "type": ["string", "null"],
-                                "description": "Optional smaller/custom model override (e.g. 'gpt-5.4-mini', 'gpt-6.2-luna'); pass null to inherit default."
+                                "description": "Optional model override for the chosen harness (e.g. 'claude-haiku-5-5', 'claude-sonnet-5-5-low', 'google-ai-ultra/gemini-3.5-flash-lite', 'gpt-6-luna', 'gpt-6.3-astra:xhigh'); pass null to use the harness's fast default."
                             },
                             "allowed_tools": {
                                 "type": ["array", "null"],
@@ -2209,6 +2214,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                                     "profile_id": p.id,
                                                     "name": p.name,
                                                     "enabled": p.enabled,
+                                                    "harness": p.harness.map(|h| h.as_str()).unwrap_or("native"),
                                                     "model": p.model,
                                                     "allowed_tools": p.allowed_tools,
                                                     "process_contexts": p.process_contexts,
@@ -2367,6 +2373,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     profile.allowed_tools = ex.allowed_tools.clone();
                                     profile.allowed_commands = ex.allowed_commands.clone();
                                     profile.triggers = ex.triggers.clone();
+                                    profile.harness = ex.harness;
                                     profile.model = ex.model.clone();
                                     profile.enabled = ex.enabled;
                                 } else {
@@ -2471,6 +2478,23 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     }
                                 }
 
+                                if let Some(harness_val) = args.get("harness") {
+                                    if harness_val.is_null() {
+                                        profile.harness = None;
+                                    } else if let Some(h_raw) = harness_val.as_str() {
+                                        let h_trim = h_raw.trim().to_ascii_lowercase();
+                                        if h_trim.is_empty() || h_trim == "native" || h_trim == "default" {
+                                            profile.harness = None;
+                                        } else if let Some(parsed) = HarnessKind::parse_loose(&h_trim) {
+                                            profile.harness = Some(parsed);
+                                        } else {
+                                            return Ok(ToolOutput::error(format!(
+                                                "unsupported specialist harness `{h_raw}` (expected native|codex|claude|agy|pi|master)"
+                                            )));
+                                        }
+                                    }
+                                }
+
                                 if let Some(model_val) = args.get("model") {
                                     if model_val.is_null() {
                                         profile.model = None;
@@ -2496,12 +2520,17 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         } else {
                                             saved.allowed_tools.join(", ")
                                         };
+                                        let harness_label = saved
+                                            .effective_harness()
+                                            .map(|h| h.as_str())
+                                            .unwrap_or("native");
                                         let model_label = saved
-                                            .model
-                                            .as_deref()
-                                            .unwrap_or("default");
+                                            .effective_harness()
+                                            .map(|h| saved.effective_model_for_harness(h))
+                                            .or_else(|| saved.model.clone())
+                                            .unwrap_or_else(|| "default".to_string());
                                         Ok(ToolOutput::text(format!(
-                                            "Saved read-only Agent Hall profile `{}` ({}) [model={model_label} | tools=[{tools_label}] | enabled={}]. You can now run it via `invoke_agent(profile_id=\"{}\", ...)` or arm a recurring schedule via `schedule_task(action=\"create\", target_kind=\"run_agent\", target_agent_id=\"{}\", interval_secs=...)`.",
+                                            "Saved read-only Agent Hall profile `{}` ({}) [harness={harness_label} | model={model_label} | tools=[{tools_label}] | enabled={}]. You can now run it via `invoke_agent(profile_id=\"{}\", ...)` or arm a recurring schedule via `schedule_task(action=\"create\", target_kind=\"run_agent\", target_agent_id=\"{}\", interval_secs=...)`.",
                                             saved.id,
                                             saved.name,
                                             saved.enabled,
@@ -5744,9 +5773,13 @@ pub(crate) async fn render_builder_context_snapshot(
                 } else {
                     format!(" | process_contexts=[{}]", p.process_contexts.join(", "))
                 };
+                let harness_part = match p.effective_harness() {
+                    Some(h) => format!(" | harness={h}"),
+                    None => String::new(),
+                };
                 let model_part = match p.model.as_deref() {
-                    Some(m) if !m.trim().is_empty() => format!(" | model={}", m.trim()),
-                    _ => String::new(),
+                    Some(m) if !m.trim().is_empty() => format!("{harness_part} | model={}", m.trim()),
+                    _ => harness_part,
                 };
                 let tools_part = if p.allowed_tools.is_empty() {
                     String::new()

@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::id::ProjectId;
-use super::worker::{ContextPolicy, LeaseAccess, lease_scope_paths_overlap};
+use super::worker::{
+    ContextPolicy, DEFAULT_MASTER_PAIR_SPEC, HarnessKind, LeaseAccess, lease_scope_paths_overlap,
+};
 
 /// Canonical `project_id` sentinel for shared reusable Specialist Agents hosted on the Global Agent Hall.
 pub const GLOBAL_AGENT_SCOPE: &str = "*";
@@ -503,7 +505,15 @@ pub struct AgentProfile {
     /// Invocation triggers (`Manual`, `OnAgentSettled`, etc.).
     #[serde(default = "default_profile_triggers")]
     pub triggers: Vec<AgentTrigger>,
-    /// Optional model override for this `harness-core` agent (falls back to PM's model when `None`).
+    /// Optional worker harness backing this Specialist Agent (`codex`, `claude`, `agy`, `pi`,
+    /// `master`). When `None` (and `model` doesn't imply an external harness), executes inside
+    /// Anvil's lightweight in-process `harness-core` loop; when `Some(h)`, runs an ephemeral,
+    /// isolated read-only turn on worker harness `h` using that harness's native subscription pool,
+    /// web tools, and BrowserOS neo MCP without conflicting with active coding leases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessKind>,
+    /// Optional model override (e.g. `claude-haiku-5-5`, `claude-sonnet-5-5-low`,
+    /// `google-ai-ultra/gemini-3.5-flash-lite`, `gpt-6-luna`; falls back to harness default or PM model when `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default = "default_true")]
@@ -557,6 +567,7 @@ impl AgentProfile {
             allowed_tools: Vec::new(),
             allowed_commands: Vec::new(),
             triggers: vec![AgentTrigger::Manual],
+            harness: None,
             model: None,
             enabled: true,
             created_at: now,
@@ -669,11 +680,44 @@ impl AgentProfile {
         self
     }
 
+    pub fn with_harness(mut self, harness: Option<HarnessKind>) -> Self {
+        self.harness = harness;
+        self
+    }
+
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         let m = model.into();
         let trimmed = m.trim();
         self.model = (!trimmed.is_empty()).then(|| trimmed.to_string());
         self
+    }
+
+    /// Resolve which worker harness should execute this Specialist Agent (`None` = built-in
+    /// in-process `harness-core` loop). Explicit `self.harness` always wins; when `None`,
+    /// non-OpenAI model slugs automatically route to their owning harness so PMs can specify
+    /// any model seamlessly.
+    pub fn effective_harness(&self) -> Option<HarnessKind> {
+        if let Some(h) = self.harness {
+            return Some(h);
+        }
+        infer_specialist_harness_from_model(self.model.as_deref())
+    }
+
+    /// Resolve the concrete model slug to pass to `harness` (explicit `self.model` when set,
+    /// stripping any redundant leading `<harness>:` prefix for non-Master harnesses; otherwise
+    /// a fast, quota-friendly default for that harness).
+    pub fn effective_model_for_harness(&self, harness: HarnessKind) -> String {
+        if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if harness != HarnessKind::Master
+                && let Some((prefix, rest)) = m.split_once(':')
+                && HarnessKind::parse_loose(prefix) == Some(harness)
+                && !rest.trim().is_empty()
+            {
+                return rest.trim().to_string();
+            }
+            return m.to_string();
+        }
+        default_specialist_model_for_harness(harness).to_string()
     }
 
     /// Returns `true` if this enabled profile should automatically run when `harness` settles
@@ -872,4 +916,55 @@ impl SpecialistAgentReport {
         }
         out
     }
+}
+
+/// Canonical fast, quota-friendly default model for an Agent Hall Specialist running on a
+/// specific worker harness when `AgentProfile.model` is not explicitly specified.
+pub fn default_specialist_model_for_harness(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Claude => "claude-haiku-5-5",
+        HarnessKind::Agy => "claude-sonnet-5-5-low",
+        HarnessKind::Pi | HarnessKind::OpenCode => "google-ai-ultra/gemini-3.5-flash-lite",
+        HarnessKind::Codex => "gpt-6-luna",
+        HarnessKind::Master => DEFAULT_MASTER_PAIR_SPEC,
+    }
+}
+
+/// Infer the owning worker harness when `AgentProfile.harness` is `None` but `AgentProfile.model`
+/// explicitly names a non-OpenAI / multi-harness model slug.
+pub fn infer_specialist_harness_from_model(model: Option<&str>) -> Option<HarnessKind> {
+    let raw = model?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.contains("->") {
+        return Some(HarnessKind::Master);
+    }
+    let lower = raw.to_ascii_lowercase();
+    if let Some((prefix, _)) = lower.split_once(':')
+        && let Some(h) = HarnessKind::parse_loose(prefix)
+    {
+        return Some(h);
+    }
+    if lower.contains('/') {
+        return Some(HarnessKind::Pi);
+    }
+    if lower.starts_with("gemini-")
+        || lower.starts_with("gemini ")
+        || lower.starts_with("neon")
+        || lower.starts_with("carbon")
+        || lower.starts_with("hydrogen")
+    {
+        return Some(HarnessKind::Agy);
+    }
+    if lower.starts_with("claude") || lower.starts_with("haiku") || lower.starts_with("sonnet") || lower.starts_with("opus") {
+        // Antigravity 3P Claude effort slugs (`claude-sonnet-5-5-low`, `claude-sonnet-5-5-high`, etc.)
+        // run via `agy`; native Anthropic slugs (`claude-haiku-5-5`, `claude-opus-5-5`, `claude-sonnet-5-5:low`)
+        // run via `claude`.
+        if lower.ends_with("-low") || lower.ends_with("-medium") || lower.ends_with("-high") {
+            return Some(HarnessKind::Agy);
+        }
+        return Some(HarnessKind::Claude);
+    }
+    None
 }

@@ -3482,8 +3482,17 @@ fn goal_status_rank(status: anvil_protocol::GlobalGoalStatus) -> u8 {
 }
 
 pub fn infer_provider_from_harness_or_model(harness: &str, model: &str) -> &'static str {
-    let h = harness.trim().to_ascii_lowercase();
-    let m = model.trim().to_ascii_lowercase();
+    let raw_h = harness.trim().to_ascii_lowercase();
+    let raw_m = model.trim().to_ascii_lowercase();
+    let (h, m) = if raw_h.is_empty()
+        && let Some((prefix, rest)) = raw_m.split_once(':')
+        && matches!(prefix, "agy" | "pi" | "claude" | "codex" | "master")
+        && !rest.trim().is_empty()
+    {
+        (prefix.to_string(), rest.trim().to_string())
+    } else {
+        (raw_h, raw_m)
+    };
     let is_claude_model =
         m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("haiku");
     let is_openai_model = m.contains("gpt")

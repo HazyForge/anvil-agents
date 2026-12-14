@@ -3942,6 +3942,7 @@ export default function App() {
           }
           await bridgeApi.upsertProjectAgent({
             ...existing,
+            harness: harness !== undefined ? (harness && harness !== "native" ? harness : null) : existing.harness ?? null,
             model: model && model.trim() ? model.trim() : null,
           });
           showToast(

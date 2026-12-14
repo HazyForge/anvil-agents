@@ -334,6 +334,130 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         Ok("(claude side consultation completed with no assistant text)".to_string())
     }
 
+    async fn run_ephemeral_specialist(
+        &self,
+        binding: &WorkspaceBinding,
+        spec: &crate::types::EphemeralHarnessRunSpec,
+    ) -> Result<crate::types::EphemeralHarnessRunOutput> {
+        let ws_path = PathBuf::from(&binding.path);
+        if !ws_path.is_dir() {
+            return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
+        }
+        let (claude_base_model, claude_effort) = normalize_claude_model_and_effort(&spec.model);
+        let browseros_mcp = if spec.allow_browseros {
+            crate::browseros::detect_local_browseros_neo()
+        } else {
+            None
+        };
+        let mut tools = vec!["Read", "Grep", "Glob"];
+        if spec.allow_web_research {
+            tools.push("WebSearch");
+            tools.push("WebFetch");
+        }
+        let mut cmd = Command::new(&self.claude_binary);
+        cmd.arg("-p")
+            .arg("--output-format")
+            .arg("stream-json")
+            .arg("--verbose")
+            .arg("--model")
+            .arg(&claude_base_model);
+        if let Some(ref effort) = claude_effort {
+            cmd.arg("--effort").arg(effort);
+        }
+        cmd.arg("--permission-mode")
+            .arg("plan")
+            .arg("--tools")
+            .arg(tools.join(","))
+            .arg("--setting-sources")
+            .arg("")
+            .arg("--disable-slash-commands")
+            .arg("--no-session-persistence")
+            .arg("--strict-mcp-config");
+        if let Some(ref ep) = browseros_mcp {
+            let mut allowed_list: Vec<String> = tools.iter().map(|t| (*t).to_string()).collect();
+            allowed_list.push("mcp__browseros-neo__*".to_string());
+            let mut disallowed_list = vec![
+                "Edit".to_string(),
+                "Write".to_string(),
+                "Bash".to_string(),
+            ];
+            for tool in crate::browseros::BROWSEROS_RESEARCH_DISALLOWED_TOOLS {
+                disallowed_list.push(format!("mcp__browseros-neo__{tool}"));
+            }
+            cmd.arg("--mcp-config")
+                .arg(ep.to_claude_mcp_config_json())
+                .arg("--allowedTools")
+                .arg(allowed_list.join(","))
+                .arg("--disallowedTools")
+                .arg(disallowed_list.join(","));
+        } else {
+            cmd.arg("--safe-mode")
+                .arg("--mcp-config")
+                .arg(r#"{"mcpServers":{}}"#)
+                .arg("--disallowedTools")
+                .arg("Edit,Write,Bash");
+        }
+        cmd.arg(&spec.prompt)
+            .current_dir(&ws_path)
+            .env_remove("CLAUDECODE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let timeout_secs = spec.timeout_secs.clamp(30, 300);
+        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+            .await
+            .map_err(|_| {
+                WorkerError::Process(format!(
+                    "claude ephemeral specialist timed out after {timeout_secs}s"
+                ))
+            })?
+            .map_err(|e| {
+                WorkerError::Process(format!("failed to spawn claude ephemeral specialist: {e}"))
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
+        for line in stdout.lines() {
+            if let Ok(val) = serde_json::from_str::<Value>(line.trim())
+                && let Some((di, do_, dc)) = extract_claude_result_usage(&val)
+            {
+                in_tok = in_tok.saturating_add(di);
+                out_tok = out_tok.saturating_add(do_);
+                cached_tok = cached_tok.saturating_add(dc);
+            }
+        }
+        let resolved_model = match claude_effort {
+            Some(ref e) => format!("{claude_base_model}:{e}"),
+            None => claude_base_model,
+        };
+        if let Some(answer) = parse_claude_stream_last_result(&stdout) {
+            return Ok(crate::types::EphemeralHarnessRunOutput {
+                final_text: answer,
+                resolved_model: Some(resolved_model),
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cached_input_tokens: cached_tok,
+            });
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(WorkerError::Process(format!(
+                "claude ephemeral specialist failed ({}): {}",
+                output.status,
+                truncate_line(&stderr, 240)
+            )));
+        }
+        Ok(crate::types::EphemeralHarnessRunOutput {
+            final_text: "(claude specialist completed with no assistant text)".to_string(),
+            resolved_model: Some(resolved_model),
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            cached_input_tokens: cached_tok,
+        })
+    }
+
     async fn discover_external_sessions(
         &self,
         _project_id: &ProjectId,

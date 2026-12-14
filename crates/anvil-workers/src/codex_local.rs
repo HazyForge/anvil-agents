@@ -500,6 +500,112 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         Ok("(codex side consultation completed with no assistant text)".to_string())
     }
 
+    async fn run_ephemeral_specialist(
+        &self,
+        binding: &WorkspaceBinding,
+        spec: &crate::types::EphemeralHarnessRunSpec,
+    ) -> Result<crate::types::EphemeralHarnessRunOutput> {
+        let ws_path = PathBuf::from(&binding.path);
+        if !ws_path.is_dir() {
+            return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
+        }
+        let (codex_base_model, codex_effort) = normalize_codex_model_and_effort(&spec.model);
+        let mut cmd = Command::new(&self.codex_binary);
+        cmd.arg("exec")
+            .arg("--json")
+            .arg("--ephemeral")
+            .arg("--sandbox")
+            .arg("read-only")
+            .arg("--skip-git-repo-check")
+            .arg("-C")
+            .arg(&ws_path)
+            .arg("-m")
+            .arg(&codex_base_model);
+        if let Some(ref effort) = codex_effort {
+            cmd.arg("-c")
+                .arg(format!("model_reasoning_effort=\"{effort}\""));
+        }
+        cmd.arg(&spec.prompt)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let bucket = format!(
+            "_ephemeral_spec_{}_{}",
+            if spec.allow_web_research { "web" } else { "local" },
+            if spec.allow_browseros { "brw" } else { "nobrw" }
+        );
+        if let Ok(staged_home) = crate::skills::stage_codex_ephemeral_isolated_home_with_options(
+            &self.managed_contracts_root,
+            &bucket,
+            spec.allow_web_research,
+            spec.allow_browseros,
+        ) {
+            cmd.env("CODEX_HOME", staged_home);
+        }
+
+        let timeout_secs = spec.timeout_secs.clamp(30, 300);
+        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+            .await
+            .map_err(|_| {
+                WorkerError::Process(format!(
+                    "codex ephemeral specialist timed out after {timeout_secs}s"
+                ))
+            })?
+            .map_err(|e| {
+                WorkerError::Process(format!("failed to spawn codex ephemeral specialist: {e}"))
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
+        for line in stdout.lines() {
+            if let Ok(val) = serde_json::from_str::<Value>(line.trim())
+                && val.get("type").and_then(|v| v.as_str()) == Some("turn.completed")
+                && let Some(u) = val.get("usage")
+            {
+                in_tok = in_tok.saturating_add(
+                    u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                );
+                cached_tok = cached_tok.saturating_add(
+                    u.get("cached_input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                );
+                out_tok = out_tok.saturating_add(
+                    u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                );
+            }
+        }
+        let resolved_model = match codex_effort {
+            Some(ref e) => format!("{codex_base_model}:{e}"),
+            None => codex_base_model,
+        };
+        if let Some(answer) = parse_codex_exec_last_agent_message(&stdout) {
+            return Ok(crate::types::EphemeralHarnessRunOutput {
+                final_text: answer,
+                resolved_model: Some(resolved_model),
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cached_input_tokens: cached_tok,
+            });
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(WorkerError::Process(format!(
+                "codex ephemeral specialist failed ({}): {}",
+                output.status,
+                truncate_line(&stderr, 240)
+            )));
+        }
+        Ok(crate::types::EphemeralHarnessRunOutput {
+            final_text: "(codex specialist completed with no assistant text)".to_string(),
+            resolved_model: Some(resolved_model),
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            cached_input_tokens: cached_tok,
+        })
+    }
+
     async fn discover_external_sessions(
         &self,
         _project_id: &ProjectId,

@@ -772,6 +772,18 @@ impl WorkerRegistry {
             .await
     }
 
+    pub async fn run_ephemeral_specialist(
+        &self,
+        binding: &WorkspaceBinding,
+        harness: HarnessKind,
+        spec: &crate::types::EphemeralHarnessRunSpec,
+    ) -> Result<crate::types::EphemeralHarnessRunOutput> {
+        self.adapter_for(&binding.worker_id, harness)
+            .await?
+            .run_ephemeral_specialist(binding, spec)
+            .await
+    }
+
     pub async fn discover_external_sessions(
         &self,
         project_id: &ProjectId,

@@ -86,12 +86,14 @@ pub use skills::{
     AvailableSkillInfo, BuilderLaunchScope, ResolvedSkill, apply_launch_scope_extra_env,
     describe_harness_isolation, discover_available_skills, read_project_root_instructions,
     render_composed_skills_markdown, resolve_skill_sources, stage_codex_ephemeral_isolated_home,
-    stage_codex_isolated_home, stage_pi_isolated_agent_dir, stage_pi_isolated_agent_dir_with_mcp,
+    stage_codex_ephemeral_isolated_home_with_options, stage_codex_isolated_home,
+    stage_pi_isolated_agent_dir, stage_pi_isolated_agent_dir_with_mcp,
 };
 pub use types::{
     BuilderQuestionAnswer, BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution,
-    CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit,
-    RemovedWorktreeResult, ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence, WorktreeInfo,
+    CanonicalThreadEvent, DispatchMode, EphemeralHarnessRunOutput, EphemeralHarnessRunSpec,
+    ExternalSessionSummary, RawHarnessEmit, RemovedWorktreeResult, ThreadSnapshot,
+    WorkspaceCheckResult, WorkspaceEvidence, WorktreeInfo,
 };
 pub use workspace::{
     UNBORN_BASELINE_MARKER, WorkspaceCheckpointSnapshot, capture_local_workspace_checkpoint,

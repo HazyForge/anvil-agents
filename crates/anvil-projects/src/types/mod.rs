@@ -12,7 +12,7 @@ pub use agent_profile::{
     AgentProfile, AgentTrigger, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE, ProjectSignalPacket,
     ProjectSignalSourceKind, ProposedWorkItem, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind,
     ScheduleTarget, ScheduledTask, SpecialistAgentReport, SpecialistCommandOutcome,
-    sanitize_profile_id,
+    default_specialist_model_for_harness, infer_specialist_harness_from_model, sanitize_profile_id,
 };
 pub use context::{
     ClusterNodeSummary, DetailedNodePlacement, GlobalProjectContext, NodePlacementDecision,

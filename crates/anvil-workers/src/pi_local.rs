@@ -400,6 +400,166 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         Ok("(side consultation completed with no assistant text)".to_string())
     }
 
+    async fn run_ephemeral_specialist(
+        &self,
+        binding: &WorkspaceBinding,
+        spec: &crate::types::EphemeralHarnessRunSpec,
+    ) -> Result<crate::types::EphemeralHarnessRunOutput> {
+        let ws_path = PathBuf::from(&binding.path);
+        if !ws_path.is_dir() {
+            return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
+        }
+        let normalized_model = normalize_pi_model(&spec.model);
+        let (provider_opt, model_id) = split_provider_model(&normalized_model);
+
+        let browseros_endpoint = if spec.allow_browseros {
+            crate::browseros::detect_local_browseros_neo()
+        } else {
+            None
+        };
+        let bucket = format!(
+            "_ephemeral_spec_{}_{}",
+            if spec.allow_web_research { "web" } else { "local" },
+            if browseros_endpoint.is_some() {
+                "brw"
+            } else {
+                "nobrw"
+            }
+        );
+        let mut browseros_mcp_loaded = false;
+        let mut cmd = Command::new(&self.pi_binary);
+        cmd.arg("--mode")
+            .arg("json")
+            .arg("--no-session")
+            .arg("--no-context-files")
+            .arg("--no-skills")
+            .arg("--no-extensions")
+            .arg("--no-prompt-templates");
+        if let Ok((agent_dir, mcp_written)) =
+            crate::skills::stage_pi_isolated_agent_dir_with_mcp(
+                &self.managed_sessions_root,
+                &bucket,
+                browseros_endpoint.as_ref(),
+            )
+        {
+            cmd.arg("--agent-dir").arg(agent_dir);
+            browseros_mcp_loaded = mcp_written;
+        }
+        if browseros_mcp_loaded {
+            cmd.arg("--extension").arg("builtin:mcp");
+        } else {
+            cmd.arg("--no-mcp");
+        }
+        let mut tools: Vec<&str> = vec!["read", "grep", "find", "ls"];
+        if spec.allow_web_research
+            && let Some(web_ext) = discover_pi_web_access_extension()
+        {
+            cmd.arg("--extension").arg(web_ext);
+            tools.extend([
+                "web_search",
+                "fetch_content",
+                "get_search_content",
+                "code_search",
+            ]);
+        }
+        if browseros_mcp_loaded {
+            tools.push("mcp__browseros_neo__*");
+        }
+        cmd.arg("--tools").arg(tools.join(","));
+        if let Some(provider) = provider_opt {
+            cmd.arg("--provider").arg(provider);
+        }
+        cmd.arg("--model")
+            .arg(model_id)
+            .arg(&spec.prompt)
+            .current_dir(&ws_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let timeout_secs = spec.timeout_secs.clamp(30, 300);
+        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+            .await
+            .map_err(|_| {
+                WorkerError::Process(format!(
+                    "pi ephemeral specialist timed out after {timeout_secs}s"
+                ))
+            })?
+            .map_err(|e| {
+                WorkerError::Process(format!("failed to spawn pi ephemeral specialist: {e}"))
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut last_assistant: Option<String> = None;
+        let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some((di, do_, dc)) = extract_pi_message_usage(&val) {
+                in_tok = in_tok.saturating_add(di);
+                out_tok = out_tok.saturating_add(do_);
+                cached_tok = cached_tok.saturating_add(dc);
+            }
+            match val.get("type").and_then(|v| v.as_str()) {
+                Some("message_end") => {
+                    if let Some(msg) = val.get("message")
+                        && msg.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                    {
+                        let text = extract_message_text(msg);
+                        if !text.is_empty() {
+                            last_assistant = Some(text);
+                        }
+                    }
+                }
+                Some("agent_end") => {
+                    if let Some(msgs) = val.get("messages").and_then(|v| v.as_array()) {
+                        for msg in msgs.iter().rev() {
+                            if msg.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                                let text = extract_message_text(msg);
+                                if !text.is_empty() {
+                                    last_assistant = Some(text);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(answer) = last_assistant {
+            return Ok(crate::types::EphemeralHarnessRunOutput {
+                final_text: answer,
+                resolved_model: Some(normalized_model),
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cached_input_tokens: cached_tok,
+            });
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(WorkerError::Process(format!(
+                "pi ephemeral specialist failed ({}): {}",
+                output.status,
+                truncate_line(&stderr, 240)
+            )));
+        }
+        Ok(crate::types::EphemeralHarnessRunOutput {
+            final_text: "(pi specialist completed with no assistant text)".to_string(),
+            resolved_model: Some(normalized_model),
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            cached_input_tokens: cached_tok,
+        })
+    }
+
     async fn discover_external_sessions(
         &self,
         _project_id: &ProjectId,

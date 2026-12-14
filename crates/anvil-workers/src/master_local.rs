@@ -1575,6 +1575,30 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
             .await
     }
 
+    async fn run_ephemeral_specialist(
+        &self,
+        binding: &WorkspaceBinding,
+        spec: &crate::types::EphemeralHarnessRunSpec,
+    ) -> Result<crate::types::EphemeralHarnessRunOutput> {
+        let pair = MasterHarnessSpec::parse(&spec.model).map_err(WorkerError::InvalidArgument)?;
+        let master = self.child_adapter(pair.master_harness)?;
+        let child_spec = crate::types::EphemeralHarnessRunSpec {
+            model: pair.master_model.clone(),
+            prompt: spec.prompt.clone(),
+            allow_web_research: spec.allow_web_research,
+            allow_browseros: spec.allow_browseros,
+            timeout_secs: spec.timeout_secs,
+        };
+        let mut out = master.run_ephemeral_specialist(binding, &child_spec).await?;
+        out.resolved_model = Some(format!(
+            "{}:{}",
+            pair.master_harness,
+            out.resolved_model
+                .unwrap_or_else(|| pair.master_model.clone())
+        ));
+        Ok(out)
+    }
+
     async fn discover_external_sessions(
         &self,
         project_id: &ProjectId,

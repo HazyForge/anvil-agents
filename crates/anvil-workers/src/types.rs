@@ -346,3 +346,35 @@ pub struct RawHarnessEmit {
     pub summary: String,
     pub raw_json: String,
 }
+
+/// Request specification for one ephemeral, isolated, read-only Specialist Agent run
+/// executed on a native worker harness (`codex`, `claude`, `agy`, `pi`, `master`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EphemeralHarnessRunSpec {
+    pub model: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub allow_web_research: bool,
+    #[serde(default)]
+    pub allow_browseros: bool,
+    #[serde(default = "default_ephemeral_specialist_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_ephemeral_specialist_timeout_secs() -> u64 {
+    180
+}
+
+/// Output & token telemetry returned by one ephemeral Specialist Agent harness execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EphemeralHarnessRunOutput {
+    pub final_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_model: Option<String>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+}

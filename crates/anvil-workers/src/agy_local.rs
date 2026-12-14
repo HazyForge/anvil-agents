@@ -328,6 +328,127 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         Ok("(agy side consultation completed with no assistant text)".to_string())
     }
 
+    async fn run_ephemeral_specialist(
+        &self,
+        binding: &WorkspaceBinding,
+        spec: &crate::types::EphemeralHarnessRunSpec,
+    ) -> Result<crate::types::EphemeralHarnessRunOutput> {
+        let ws_path = PathBuf::from(&binding.path);
+        if !ws_path.is_dir() {
+            return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
+        }
+        let (agy_model, agy_effort) = normalize_agy_model_and_effort(&spec.model);
+        let mut cmd = Command::new(&self.agy_binary);
+        cmd.arg("-p")
+            .arg(&spec.prompt)
+            .arg("--output-format")
+            .arg("stream-json")
+            .arg("--mode")
+            .arg("plan")
+            .arg("--sandbox")
+            .arg("--model")
+            .arg(&agy_model);
+        if let Some(ref effort) = agy_effort {
+            cmd.arg("--effort").arg(effort);
+        }
+        cmd.current_dir(&ws_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let timeout_secs = spec.timeout_secs.clamp(30, 300);
+        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+            .await
+            .map_err(|_| {
+                WorkerError::Process(format!(
+                    "agy ephemeral specialist timed out after {timeout_secs}s"
+                ))
+            })?
+            .map_err(|e| {
+                WorkerError::Process(format!("failed to spawn agy ephemeral specialist: {e}"))
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
+        let mut last_answer: Option<String> = None;
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                if let Some((di, do_, dc)) = extract_agy_result_usage(&val) {
+                    in_tok = in_tok.saturating_add(di);
+                    out_tok = out_tok.saturating_add(do_);
+                    cached_tok = cached_tok.saturating_add(dc);
+                }
+                if val.get("event").and_then(|v| v.as_str()) == Some("result") {
+                    if let Some(text) = val
+                        .get("result")
+                        .and_then(|r| r.get("response").or_else(|| r.get("text")))
+                        .or_else(|| val.get("response"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        last_answer = Some(text.to_string());
+                    }
+                } else if val.get("event").and_then(|v| v.as_str()) == Some("step_update")
+                    && let Some(su) = val.get("step_update")
+                    && su.get("step_type").and_then(|v| v.as_str()) == Some("agent_response")
+                    && let Some(delta) = su
+                        .get("text_delta")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    last_answer = Some(delta.to_string());
+                }
+            }
+        }
+        if last_answer.is_none() {
+            match parse_agy_json_result(&stdout) {
+                Some(Ok(ans)) => last_answer = Some(ans),
+                Some(Err(err_msg)) => {
+                    return Err(WorkerError::Process(format!(
+                        "agy ephemeral specialist error: {}",
+                        truncate_line(&err_msg, 240)
+                    )));
+                }
+                None => {}
+            }
+        }
+        let resolved_model = match agy_effort {
+            Some(ref e) => format!("{agy_model}:{e}"),
+            None => agy_model,
+        };
+        if let Some(answer) = last_answer {
+            return Ok(crate::types::EphemeralHarnessRunOutput {
+                final_text: answer,
+                resolved_model: Some(resolved_model),
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cached_input_tokens: cached_tok,
+            });
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(WorkerError::Process(format!(
+                "agy ephemeral specialist failed ({}): {}",
+                output.status,
+                truncate_line(&stderr, 240)
+            )));
+        }
+        Ok(crate::types::EphemeralHarnessRunOutput {
+            final_text: "(agy specialist completed with no assistant text)".to_string(),
+            resolved_model: Some(resolved_model),
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            cached_input_tokens: cached_tok,
+        })
+    }
+
     async fn discover_external_sessions(
         &self,
         _project_id: &ProjectId,

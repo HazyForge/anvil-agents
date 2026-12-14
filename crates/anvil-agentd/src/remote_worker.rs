@@ -71,6 +71,11 @@ pub enum PeerWorkerRpcRequest {
         model: String,
         question: String,
     },
+    RunEphemeralSpecialist {
+        harness: HarnessKind,
+        binding: WorkspaceBinding,
+        spec: anvil_workers::EphemeralHarnessRunSpec,
+    },
     DiscoverExternalSessions {
         harness: HarnessKind,
         project_id: ProjectId,
@@ -287,6 +292,20 @@ pub async fn execute_peer_worker_rpc(
                 .await
             {
                 Ok(ans) => PeerWorkerRpcResponse::ok_val(ans),
+                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
+            }
+        }
+        PeerWorkerRpcRequest::RunEphemeralSpecialist {
+            harness,
+            mut binding,
+            spec,
+        } => {
+            binding.worker_id = local_wid;
+            match workers
+                .run_ephemeral_specialist(&binding, harness, &spec)
+                .await
+            {
+                Ok(out) => PeerWorkerRpcResponse::ok_val(out),
                 Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
             }
         }
@@ -974,6 +993,19 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
             binding: binding.clone(),
             model: model.to_string(),
             question: question.to_string(),
+        })
+        .await
+    }
+
+    async fn run_ephemeral_specialist(
+        &self,
+        binding: &WorkspaceBinding,
+        spec: &anvil_workers::EphemeralHarnessRunSpec,
+    ) -> WorkerResult<anvil_workers::EphemeralHarnessRunOutput> {
+        self.call_rpc(PeerWorkerRpcRequest::RunEphemeralSpecialist {
+            harness: self.harness_kind,
+            binding: binding.clone(),
+            spec: spec.clone(),
         })
         .await
     }

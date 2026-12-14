@@ -6,8 +6,9 @@ use crate::error::Result;
 use crate::runtime::HarnessCapabilities;
 use crate::skills::BuilderLaunchScope;
 use crate::types::{
-    BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode, ExternalSessionSummary,
-    RawHarnessEmit, ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence,
+    BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode, EphemeralHarnessRunOutput,
+    EphemeralHarnessRunSpec, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
+    WorkspaceCheckResult, WorkspaceEvidence,
 };
 
 /// Universal harness-agnostic worker adapter port.
@@ -82,6 +83,26 @@ pub trait WorkerHarnessAdapter: Send + Sync {
         model: &str,
         question: &str,
     ) -> Result<String>;
+
+    /// Run a read-only, ephemeral, isolated Specialist Agent execution inside `binding` with
+    /// optional public web research & BrowserOS neo MCP capabilities, returning final assistant
+    /// text plus real token telemetry without disturbing the project's active builder thread.
+    async fn run_ephemeral_specialist(
+        &self,
+        binding: &WorkspaceBinding,
+        spec: &EphemeralHarnessRunSpec,
+    ) -> Result<EphemeralHarnessRunOutput> {
+        let final_text = self
+            .consult_side_thread(binding, &spec.model, &spec.prompt)
+            .await?;
+        Ok(EphemeralHarnessRunOutput {
+            final_text,
+            resolved_model: (!spec.model.trim().is_empty()).then(|| spec.model.trim().to_string()),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+        })
+    }
 
     /// Discover recent external (user-launched) sessions in `binding` read-only with compact summaries.
     async fn discover_external_sessions(

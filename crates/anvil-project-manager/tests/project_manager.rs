@@ -4986,3 +4986,351 @@ fn pm_strategic_decomposition_prompt_checkpoint_kb_and_quota_visibility() {
     assert!(rendered.contains("antigravity-3p"));
     assert!(rendered.contains("google-ai-ultra-external"));
 }
+
+#[tokio::test]
+async fn pm_creates_and_runs_specialist_agents_on_any_harness_and_model() {
+    use anvil_projects::{HarnessKind, WorkerId, WorkspaceBinding};
+    use anvil_workers::{
+        BuilderLaunchScope, CanonicalThreadEvent, DispatchMode, EphemeralHarnessRunOutput,
+        EphemeralHarnessRunSpec, ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit,
+        ThreadSnapshot, WorkerHarnessAdapter, WorkerRegistry, WorkspaceCheckResult,
+        WorkspaceEvidence,
+    };
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    struct FakeEphemeralAdapter {
+        harness: HarnessKind,
+        calls: Mutex<Vec<EphemeralHarnessRunSpec>>,
+        reply_text: String,
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for FakeEphemeralAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            static LOCAL: std::sync::OnceLock<WorkerId> = std::sync::OnceLock::new();
+            LOCAL.get_or_init(WorkerId::local)
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            self.harness
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: self.harness,
+                transport: "fake".into(),
+                contract_injection: "fake".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: false,
+                native_plan_stream: false,
+                side_thread_strategy: "fake".into(),
+                default_model: "fake-default".into(),
+                persist_external_sessions: None,
+            }
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            let (tx, rx) = broadcast::channel(8);
+            let _ = tx;
+            rx
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            let (tx, rx) = broadcast::channel(8);
+            let _ = tx;
+            rx
+        }
+        async fn verify_workspace(&self, _: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult {
+                exists: true,
+                is_git_repo: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: path.into(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: Some("abc".into()),
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: vec![],
+                recent_commits: vec![],
+                worktrees: vec![],
+            })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::local(path.to_string()))
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(
+            &self,
+            _: &ProjectId,
+            _: BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(
+            &self,
+            _: &WorkspaceBinding,
+            _: &str,
+            _: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("unused".into())
+        }
+        async fn run_ephemeral_specialist(
+            &self,
+            _: &WorkspaceBinding,
+            spec: &EphemeralHarnessRunSpec,
+        ) -> anvil_workers::Result<EphemeralHarnessRunOutput> {
+            self.calls.lock().unwrap().push(spec.clone());
+            Ok(EphemeralHarnessRunOutput {
+                final_text: self.reply_text.clone(),
+                resolved_model: Some(spec.model.clone()),
+                input_tokens: 420,
+                output_tokens: 115,
+                cached_input_tokens: 60,
+            })
+        }
+        async fn discover_external_sessions(
+            &self,
+            _: &ProjectId,
+            _: &WorkspaceBinding,
+            _: usize,
+        ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(vec![])
+        }
+        async fn ensure_managed_thread(
+            &self,
+            _: &ProjectId,
+            _: &WorkspaceBinding,
+            _: &str,
+        ) -> anvil_workers::Result<anvil_projects::TrackedThread> {
+            unreachable!()
+        }
+        async fn dispatch(
+            &self,
+            _: &ProjectId,
+            _: DispatchMode,
+            _: &str,
+        ) -> anvil_workers::Result<String> {
+            unreachable!()
+        }
+        async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(&self, _: &ProjectId) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-any-harness-spec-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("world-economy");
+    let binding = WorkspaceBinding::local(tmp.to_string_lossy().to_string()).with_git_verified(true);
+    registry
+        .register_project(
+            Project::new("world-economy", "World Economy")
+                .with_summary("Global business atlas")
+                .with_workspace(binding),
+        )
+        .await
+        .unwrap();
+
+    let fake_claude = Arc::new(FakeEphemeralAdapter {
+        harness: HarnessKind::Claude,
+        calls: Mutex::new(Vec::new()),
+        reply_text: "```json\n{\"outcome\":\"findings\",\"summary\":\"Verified France SIRENE open bulk API.\",\"findings\":[\"https://api.insee.fr/entreprises/sirene/V3.11\"],\"suggested_next_step\":\"Queue France Tier 1-3 ingestion\",\"proposed_work_items\":[{\"title\":\"Ingest France SIRENE\",\"prompt\":\"Add SIRENE ingester\",\"priority\":8,\"harness\":\"master\",\"access\":\"read_write\"}]}\n```".into(),
+    });
+    let fake_pi = Arc::new(FakeEphemeralAdapter {
+        harness: HarnessKind::Pi,
+        calls: Mutex::new(Vec::new()),
+        reply_text: "```json\n{\"outcome\":\"pass\",\"summary\":\"Japan NTA corporate registry verified clean.\",\"findings\":[\"https://www.houjin-bangou.nta.go.jp/\"]}\n```".into(),
+    });
+
+    let workers = WorkerRegistry::new(tmp.clone());
+    workers.register(fake_claude.clone()).await;
+    workers.register(fake_pi.clone()).await;
+
+    // 1. PM creates a Claude Haiku 5.5 specialist AND a Pi Ultra External specialist via manage_agent_profile.
+    let pm_model = MockModel::new()
+        .with_tool_call(
+            "tc-upsert-claude",
+            "manage_agent_profile",
+            json!({
+                "action": "upsert",
+                "profile_id": "eu-claude-scout",
+                "name": "EU Claude Registry Scout",
+                "description": "Verify European corporate registries on Anthropic pool",
+                "job_instructions": "Verify EU corporate bulk registries and licensing.",
+                "harness": "claude",
+                "model": "claude-haiku-5-5",
+                "allowed_tools": ["web_search", "web_fetch", "browseros", "read_file"]
+            }),
+        )
+        .with_tool_call(
+            "tc-upsert-pi",
+            "manage_agent_profile",
+            json!({
+                "action": "upsert",
+                "profile_id": "apac-pi-scout",
+                "name": "APAC Pi Ultra Scout",
+                "description": "Verify APAC registries on Google AI Ultra External pool",
+                "job_instructions": "Verify APAC registries.",
+                "harness": "pi",
+                "model": "google-ai-ultra/gemini-3.5-flash-lite",
+                "allowed_tools": ["web_search", "web_fetch", "browseros"]
+            }),
+        )
+        .with_tool_call(
+            "tc-invoke-claude",
+            "invoke_agent",
+            json!({
+                "profile_id": "eu-claude-scout",
+                "task": "Verify France SIRENE bulk access and license."
+            }),
+        )
+        .with_tool_call(
+            "tc-invoke-pi",
+            "invoke_agent",
+            json!({
+                "profile_id": "apac-pi-scout",
+                "task": "Verify Japan NTA corporate number registry."
+            }),
+        )
+        .with_text("Created and ran both Claude Haiku and Pi Ultra External specialists.");
+
+    let organizer = HarnessProjectOrganizer::new(pm_model).with_workers(workers.clone());
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+    organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-multi-harness-spec".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::Steer,
+                title: "Create multi-harness scouts".into(),
+                directive: "Create EU Claude Haiku scout and APAC Pi Ultra scout and run them.".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("pm creates and invokes multi-harness specialists");
+
+    let saved_eu = registry
+        .get_agent_profile(&pid, "eu-claude-scout")
+        .await
+        .unwrap()
+        .expect("eu-claude-scout persisted");
+    assert_eq!(saved_eu.harness, Some(HarnessKind::Claude));
+    assert_eq!(saved_eu.model.as_deref(), Some("claude-haiku-5-5"));
+
+    let saved_apac = registry
+        .get_agent_profile(&pid, "apac-pi-scout")
+        .await
+        .unwrap()
+        .expect("apac-pi-scout persisted");
+    assert_eq!(saved_apac.harness, Some(HarnessKind::Pi));
+    assert_eq!(
+        saved_apac.model.as_deref(),
+        Some("google-ai-ultra/gemini-3.5-flash-lite")
+    );
+
+    let claude_calls = fake_claude.calls.lock().unwrap().clone();
+    assert_eq!(claude_calls.len(), 1);
+    assert_eq!(claude_calls[0].model, "claude-haiku-5-5");
+    assert!(claude_calls[0].allow_web_research);
+    assert!(claude_calls[0].allow_browseros);
+
+    let pi_calls = fake_pi.calls.lock().unwrap().clone();
+    assert_eq!(pi_calls.len(), 1);
+    assert_eq!(pi_calls[0].model, "google-ai-ultra/gemini-3.5-flash-lite");
+    assert!(pi_calls[0].allow_web_research);
+    assert!(pi_calls[0].allow_browseros);
+
+    let mut saw_claude_report = false;
+    let mut saw_pi_report = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::SpecialistAgentUpdated {
+            profile_id,
+            status,
+            model,
+            input_tokens,
+            output_tokens,
+            ..
+        } = ev
+        {
+            if profile_id == "eu-claude-scout" && status == "findings" {
+                assert_eq!(model.as_deref(), Some("claude:claude-haiku-5-5"));
+                assert_eq!(input_tokens, 420);
+                assert_eq!(output_tokens, 115);
+                saw_claude_report = true;
+            }
+            if profile_id == "apac-pi-scout" && status == "pass" {
+                assert_eq!(
+                    model.as_deref(),
+                    Some("pi:google-ai-ultra/gemini-3.5-flash-lite")
+                );
+                saw_pi_report = true;
+            }
+        }
+    }
+    assert!(saw_claude_report, "expected SpecialistAgentUpdated for claude specialist");
+    assert!(saw_pi_report, "expected SpecialistAgentUpdated for pi specialist");
+
+    // 2. Requesting an offline/unregistered harness (agy) MUST fail closed with outcome="error" (zero silent fallback).
+    let missing_profile = anvil_projects::AgentProfile::new_global(
+        "agy-offline-scout",
+        "Agy Offline Scout",
+        "Tests fail-closed behavior",
+        "Research",
+    )
+    .with_harness(Some(HarnessKind::Agy))
+    .with_model("claude-sonnet-5-5-low");
+    let err_report = anvil_project_manager::run_specialist_agent(
+        MockModel::new(),
+        &pid,
+        &missing_profile,
+        Some(&tmp),
+        "manual",
+        "Check fail-closed",
+        None,
+        Some(anvil_project_manager::SpecialistRuntimeDeps::new(registry.clone()).with_workers(Some(workers))),
+        &ev_tx,
+    )
+    .await;
+    assert_eq!(err_report.outcome, "error");
+    assert!(err_report.summary.contains("refusing silent substitution"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
