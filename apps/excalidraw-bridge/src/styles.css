@@ -1582,12 +1582,18 @@ label.field-label {
 
 .chat-messages {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 12px;
+  background: #f8fafc;
+}
+
+.chat-messages-inner {
   display: flex;
   flex-direction: column;
   gap: 9px;
-  background: #f8fafc;
+  min-height: 100%;
 }
 
 .chat-empty {

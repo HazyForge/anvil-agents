@@ -337,11 +337,18 @@ impl DesktopEngine {
         if dest.is_empty() {
             return Err("Chat destination cannot be empty.".to_string());
         }
-        {
-            let mut guard = self.store.lock().unwrap();
-            guard.set_active_destination(dest.clone());
+        let prefetch_first = self
+            .store
+            .lock()
+            .unwrap()
+            .should_prefetch_timeline_before_switch(&dest);
+        if !prefetch_first {
+            {
+                let mut guard = self.store.lock().unwrap();
+                guard.set_active_destination(dest.clone());
+            }
+            self.emit_and_sync_tray(app);
         }
-        self.emit_and_sync_tray(app);
 
         let conn = self.active_connection()?;
         if let Ok(page) = transport::fetch_timeline(
@@ -354,7 +361,19 @@ impl DesktopEngine {
         )
         .await
         {
-            self.store.lock().unwrap().apply_timeline_page(page);
+            {
+                let mut guard = self.store.lock().unwrap();
+                if prefetch_first {
+                    guard.set_active_destination(dest.clone());
+                }
+                guard.apply_timeline_page(page);
+            }
+            self.emit_and_sync_tray(app);
+        } else if prefetch_first {
+            {
+                let mut guard = self.store.lock().unwrap();
+                guard.set_active_destination(dest.clone());
+            }
             self.emit_and_sync_tray(app);
         }
         Ok(self.snapshot())
@@ -477,13 +496,18 @@ impl DesktopEngine {
         match res {
             Ok(ClientResponsePayload::MessageAccepted {
                 message_id,
+                history_seq,
                 cursor,
                 ..
             }) => {
-                self.store
-                    .lock()
-                    .unwrap()
-                    .mark_send_accepted(&dest, &local_id, &idem, message_id, cursor);
+                self.store.lock().unwrap().mark_send_accepted(
+                    &dest,
+                    &local_id,
+                    &idem,
+                    message_id,
+                    history_seq,
+                    cursor,
+                );
                 self.emit_and_sync_tray(app);
                 Ok(self.snapshot())
             }
@@ -567,6 +591,7 @@ impl DesktopEngine {
         {
             Ok(ClientResponsePayload::MessageAccepted {
                 message_id: canon_id,
+                history_seq,
                 cursor,
                 ..
             }) => {
@@ -575,6 +600,7 @@ impl DesktopEngine {
                     &message_id,
                     &idem,
                     canon_id,
+                    history_seq,
                     cursor,
                 );
                 self.emit_and_sync_tray(app);
@@ -1504,16 +1530,23 @@ pub fn spawn_daemon_loop(app: AppHandle, engine: Arc<DesktopEngine>) {
                                             DaemonEvent::RuntimeStateLoaded { .. }
                                                 | DaemonEvent::RuntimeReset
                                         );
-                                        let (notifs, prefs) = {
+                                        let (notifs, prefs, should_emit) = {
                                             let mut guard = engine.store.lock().unwrap();
                                             let notifs = guard.apply_envelope(envelope);
                                             let prefs = guard.config.preferences.notifications.clone();
-                                            (notifs, prefs)
+                                            // Coalesce historical WS replay events into one snapshot on
+                                            // ReplayComplete, and skip emitting a wiped empty frame right
+                                            // before profile/reset rehydration.
+                                            let should_emit =
+                                                !needs_rehydrate && guard.replay_complete;
+                                            (notifs, prefs, should_emit)
                                         };
                                         if !notifs.is_empty() {
                                             notify::dispatch_notifications(&app, &prefs, &notifs);
                                         }
-                                        engine.emit_and_sync_tray(&app);
+                                        if should_emit {
+                                            engine.emit_and_sync_tray(&app);
+                                        }
                                         if needs_rehydrate {
                                             // ANV-09: Discard stale WS subscription & rehydrate cleanly for new profile!
                                             switched_profile = true;
@@ -1525,18 +1558,24 @@ pub fn spawn_daemon_loop(app: AppHandle, engine: Arc<DesktopEngine>) {
                                     DaemonWireFrame::ReplayComplete { head_cursor, complete, .. } => {
                                         if complete {
                                             engine.store.lock().unwrap().mark_replay_complete(head_cursor);
-                                            if let Ok(fresh_handoffs) = transport::fetch_browser_handoffs(
-                                                &engine.http,
-                                                &conn.base_url,
-                                                conn.bearer_token.as_deref(),
-                                            )
-                                            .await
-                                            {
-                                                engine
-                                                    .store
-                                                    .lock()
-                                                    .unwrap()
-                                                    .set_browser_handoffs(fresh_handoffs);
+                                            let (fresh_handoffs, fresh_pending) = tokio::join!(
+                                                transport::fetch_browser_handoffs(
+                                                    &engine.http,
+                                                    &conn.base_url,
+                                                    conn.bearer_token.as_deref(),
+                                                ),
+                                                transport::fetch_pending_replies(
+                                                    &engine.http,
+                                                    &conn.base_url,
+                                                    conn.bearer_token.as_deref(),
+                                                ),
+                                            );
+                                            let mut guard = engine.store.lock().unwrap();
+                                            if let Ok(sessions) = fresh_handoffs {
+                                                guard.set_browser_handoffs(sessions);
+                                            }
+                                            if let Ok(items) = fresh_pending {
+                                                guard.set_pending_replies(items);
                                             }
                                         }
                                         engine.emit_and_sync_tray(&app);

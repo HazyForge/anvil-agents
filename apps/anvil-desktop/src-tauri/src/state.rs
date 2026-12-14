@@ -363,6 +363,24 @@ impl DesktopStateStore {
         self.unread_by_destination.remove(dest);
     }
 
+    pub fn should_prefetch_timeline_before_switch(&self, destination: &str) -> bool {
+        let dest = destination.trim();
+        if dest.is_empty() {
+            return false;
+        }
+        let has_cached = self
+            .timelines
+            .get(dest)
+            .is_some_and(|tl| !tl.messages_by_id.is_empty());
+        if has_cached {
+            return false;
+        }
+        self.chats
+            .iter()
+            .find(|c| c.destination == dest)
+            .is_some_and(|c| c.message_count > 0)
+    }
+
     pub fn set_selected_worker(&mut self, worker: Option<String>) {
         self.selected_worker = worker
             .as_deref()
@@ -578,12 +596,15 @@ impl DesktopStateStore {
         local_id: &str,
         idem: &str,
         message_id: String,
+        history_seq: u64,
         cursor: EventCursor,
     ) {
         self.advance_cursor(cursor);
         let tl = self.timelines.entry(destination.to_string()).or_default();
         if let Some(canon) = tl.messages_by_id.get_mut(&message_id) {
-            canon.seq = canon.seq.max(cursor.seq);
+            if history_seq > 0 {
+                canon.seq = history_seq;
+            }
             canon.delivery_state = DeliveryState::Sent;
             if local_id != message_id {
                 tl.messages_by_id.remove(local_id);
@@ -593,7 +614,7 @@ impl DesktopStateStore {
         }
         if let Some(mut local) = tl.messages_by_id.remove(local_id) {
             local.id = message_id.clone();
-            local.seq = cursor.seq;
+            local.seq = history_seq;
             local.delivery_state = DeliveryState::Sent;
             tl.idempotency_to_id
                 .insert(idem.to_string(), message_id.clone());
@@ -671,6 +692,10 @@ impl DesktopStateStore {
                 ..
             } => {
                 let tl = self.timelines.entry(destination.clone()).or_default();
+                let outside_hydrated_window = !live
+                    && history_seq > 0
+                    && tl.oldest_seq.is_some_and(|oldest| history_seq < oldest);
+                let already_hydrated = !live && tl.messages_by_id.contains_key(&message_id);
                 if let Some(ref idem) = idempotency_key
                     && let Some(prev_id) = tl.idempotency_to_id.get(idem).cloned()
                     && prev_id != message_id
@@ -681,36 +706,39 @@ impl DesktopStateStore {
                     tl.idempotency_to_id
                         .insert(idem.clone(), message_id.clone());
                 }
-                let sender_kind = classify_sender(&sender);
-                let reply_project_id = reply_context.as_ref().and_then(|rc| rc.project_id.clone());
-                tl.messages_by_id.insert(
-                    message_id.clone(),
-                    DesktopChatMessage {
-                        id: message_id,
-                        seq: history_seq,
-                        destination: destination.clone(),
-                        sender_kind,
-                        sender_label: if sender_kind == SenderKind::User {
-                            "You".to_string()
-                        } else {
-                            sender
+                if !outside_hydrated_window && !already_hydrated {
+                    let sender_kind = classify_sender(&sender);
+                    let reply_project_id =
+                        reply_context.as_ref().and_then(|rc| rc.project_id.clone());
+                    tl.messages_by_id.insert(
+                        message_id.clone(),
+                        DesktopChatMessage {
+                            id: message_id,
+                            seq: history_seq,
+                            destination: destination.clone(),
+                            sender_kind,
+                            sender_label: if sender_kind == SenderKind::User {
+                                "You".to_string()
+                            } else {
+                                sender
+                            },
+                            content: content.clone(),
+                            project_id: reply_project_id,
+                            lane: None,
+                            widgets: Vec::new(),
+                            requires_reply: false,
+                            source_surface: source_surface.map(|s| s.as_label().to_string()),
+                            reply_context,
+                            delivery_state: DeliveryState::Sent,
+                            idempotency_key,
+                            processing_error: None,
+                            failed_stage: None,
+                            actionable_hint: None,
+                            retryable: false,
+                            created_at_ms: ts_ms,
                         },
-                        content: content.clone(),
-                        project_id: reply_project_id,
-                        lane: None,
-                        widgets: Vec::new(),
-                        requires_reply: false,
-                        source_surface: source_surface.map(|s| s.as_label().to_string()),
-                        reply_context,
-                        delivery_state: DeliveryState::Sent,
-                        idempotency_key,
-                        processing_error: None,
-                        failed_stage: None,
-                        actionable_hint: None,
-                        retryable: false,
-                        created_at_ms: ts_ms,
-                    },
-                );
+                    );
+                }
                 self.touch_chat_preview(&destination, history_seq, &content, env.timestamp);
             }
             DaemonEvent::OutboundDelivered {
@@ -730,31 +758,37 @@ impl DesktopStateStore {
                     _ => None,
                 });
                 let tl = self.timelines.entry(destination.clone()).or_default();
+                let outside_hydrated_window = !live
+                    && history_seq > 0
+                    && tl.oldest_seq.is_some_and(|oldest| history_seq < oldest);
+                let already_hydrated = !live && tl.messages_by_id.contains_key(&message_id);
                 tl.activity = ChatActivityState::Idle;
-                tl.messages_by_id.insert(
-                    message_id.clone(),
-                    DesktopChatMessage {
-                        id: message_id.clone(),
-                        seq: history_seq,
-                        destination: destination.clone(),
-                        sender_kind: SenderKind::Assistant,
-                        sender_label: "Anvil".to_string(),
-                        content: content.clone(),
-                        project_id: project_id.clone(),
-                        lane: Some(lane.clone()),
-                        widgets,
-                        requires_reply,
-                        source_surface: None,
-                        reply_context: None,
-                        delivery_state: DeliveryState::Sent,
-                        idempotency_key: None,
-                        processing_error: None,
-                        failed_stage: None,
-                        actionable_hint: None,
-                        retryable: false,
-                        created_at_ms: ts_ms,
-                    },
-                );
+                if !outside_hydrated_window && !already_hydrated {
+                    tl.messages_by_id.insert(
+                        message_id.clone(),
+                        DesktopChatMessage {
+                            id: message_id.clone(),
+                            seq: history_seq,
+                            destination: destination.clone(),
+                            sender_kind: SenderKind::Assistant,
+                            sender_label: "Anvil".to_string(),
+                            content: content.clone(),
+                            project_id: project_id.clone(),
+                            lane: Some(lane.clone()),
+                            widgets,
+                            requires_reply,
+                            source_surface: None,
+                            reply_context: None,
+                            delivery_state: DeliveryState::Sent,
+                            idempotency_key: None,
+                            processing_error: None,
+                            failed_stage: None,
+                            actionable_hint: None,
+                            retryable: false,
+                            created_at_ms: ts_ms,
+                        },
+                    );
+                }
                 if live && destination != self.active_destination {
                     *self
                         .unread_by_destination
@@ -1350,6 +1384,7 @@ impl DesktopStateStore {
             }
             DaemonEvent::RuntimeReset => {
                 self.head_cursor = EventCursor::ZERO;
+                self.replay_complete = false;
                 self.timelines.clear();
                 self.pending_replies.clear();
                 self.projects.clear();
@@ -1418,6 +1453,7 @@ impl DesktopStateStore {
             } => {
                 // ANV-09: Clear all conversation/project/run state and reset cursor before rehydrating!
                 self.head_cursor = EventCursor::ZERO;
+                self.replay_complete = false;
                 self.timelines.clear();
                 self.pending_replies.clear();
                 self.projects.clear();
@@ -1662,10 +1698,12 @@ impl DesktopStateStore {
             .iter_mut()
             .find(|c| c.destination == destination)
         {
-            chat.last_seq = chat.last_seq.max(seq);
-            chat.message_count = chat.message_count.saturating_add(1);
-            chat.last_preview = preview;
-            chat.updated_at = chat.updated_at.max(timestamp);
+            if seq == 0 || seq > chat.last_seq {
+                chat.last_seq = chat.last_seq.max(seq);
+                chat.message_count = chat.message_count.saturating_add(1);
+                chat.last_preview = preview;
+                chat.updated_at = chat.updated_at.max(timestamp);
+            }
         } else {
             let title = if destination == DEFAULT_DESTINATION {
                 "Main Chat".to_string()
@@ -2080,6 +2118,7 @@ mod tests {
             &local_id,
             &idem,
             "msg-server-10".into(),
+            10,
             EventCursor::new(1, 10),
         );
         let snap = store.snapshot();
@@ -2233,11 +2272,138 @@ mod tests {
             &local_id,
             &idem,
             "msg-server-22".into(),
+            22,
             EventCursor::new(1, 22),
         );
         let snap = store.snapshot();
         assert_eq!(snap.messages.len(), 1);
         assert_eq!(snap.messages[0].reply_context.as_ref(), Some(&rc));
         assert_eq!(snap.messages[0].project_id.as_deref(), Some("hazy-trade"));
+    }
+
+    #[test]
+    fn mark_send_accepted_uses_history_seq_not_event_cursor_seq() {
+        let mut store = DesktopStateStore::new(DesktopConfig::default());
+        store.mark_replay_complete(EventCursor::new(1, 5000));
+
+        let (local_id, idem) =
+            store.begin_optimistic_send("local_chat", "status please".into(), None);
+
+        // Live event arrives with chat history_seq=117 while event log cursor is 5001.
+        let _ = store.apply_envelope(make_env(
+            5001,
+            DaemonEvent::UserMessageAccepted {
+                message_id: "msg-user-117".into(),
+                history_seq: 117,
+                sender: "user".into(),
+                destination: "local_chat".into(),
+                content: "status please".into(),
+                idempotency_key: Some(idem.clone()),
+                source_surface: Some(ClientSurface::Desktop),
+                bypasses_burst_crate: false,
+                reply_context: None,
+            },
+        ));
+        store.mark_send_accepted(
+            "local_chat",
+            &local_id,
+            &idem,
+            "msg-user-117".into(),
+            117,
+            EventCursor::new(1, 5001),
+        );
+
+        // Subsequent assistant reply has history_seq=118 and MUST sort after the user message.
+        let _ = store.apply_envelope(make_env(
+            5002,
+            DaemonEvent::OutboundDelivered {
+                delivery_id: "d-118".into(),
+                message_id: "msg-asst-118".into(),
+                history_seq: 118,
+                destination: "local_chat".into(),
+                project_id: None,
+                lane: "general".into(),
+                content: "All systems green.".into(),
+                widgets: vec![],
+                items: vec![],
+                requires_reply: false,
+                composed: true,
+                fallback_used: false,
+                model: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                metadata_json: None,
+            },
+        ));
+
+        let snap = store.snapshot();
+        assert_eq!(snap.messages.len(), 2);
+        assert_eq!(snap.messages[0].id, "msg-user-117");
+        assert_eq!(snap.messages[0].seq, 117);
+        assert_eq!(snap.messages[1].id, "msg-asst-118");
+        assert_eq!(snap.messages[1].seq, 118);
+    }
+
+    #[test]
+    fn historical_replay_preserves_paginated_window_and_chat_count() {
+        let mut store = DesktopStateStore::new(DesktopConfig::default());
+        let now = Utc::now();
+        store.set_chats(vec![ChatStackSummaryDto {
+            destination: "local_chat".into(),
+            title: "Main Chat".into(),
+            message_count: 100,
+            first_seq: 1,
+            last_seq: 100,
+            last_preview: "Latest reply".into(),
+            created_at: now,
+            updated_at: now,
+        }]);
+        store.apply_timeline_page(ChatTimelinePage {
+            destination: "local_chat".into(),
+            entries: vec![ChatTimelineEntry {
+                message_id: "msg-100".into(),
+                seq: 100,
+                term: 1,
+                sender: "assistant".into(),
+                destination: "local_chat".into(),
+                content: "Latest reply".into(),
+                project_id: None,
+                lane: Some("general".into()),
+                widgets: vec![],
+                requires_reply: false,
+                kind: None,
+                source_surface: None,
+                reply_context: None,
+                origin_node: NodeId::from("node-1".to_string()),
+                created_at: now,
+            }],
+            has_more: true,
+            oldest_seq: Some(61),
+            newest_seq: Some(100),
+            head_cursor: EventCursor::new(1, 1000),
+        });
+
+        // Replay an old message (seq 12 < oldest_seq 61) before replay completes.
+        let _ = store.apply_envelope(make_env(
+            12,
+            DaemonEvent::UserMessageAccepted {
+                message_id: "msg-12".into(),
+                history_seq: 12,
+                sender: "user".into(),
+                destination: "local_chat".into(),
+                content: "Very old message".into(),
+                idempotency_key: None,
+                source_surface: None,
+                bypasses_burst_crate: false,
+                reply_context: None,
+            },
+        ));
+
+        let snap = store.snapshot();
+        assert_eq!(snap.messages.len(), 1);
+        assert_eq!(snap.messages[0].id, "msg-100");
+        assert!(snap.has_more_history);
+        assert_eq!(snap.chats[0].message_count, 100);
+        assert_eq!(snap.chats[0].last_preview, "Latest reply");
     }
 }

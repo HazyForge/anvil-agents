@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   BrowserHandoffSessionDto,
   DesktopSnapshot,
@@ -108,8 +108,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const streamContentRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const prevDestRef = useRef(snapshot.active_destination);
+  const prevProfileIdRef = useRef(
+    snapshot.health?.active_profile_id ?? snapshot.profile_catalog?.active_profile_id ?? ""
+  );
   const prevMsgCountRef = useRef(0);
+  const prevFirstMsgIdRef = useRef<string | null>(null);
+  const prevLastMsgIdRef = useRef<string | null>(null);
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
 
   const activeChat = snapshot.chats.find((c) => c.destination === snapshot.active_destination);
   const activeProfile = snapshot.profiles.find((p) => p.id === snapshot.active_profile_id);
@@ -172,6 +181,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const jumpToMessage = (messageId: string) => {
     const target = document.getElementById(`chat-msg-${messageId}`);
     if (!target) return;
+    stickToBottomRef.current = false;
     target.scrollIntoView({ behavior: "smooth", block: "center" });
     setHighlightedMsgId(messageId);
     if (highlightTimerRef.current !== null) {
@@ -192,7 +202,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   useEffect(() => {
     if (replyTarget) {
-      textareaRef.current?.focus();
+      textareaRef.current?.focus({ preventScroll: true });
     }
   }, [replyTarget]);
 
@@ -223,27 +233,97 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     return opts;
   }, [snapshot.cluster]);
 
-  // Auto-scroll to bottom when new messages arrive in current chat
-  useEffect(() => {
+  const activeProfileKey =
+    snapshot.health?.active_profile_id ?? snapshot.profile_catalog?.active_profile_id ?? "";
+
+  const handleChatScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    const prev = prevMsgCountRef.current;
-    const cur = snapshot.messages.length;
-    prevMsgCountRef.current = cur;
-    if (cur > prev || prev === 0) {
-      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 260;
-      if (prev === 0 || nearBottom) {
-        requestAnimationFrame(() => {
-          el.scrollTop = el.scrollHeight;
-        });
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distFromBottom <= 80;
+  };
+
+  // Synchronously position chat scroll BEFORE browser paint:
+  // - Pins to bottom on initial hydration, chat/profile switches, and new arrivals while following
+  // - Preserves exact scroll anchor when older history is prepended via "Load earlier messages"
+  // - Never paints a frame at scrollTop = 0 before jumping to bottom
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const msgs = snapshot.messages;
+    const curCount = msgs.length;
+    const curFirstId = curCount > 0 ? msgs[0].id : null;
+    const curLastId = curCount > 0 ? msgs[curCount - 1].id : null;
+
+    const prevDest = prevDestRef.current;
+    const prevProfile = prevProfileIdRef.current;
+    const prevCount = prevMsgCountRef.current;
+    const prevFirstId = prevFirstMsgIdRef.current;
+    const prevLastId = prevLastMsgIdRef.current;
+
+    const destChanged = prevDest !== snapshot.active_destination;
+    const profileChanged =
+      prevProfile.length > 0 && activeProfileKey.length > 0 && prevProfile !== activeProfileKey;
+
+    prevDestRef.current = snapshot.active_destination;
+    if (activeProfileKey.length > 0) {
+      prevProfileIdRef.current = activeProfileKey;
+    }
+    prevMsgCountRef.current = curCount;
+    prevFirstMsgIdRef.current = curFirstId;
+    prevLastMsgIdRef.current = curLastId;
+
+    if (destChanged || profileChanged) {
+      prependAnchorRef.current = null;
+      stickToBottomRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+
+    // Preserve viewport anchor when older messages are prepended above the current window
+    if (
+      curCount > prevCount &&
+      prevCount > 0 &&
+      curFirstId !== prevFirstId &&
+      curLastId === prevLastId
+    ) {
+      const anchor = prependAnchorRef.current;
+      prependAnchorRef.current = null;
+      if (anchor) {
+        const delta = el.scrollHeight - anchor.scrollHeight;
+        if (delta > 0) {
+          el.scrollTop = anchor.scrollTop + delta;
+        }
+        return;
       }
     }
-  }, [snapshot.messages.length, snapshot.active_destination]);
+    prependAnchorRef.current = null;
 
-  // Reset scroll tracker when switching chats
+    if ((prevCount === 0 && curCount > 0) || stickToBottomRef.current) {
+      stickToBottomRef.current = true;
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [snapshot.messages, snapshot.active_destination, activeProfileKey]);
+
+  // Keep bottom pinned when viewport or message content resizes (e.g. Ops tray, pending strip, cards)
   useEffect(() => {
-    prevMsgCountRef.current = 0;
-    textareaRef.current?.focus();
+    const el = scrollRef.current;
+    const content = streamContentRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (stickToBottomRef.current && scrollRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      }
+    });
+    ro.observe(el);
+    if (content) ro.observe(content);
+    return () => ro.disconnect();
+  }, []);
+
+  // Focus composer when switching chats without disturbing scroll position
+  useEffect(() => {
+    textareaRef.current?.focus({ preventScroll: true });
   }, [snapshot.active_destination]);
 
   // Auto-grow composer textarea
@@ -258,6 +338,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     const text = (overrideText ?? draft).trim();
     if (!text || sending) return;
     const activeReply = overrideText === undefined ? replyTarget : null;
+    stickToBottomRef.current = true;
     setSending(true);
     setSendError(null);
     if (overrideText === undefined) {
@@ -271,7 +352,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (activeReply) onSetReplyTarget(activeReply);
     } finally {
       setSending(false);
-      textareaRef.current?.focus();
+      textareaRef.current?.focus({ preventScroll: true });
     }
   };
 
@@ -286,9 +367,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   const handleLoadOlder = async () => {
+    const el = scrollRef.current;
+    if (el) {
+      prependAnchorRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+      };
+    }
     setLoadingOlder(true);
     try {
       await onLoadOlder();
+    } catch (err) {
+      prependAnchorRef.current = null;
+      throw err;
     } finally {
       setLoadingOlder(false);
     }
@@ -484,8 +575,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         </div>
       )}
 
-      <div ref={scrollRef} className="chat-scroll-area">
-        <div className="chat-column">
+      <div ref={scrollRef} className="chat-scroll-area" onScroll={handleChatScroll}>
+        <div ref={streamContentRef} className="chat-column">
           {snapshot.has_more_history && (
             <div className="load-older-row">
               <button

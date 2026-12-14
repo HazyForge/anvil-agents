@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import initWasm, { WasmIsoBridge } from "./wasm-pkg/anvil_iso";
 import { bridgeApi, SERVER_WS_URL } from "./client";
@@ -1719,10 +1719,51 @@ function buildTimelineDisplayItems(
   return out;
 }
 
+function reconcileChatLists(
+  prev: ChatMessageItem[],
+  next: ChatMessageItem[]
+): ChatMessageItem[] {
+  if (prev.length === 0) return next;
+  const prevByKey = new Map<string, ChatMessageItem>();
+  for (const item of prev) {
+    prevByKey.set(`${item.id}:${item.seq}`, item);
+  }
+  let allSame = prev.length === next.length;
+  const merged = next.map((item, idx) => {
+    const existing = prevByKey.get(`${item.id}:${item.seq}`);
+    if (
+      existing &&
+      existing.sender === item.sender &&
+      existing.content === item.content &&
+      existing.destination === item.destination &&
+      existing.lane === item.lane &&
+      existing.requires_reply === item.requires_reply &&
+      (existing.widgets?.length ?? 0) === (item.widgets?.length ?? 0)
+    ) {
+      if (allSame && prev[idx] !== existing) allSame = false;
+      return existing;
+    }
+    allSame = false;
+    return item;
+  });
+  return allSame ? prev : merged;
+}
+
 export default function App() {
   const bridgeRef = useRef<WasmIsoBridge | null>(null);
   const viewportRef = useRef<IsoViewportHandle | null>(null);
-  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatMessagesRef = useRef<HTMLDivElement | null>(null);
+  const chatMessagesContentRef = useRef<HTMLDivElement | null>(null);
+  const detachedChatMessagesRef = useRef<HTMLDivElement | null>(null);
+  const detachedChatMessagesContentRef = useRef<HTMLDivElement | null>(null);
+  const chatStickToBottomRef = useRef<boolean>(true);
+  const detachedChatStickToBottomRef = useRef<boolean>(true);
+  const chatPrevDockedVisibleRef = useRef<boolean>(false);
+  const chatPrevDockedDestRef = useRef<string>("local_chat");
+  const chatPrevDockedCountRef = useRef<number>(0);
+  const chatPrevDetachedVisibleRef = useRef<boolean>(false);
+  const chatPrevDetachedDestRef = useRef<string>("local_chat");
+  const chatPrevDetachedCountRef = useRef<number>(0);
   const chatInputRef = useRef<HTMLInputElement | null>(null);
 
   const [wasmReady, setWasmReady] = useState(false);
@@ -1866,6 +1907,8 @@ export default function App() {
       document.getElementById(`studio-chat-msg-${messageId}`) ||
       document.getElementById(`det-chat-msg-${messageId}`);
     if (!target) return;
+    chatStickToBottomRef.current = false;
+    detachedChatStickToBottomRef.current = false;
     target.scrollIntoView({ behavior: "smooth", block: "center" });
     setHighlightedChatMsgId(messageId);
     if (chatHighlightTimerRef.current !== null) {
@@ -2978,11 +3021,14 @@ export default function App() {
     setTab("chat");
     setUnreadReplies(0);
     setFloatingReply(null);
+    chatStickToBottomRef.current = true;
     window.requestAnimationFrame(() => {
-      chatInputRef.current?.focus();
-      chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      chatInputRef.current?.focus({ preventScroll: true });
+      if (!showcaseMode && chatMessagesRef.current) {
+        chatMessagesRef.current.scrollTop = chatMessagesRef.current.scrollHeight;
+      }
     });
-  }, []);
+  }, [showcaseMode]);
 
   // Deterministic event-sourced time-travel renderer:
   // Replays directly inside native Rust WASM memory (`seek_to_bundle_json`) with ZERO per-event
@@ -3029,7 +3075,7 @@ export default function App() {
         }
       }
       rebuiltChat.sort((a, bItem) => a.seq - bItem.seq);
-      setChatMessages(rebuiltChat);
+      setChatMessages((prev) => reconcileChatLists(prev, rebuiltChat));
       cursorRef.current = clamped;
       setTimelineCursor(clamped);
       applyBundleJson(b.seek_to_bundle_json(clamped));
@@ -3354,18 +3400,16 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [stepBack, stepForward, togglePlayPause, commandPaletteOpen, doctorModalOpen]);
 
-  // Auto-scroll Chat Window & collapse quick prompts once conversation begins
+  // Collapse quick prompts & clear unread badge when chat is open
   useEffect(() => {
     if (chatMessages.length > 0) {
       setPromptsOpen(false);
     }
-    if (studioOpen && tab === "chat") {
+    if ((studioOpen && tab === "chat") || detachedPanels.chat.open) {
       setUnreadReplies(0);
       setFloatingReply(null);
-      // The showcase director eases the chat scroll on its own clock.
-      if (!showcaseMode) chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [chatMessages, studioOpen, tab, showcaseMode]);
+  }, [chatMessages.length, studioOpen, tab, detachedPanels.chat.open]);
 
   // 1. Initialize Rust WASM Houdini isometric renderer
   useEffect(() => {
@@ -4514,6 +4558,8 @@ export default function App() {
         ? `studio-${crypto.randomUUID()}`
         : `studio-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const activeReply = chatReplyTarget;
+    chatStickToBottomRef.current = true;
+    detachedChatStickToBottomRef.current = true;
     const sent = await runServerAction(async () => {
       await bridgeApi.sendMessage(
         content,
@@ -4553,6 +4599,8 @@ export default function App() {
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? `studio-qr-${crypto.randomUUID()}`
         : `studio-qr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    chatStickToBottomRef.current = true;
+    detachedChatStickToBottomRef.current = true;
     const sent = await runServerAction(async () => {
       await bridgeApi.sendMessage(
         content,
@@ -5650,6 +5698,119 @@ export default function App() {
   const showFactoryCanvas = showcaseMode || liveIsoMode || activeView === "factory" || factorySplitMode;
   const showSideDock =
     studioOpen && (showcaseMode || liveIsoMode || activeView === "factory");
+  const dockedChatVisible = showSideDock && tab === "chat" && (!detachedPanels.chat.open || showcaseMode);
+  const detachedChatVisible = !showcaseMode && detachedPanels.chat.open;
+  const hasActiveBurstTimer = Boolean(activeTimer);
+  const hasOutboundPending = outboundPending > 0 && !outboundComposerBusy;
+
+  const handleDockedChatScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    chatStickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
+  }, []);
+
+  const handleDetachedChatScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    detachedChatStickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
+  }, []);
+
+  // Synchronously position docked Chat at bottom BEFORE paint on mount/tab/view/chat switches
+  // and keep it pinned only while the user is following the live bottom edge (no top-flash or yank).
+  useLayoutEffect(() => {
+    const wasVisible = chatPrevDockedVisibleRef.current;
+    chatPrevDockedVisibleRef.current = dockedChatVisible;
+    if (!dockedChatVisible || showcaseMode) return;
+
+    const el = chatMessagesRef.current;
+    if (!el) return;
+
+    const destChanged = chatPrevDockedDestRef.current !== activeChatDestination;
+    const prevCount = chatPrevDockedCountRef.current;
+    const curCount = visibleChatMessages.length;
+    chatPrevDockedDestRef.current = activeChatDestination;
+    chatPrevDockedCountRef.current = curCount;
+
+    if (!wasVisible || destChanged || (prevCount === 0 && curCount > 0)) {
+      chatStickToBottomRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+
+    if (chatStickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [
+    dockedChatVisible,
+    showcaseMode,
+    activeChatDestination,
+    visibleChatMessages,
+    chatProcessingFailures.length,
+    hasActiveBurstTimer,
+    hasOutboundPending,
+    anyAiBusy,
+    browserHandoffs.length,
+  ]);
+
+  useEffect(() => {
+    if (!dockedChatVisible || showcaseMode) return;
+    const el = chatMessagesRef.current;
+    const content = chatMessagesContentRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (chatStickToBottomRef.current && chatMessagesRef.current) {
+        chatMessagesRef.current.scrollTop = chatMessagesRef.current.scrollHeight;
+      }
+    });
+    ro.observe(el);
+    if (content) ro.observe(content);
+    return () => ro.disconnect();
+  }, [dockedChatVisible, showcaseMode]);
+
+  // Same pre-paint bottom positioning and stick-to-bottom tracking for Detached Chat.
+  useLayoutEffect(() => {
+    const wasVisible = chatPrevDetachedVisibleRef.current;
+    chatPrevDetachedVisibleRef.current = detachedChatVisible;
+    if (!detachedChatVisible || showcaseMode) return;
+
+    const el = detachedChatMessagesRef.current;
+    if (!el) return;
+
+    const destChanged = chatPrevDetachedDestRef.current !== activeChatDestination;
+    const prevCount = chatPrevDetachedCountRef.current;
+    const curCount = visibleChatMessages.length;
+    chatPrevDetachedDestRef.current = activeChatDestination;
+    chatPrevDetachedCountRef.current = curCount;
+
+    if (!wasVisible || destChanged || (prevCount === 0 && curCount > 0)) {
+      detachedChatStickToBottomRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+
+    if (detachedChatStickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [
+    detachedChatVisible,
+    showcaseMode,
+    activeChatDestination,
+    visibleChatMessages,
+    browserHandoffs.length,
+  ]);
+
+  useEffect(() => {
+    if (!detachedChatVisible || showcaseMode) return;
+    const el = detachedChatMessagesRef.current;
+    const content = detachedChatMessagesContentRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (detachedChatStickToBottomRef.current && detachedChatMessagesRef.current) {
+        detachedChatMessagesRef.current.scrollTop = detachedChatMessagesRef.current.scrollHeight;
+      }
+    });
+    ro.observe(el);
+    if (content) ro.observe(content);
+    return () => ro.disconnect();
+  }, [detachedChatVisible, showcaseMode]);
 
   const contextsPanelElement = (
     <ContextsPanel
@@ -6973,7 +7134,7 @@ export default function App() {
                   setChatReplyTarget(replyCtx ?? null);
                   setActiveView("factory");
                   openChatWindow();
-                  window.setTimeout(() => chatInputRef.current?.focus(), 80);
+                  window.setTimeout(() => chatInputRef.current?.focus({ preventScroll: true }), 80);
                 }}
                 onOpenResources={() => {
                   setActiveView("resources");
@@ -7433,7 +7594,12 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="chat-messages">
+                <div
+                  ref={chatMessagesRef}
+                  className="chat-messages"
+                  onScroll={handleDockedChatScroll}
+                >
+                  <div ref={chatMessagesContentRef} className="chat-messages-inner">
                   {visibleChatMessages.length === 0 ? (
                     <div className="chat-empty">
                       {activeChatDestination !== "local_chat" ? (
@@ -7536,7 +7702,7 @@ export default function App() {
                                     className="chat-route-link"
                                     onClick={() => {
                                       setChatReplyTarget(buildStudioReplyContextFromMsg(m));
-                                      chatInputRef.current?.focus();
+                                      chatInputRef.current?.focus({ preventScroll: true });
                                     }}
                                     title="Reply directly to this question with routing metadata"
                                   >
@@ -7809,8 +7975,7 @@ export default function App() {
                         });
                     }}
                   />
-
-                  <div ref={chatEndRef} />
+                  </div>
                 </div>
 
                 <OpsCodeInlineChatStream
@@ -11181,7 +11346,12 @@ export default function App() {
                   </button>
                 </div>
               </div>
-              <div className="chat-messages">
+              <div
+                ref={detachedChatMessagesRef}
+                className="chat-messages"
+                onScroll={handleDetachedChatScroll}
+              >
+                <div ref={detachedChatMessagesContentRef} className="chat-messages-inner">
                 {visibleChatMessages.map((m) => {
                   const isAssistant = m.sender === "assistant";
                   return (
@@ -11336,6 +11506,7 @@ export default function App() {
                       .catch(() => {});
                   }}
                 />
+                </div>
               </div>
               <OpsCodeInlineChatStream
                 runs={opsRuns}
