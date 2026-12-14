@@ -551,7 +551,11 @@ fn append_history(out: &mut String, history_tail: &[StoredMessage]) {
     }
     out.push_str("## Recent Conversation\n");
     for m in history_tail.iter().rev().take(6).rev() {
-        out.push_str(&format!("- [{}] {}\n", m.sender, m.content));
+        let reply_tag = m
+            .reply_context_prompt_tag()
+            .map(|tag| format!(" {tag}"))
+            .unwrap_or_default();
+        out.push_str(&format!("- [{}{reply_tag}] {}\n", m.sender, m.content));
     }
     out.push('\n');
 }

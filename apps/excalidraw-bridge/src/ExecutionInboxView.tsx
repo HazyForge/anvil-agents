@@ -6,6 +6,7 @@ import type {
   InboxCategory,
   InboxEntryDto,
   ReconciliationStrategy,
+  ReplyContextDto,
   WorkspaceSyncResolution,
 } from "./types";
 
@@ -30,7 +31,7 @@ interface ExecutionInboxViewProps {
   onFocusIsoNode: (nodeId: string) => void;
   onOpenWorkItem: (projectId: string, workItemId: string) => void;
   onInspectBuilding: (buildingId: string, initialTab?: "debug" | "context" | "intervene") => void;
-  onOpenChat: (destination?: string) => void;
+  onOpenChat: (destination?: string, replyContext?: ReplyContextDto | null) => void;
   onOpenResources?: () => void;
   onOpenBrowserHandoff: (sessionId?: string) => void;
   onOpenSyncConflicts: () => void;
@@ -81,6 +82,72 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   >({});
   const [reopenDrafts, setReopenDrafts] = useState<Record<string, string>>({});
   const [reopenOpenId, setReopenOpenId] = useState<string | null>(null);
+  const [pendingReplyDrafts, setPendingReplyDrafts] = useState<Record<string, string>>({});
+
+  const buildPendingReplyContext = (entry: InboxEntryDto, payload?: Record<string, unknown>): ReplyContextDto => {
+    const md = (entry.metadata ?? {}) as Record<string, unknown>;
+    const messageId =
+      (payload?.message_id ? String(payload.message_id) : "") ||
+      (md.message_id ? String(md.message_id) : "");
+    const projectId =
+      (payload?.project_id ? String(payload.project_id) : "") ||
+      (md.project_id ? String(md.project_id) : "") ||
+      entry.project_id ||
+      "";
+    const title =
+      (payload?.question_title ? String(payload.question_title) : "") ||
+      (md.title ? String(md.title) : "") ||
+      entry.title;
+    const preview =
+      (payload?.question_preview ? String(payload.question_preview) : "") ||
+      (md.question ? String(md.question) : "") ||
+      entry.summary;
+    return {
+      reply_to_message_id: messageId || null,
+      project_id: projectId || null,
+      question_title: title || null,
+      question_preview: preview ? preview.slice(0, 180) : null,
+    };
+  };
+
+  const submitPendingInlineReply = async (entry: InboxEntryDto, answerText: string) => {
+    const trimmed = answerText.trim();
+    if (!trimmed) return;
+    const md = (entry.metadata ?? {}) as Record<string, unknown>;
+    const destination = md.destination ? String(md.destination) : undefined;
+    const messageId = md.message_id ? String(md.message_id) : "";
+    const replyContext = buildPendingReplyContext(entry);
+    setBusyEntryId(entry.id);
+    try {
+      await bridgeApi.sendMessage(
+        trimmed,
+        "user",
+        "studio",
+        undefined,
+        undefined,
+        destination,
+        undefined,
+        replyContext
+      );
+      if (messageId) {
+        await bridgeApi.resolvePendingReply(messageId).catch(() => {});
+      }
+      setPendingReplyDrafts((prev) => {
+        const next = { ...prev };
+        delete next[entry.id];
+        return next;
+      });
+      onNotify("Reply sent with routing metadata.");
+      onRefresh();
+    } catch (err) {
+      onNotify(
+        `Reply failed: ${err instanceof Error ? err.message : String(err)}`,
+        true
+      );
+    } finally {
+      setBusyEntryId(null);
+    }
+  };
 
   const parseEntryQuestions = (entry: InboxEntryDto): StructuredInboxQuestion[] => {
     const md = (entry.metadata ?? {}) as Record<string, unknown>;
@@ -173,7 +240,11 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           break;
         }
         case "open_chat_reply": {
-          onOpenChat(p.destination ? String(p.destination) : undefined);
+          const replyCtx = buildPendingReplyContext(entry, p);
+          onOpenChat(
+            p.destination ? String(p.destination) : undefined,
+            replyCtx.reply_to_message_id || replyCtx.project_id ? replyCtx : null
+          );
           return;
         }
         case "resolve_pending_reply": {
@@ -403,6 +474,11 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
               const busy = busyEntryId === entry.id;
               const isQuestion = entry.category === "question_awaiting_answer" &&
                 entry.actions.some((a) => a.kind === "answer_question");
+              const isPendingReply =
+                !isQuestion && entry.actions.some((a) => a.kind === "open_chat_reply");
+              const pendingChoices = isPendingReply && Array.isArray((entry.metadata as Record<string, unknown> | undefined)?.choices)
+                ? ((entry.metadata as Record<string, unknown>).choices as unknown[]).map(String).filter(Boolean)
+                : [];
               const parsedQuestions = isQuestion ? parseEntryQuestions(entry) : [];
               const entryDraft = questionDrafts[entry.id] ?? {};
 
@@ -520,6 +596,67 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                           </div>
                         );
                       })}
+                    </div>
+                  )}
+
+                  {isPendingReply && (
+                    <div className="wb-inline-reply-box">
+                      {pendingChoices.length > 0 && (
+                        <div className="wb-chip-wrap" style={{ marginBottom: 6 }}>
+                          {pendingChoices.map((choice, cIdx) => (
+                            <button
+                              key={`${entry.id}-ch-${cIdx}`}
+                              type="button"
+                              disabled={busy}
+                              className={cIdx === 0 ? "btn-primary-sm" : "btn-link-chip"}
+                              onClick={() => void submitPendingInlineReply(entry, choice)}
+                            >
+                              {choice}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <input
+                          type="text"
+                          className="wb-input"
+                          style={{ flex: 1 }}
+                          value={pendingReplyDrafts[entry.id] ?? ""}
+                          onChange={(e) =>
+                            setPendingReplyDrafts((prev) => ({
+                              ...prev,
+                              [entry.id]: e.target.value,
+                            }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void submitPendingInlineReply(
+                                entry,
+                                pendingReplyDrafts[entry.id] ?? ""
+                              );
+                            }
+                          }}
+                          placeholder={
+                            pendingChoices.length > 0
+                              ? "Or type a custom tagged reply…"
+                              : "Type a direct tagged reply…"
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="btn-primary-sm"
+                          disabled={busy || !(pendingReplyDrafts[entry.id] ?? "").trim()}
+                          onClick={() =>
+                            void submitPendingInlineReply(
+                              entry,
+                              pendingReplyDrafts[entry.id] ?? ""
+                            )
+                          }
+                        >
+                          Send
+                        </button>
+                      </div>
                     </div>
                   )}
 

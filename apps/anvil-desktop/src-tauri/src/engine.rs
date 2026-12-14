@@ -426,11 +426,13 @@ impl DesktopEngine {
         content: String,
         destination: Option<String>,
         target_worker: Option<String>,
+        reply_context: Option<anvil_protocol::ReplyContextDto>,
     ) -> Result<DesktopSnapshot, String> {
         let trimmed = content.trim().to_string();
         if trimmed.is_empty() {
             return Err("Message cannot be empty.".to_string());
         }
+        let clean_reply_context = reply_context.and_then(|rc| rc.normalized());
         let conn = self.active_connection()?;
         let (dest, worker, local_id, idem) = {
             let mut guard = self.store.lock().unwrap();
@@ -446,7 +448,8 @@ impl DesktopEngine {
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
                 .map(ToString::to_string)
                 .or_else(|| guard.selected_worker.clone());
-            let (local_id, idem) = guard.begin_optimistic_send(&dest, trimmed.clone());
+            let (local_id, idem) =
+                guard.begin_optimistic_send(&dest, trimmed.clone(), clean_reply_context.clone());
             (dest, worker, local_id, idem)
         };
         self.emit_and_sync_tray(app);
@@ -465,6 +468,7 @@ impl DesktopEngine {
                 destination: Some(dest.clone()),
                 source_surface: Some(ClientSurface::Desktop),
                 target_worker: worker,
+                reply_context: clean_reply_context,
             },
             Some(idem.clone()),
         )
@@ -529,14 +533,15 @@ impl DesktopEngine {
             self.emit_and_sync_tray(app);
             return Ok(self.snapshot());
         }
-        let (dest, worker, content, idem) = {
+        let (dest, worker, content, idem, reply_context) = {
             let mut guard = self.store.lock().unwrap();
             let dest = guard.active_destination.clone();
             let worker = guard.selected_worker.clone();
-            let Some((content, idem)) = guard.prepare_retry(&dest, &message_id) else {
+            let Some((content, idem, reply_context)) = guard.prepare_retry(&dest, &message_id)
+            else {
                 return Err("Message is not in a failed state.".to_string());
             };
-            (dest, worker, content, idem)
+            (dest, worker, content, idem, reply_context)
         };
         self.emit_and_sync_tray(app);
 
@@ -554,6 +559,7 @@ impl DesktopEngine {
                 destination: Some(dest.clone()),
                 source_surface: Some(ClientSurface::Desktop),
                 target_worker: worker,
+                reply_context,
             },
             Some(idem.clone()),
         )

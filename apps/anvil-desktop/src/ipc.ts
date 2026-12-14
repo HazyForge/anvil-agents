@@ -16,6 +16,7 @@ import type {
   PeerFsDiffResponse,
   PeerFsTreeResponse,
   QuestionAnswerDto,
+  ReplyContextDto,
 } from "./types";
 
 export const desktopApi = {
@@ -29,11 +30,17 @@ export const desktopApi = {
 
   loadOlderHistory: () => invoke<DesktopSnapshot>("load_older_history"),
 
-  sendMessage: (content: string, destination?: string | null, targetWorker?: string | null) =>
+  sendMessage: (
+    content: string,
+    destination?: string | null,
+    targetWorker?: string | null,
+    replyContext?: ReplyContextDto | null
+  ) =>
     invoke<DesktopSnapshot>("send_message", {
       content,
       destination: destination ?? null,
       targetWorker: targetWorker ?? null,
+      replyContext: replyContext ?? null,
     }),
 
   retryMessage: (messageId: string) =>

@@ -263,6 +263,62 @@ pub struct ChatDeliveryItemDto {
     pub choices: Vec<String>,
 }
 
+/// Structured provenance linking a user message to the specific question prompt,
+/// pending reply, or project query it is answering.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyContextDto {
+    /// Assistant message ID being answered, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    /// Structured `QuestionPromptDto::prompt_id` being answered, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    /// Project ID whose PM / builder asked the question (used for deterministic routing & badges).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Short human-readable title/header of the originating question or query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_title: Option<String>,
+    /// Concise excerpt of the question prompt text so chat readers and LLMs see what was answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_preview: Option<String>,
+}
+
+impl ReplyContextDto {
+    /// Return a trimmed, normalized copy, or `None` if all fields are empty.
+    pub fn normalized(self) -> Option<Self> {
+        let clean = |v: Option<String>, max_chars: usize| -> Option<String> {
+            let trimmed = v.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            let compact: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+            if compact.is_empty() {
+                return None;
+            }
+            if compact.chars().count() <= max_chars {
+                Some(compact)
+            } else {
+                let cut: String = compact.chars().take(max_chars.saturating_sub(1)).collect();
+                Some(format!("{}…", cut.trim_end()))
+            }
+        };
+        let norm = Self {
+            reply_to_message_id: clean(self.reply_to_message_id, 128),
+            prompt_id: clean(self.prompt_id, 128),
+            project_id: clean(self.project_id, 96),
+            question_title: clean(self.question_title, 120),
+            question_preview: clean(self.question_preview, 220),
+        };
+        if norm.is_empty() { None } else { Some(norm) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.reply_to_message_id.is_none()
+            && self.prompt_id.is_none()
+            && self.project_id.is_none()
+            && self.question_title.is_none()
+            && self.question_preview.is_none()
+    }
+}
+
 /// One durable item in the user/assistant chat timeline (designed for mobile & TUI rendering).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatTimelineEntry {
@@ -284,6 +340,8 @@ pub struct ChatTimelineEntry {
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_surface: Option<ClientSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_context: Option<ReplyContextDto>,
     pub origin_node: NodeId,
     pub created_at: DateTime<Utc>,
 }

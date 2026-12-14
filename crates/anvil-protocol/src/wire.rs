@@ -11,7 +11,7 @@ use crate::browser::{
 };
 use crate::chat::{
     ChatArchiveSearchHitDto, ChatStackSummaryDto, ChatTimelinePage, PendingReplyItem,
-    QuestionAnswerDto, QuestionPromptDto,
+    QuestionAnswerDto, QuestionPromptDto, ReplyContextDto,
 };
 use crate::cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 use crate::events::{DaemonEventEnvelope, WorkspaceHostStatus};
@@ -343,6 +343,8 @@ pub enum ClientRequest {
         source_surface: Option<ClientSurface>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_worker: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_context: Option<ReplyContextDto>,
     },
     /// Retry downstream processing of an already-ingested message without creating a duplicate message.
     RetryMessageProcessing {

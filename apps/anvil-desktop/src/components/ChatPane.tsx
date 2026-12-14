@@ -4,6 +4,7 @@ import type {
   DesktopSnapshot,
   PendingReplyItem,
   QuestionAnswerDto,
+  ReplyContextDto,
 } from "../types";
 import {
   AnvilBrandMark,
@@ -13,10 +14,12 @@ import {
   PanelRightIcon,
 } from "./AnvilIcon";
 import { ChatMarkdown } from "./ChatMarkdown";
-import { OpsInlineCard } from "./OpsInlineCard";
+import { OpsActivityTray } from "./OpsInlineCard";
 import { QuestionPromptCard } from "./QuestionPromptCard";
 import { QueueReceiptCard } from "./QueueReceiptCard";
 import {
+  buildReplyContextFromMessage,
+  buildReplyContextFromPending,
   formatPendingReplySummary,
   isPendingReplyCoveredByHandoff,
 } from "../utils/pendingReply";
@@ -25,9 +28,12 @@ interface ChatPaneProps {
   snapshot: DesktopSnapshot;
   sidebarCollapsed: boolean;
   drawerOpen: boolean;
+  replyTarget: ReplyContextDto | null;
+  jumpToMessageReq?: { messageId: string; nonce: number } | null;
+  onSetReplyTarget: (ctx: ReplyContextDto | null) => void;
   onExpandSidebar: () => void;
   onToggleDrawer: (tab?: "runs" | "projects" | "inbox") => void;
-  onSendMessage: (content: string) => Promise<void>;
+  onSendMessage: (content: string, replyContext?: ReplyContextDto | null) => Promise<void>;
   onRetryMessage: (messageId: string) => Promise<void>;
   onFlushBurst: () => Promise<void>;
   onLoadOlder: () => Promise<void>;
@@ -66,6 +72,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   snapshot,
   sidebarCollapsed,
   drawerOpen,
+  replyTarget,
+  jumpToMessageReq,
+  onSetReplyTarget,
   onExpandSidebar,
   onToggleDrawer,
   onSendMessage,
@@ -175,22 +184,25 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   useEffect(() => {
+    if (!jumpToMessageReq?.messageId) return;
+    const id = jumpToMessageReq.messageId;
+    const timer = window.setTimeout(() => jumpToMessage(id), 60);
+    return () => window.clearTimeout(timer);
+  }, [jumpToMessageReq]);
+
+  useEffect(() => {
+    if (replyTarget) {
+      textareaRef.current?.focus();
+    }
+  }, [replyTarget]);
+
+  useEffect(() => {
     return () => {
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
       }
     };
   }, []);
-
-  const liveOpsRuns = useMemo(
-    () =>
-      snapshot.ops_runs.filter(
-        (r) =>
-          r.status === "running" ||
-          (r.finished_at_ms != null && Date.now() - r.finished_at_ms < 120_000)
-      ),
-    [snapshot.ops_runs]
-  );
 
   const workerOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string }> = [
@@ -245,13 +257,18 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const submitDraft = async (overrideText?: string) => {
     const text = (overrideText ?? draft).trim();
     if (!text || sending) return;
+    const activeReply = overrideText === undefined ? replyTarget : null;
     setSending(true);
     setSendError(null);
-    if (overrideText === undefined) setDraft("");
+    if (overrideText === undefined) {
+      setDraft("");
+      onSetReplyTarget(null);
+    }
     try {
-      await onSendMessage(text);
+      await onSendMessage(text, activeReply);
     } catch (err) {
       setSendError(String(err));
+      if (activeReply) onSetReplyTarget(activeReply);
     } finally {
       setSending(false);
       textareaRef.current?.focus();
@@ -517,6 +534,57 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   >
                     {isUser ? (
                       <div className="user-bubble-wrap">
+                        {msg.reply_context && (
+                          <div
+                            className={`user-reply-ref ${
+                              msg.reply_context.reply_to_message_id &&
+                              loadedMessageIds.has(msg.reply_context.reply_to_message_id)
+                                ? "is-clickable"
+                                : ""
+                            }`}
+                            onClick={() => {
+                              if (
+                                msg.reply_context?.reply_to_message_id &&
+                                loadedMessageIds.has(msg.reply_context.reply_to_message_id)
+                              ) {
+                                jumpToMessage(msg.reply_context.reply_to_message_id);
+                              }
+                            }}
+                            title={
+                              msg.reply_context.question_preview ||
+                              msg.reply_context.question_title ||
+                              "Answered question"
+                            }
+                          >
+                            <span className="reply-ref-icon" aria-hidden="true">
+                              ↩
+                            </span>
+                            {msg.reply_context.project_id && (
+                              <button
+                                type="button"
+                                className="reply-ref-project"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onSelectProject(msg.reply_context!.project_id!);
+                                }}
+                              >
+                                {msg.reply_context.project_id}
+                              </button>
+                            )}
+                            {msg.reply_context.question_title && (
+                              <span className="reply-ref-title">
+                                {msg.reply_context.question_title}
+                              </span>
+                            )}
+                            {msg.reply_context.question_preview &&
+                              msg.reply_context.question_preview !==
+                                msg.reply_context.question_title && (
+                                <span className="reply-ref-preview">
+                                  {msg.reply_context.question_preview}
+                                </span>
+                              )}
+                          </div>
+                        )}
                         <div className="user-bubble">{msg.content}</div>
                         <div className="msg-meta-row user">
                           {msg.delivery_state === "sending" && <span>Sending…</span>}
@@ -676,6 +744,16 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             </button>
                           )}
                           {msg.lane && <span className="meta-lane">{msg.lane}</span>}
+                          {msg.requires_reply && (
+                            <button
+                              type="button"
+                              className="msg-reply-btn"
+                              onClick={() => onSetReplyTarget(buildReplyContextFromMessage(msg))}
+                              title="Reply directly to this question with routing metadata"
+                            >
+                              ↩ Reply
+                            </button>
+                          )}
                           <span>{formatMsgTime(msg.created_at_ms)}</span>
                         </div>
                       </div>
@@ -683,18 +761,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   </article>
                 );
               })}
-
-              {liveOpsRuns.length > 0 && (
-                <div className="inline-ops-stack">
-                  {liveOpsRuns.map((run) => (
-                    <OpsInlineCard
-                      key={run.key}
-                      run={run}
-                      onCancel={(id) => void onCancelOps(id)}
-                    />
-                  ))}
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -705,6 +771,18 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           {pendingForActiveChat.length > 0 && (
             <div className="pending-strip-stack">
               {pendingForActiveChat.map((item) => {
+                if (item.question_prompt && item.question_prompt.status === "pending") {
+                  return (
+                    <div key={item.message_id} className="pending-question-card-wrap">
+                      <QuestionPromptCard
+                        prompt={item.question_prompt}
+                        onAnswer={onAnswerQuestion}
+                        onDismiss={onDismissQuestion}
+                        onSelectProject={onSelectProject}
+                      />
+                    </div>
+                  );
+                }
                 const summary = formatPendingReplySummary(item);
                 const isExpanded = Boolean(expandedPendingIds[item.message_id]);
                 const inLoadedTimeline = loadedMessageIds.has(item.message_id);
@@ -715,6 +793,16 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   <div key={item.message_id} className="pending-banner">
                     <div className="pending-banner-main">
                       <div className="pending-banner-copy">
+                        {item.project_id && (
+                          <button
+                            type="button"
+                            className="mono-chip pending-project-chip"
+                            onClick={() => onSelectProject(item.project_id!)}
+                            title={`Inspect project ${item.project_id}`}
+                          >
+                            {item.project_id}
+                          </button>
+                        )}
                         <span className="pending-label">
                           {item.title ||
                             (item.project_id ? `Project Floor (${item.project_id})` : "Pending Reply")}
@@ -733,6 +821,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             {choice}
                           </button>
                         ))}
+                        <button
+                          type="button"
+                          className="btn-ghost-sm"
+                          onClick={() => onSetReplyTarget(buildReplyContextFromPending(item))}
+                          title="Compose a tagged reply directly to this question"
+                        >
+                          ↩ Reply
+                        </button>
                         {inLoadedTimeline && (
                           <button
                             type="button"
@@ -779,6 +875,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             </div>
           )}
 
+          <OpsActivityTray
+            runs={snapshot.ops_runs}
+            onCancel={(id) => void onCancelOps(id)}
+            onOpenRunsDrawer={() => onToggleDrawer("runs")}
+          />
+
           {sendError && (
             <div className="composer-error">
               <span>{sendError}</span>
@@ -789,10 +891,48 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           )}
 
           <div className="composer-dock">
+            {replyTarget && (
+              <div className="composer-reply-bar">
+                <div className="composer-reply-copy">
+                  <span className="reply-ref-icon" aria-hidden="true">
+                    ↩
+                  </span>
+                  <span className="composer-reply-label">Replying to</span>
+                  {replyTarget.project_id && (
+                    <span className="reply-ref-project">{replyTarget.project_id}</span>
+                  )}
+                  {replyTarget.question_title && (
+                    <span className="reply-ref-title">{replyTarget.question_title}</span>
+                  )}
+                  {replyTarget.question_preview &&
+                    replyTarget.question_preview !== replyTarget.question_title && (
+                      <span
+                        className="reply-ref-preview"
+                        title={replyTarget.question_preview}
+                      >
+                        {replyTarget.question_preview}
+                      </span>
+                    )}
+                </div>
+                <button
+                  type="button"
+                  className="composer-reply-clear"
+                  onClick={() => onSetReplyTarget(null)}
+                  title="Clear reply target"
+                  aria-label="Clear reply target"
+                >
+                  ×
+                </button>
+              </div>
+            )}
             <textarea
               ref={textareaRef}
               className="composer-textarea"
-              placeholder="Message Anvil Agents…"
+              placeholder={
+                replyTarget
+                  ? `Reply to ${replyTarget.question_title || replyTarget.project_id || "question"}…`
+                  : "Message Anvil Agents…"
+              }
               value={draft}
               rows={1}
               onChange={(e) => setDraft(e.target.value)}

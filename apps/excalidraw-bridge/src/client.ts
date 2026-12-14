@@ -53,6 +53,7 @@ import type {
   QuestionPromptWidget,
   ReconciliationStrategy,
   RecordedSimulation,
+  ReplyContextDto,
   RuntimeProfileDto,
   RuntimeSnapshotDto,
   SavedRecordingMeta,
@@ -136,7 +137,8 @@ export const bridgeApi = {
     origin_node?: string,
     target_worker?: string | null,
     destination?: string | null,
-    idempotency_key?: string | null
+    idempotency_key?: string | null,
+    reply_context?: ReplyContextDto | null
   ) =>
     postJson("/api/messages", {
       content,
@@ -146,6 +148,7 @@ export const bridgeApi = {
       ...(target_worker ? { target_worker } : {}),
       ...(destination ? { destination } : {}),
       ...(idempotency_key ? { idempotency_key } : {}),
+      ...(reply_context ? { reply_context } : {}),
     }),
   retryMessageProcessing: (message_id: string, destination?: string | null) =>
     postJson<{ ok: boolean; result: Record<string, unknown> }>("/api/chat/retry", {

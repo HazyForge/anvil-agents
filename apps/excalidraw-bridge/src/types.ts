@@ -1195,6 +1195,14 @@ export interface OutboundDeliveryTelemetry {
   requires_reply_preserved?: boolean;
 }
 
+export interface ReplyContextDto {
+  reply_to_message_id?: string | null;
+  prompt_id?: string | null;
+  project_id?: string | null;
+  question_title?: string | null;
+  question_preview?: string | null;
+}
+
 export interface ChatMessageItem {
   id: string;
   seq: number;
@@ -1215,6 +1223,7 @@ export interface ChatMessageItem {
   source_surface?: string | null;
   origin_node?: string | null;
   destination?: string | null;
+  reply_context?: ReplyContextDto | null;
 }
 
 export interface ChatStackSummary {

@@ -1,9 +1,31 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { BrowserHandoffOpsList } from "./BrowserHandoffPanel";
 import type { BrowserHandoffSessionDto, OpsCodeRunDto, OpsCodeStreamEventDto } from "./types";
 
 const MAX_OPS_RUNS = 24;
 const MAX_CHUNKS_PER_RUN = 400;
+const CHAT_OPS_RETENTION_MS = 90_000;
+
+function formatCompactStatusLabel(run: OpsCodeRunDto): string {
+  if (run.status === "running") return "LIVE";
+  if (run.status === "ok") {
+    return `exit 0${run.duration_ms != null ? ` · ${run.duration_ms}ms` : ""}`;
+  }
+  if (run.status === "cancelled") return "cancelled";
+  if (run.status === "timed_out") return "timeout";
+  return `exit ${run.exit_code ?? -1}`;
+}
+
+function latestOpsOutputLine(run: OpsCodeRunDto): string | null {
+  for (let i = run.chunks.length - 1; i >= 0; i -= 1) {
+    const lines = run.chunks[i].data
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (lines.length > 0) return lines[lines.length - 1];
+  }
+  return null;
+}
 
 export function applyOpsCodeStreamEvent(
   prev: OpsCodeRunDto[],
@@ -194,7 +216,11 @@ function OpsTerminalCard({
   );
 }
 
-/** Inline live streaming terminal strip embedded directly inside the Studio Chat panel. */
+/**
+ * Compact docked Ops activity strip perched between the Studio Chat message stream and composer.
+ * Stays collapsed to a single unobtrusive line by default so incoming chat messages keep full
+ * vertical real estate, while allowing 1-click live terminal peeking or jumping to the Ops tab.
+ */
 export function OpsCodeInlineChatStream({
   runs,
   onCancel,
@@ -204,42 +230,188 @@ export function OpsCodeInlineChatStream({
   onCancel: (execId: string) => void;
   onOpenOpsTab: () => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [dismissedBeforeMs, setDismissedBeforeMs] = useState(0);
-  const visible = runs.filter(
-    (r) => r.status === "running" || (r.finished_at_ms ?? r.started_at_ms) > dismissedBeforeMs
-  );
-  if (visible.length === 0) return null;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const preRef = useRef<HTMLPreElement | null>(null);
 
-  const recent = visible.slice(-3);
-  const activeCount = visible.filter((r) => r.status === "running").length;
+  const hasFinishedRecent = useMemo(
+    () =>
+      runs.some(
+        (r) =>
+          r.status !== "running" &&
+          (r.finished_at_ms ?? r.started_at_ms) > dismissedBeforeMs &&
+          nowMs - (r.finished_at_ms ?? r.started_at_ms) < CHAT_OPS_RETENTION_MS
+      ),
+    [runs, dismissedBeforeMs, nowMs]
+  );
+
+  useEffect(() => {
+    if (!hasFinishedRecent) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 5_000);
+    return () => window.clearInterval(timer);
+  }, [hasFinishedRecent]);
+
+  const visible = useMemo(() => {
+    const filtered = runs.filter((r) => {
+      if (r.status === "running") return true;
+      const doneAt = r.finished_at_ms ?? r.started_at_ms;
+      if (doneAt <= dismissedBeforeMs) return false;
+      return nowMs - doneAt < CHAT_OPS_RETENTION_MS;
+    });
+    return filtered.slice(-6);
+  }, [runs, dismissedBeforeMs, nowMs]);
+
+  const activeRuns = useMemo(
+    () => visible.filter((r) => r.status === "running"),
+    [visible]
+  );
+
+  const focused = useMemo(() => {
+    if (visible.length === 0) return null;
+    if (selectedKey) {
+      const hit = visible.find((r) => r.key === selectedKey);
+      if (hit) return hit;
+    }
+    return activeRuns[activeRuns.length - 1] ?? visible[visible.length - 1];
+  }, [visible, activeRuns, selectedKey]);
+
+  useEffect(() => {
+    if (visible.length === 0 && expanded) {
+      setExpanded(false);
+    }
+  }, [visible.length, expanded]);
+
+  useEffect(() => {
+    if (expanded && preRef.current) {
+      preRef.current.scrollTop = preRef.current.scrollHeight;
+    }
+  }, [expanded, focused?.key, focused?.chunks.length, focused?.status]);
+
+  if (!focused) return null;
+
+  const activeCount = activeRuns.length;
+  const isRunning = focused.status === "running";
+  const cmdFirstLine = focused.code_preview?.split("\n")[0]?.trim() || "";
+  const liveTicker = isRunning ? latestOpsOutputLine(focused) : null;
+  const previewText = liveTicker || (cmdFirstLine ? `$ ${cmdFirstLine}` : "(terminal output)");
 
   return (
-    <div className="ops-inline-wrap">
-      <div className="ops-inline-bar">
-        <span className="ops-inline-title">
-          <span className={`ops-term-dot ${activeCount > 0 ? "running" : "ok"}`} />
-          {activeCount > 0
-            ? `Live Ops Stream (${activeCount} running)`
-            : `Recent Ops Output (${recent.length})`}
-        </span>
+    <div className={`ops-inline-dock ${expanded ? "is-expanded" : "is-collapsed"} status-${focused.status}`}>
+      <div className="ops-inline-dock-bar">
+        <button
+          type="button"
+          className="ops-inline-dock-toggle"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          title={expanded ? "Collapse terminal peek" : "Peek live terminal output"}
+        >
+          <span className={`ops-term-dot ${activeCount > 0 ? "running" : focused.status}`} />
+          <span className="ops-inline-dock-label">
+            {activeCount > 0
+              ? `Ops · ${activeCount} live`
+              : `Recent Ops${visible.length > 1 ? ` (${visible.length})` : ""}`}
+          </span>
+          <span className="ops-inline-dock-node">{focused.node_label}</span>
+          <span className="ops-inline-dock-lang">{focused.language}</span>
+          <span className="ops-inline-dock-ticker" title={cmdFirstLine || previewText}>
+            {previewText}
+          </span>
+          <span className={`ops-term-status ${focused.status}`}>
+            {formatCompactStatusLabel(focused)}
+          </span>
+          <span className="ops-inline-dock-chevron" aria-hidden="true">
+            {expanded ? "▴" : "▾"}
+          </span>
+        </button>
+
         <div className="ops-term-actions">
-          <button type="button" className="mini-btn" onClick={onOpenOpsTab}>
-            Open Ops Tab
+          {isRunning && (
+            <button
+              type="button"
+              className="ops-term-stop-btn"
+              onClick={() => onCancel(focused.exec_id)}
+              title={`Cancel ${focused.exec_id}`}
+            >
+              Stop
+            </button>
+          )}
+          <button
+            type="button"
+            className="mini-btn"
+            onClick={onOpenOpsTab}
+            title="Open full Ops tab"
+          >
+            Ops
           </button>
           {activeCount === 0 && (
             <button
               type="button"
-              className="mini-btn"
-              onClick={() => setDismissedBeforeMs(Date.now())}
+              className="ops-inline-dock-dismiss"
+              onClick={() => {
+                setExpanded(false);
+                setDismissedBeforeMs(Date.now());
+              }}
+              title="Dismiss recent Ops bar from chat"
+              aria-label="Dismiss recent Ops bar"
             >
-              Hide
+              ×
             </button>
           )}
         </div>
       </div>
-      {recent.map((run) => (
-        <OpsTerminalCard key={run.key} run={run} onCancel={onCancel} compact />
-      ))}
+
+      {expanded && (
+        <div className="ops-inline-peek">
+          {visible.length > 1 && (
+            <div className="ops-inline-tabs" role="tablist" aria-label="Recent ops streams">
+              {[...visible].reverse().map((r) => {
+                const isSel = r.key === focused.key;
+                return (
+                  <button
+                    key={r.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSel}
+                    className={`ops-inline-tab ${isSel ? "active" : ""}`}
+                    onClick={() => setSelectedKey(r.key)}
+                  >
+                    <span className={`ops-term-dot ${r.status}`} />
+                    <span>{r.node_label}</span>
+                    <span className="ops-inline-tab-lang">{r.language}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {focused.code_preview && (
+            <div className="ops-term-preview" title={focused.code_preview}>
+              $ {focused.code_preview.split("\n")[0]}
+            </div>
+          )}
+          <pre ref={preRef} className="ops-term-output ops-inline-pre">
+            {focused.chunks.length === 0 ? (
+              <span className="ops-term-placeholder">
+                {isRunning ? "Streaming output…" : focused.error ? "" : "(no output)"}
+              </span>
+            ) : (
+              focused.chunks.map((c, i) => (
+                <span
+                  key={`${c.seq}-${i}`}
+                  className={c.stream === "stderr" ? "ops-chunk-stderr" : "ops-chunk-stdout"}
+                >
+                  {c.data}
+                </span>
+              ))
+            )}
+            {focused.error && <span className="ops-chunk-stderr">{`\n[error] ${focused.error}`}</span>}
+            {focused.truncated && (
+              <span className="ops-term-placeholder">{"\n… (output truncated)"}</span>
+            )}
+          </pre>
+        </div>
+      )}
     </div>
   );
 }

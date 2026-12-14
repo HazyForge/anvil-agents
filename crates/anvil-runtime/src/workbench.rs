@@ -3021,10 +3021,13 @@ impl AnvilRuntime {
             .store()
             .list_question_prompts(None, false)
             .unwrap_or_default();
+        let mut open_prompt_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for q in open_questions {
             if q.status != QuestionPromptStatus::Pending {
                 continue;
             }
+            open_prompt_ids.insert(q.prompt_id.clone());
             let first_q = q
                 .questions
                 .first()
@@ -3068,6 +3071,25 @@ impl AnvilRuntime {
 
         let pending_replies = self.store().list_pending_replies(None).unwrap_or_default();
         for pr in pending_replies {
+            if pr
+                .question_prompt
+                .as_ref()
+                .is_some_and(|qp| open_prompt_ids.contains(&qp.prompt_id))
+            {
+                continue;
+            }
+            let title_str = pr
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("Reply requested ({})", pr.kind));
+            let summary_str = pr
+                .question
+                .as_deref()
+                .filter(|q| {
+                    !(pr.kind == "blocker" && crate::runtime::is_generic_blocker_question(q))
+                })
+                .map(ToString::to_string)
+                .unwrap_or_else(|| truncate_preview(&pr.content, 160));
             entries.push(InboxEntryDto {
                 id: format!("pending_reply:{}", pr.message_id),
                 category: if pr.kind == "blocker" {
@@ -3076,19 +3098,8 @@ impl AnvilRuntime {
                     InboxCategory::QuestionAwaitingAnswer
                 },
                 severity: InboxSeverity::High,
-                title: pr
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| format!("Reply requested ({})", pr.kind)),
-                summary: pr
-                    .question
-                    .as_deref()
-                    .filter(|q| {
-                        !(pr.kind == "blocker"
-                            && crate::runtime::is_generic_blocker_question(q))
-                    })
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| truncate_preview(&pr.content, 160)),
+                title: title_str.clone(),
+                summary: summary_str.clone(),
                 detail: Some(pr.content.clone()),
                 project_id: pr.project_id.clone(),
                 work_item_id: None,
@@ -3101,6 +3112,9 @@ impl AnvilRuntime {
                 metadata: json!({
                     "message_id": pr.message_id,
                     "destination": pr.destination,
+                    "project_id": pr.project_id,
+                    "title": title_str,
+                    "question": summary_str,
                     "choices": pr.choices,
                 }),
                 actions: vec![
@@ -3108,7 +3122,13 @@ impl AnvilRuntime {
                         kind: "open_chat_reply".to_string(),
                         label: "Reply in Chat".to_string(),
                         style: "primary".to_string(),
-                        payload: json!({ "destination": pr.destination, "message_id": pr.message_id }),
+                        payload: json!({
+                            "destination": pr.destination,
+                            "message_id": pr.message_id,
+                            "project_id": pr.project_id,
+                            "question_title": title_str,
+                            "question_preview": summary_str,
+                        }),
                     },
                     InboxActionDto {
                         kind: "resolve_pending_reply".to_string(),

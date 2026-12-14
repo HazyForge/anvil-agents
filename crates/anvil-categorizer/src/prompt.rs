@@ -55,6 +55,7 @@ STRICT RULES:
    - MULTI-TURN FOLLOW-UPS (NO INTERNAL JARGON REQUIRED): Read `Recent History Tail` carefully (especially prior `sender=assistant` clarifying questions or project blockers/confirmations!). The human in Chat does NOT know internal `wi-N` IDs, leases, or harness names, and often omits the project name when replying directly to the assistant's last question:
      * If the assistant just asked "What would you like to name the new project?" and the user replies "call it hazy-forge, a rust workflow engine", resolve cleanly as `subject_kind = "new_project"`, `project_ref = "hazy-forge"`, `confidence = "clear"`, `clarification_question = null`.
      * If the assistant just asked a project-specific question (e.g. "**Pulse Flags:** Should we accept the backend implementation as-is, or require Axum routing and durable storage?") and the user replies naturally ("yeah keep the lightweight server as-is, no need for Axum or a db"), resolve cleanly as `subject_kind = "project"`, `project_ref = "pulse-flags"`, `intent = "steer"`, `confidence = "clear"`, `clarification_question = null` (setting `target_work_id` to the matching active item in `GlobalProjectContext` when clear).
+     * EXPLICIT `reply_to(...)` PROVENANCE TAGS: When a user message carries `reply_to(project=<id> topic="..." question="...")`, treat that tag as authoritative routing metadata linking that message to the exact project/question it answered (especially when multiple replies appear back-to-back in history or the same burst!).
 7. ALWAYS populate `source_message_ids` with the exact `msg-...` IDs from the burst. Set `clarification_question = null` whenever `confidence = "clear"`. Return ONLY valid JSON matching the strict schema."#;
 
 /// Format the full categorizer user prompt combining GlobalProjectContext, History Tail, and MessageBurst.
@@ -90,8 +91,12 @@ pub fn build_categorizer_user_prompt(
                 .filter(|s| !s.is_empty())
                 .map(|pid| format!(" asking_project_id={pid}"))
                 .unwrap_or_default();
+            let reply_tag = m
+                .reply_context_prompt_tag()
+                .map(|tag| format!(" {tag}"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- [seq={} id={} sender={}{ask_tag}] {}\n",
+                "- [seq={} id={} sender={}{ask_tag}{reply_tag}] {}\n",
                 m.seq, m.id, m.sender, m.content
             ));
         }
@@ -137,23 +142,22 @@ pub fn build_categorizer_user_prompt(
         burst.messages.len()
     ));
     for m in &burst.messages {
-        let host_hint = m
+        let host_tag = m
             .metadata
             .get("target_worker")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(host) = host_hint {
-            out.push_str(&format!(
-                "- [seq={} id={} sender={} target_worker={}] {}\n",
-                m.seq, m.id, m.sender, host, m.content
-            ));
-        } else {
-            out.push_str(&format!(
-                "- [seq={} id={} sender={}] {}\n",
-                m.seq, m.id, m.sender, m.content
-            ));
-        }
+            .filter(|s| !s.is_empty())
+            .map(|host| format!(" target_worker={host}"))
+            .unwrap_or_default();
+        let reply_tag = m
+            .reply_context_prompt_tag()
+            .map(|tag| format!(" {tag}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- [seq={} id={} sender={}{host_tag}{reply_tag}] {}\n",
+            m.seq, m.id, m.sender, m.content
+        ));
     }
 
     out

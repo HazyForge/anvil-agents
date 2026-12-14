@@ -10009,8 +10009,12 @@ fn build_user_directive_prompt(req: &ProjectOrganizeRequest, builder_ctx: &str) 
     if !req.history_tail.is_empty() {
         prompt.push_str("## Recent Conversation\n");
         for m in req.history_tail.iter().rev().take(6).rev() {
+            let reply_tag = m
+                .reply_context_prompt_tag()
+                .map(|tag| format!(" {tag}"))
+                .unwrap_or_default();
             prompt.push_str(&format!(
-                "- [{}] {}\n",
+                "- [{}{reply_tag}] {}\n",
                 m.sender,
                 truncate_str(m.content.trim(), 360)
             ));

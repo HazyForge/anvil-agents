@@ -55,6 +55,8 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             source_surface: Some("studio".into()),
             origin_node: Some("node-local".into()),
             destination: None,
+            bypasses_burst_crate: false,
+            reply_context: None,
         }
     );
     iso_emit!(
@@ -67,6 +69,8 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             source_surface: Some("cli".into()),
             origin_node: Some("node-local".into()),
             destination: None,
+            bypasses_burst_crate: false,
+            reply_context: None,
         }
     );
     assert_eq!(engine.telemetry().open_crate_count, 2);
@@ -97,6 +101,8 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             source_surface: Some("mobile".into()),
             origin_node: Some("node-local".into()),
             destination: None,
+            bypasses_burst_crate: false,
+            reply_context: None,
         }
     );
 
@@ -2064,6 +2070,8 @@ fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_proced
             source_surface: Some("studio".into()),
             origin_node: Some("node-local".into()),
             destination: None,
+            bypasses_burst_crate: false,
+            reply_context: None,
         }
     );
     iso_emit!(
@@ -2076,6 +2084,8 @@ fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_proced
             source_surface: Some("cli".into()),
             origin_node: Some("node-local".into()),
             destination: None,
+            bypasses_burst_crate: false,
+            reply_context: None,
         }
     );
     let buffered = engine.render_scene();
@@ -5719,4 +5729,241 @@ fn visual_project_mat_hiding_and_solo_focus_preserve_live_state() {
         )),
         "restoring a hidden project mat must immediately show live work accumulated while hidden"
     );
+}
+
+#[test]
+fn durable_replay_consumes_bursts_and_evicts_bypassed_crate_messages() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).unwrap();
+
+    // 1. Legacy burst (pre-execution_spans): BurstFlushed + durable LlmUsageRecorded (`cat:{burst_id}`).
+    iso_emit!(
+        engine,
+        MessageStored {
+            seq: 1,
+            id: "m-1".into(),
+            sender: "user".into(),
+            content: "adopt hazy-trade".into(),
+            source_surface: Some("studio".into()),
+            origin_node: Some("node-leader".into()),
+            destination: Some("local_chat".into()),
+            bypasses_burst_crate: false,
+            reply_context: None,
+        }
+    );
+    iso_emit!(
+        engine,
+        BurstFlushed {
+            burst_id: "burst-legacy".into(),
+            burst_seq: 2,
+            first_seq: 1,
+            last_seq: 1,
+            message_seqs: vec![1],
+            flush_reason: BurstFlushReason::ManualFlush,
+            coalesced_preview: "adopt hazy-trade".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        LlmUsageRecorded {
+            call_id: "cat:burst-legacy".into(),
+            lane: "categorizer".into(),
+            project_id: None,
+            source_label: "Categorizer".into(),
+            model: Some("gpt-5.4-mini".into()),
+            input_tokens: 400,
+            output_tokens: 110,
+            cached_input_tokens: 0,
+        }
+    );
+
+    // 2. Direct question-prompt reply with `bypasses_burst_crate: true` must NOT enter open crate.
+    iso_emit!(
+        engine,
+        MessageStored {
+            seq: 44,
+            id: "m-44".into(),
+            sender: "user".into(),
+            content: "Approve PATH change, restart and verification".into(),
+            source_surface: None,
+            origin_node: Some("node-leader".into()),
+            destination: Some("local_chat".into()),
+            bypasses_burst_crate: true,
+            reply_context: None,
+        }
+    );
+    assert_eq!(
+        engine.telemetry().open_crate_count,
+        0,
+        "direct question reply must not occupy open Burst Crate"
+    );
+
+    // 3. Historical pre-fix direct reply (`bypasses_burst_crate: false`) followed by a later burst
+    //    must be evicted from `open_crate_seqs` and marked bypassed once a newer burst flushes.
+    iso_emit!(
+        engine,
+        MessageStored {
+            seq: 45,
+            id: "m-45".into(),
+            sender: "user".into(),
+            content: "Legacy direct reply".into(),
+            source_surface: None,
+            origin_node: Some("node-leader".into()),
+            destination: Some("local_chat".into()),
+            bypasses_burst_crate: false,
+            reply_context: None,
+        }
+    );
+    assert_eq!(engine.telemetry().open_crate_count, 1);
+
+    iso_emit!(
+        engine,
+        MessageStored {
+            seq: 47,
+            id: "m-47".into(),
+            sender: "user".into(),
+            content: "start world-economy".into(),
+            source_surface: Some("studio".into()),
+            origin_node: Some("node-leader".into()),
+            destination: Some("local_chat".into()),
+            bypasses_burst_crate: false,
+            reply_context: None,
+        }
+    );
+    iso_emit!(
+        engine,
+        BurstFlushed {
+            burst_id: "burst-modern".into(),
+            burst_seq: 1604,
+            first_seq: 47,
+            last_seq: 47,
+            message_seqs: vec![47],
+            flush_reason: BurstFlushReason::QuietWindow,
+            coalesced_preview: "start world-economy".into(),
+        }
+    );
+    assert_eq!(
+        engine.telemetry().open_crate_count,
+        0,
+        "flushing newer burst m47 must evict legacy bypassed m45 from the FIFO crate"
+    );
+
+    // 4. Duplicate BurstCategorized (e.g. ExecutionSpanRecorded + live VizTelemetry) + LlmUsageRecorded
+    //    must mark burst-modern Consumed without double-counting tokens or calls.
+    iso_emit!(
+        engine,
+        BurstCategorized {
+            burst_id: "burst-modern".into(),
+            model: "gpt-6.3-astra".into(),
+            clause_count: 2,
+            input_tokens: 700,
+            output_tokens: 200,
+        }
+    );
+    iso_emit!(
+        engine,
+        BurstCategorized {
+            burst_id: "burst-modern".into(),
+            model: "gpt-6.3-astra".into(),
+            clause_count: 1,
+            input_tokens: 700,
+            output_tokens: 200,
+        }
+    );
+    iso_emit!(
+        engine,
+        LlmUsageRecorded {
+            call_id: "cat:burst-modern".into(),
+            lane: "categorizer".into(),
+            project_id: None,
+            source_label: "Categorizer".into(),
+            model: Some("gpt-6.3-astra".into()),
+            input_tokens: 700,
+            output_tokens: 200,
+            cached_input_tokens: 0,
+        }
+    );
+    // Late CategorizationFailed for an already-Consumed burst must NOT regress it to Failed.
+    iso_emit!(
+        engine,
+        CategorizationFailed {
+            burst_id: "burst-modern".into(),
+            model: Some("gpt-6.3-astra".into()),
+            error: "stale error".into(),
+        }
+    );
+
+    // 5. Failed burst stays visible on the belt with `B1700!` and `factory_claimed = false`.
+    iso_emit!(
+        engine,
+        BurstFlushed {
+            burst_id: "burst-failed".into(),
+            burst_seq: 1700,
+            first_seq: 48,
+            last_seq: 48,
+            message_seqs: vec![48],
+            flush_reason: BurstFlushReason::QuietWindow,
+            coalesced_preview: "broken prompt".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        CategorizationFailed {
+            burst_id: "burst-failed".into(),
+            model: Some("gpt-6.3-astra".into()),
+            error: "provider offline".into(),
+        }
+    );
+
+    let scene = engine.render_scene();
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::ConveyorParcel { id, factory_claimed: true, .. }
+                if id == "burst_parcel_2"
+        )),
+        "legacy burst B2 must be marked Consumed via LlmUsageRecorded cat:<burst_id>"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::ConveyorParcel { id, factory_claimed: true, .. }
+                if id == "burst_parcel_1604"
+        )),
+        "modern burst B1604 must remain Consumed even after duplicate events"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::ConveyorParcel { id, glyph, factory_claimed: false, .. }
+                if id == "burst_parcel_1700" && glyph == "B1700!"
+        )),
+        "failed burst B1700 must remain unconsumed with error badge"
+    );
+    assert!(
+        !scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, .. }
+                if id == "crate_msg_44" || id == "crate_msg_45"
+        )),
+        "neither explicit nor legacy bypassed messages may remain inside the hollow CRATE"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, palette: anvil_iso::IsoPalette::Blue, inspect: Some(info), .. }
+                if id == "hist_msg_44" && info.badge == "DIRECT REPLY"
+        )),
+        "direct reply m44 should render blue with DIRECT REPLY badge on the History Stack"
+    );
+    assert!(
+        scene.primitives.iter().any(|p| matches!(
+            p,
+            anvil_iso::RenderPrimitive::Box { id, palette: anvil_iso::IsoPalette::Blue, inspect: Some(info), .. }
+                if id == "hist_msg_45" && info.badge == "DIRECT REPLY"
+        )),
+        "legacy bypassed reply m45 should also render blue with DIRECT REPLY badge"
+    );
+    let tokens = engine.telemetry().run_tokens;
+    assert_eq!(tokens.total.input_tokens, 1100);
+    assert_eq!(tokens.total.output_tokens, 310);
 }

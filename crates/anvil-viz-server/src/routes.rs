@@ -1069,6 +1069,8 @@ struct MessageReq {
     destination: Option<String>,
     #[serde(default)]
     idempotency_key: Option<String>,
+    #[serde(default)]
+    reply_context: Option<anvil_protocol::ReplyContextDto>,
 }
 
 async fn ingest_message(
@@ -1084,6 +1086,7 @@ async fn ingest_message(
             req.target_worker,
             req.destination,
             req.idempotency_key,
+            req.reply_context,
         )
         .await
     {

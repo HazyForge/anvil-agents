@@ -52,6 +52,9 @@ pub struct StoredMessageViz {
     /// Chat stack destination key (`"local_chat"` or `"chat:<id>"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// True when the message bypassed the Burst Crate (e.g. a direct question-prompt reply).
+    #[serde(default)]
+    pub bypassed_crate: bool,
 }
 
 /// Conveyor lifecycle state of a sealed [`FlushedBurstViz`].
@@ -1288,6 +1291,9 @@ pub struct IsoSceneEngine {
     pub(crate) open_crate_seqs: Vec<u64>,
     pub(crate) active_timer: Option<BurstTimerViz>,
     pub(crate) flushed_bursts: Vec<FlushedBurstViz>,
+    /// Burst IDs already accounted for by `BurstCategorized` (deduplicates live `VizTelemetry`
+    /// vs durable `ExecutionSpanRecorded` so call counters and model logs never double-count).
+    pub(crate) categorized_burst_ids: BTreeSet<String>,
     pub(crate) categorizer_inflight: Option<String>,
     pub(crate) last_categorizer: Option<CategorizerRunViz>,
     pub(crate) categorizer_call: LlmCallSiteState,
@@ -1367,6 +1373,7 @@ impl IsoSceneEngine {
             open_crate_seqs: Vec::new(),
             active_timer: None,
             flushed_bursts: Vec::new(),
+            categorized_burst_ids: BTreeSet::new(),
             categorizer_inflight: None,
             last_categorizer: None,
             categorizer_call: LlmCallSiteState::default(),
@@ -2443,6 +2450,7 @@ impl IsoSceneEngine {
         self.open_crate_seqs.clear();
         self.active_timer = None;
         self.flushed_bursts.clear();
+        self.categorized_burst_ids.clear();
         self.categorizer_inflight = None;
         self.last_categorizer = None;
         self.categorizer_call = LlmCallSiteState::default();
@@ -2618,6 +2626,8 @@ impl IsoSceneEngine {
                 source_surface,
                 origin_node,
                 destination,
+                bypasses_burst_crate,
+                reply_context: _,
             } => {
                 if !self.history_messages.iter().any(|m| m.seq == seq) {
                     self.history_messages.push(StoredMessageViz {
@@ -2630,9 +2640,10 @@ impl IsoSceneEngine {
                         source_surface,
                         origin_node,
                         destination,
+                        bypassed_crate: bypasses_burst_crate,
                     });
                 }
-                if !self.open_crate_seqs.contains(&seq) {
+                if !bypasses_burst_crate && !self.open_crate_seqs.contains(&seq) {
                     self.open_crate_seqs.push(seq);
                 }
             }
@@ -2654,6 +2665,7 @@ impl IsoSceneEngine {
                         source_surface: None,
                         origin_node: None,
                         destination: None,
+                        bypassed_crate: false,
                     });
                 }
             }
@@ -2693,13 +2705,21 @@ impl IsoSceneEngine {
                         || (msg.seq >= first_seq && msg.seq <= last_seq)
                     {
                         msg.burst_seq = Some(burst_seq);
+                    } else if msg.seq < first_seq
+                        && msg.burst_seq.is_none()
+                        && msg.sender != "assistant"
+                    {
+                        // BurstHandle is a single FIFO crate draining everything up through
+                        // `last_seq`: an earlier user message omitted from this flush bypassed
+                        // the crate (e.g. a legacy direct question-prompt reply).
+                        msg.bypassed_crate = true;
                     }
                     if msg.seq == last_seq {
                         msg.cutoff_after = Some(flush_reason);
                     }
                 }
                 self.open_crate_seqs
-                    .retain(|s| !message_seqs.contains(s) && (*s < first_seq || *s > last_seq));
+                    .retain(|s| !message_seqs.contains(s) && *s > last_seq);
                 if self.open_crate_seqs.is_empty() {
                     self.active_timer = None;
                 }
@@ -2749,17 +2769,13 @@ impl IsoSceneEngine {
                 {
                     b.status = BurstBeltStatus::Consumed;
                 }
-                self.categorizer_inflight = None;
-                let clean_model = if model.trim().is_empty() {
-                    self.categorizer_call.model.clone()
-                } else {
-                    Some(model.clone())
-                };
-                self.categorizer_call.status = "completed".to_string();
-                self.categorizer_call.burst_id = Some(burst_id.clone());
-                self.categorizer_call.model = clean_model;
-                self.categorizer_call.input_tokens = input_tokens;
-                self.categorizer_call.output_tokens = output_tokens;
+                if self.categorizer_inflight.as_deref() == Some(burst_id.as_str())
+                    || self.categorizer_inflight.is_some()
+                {
+                    self.categorizer_inflight = None;
+                }
+                let first_for_burst = burst_id.trim().is_empty()
+                    || self.categorized_burst_ids.insert(burst_id.clone());
                 if tokens_newly_recorded {
                     self.categorizer_call.total_input_tokens = self
                         .categorizer_call
@@ -2770,27 +2786,39 @@ impl IsoSceneEngine {
                         .total_output_tokens
                         .saturating_add(output_tokens);
                 }
-                self.categorizer_call.total_calls += 1;
-                self.categorizer_call.output_preview =
-                    Some(format!("{clause_count} clause(s) extracted"));
-                self.model_responses.push(ModelResponseViz {
-                    tick,
-                    lane: "categorizer".to_string(),
-                    project_id: None,
-                    model: self.categorizer_call.model_label().to_string(),
-                    preview: format!("Cut {clause_count} clause(s) for burst {burst_id}"),
-                    input_tokens,
-                    output_tokens,
-                });
-                self.categorizer_call.error = None;
-                self.last_categorizer = Some(CategorizerRunViz {
-                    burst_id,
-                    model,
-                    clause_count,
-                    input_tokens,
-                    output_tokens,
-                    error: None,
-                });
+                if first_for_burst {
+                    let clean_model = if model.trim().is_empty() {
+                        self.categorizer_call.model.clone()
+                    } else {
+                        Some(model.clone())
+                    };
+                    self.categorizer_call.status = "completed".to_string();
+                    self.categorizer_call.burst_id = Some(burst_id.clone());
+                    self.categorizer_call.model = clean_model;
+                    self.categorizer_call.input_tokens = input_tokens;
+                    self.categorizer_call.output_tokens = output_tokens;
+                    self.categorizer_call.total_calls += 1;
+                    self.categorizer_call.output_preview =
+                        Some(format!("{clause_count} clause(s) extracted"));
+                    self.model_responses.push(ModelResponseViz {
+                        tick,
+                        lane: "categorizer".to_string(),
+                        project_id: None,
+                        model: self.categorizer_call.model_label().to_string(),
+                        preview: format!("Cut {clause_count} clause(s) for burst {burst_id}"),
+                        input_tokens,
+                        output_tokens,
+                    });
+                    self.categorizer_call.error = None;
+                    self.last_categorizer = Some(CategorizerRunViz {
+                        burst_id,
+                        model,
+                        clause_count,
+                        input_tokens,
+                        output_tokens,
+                        error: None,
+                    });
+                }
             }
             VizEvent::ClauseRouted {
                 burst_id,
@@ -3164,6 +3192,7 @@ impl IsoSceneEngine {
                         source_surface: None,
                         origin_node: None,
                         destination: None,
+                        bypassed_crate: false,
                     });
                 }
             }
@@ -3319,6 +3348,7 @@ impl IsoSceneEngine {
                         source_surface: None,
                         origin_node: None,
                         destination: destination.clone(),
+                        bypassed_crate: false,
                     });
                 }
 
@@ -3368,7 +3398,7 @@ impl IsoSceneEngine {
                 if let Some(b) = self
                     .flushed_bursts
                     .iter_mut()
-                    .find(|b| b.burst_id == burst_id)
+                    .find(|b| b.burst_id == burst_id && b.status != BurstBeltStatus::Consumed)
                 {
                     b.status = BurstBeltStatus::Failed;
                 }
@@ -5112,7 +5142,7 @@ impl IsoSceneEngine {
                 }
             }
             VizEvent::LlmUsageRecorded {
-                call_id: _,
+                call_id,
                 lane,
                 project_id,
                 source_label: _,
@@ -5121,9 +5151,26 @@ impl IsoSceneEngine {
                 output_tokens,
                 cached_input_tokens: _,
             } => {
+                let norm = normalize_token_lane(&lane);
+                if norm == "categorizer"
+                    && let Some(burst_id) = call_id
+                        .strip_prefix("cat:")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    if let Some(b) = self
+                        .flushed_bursts
+                        .iter_mut()
+                        .find(|b| b.burst_id == burst_id)
+                    {
+                        b.status = BurstBeltStatus::Consumed;
+                    }
+                    if self.categorizer_inflight.as_deref() == Some(burst_id) {
+                        self.categorizer_inflight = None;
+                    }
+                }
                 if tokens_newly_recorded {
                     let clean_model = model.filter(|s| !s.trim().is_empty());
-                    let norm = normalize_token_lane(&lane);
                     let site_opt: Option<&mut LlmCallSiteState> = match norm.as_str() {
                         "categorizer" => Some(&mut self.categorizer_call),
                         "general_q" => Some(&mut self.q_call),

@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::browser::BrowserHandoffSessionDto;
 use crate::chat::{
     ChatActivityState, ChatDeliveryItemDto, ChatProcessingStage, ChatWidgetDto, QuestionPromptDto,
+    ReplyContextDto,
 };
 use crate::cursor::{ClientSurface, EventCursor, SubscriptionTopic};
 use crate::goals::{GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto};
@@ -95,6 +96,15 @@ pub enum DaemonEvent {
         idempotency_key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_surface: Option<ClientSurface>,
+        /// True when the message was persisted directly to HistoryStore (e.g. a scoped
+        /// question-prompt answer routed straight to a PM or builder) without entering
+        /// the timer-driven Burst Crate.
+        #[serde(default, skip_serializing_if = "is_false")]
+        bypasses_burst_crate: bool,
+        /// Structured provenance linking this user message to the specific question,
+        /// pending reply, or project query it is answering.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_context: Option<ReplyContextDto>,
     },
     BurstFlushed {
         burst_id: String,
@@ -862,4 +872,8 @@ impl DaemonEvent {
 
 fn default_event_true() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

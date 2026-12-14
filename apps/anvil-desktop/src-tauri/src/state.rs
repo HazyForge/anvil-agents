@@ -7,8 +7,8 @@ use anvil_protocol::{
     ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClientSurface, ClusterResourcesSnapshot,
     ClusterStatus, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, EventCursor,
     GoalDirectorOverviewDto, GoalDispatchStatus, NodeRole, PendingReplyItem, PmInboxItemDto,
-    ProfileCatalogDto, ProjectOverviewDto, QuestionPromptDto, SubscriptionQuotasSnapshot,
-    WorkspaceHostStatus,
+    ProfileCatalogDto, ProjectOverviewDto, QuestionPromptDto, ReplyContextDto,
+    SubscriptionQuotasSnapshot, WorkspaceHostStatus,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,8 @@ pub struct DesktopChatMessage {
     pub requires_reply: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_context: Option<ReplyContextDto>,
     pub delivery_state: DeliveryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
@@ -533,6 +535,7 @@ impl DesktopStateStore {
         &mut self,
         destination: &str,
         content: String,
+        reply_context: Option<ReplyContextDto>,
     ) -> (String, String) {
         let local_id = format!("local-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let idem = format!("desk-{}", Uuid::new_v4());
@@ -541,6 +544,7 @@ impl DesktopStateStore {
             .active_profile()
             .and_then(|p| p.device_label.clone())
             .unwrap_or_else(|| "You".to_string());
+        let project_id = reply_context.as_ref().and_then(|rc| rc.project_id.clone());
         let msg = DesktopChatMessage {
             id: local_id.clone(),
             seq: 0,
@@ -548,11 +552,12 @@ impl DesktopStateStore {
             sender_kind: SenderKind::User,
             sender_label: label,
             content,
-            project_id: None,
+            project_id,
             lane: None,
             widgets: Vec::new(),
             requires_reply: false,
             source_surface: Some(ClientSurface::Desktop.as_label().to_string()),
+            reply_context,
             delivery_state: DeliveryState::Sending,
             idempotency_key: Some(idem.clone()),
             processing_error: None,
@@ -608,7 +613,7 @@ impl DesktopStateStore {
         &mut self,
         destination: &str,
         message_id: &str,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, String, Option<ReplyContextDto>)> {
         let tl = self.timelines.get_mut(destination)?;
         let msg = tl.messages_by_id.get_mut(message_id)?;
         if msg.delivery_state != DeliveryState::Failed {
@@ -621,9 +626,10 @@ impl DesktopStateStore {
             .unwrap_or_else(|| format!("desk-{}", Uuid::new_v4()));
         msg.idempotency_key = Some(idem.clone());
         let content = msg.content.clone();
+        let reply_context = msg.reply_context.clone();
         tl.idempotency_to_id
             .insert(idem.clone(), message_id.to_string());
-        Some((content, idem))
+        Some((content, idem, reply_context))
     }
 
     pub fn is_post_ingest_processing_failure(&self, destination: &str, message_id: &str) -> bool {
@@ -661,6 +667,8 @@ impl DesktopStateStore {
                 content,
                 idempotency_key,
                 source_surface,
+                reply_context,
+                ..
             } => {
                 let tl = self.timelines.entry(destination.clone()).or_default();
                 if let Some(ref idem) = idempotency_key
@@ -674,6 +682,7 @@ impl DesktopStateStore {
                         .insert(idem.clone(), message_id.clone());
                 }
                 let sender_kind = classify_sender(&sender);
+                let reply_project_id = reply_context.as_ref().and_then(|rc| rc.project_id.clone());
                 tl.messages_by_id.insert(
                     message_id.clone(),
                     DesktopChatMessage {
@@ -687,11 +696,12 @@ impl DesktopStateStore {
                             sender
                         },
                         content: content.clone(),
-                        project_id: None,
+                        project_id: reply_project_id,
                         lane: None,
                         widgets: Vec::new(),
                         requires_reply: false,
                         source_surface: source_surface.map(|s| s.as_label().to_string()),
+                        reply_context,
                         delivery_state: DeliveryState::Sent,
                         idempotency_key,
                         processing_error: None,
@@ -735,6 +745,7 @@ impl DesktopStateStore {
                         widgets,
                         requires_reply,
                         source_surface: None,
+                        reply_context: None,
                         delivery_state: DeliveryState::Sent,
                         idempotency_key: None,
                         processing_error: None,
@@ -1738,6 +1749,7 @@ fn upsert_timeline_entry(tl: &mut DestinationTimeline, entry: ChatTimelineEntry)
             widgets: entry.widgets,
             requires_reply: entry.requires_reply,
             source_surface: entry.source_surface.map(|s| s.as_label().to_string()),
+            reply_context: entry.reply_context,
             delivery_state: DeliveryState::Sent,
             idempotency_key: None,
             processing_error: None,
@@ -2044,7 +2056,8 @@ mod tests {
     #[test]
     fn optimistic_send_dedupes_when_server_event_arrives() {
         let mut store = DesktopStateStore::new(DesktopConfig::default());
-        let (local_id, idem) = store.begin_optimistic_send("local_chat", "check status".into());
+        let (local_id, idem) =
+            store.begin_optimistic_send("local_chat", "check status".into(), None);
         assert_eq!(store.snapshot().messages.len(), 1);
         assert_eq!(store.snapshot().messages[0].delivery_state, DeliveryState::Sending);
 
@@ -2058,6 +2071,8 @@ mod tests {
                 content: "check status".into(),
                 idempotency_key: Some(idem.clone()),
                 source_surface: Some(ClientSurface::Desktop),
+                bypasses_burst_crate: false,
+                reply_context: None,
             },
         ));
         store.mark_send_accepted(
@@ -2183,5 +2198,46 @@ mod tests {
         // Evicting expired session removes it cleanly.
         assert!(store.remove_browser_handoff("brw-handoff-live1"));
         assert!(store.snapshot().browser_handoffs.is_empty());
+    }
+
+    #[test]
+    fn preserves_reply_context_across_optimistic_send_and_live_event() {
+        let mut store = DesktopStateStore::new(DesktopConfig::default());
+        let rc = ReplyContextDto {
+            reply_to_message_id: Some("msg-q-7".into()),
+            prompt_id: Some("qprompt-7".into()),
+            project_id: Some("hazy-trade".into()),
+            question_title: Some("Deploy Target".into()),
+            question_preview: Some("Staging or production?".into()),
+        };
+        let (local_id, idem) =
+            store.begin_optimistic_send("local_chat", "Staging".into(), Some(rc.clone()));
+        assert_eq!(store.snapshot().messages[0].reply_context.as_ref(), Some(&rc));
+
+        let _ = store.apply_envelope(make_env(
+            22,
+            DaemonEvent::UserMessageAccepted {
+                message_id: "msg-server-22".into(),
+                history_seq: 22,
+                sender: "user".into(),
+                destination: "local_chat".into(),
+                content: "Staging".into(),
+                idempotency_key: Some(idem.clone()),
+                source_surface: Some(ClientSurface::Desktop),
+                bypasses_burst_crate: false,
+                reply_context: Some(rc.clone()),
+            },
+        ));
+        store.mark_send_accepted(
+            "local_chat",
+            &local_id,
+            &idem,
+            "msg-server-22".into(),
+            EventCursor::new(1, 22),
+        );
+        let snap = store.snapshot();
+        assert_eq!(snap.messages.len(), 1);
+        assert_eq!(snap.messages[0].reply_context.as_ref(), Some(&rc));
+        assert_eq!(snap.messages[0].project_id.as_deref(), Some("hazy-trade"));
     }
 }

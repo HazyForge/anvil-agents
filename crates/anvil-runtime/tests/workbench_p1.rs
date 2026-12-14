@@ -113,6 +113,7 @@ async fn p1_workbench_end_to_end_anv14_through_anv24() {
             destination: Some("local_chat".into()),
             source_surface: Some(ClientSurface::Studio),
             target_worker: None,
+            reply_context: None,
         },
     )
     .await

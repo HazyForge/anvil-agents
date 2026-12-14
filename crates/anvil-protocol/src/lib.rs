@@ -32,7 +32,7 @@ pub use chat::{
     ChatDeliveryItemDto, ChatProcessingStage, ChatReceiptDto, ChatReceiptItemDto,
     ChatStackSummaryDto, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, PendingReplyItem,
     QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto, QuestionPromptSource,
-    QuestionPromptStatus, StructuredQuestionDto,
+    QuestionPromptStatus, ReplyContextDto, StructuredQuestionDto,
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 pub use doctor::{ClusterDoctorReport, DoctorCheckDto, DoctorOverallStatus, DoctorSeverity};

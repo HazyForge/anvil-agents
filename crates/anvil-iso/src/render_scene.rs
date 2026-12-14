@@ -839,7 +839,7 @@ impl IsoSceneEngine {
         let mut z = 0.74;
         for msg in &self.history_messages[visible_start..] {
             let is_assistant = msg.sender == "assistant";
-            let is_open = !is_assistant && msg.burst_seq.is_none();
+            let is_open = !is_assistant && !msg.bypassed_crate && msg.burst_seq.is_none();
             if let Some(rule) = stack_rule {
                 let pal = if is_assistant {
                     IsoPalette::Green
@@ -867,6 +867,8 @@ impl IsoSceneEngine {
                             .unwrap_or_else(|| {
                                 if is_assistant {
                                     "outbound reply (context for follow-ups)".into()
+                                } else if msg.bypassed_crate {
+                                    "direct reply (bypassed burst crate)".into()
                                 } else {
                                     "none (grouped with next)".into()
                                 }
@@ -904,6 +906,8 @@ impl IsoSceneEngine {
                             "ASSISTANT OUT".into()
                         } else if let Some(surf) = surface_tag {
                             format!("IN · {}", surf.to_ascii_uppercase())
+                        } else if msg.bypassed_crate {
+                            "DIRECT REPLY".into()
                         } else {
                             msg.burst_seq
                                 .map(|b| format!("Burst B{b}"))

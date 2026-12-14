@@ -50,6 +50,7 @@ async fn persistent_node_identity_idempotency_chat_timeline_and_restart() {
                     destination: Some("local_chat".into()),
                     source_surface: Some(ClientSurface::Mobile),
                     target_worker: None,
+                    reply_context: None,
                 },
             },
             true,
@@ -84,6 +85,7 @@ async fn persistent_node_identity_idempotency_chat_timeline_and_restart() {
                     destination: Some("local_chat".into()),
                     source_surface: Some(ClientSurface::Mobile),
                     target_worker: None,
+                    reply_context: None,
                 },
             },
             true,
@@ -565,6 +567,7 @@ async fn snapshot_replication_leader_failover_and_host_offline_handling() {
                     destination: None,
                     source_surface: None,
                     target_worker: None,
+                    reply_context: None,
                 },
             },
             true,
@@ -1350,6 +1353,7 @@ async fn profiles_and_snapshots_roundtrip_isolate_state_without_touching_repos()
                     destination: Some("chat-arch".into()),
                     source_surface: None,
                     target_worker: None,
+                    reply_context: None,
                 },
             },
             true,
@@ -2459,6 +2463,7 @@ async fn scheduled_pm_asking_question_re_routes_reply_deterministically_and_sche
                     destination: Some("local_chat".into()),
                     source_surface: None,
                     target_worker: None,
+                    reply_context: None,
                 },
             },
             true,
@@ -3329,6 +3334,8 @@ async fn anv03_unbounded_snapshot_100005_messages_incremental_and_recoverable_re
                 content: format!("m{i}"),
                 source_surface: Some(ClientSurface::Cli),
                 idempotency_key: None,
+                bypasses_burst_crate: false,
+                reply_context: None,
             },
         });
     }
@@ -3395,6 +3402,7 @@ async fn anv03_unbounded_snapshot_100005_messages_incremental_and_recoverable_re
                     destination: Some("local_chat".into()),
                     source_surface: Some(ClientSurface::Cli),
                     target_worker: None,
+                    reply_context: None,
                 },
             },
             true,
@@ -3411,6 +3419,7 @@ async fn anv03_unbounded_snapshot_100005_messages_incremental_and_recoverable_re
                     destination: Some("local_chat".into()),
                     source_surface: Some(ClientSurface::Cli),
                     target_worker: None,
+                    reply_context: None,
                 },
             },
             true,
@@ -3696,6 +3705,7 @@ async fn anv07_quorum_lease_fences_partitioned_leader_and_requires_explicit_reco
                     destination: Some("local_chat".into()),
                     source_surface: Some(ClientSurface::Cli),
                     target_worker: None,
+                    reply_context: None,
                 },
             },
             true,
@@ -3762,6 +3772,7 @@ async fn anv13_unavailable_provider_stops_buffering_emits_failed_stage_and_retri
                     destination: Some("local_chat".into()),
                     source_surface: Some(ClientSurface::Mobile),
                     target_worker: None,
+                    reply_context: None,
                 },
             },
             true,
@@ -5006,6 +5017,155 @@ async fn goal_director_project_quota_shares_track_usage_and_soft_rank_without_st
         .unwrap();
     assert_eq!(wl.recent_goal_dispatches, 0);
     assert!((wl.effective_target_percent - 10.0).abs() < 0.01);
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn send_message_with_reply_context_enriches_resolves_pending_and_persists_timeline() {
+    use anvil_protocol::{ClientRequest, ClientRequestFrame, ClientSurface, ReplyContextDto};
+
+    let dir = temp_dir("reply-context-e2e");
+    let cfg = test_config(Some(dir.clone()), "node-reply");
+    let rt = AnvilRuntime::start(cfg).await.expect("start runtime");
+    let mut ev_rx = rt.subscribe();
+
+    // 1. Publish a project-scoped question requiring a reply.
+    let pub_resp = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "pub-q-1".into(),
+                idempotency_key: None,
+                request: ClientRequest::PublishOutbound {
+                    source: "project:hazy-trade".into(),
+                    kind: "question".into(),
+                    content: "Should we enable strict paper-mode guardrails?".into(),
+                    title: Some("Paper Mode Guardrails".into()),
+                    project_id: Some("hazy-trade".into()),
+                    lane: Some("project".into()),
+                    destination: Some("local_chat".into()),
+                    requires_reply: true,
+                    question: Some("Enable strict paper-mode guardrails?".into()),
+                    choices: vec!["Enable".into(), "Skip".into()],
+                },
+            },
+            true,
+        )
+        .await;
+    assert!(matches!(pub_resp, DaemonWireFrame::Response { ok: true, .. }));
+    let _ = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "flush-out-1".into(),
+                idempotency_key: None,
+                request: ClientRequest::FlushOutbound,
+            },
+            true,
+        )
+        .await;
+
+    // Wait briefly for pending_replies row to land.
+    let mut pending_msg_id = None;
+    for _ in 0..20 {
+        let items = rt
+            .store()
+            .list_pending_replies(Some("local_chat"))
+            .unwrap_or_default();
+        if let Some(first) = items.first() {
+            pending_msg_id = Some(first.message_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pending_msg_id = pending_msg_id.expect("expected pending reply row");
+
+    // 2. Reply referencing only `reply_to_message_id` — runtime should enrich project/title/question
+    //    AND automatically resolve the pending reply!
+    let send_resp = rt
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "send-reply-1".into(),
+                idempotency_key: Some("idem-reply-1".into()),
+                request: ClientRequest::SendMessage {
+                    content: "Enable".into(),
+                    sender: None,
+                    destination: Some("local_chat".into()),
+                    source_surface: Some(ClientSurface::Desktop),
+                    target_worker: None,
+                    reply_context: Some(ReplyContextDto {
+                        reply_to_message_id: Some(pending_msg_id.clone()),
+                        prompt_id: None,
+                        project_id: None,
+                        question_title: None,
+                        question_preview: None,
+                    }),
+                },
+            },
+            true,
+        )
+        .await;
+    let reply_msg_id = match send_resp {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::MessageAccepted { message_id, .. }),
+            ..
+        } => message_id,
+        other => panic!("expected MessageAccepted, got {other:?}"),
+    };
+
+    // 3. Verify pending reply is automatically resolved.
+    let remaining = rt
+        .store()
+        .list_pending_replies(Some("local_chat"))
+        .unwrap_or_default();
+    assert!(
+        remaining.is_empty(),
+        "expected targeted pending reply to be auto-resolved, remaining={remaining:?}"
+    );
+
+    // 4. Verify timeline entry preserves enriched reply_context.
+    let page = rt
+        .store()
+        .chat_timeline("local_chat", None, None, 20)
+        .expect("get timeline");
+    let user_entry = page
+        .entries
+        .iter()
+        .find(|e| e.message_id == reply_msg_id)
+        .expect("reply entry in timeline");
+    let rc = user_entry
+        .reply_context
+        .as_ref()
+        .expect("reply_context must persist on ChatTimelineEntry");
+    assert_eq!(rc.reply_to_message_id.as_deref(), Some(pending_msg_id.as_str()));
+    assert_eq!(rc.project_id.as_deref(), Some("hazy-trade"));
+    assert_eq!(rc.question_title.as_deref(), Some("Paper Mode Guardrails"));
+    assert_eq!(
+        rc.question_preview.as_deref(),
+        Some("Enable strict paper-mode guardrails?")
+    );
+
+    // 5. Verify both UserMessageAccepted (with reply_context) and PendingReplyResolved were emitted.
+    let mut saw_user_ev = false;
+    let mut saw_resolved_ev = false;
+    while let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(120), ev_rx.recv()).await {
+        match env.event {
+            DaemonEvent::UserMessageAccepted {
+                message_id,
+                reply_context: Some(rc),
+                ..
+            } if message_id == reply_msg_id && rc.project_id.as_deref() == Some("hazy-trade") => {
+                saw_user_ev = true;
+            }
+            DaemonEvent::PendingReplyResolved { message_id, .. } if message_id == pending_msg_id => {
+                saw_resolved_ev = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_user_ev, "expected UserMessageAccepted with enriched reply_context");
+    assert!(saw_resolved_ev, "expected PendingReplyResolved for targeted pending reply");
 
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

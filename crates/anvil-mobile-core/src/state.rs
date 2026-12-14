@@ -1097,6 +1097,8 @@ mod tests {
                 content: "deploy check".into(),
                 idempotency_key: Some(idem.clone()),
                 source_surface: Some(ClientSurface::Mobile),
+                bypasses_burst_crate: false,
+                reply_context: None,
             },
         };
         assert!(store.apply_event(&ws_env));

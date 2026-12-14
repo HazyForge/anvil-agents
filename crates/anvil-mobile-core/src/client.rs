@@ -579,6 +579,7 @@ impl AnvilMobileClient {
                     destination: Some(destination),
                     source_surface: Some(ClientSurface::Mobile),
                     target_worker,
+                    reply_context: None,
                 },
                 Some(idem.clone()),
             )

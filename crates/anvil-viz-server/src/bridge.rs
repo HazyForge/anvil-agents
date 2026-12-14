@@ -5476,7 +5476,7 @@ impl LiveBridge {
     }
 
     pub async fn ingest_message(&self, content: String, sender: Option<String>) -> Result<(), String> {
-        self.ingest_message_with_origin(content, sender, None, None, None, None, None)
+        self.ingest_message_with_origin(content, sender, None, None, None, None, None, None)
             .await
     }
 
@@ -5490,6 +5490,7 @@ impl LiveBridge {
         target_worker: Option<String>,
         destination: Option<String>,
         idempotency_key: Option<String>,
+        reply_context: Option<anvil_protocol::ReplyContextDto>,
     ) -> Result<(), String> {
         let surface = match source_surface.as_deref().map(str::trim) {
             None | Some("") => anvil_protocol::ClientSurface::Studio,
@@ -5503,6 +5504,7 @@ impl LiveBridge {
         let clean_destination = destination
             .as_deref()
             .map(|d| anvil_messages::normalize_destination(Some(d)));
+        let clean_reply_context = reply_context.and_then(|rc| rc.normalized());
         if let Some(ref cli) = self.daemon_client {
             if sender.as_deref() == Some("assistant") {
                 return Err(
@@ -5510,12 +5512,13 @@ impl LiveBridge {
                         .to_string(),
                 );
             }
-            cli.send_message_targeted(
+            cli.send_message_with_reply(
                 content,
                 clean_destination,
                 surface,
                 idempotency_key,
                 clean_target,
+                clean_reply_context,
             )
             .await?;
             return Ok(());
@@ -5550,6 +5553,33 @@ impl LiveBridge {
         if let Some(host) = clean_target {
             msg.metadata
                 .insert("target_worker".to_string(), serde_json::json!(host));
+        }
+        if let Some(rc) = clean_reply_context {
+            if let Ok(val) = serde_json::to_value(&rc) {
+                msg.metadata.insert("reply_context".to_string(), val);
+            }
+            if let Some(ref mid) = rc.reply_to_message_id {
+                msg.metadata
+                    .insert("reply_to_message_id".to_string(), serde_json::json!(mid));
+            }
+            if let Some(ref pid) = rc.project_id {
+                msg.metadata
+                    .insert("reply_to_project_id".to_string(), serde_json::json!(pid));
+            }
+            if let Some(ref qid) = rc.prompt_id {
+                msg.metadata
+                    .insert("answered_prompt_id".to_string(), serde_json::json!(qid));
+            }
+            if let Some(ref title) = rc.question_title {
+                msg.metadata
+                    .insert("reply_to_question_title".to_string(), serde_json::json!(title));
+            }
+            if let Some(ref preview) = rc.question_preview {
+                msg.metadata.insert(
+                    "reply_to_question_preview".to_string(),
+                    serde_json::json!(preview),
+                );
+            }
         }
         ingress.ingest(msg).await.map_err(|e| e.to_string())?;
         Ok(())
@@ -9758,6 +9788,10 @@ async fn map_ingress_event(
                 .map(str::to_string)
                 .or_else(|| Some("local".to_string()));
             let destination = Some(message.destination().to_string());
+            let reply_context = message
+                .metadata
+                .get("reply_context")
+                .and_then(|v| serde_json::from_value::<anvil_iso::ReplyContextViz>(v.clone()).ok());
             VizEvent::MessageStored {
                 seq: message.seq,
                 id: message.id.to_string(),
@@ -9766,6 +9800,8 @@ async fn map_ingress_event(
                 source_surface,
                 origin_node,
                 destination,
+                bypasses_burst_crate: false,
+                reply_context,
             }
         }
         IngressEvent::BurstFlushed { burst } => {

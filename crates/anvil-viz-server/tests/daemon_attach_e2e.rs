@@ -53,6 +53,7 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_seeds_and_resets() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("ingest mobile surface via attached bridge");

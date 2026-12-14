@@ -402,6 +402,26 @@ impl DaemonClient {
         idempotency_key: Option<String>,
         target_worker: Option<String>,
     ) -> Result<(String, u64, EventCursor, bool), String> {
+        self.send_message_with_reply(
+            content,
+            destination,
+            surface,
+            idempotency_key,
+            target_worker,
+            None,
+        )
+        .await
+    }
+
+    pub async fn send_message_with_reply(
+        &self,
+        content: impl Into<String>,
+        destination: Option<String>,
+        surface: ClientSurface,
+        idempotency_key: Option<String>,
+        target_worker: Option<String>,
+        reply_context: Option<anvil_protocol::ReplyContextDto>,
+    ) -> Result<(String, u64, EventCursor, bool), String> {
         match self
             .call(
                 ClientRequest::SendMessage {
@@ -410,6 +430,7 @@ impl DaemonClient {
                     destination,
                     source_surface: Some(surface),
                     target_worker,
+                    reply_context,
                 },
                 idempotency_key,
             )

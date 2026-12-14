@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
     DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto, PeerFsDiffResponse,
-    PeerFsTreeResponse, QuestionAnswerDto,
+    PeerFsTreeResponse, QuestionAnswerDto, ReplyContextDto,
 };
 use tauri::{AppHandle, State};
 
@@ -53,9 +53,10 @@ pub async fn send_message(
     content: String,
     destination: Option<String>,
     target_worker: Option<String>,
+    reply_context: Option<ReplyContextDto>,
 ) -> Result<DesktopSnapshot, String> {
     engine
-        .send_message(&app, content, destination, target_worker)
+        .send_message(&app, content, destination, target_worker, reply_context)
         .await
 }
 

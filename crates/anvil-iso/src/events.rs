@@ -1,5 +1,21 @@
 use serde::{Deserialize, Serialize};
 
+/// Structured reply provenance linking a stored user message to the specific question prompt,
+/// pending reply, or project query it is answering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyContextViz {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_preview: Option<String>,
+}
+
 /// Live dual-harness visualization state for a `HarnessKind::Master` paired bay (`master -> subordinate`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedHarnessViz {
@@ -525,6 +541,13 @@ pub enum VizEvent {
         origin_node: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination: Option<String>,
+        /// True when the message was persisted directly to HistoryStore (e.g. a direct
+        /// question-prompt answer) and bypassed the timer-driven Burst Crate.
+        #[serde(default, skip_serializing_if = "is_false")]
+        bypasses_burst_crate: bool,
+        /// Optional structured reply provenance linking this user message to a prior question/query.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_context: Option<ReplyContextViz>,
     },
     /// Prior historical chat turn pre-seeded into `HistoryStore` before live ingress begins
     /// (populates `HISTORY STACK` and Chat Window without entering the open orange Burst Crate).
@@ -1281,4 +1304,8 @@ impl VizEvent {
             Self::ComposableContextUpdated { .. } => VizEventKind::ComposableContextUpdated,
         }
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

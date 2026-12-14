@@ -230,12 +230,23 @@ impl BurstPipeline {
         }
 
         // Deterministic PM asking-question re-routing FIRST:
-        // If a project's PM explicitly sent the open asking question (or the user explicitly
-        // replied to that PM question message), route deterministically straight back to that
-        // project's PM without waiting for LLM guesswork. Otherwise fall back cleanly to the
-        // Categorizer LLM deducing target(s) and splitting multi-intent bursts.
-        let open_pm_question = detect_open_pm_question(burst, &history_tail, &global_context);
-        let mut cut_burst = if let Some(ref open_q) = open_pm_question
+        // 1. If EVERY message in the burst carries explicit reply metadata (`reply_to_message_id` /
+        //    `reply_to_project_id` / `reply_context`), build deterministic per-target clause(s) so
+        //    even rapid back-to-back answers to DIFFERENT project queries in the same burst route
+        //    100% deterministically to their exact asking projects without cross-contamination.
+        // 2. Otherwise, if a single project's PM explicitly sent the immediately preceding open
+        //    asking question, route deterministically straight back to that project's PM without
+        //    waiting for LLM guesswork.
+        let explicit_multi =
+            build_explicit_multi_reply_cut_burst(burst, &history_tail, &global_context);
+        let open_pm_question = if explicit_multi.is_some() {
+            None
+        } else {
+            detect_open_pm_question(burst, &history_tail, &global_context)
+        };
+        let mut cut_burst = if let Some(cb) = explicit_multi {
+            cb
+        } else if let Some(ref open_q) = open_pm_question
             && should_fast_path_deterministic_pm_reply(burst, open_q, &global_context)
         {
             build_deterministic_pm_reply_cut_burst(burst, open_q)
@@ -2393,6 +2404,197 @@ fn dedup_redundant_human_trier_clauses(cut_burst: &mut CutBurst) {
     });
 }
 
+/// Resolve explicit reply metadata on one incoming message (`reply_to_message_id`,
+/// `reply_to_project_id`, or `reply_context`) into a deterministic [`OpenPmQuestion`].
+fn resolve_explicit_reply_for_message(
+    msg: &StoredMessage,
+    history_tail: &[StoredMessage],
+    global_context: &GlobalProjectContext,
+) -> Option<OpenPmQuestion> {
+    let rc_obj = msg.metadata.get("reply_context").and_then(|v| v.as_object());
+    let get_str = |rc_key: &str, flat_key: &str| -> Option<String> {
+        rc_obj
+            .and_then(|obj| obj.get(rc_key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                msg.metadata
+                    .get(flat_key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(ToString::to_string)
+    };
+
+    let reply_mid = get_str("reply_to_message_id", "reply_to_message_id");
+    let reply_pid = get_str("project_id", "reply_to_project_id");
+    let prompt_id = get_str("prompt_id", "answered_prompt_id");
+    let question_title = get_str("question_title", "reply_to_question_title");
+    let question_preview = get_str("question_preview", "reply_to_question_preview");
+
+    let merge_meta = |mut found: OpenPmQuestion| -> OpenPmQuestion {
+        if found.question_id.is_none() {
+            found.question_id = prompt_id.clone();
+        }
+        if found.question.is_none() {
+            found.question = question_preview.clone().or_else(|| question_title.clone());
+        }
+        if found.context_summary.is_none()
+            && let Some(ref title) = question_title
+            && found
+                .question
+                .as_deref()
+                .is_none_or(|q| !q.eq_ignore_ascii_case(title))
+        {
+            found.context_summary = Some(title.clone());
+        }
+        if found.source_message_id.is_none() {
+            found.source_message_id = reply_mid.clone();
+        }
+        found
+    };
+
+    if let Some(ref mid) = reply_mid
+        && let Some(target_msg) = history_tail.iter().rev().find(|m| m.id.as_str() == mid)
+        && let Some(found) = extract_open_pm_question_from_msg(target_msg, global_context, true)
+    {
+        return Some(merge_meta(found));
+    }
+
+    if let Some(ref pid_raw) = reply_pid
+        && let Some(proj) = find_project_in_context(global_context, pid_raw)
+    {
+        let matching_msg = reply_mid
+            .as_deref()
+            .and_then(|mid| history_tail.iter().rev().find(|m| m.id.as_str() == mid))
+            .or_else(|| {
+                history_tail.iter().rev().find(|m| {
+                    matches!(m.sender, anvil_messages::Sender::Assistant)
+                        && m.metadata
+                            .get("asking_project_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|p| p.eq_ignore_ascii_case(proj.project.id.as_str()))
+                })
+            });
+        let prov = matching_msg
+            .and_then(|m| parse_pm_question_for_project(m, proj.project.id.as_str()));
+        let found = OpenPmQuestion {
+            project_id: proj.project.id.to_string(),
+            source_message_id: matching_msg
+                .map(|m| m.id.to_string())
+                .or_else(|| reply_mid.clone()),
+            question_id: prov
+                .as_ref()
+                .and_then(|p| p.question_id.clone())
+                .or_else(|| prompt_id.clone()),
+            question: prov
+                .as_ref()
+                .map(|p| p.question.clone())
+                .or_else(|| question_preview.clone())
+                .or_else(|| question_title.clone()),
+            context_summary: prov
+                .as_ref()
+                .and_then(|p| p.context_summary.clone())
+                .or_else(|| {
+                    question_title.clone().filter(|t| {
+                        question_preview
+                            .as_deref()
+                            .is_none_or(|p| !p.eq_ignore_ascii_case(t))
+                    })
+                }),
+            choices: prov.map(|p| p.choices).unwrap_or_default(),
+            explicit_reply: true,
+        };
+        return Some(found);
+    }
+
+    None
+}
+
+/// When every message in `burst` carries explicit project reply provenance (even when clicking
+/// answers for multiple distinct project queries inside the same burst window), emit one
+/// deterministic `CutClause` per distinct `(project_id, source_message_id, question_id)` target.
+fn build_explicit_multi_reply_cut_burst(
+    burst: &MessageBurst,
+    history_tail: &[StoredMessage],
+    global_context: &GlobalProjectContext,
+) -> Option<CutBurst> {
+    if burst.messages.is_empty() {
+        return None;
+    }
+    let mut resolved: Vec<(&StoredMessage, OpenPmQuestion)> =
+        Vec::with_capacity(burst.messages.len());
+    for msg in &burst.messages {
+        let target = resolve_explicit_reply_for_message(msg, history_tail, global_context)?;
+        resolved.push((msg, target));
+    }
+
+    // Group consecutive or matching replies to the exact same (project, source_message_id, question_id)
+    // while keeping replies to distinct questions/projects cleanly separated.
+    let mut grouped: Vec<(OpenPmQuestion, Vec<&StoredMessage>)> = Vec::new();
+    for (msg, target) in resolved {
+        if let Some((_, msgs)) = grouped.iter_mut().find(|(existing, _)| {
+            existing.project_id.eq_ignore_ascii_case(&target.project_id)
+                && existing.source_message_id == target.source_message_id
+                && existing.question_id == target.question_id
+        }) {
+            msgs.push(msg);
+        } else {
+            grouped.push((target, vec![msg]));
+        }
+    }
+
+    let clauses: Vec<CutClause> = grouped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (open_q, msgs))| {
+            let user_reply = msgs
+                .iter()
+                .map(|m| m.content.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let source_message_ids: Vec<String> = msgs.iter().map(|m| m.id.to_string()).collect();
+            let directive = format_deterministic_pm_reply_directive(&open_q, &user_reply);
+            let title = open_q
+                .context_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|t| format!("Answer {}: {t}", open_q.project_id))
+                .unwrap_or_else(|| format!("Answer {} PM question", open_q.project_id));
+            CutClause {
+                index: idx,
+                subject: ClauseSubject::Project {
+                    label: open_q.project_id.clone(),
+                },
+                intent: ClauseIntent::Steer,
+                confidence: ClauseConfidence::Clear,
+                title,
+                directive,
+                priority: 10,
+                target_work_id: None,
+                source_message_ids,
+                reasoning: format!(
+                    "Deterministic PM asking-question re-route via explicit reply metadata to `{}`.",
+                    open_q.project_id
+                ),
+                clarification_question: None,
+            }
+        })
+        .collect();
+
+    Some(CutBurst {
+        burst_id: burst.id.clone(),
+        model: "deterministic-pm-question-router".to_string(),
+        clauses,
+        input_tokens: 0,
+        output_tokens: 0,
+    })
+}
+
 /// Returns `None` whenever no PM question provenance applies (or multiple projects asked in the
 /// same turn without an explicit reply pointer), signaling the pipeline to fall back to Categorizer
 /// LLM deduction.
@@ -2402,45 +2604,23 @@ pub fn detect_open_pm_question(
     global_context: &GlobalProjectContext,
 ) -> Option<OpenPmQuestion> {
     // 1. Explicit reply pointer metadata attached by a client surface (Studio/Desktop/Mobile/CLI).
-    for msg in burst.messages.iter().rev() {
-        if let Some(reply_mid) = msg
-            .metadata
-            .get("reply_to_message_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Some(target_msg) = history_tail.iter().rev().find(|m| m.id.as_str() == reply_mid)
-            && let Some(found) = extract_open_pm_question_from_msg(target_msg, global_context, true)
-        {
-            return Some(found);
+    // If multiple distinct projects are explicitly targeted inside one mixed burst, let the
+    // Categorizer split clauses using each message's `reply_to(...)` provenance tags rather than
+    // collapsing the whole burst onto a single project.
+    let explicit_targets: Vec<OpenPmQuestion> = burst
+        .messages
+        .iter()
+        .filter_map(|msg| resolve_explicit_reply_for_message(msg, history_tail, global_context))
+        .collect();
+    if !explicit_targets.is_empty() {
+        let first_pid = &explicit_targets[0].project_id;
+        let all_same_project = explicit_targets
+            .iter()
+            .all(|t| t.project_id.eq_ignore_ascii_case(first_pid));
+        if all_same_project {
+            return explicit_targets.into_iter().last();
         }
-        if let Some(reply_pid) = msg
-            .metadata
-            .get("reply_to_project_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Some(proj) = find_project_in_context(global_context, reply_pid)
-        {
-            let matching_msg = history_tail.iter().rev().find(|m| {
-                matches!(m.sender, anvil_messages::Sender::Assistant)
-                    && m.metadata
-                        .get("asking_project_id")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|p| p.eq_ignore_ascii_case(proj.project.id.as_str()))
-            });
-            let prov = matching_msg
-                .and_then(|m| parse_pm_question_for_project(m, proj.project.id.as_str()));
-            return Some(OpenPmQuestion {
-                project_id: proj.project.id.to_string(),
-                source_message_id: matching_msg.map(|m| m.id.to_string()),
-                question_id: prov.as_ref().and_then(|p| p.question_id.clone()),
-                question: prov.as_ref().map(|p| p.question.clone()),
-                context_summary: prov.as_ref().and_then(|p| p.context_summary.clone()),
-                choices: prov.map(|p| p.choices).unwrap_or_default(),
-                explicit_reply: true,
-            });
-        }
+        return None;
     }
 
     // 2. Immediately preceding unanswered assistant message with single-project PM provenance.
@@ -2858,5 +3038,96 @@ mod placement_isolation_tests {
             resolve_explicit_new_project_target(&burst, &c_arch, "Rust DAG queue", &[]),
             Some("archlinux".to_string())
         );
+    }
+
+    #[test]
+    fn explicit_multi_reply_burst_routes_each_project_separately_even_without_history_tail() {
+        use anvil_projects::{Project, ProjectSnapshot, ProjectStack};
+        let now = chrono::Utc::now();
+        let make_snap = |id: &str, name: &str| ProjectSnapshot {
+            project: Project::new(id, name),
+            stack: ProjectStack::default(),
+        };
+        let global_ctx = GlobalProjectContext {
+            projects: vec![
+                make_snap("hazy-trade", "Hazy Trade"),
+                make_snap("anvil-agents", "Anvil Agents"),
+            ],
+            nodes: vec![],
+            quota_summary: None,
+        };
+
+        let mut meta_a = BTreeMap::new();
+        meta_a.insert("reply_to_message_id".into(), serde_json::json!("msg-q-trade"));
+        meta_a.insert("reply_to_project_id".into(), serde_json::json!("hazy-trade"));
+        meta_a.insert("reply_to_question_title".into(), serde_json::json!("Deploy Target"));
+        meta_a.insert(
+            "reply_to_question_preview".into(),
+            serde_json::json!("Deploy to staging or production?"),
+        );
+        let msg_a = StoredMessage {
+            seq: 20,
+            id: MessageId::new("msg-ans-a"),
+            sender: Sender::User,
+            content: "Staging".into(),
+            created_at: now,
+            metadata: meta_a,
+        };
+
+        let mut meta_b = BTreeMap::new();
+        meta_b.insert("reply_to_message_id".into(), serde_json::json!("msg-q-anvil"));
+        meta_b.insert("reply_to_project_id".into(), serde_json::json!("anvil-agents"));
+        meta_b.insert("reply_to_question_title".into(), serde_json::json!("Storage Backend"));
+        meta_b.insert(
+            "reply_to_question_preview".into(),
+            serde_json::json!("Use SQLite or Postgres for local state?"),
+        );
+        let msg_b = StoredMessage {
+            seq: 21,
+            id: MessageId::new("msg-ans-b"),
+            sender: Sender::User,
+            content: "SQLite".into(),
+            created_at: now,
+            metadata: meta_b,
+        };
+
+        let burst = MessageBurst {
+            id: BurstId::generate(),
+            flush_reason: FlushReason::QuietWindow,
+            messages: vec![msg_a.clone(), msg_b.clone()],
+            started_at: now,
+            flushed_at: now,
+        };
+
+        // Empty history_tail simulates older pending questions scrolled past the recent tail!
+        let cut = build_explicit_multi_reply_cut_burst(&burst, &[], &global_ctx)
+            .expect("must produce deterministic multi-clause CutBurst");
+        assert_eq!(cut.model, "deterministic-pm-question-router");
+        assert_eq!(cut.clauses.len(), 2);
+
+        assert!(matches!(
+            &cut.clauses[0].subject,
+            ClauseSubject::Project { label } if label == "hazy-trade"
+        ));
+        assert_eq!(cut.clauses[0].source_message_ids, vec!["msg-ans-a"]);
+        assert!(cut.clauses[0].directive.contains("Deploy to staging or production?"));
+        assert!(cut.clauses[0].directive.contains("User Answer: Staging"));
+        assert!(!cut.clauses[0].directive.contains("SQLite"));
+
+        assert!(matches!(
+            &cut.clauses[1].subject,
+            ClauseSubject::Project { label } if label == "anvil-agents"
+        ));
+        assert_eq!(cut.clauses[1].source_message_ids, vec!["msg-ans-b"]);
+        assert!(cut.clauses[1].directive.contains("Use SQLite or Postgres for local state?"));
+        assert!(cut.clauses[1].directive.contains("User Answer: SQLite"));
+        assert!(!cut.clauses[1].directive.contains("Staging"));
+
+        // Verify Categorizer LLM prompt also surfaces reply_to(...) provenance tags clearly.
+        let prompt_str = crate::prompt::build_categorizer_user_prompt(&burst, &[msg_a], &global_ctx);
+        assert!(prompt_str.contains("reply_to(project=hazy-trade"));
+        assert!(prompt_str.contains("reply_to(project=anvil-agents"));
+        assert!(prompt_str.contains("Deploy Target"));
+        assert!(prompt_str.contains("Storage Backend"));
     }
 }

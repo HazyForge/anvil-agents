@@ -221,6 +221,14 @@ export type ChatWidgetDto =
   | ({ widget: "goal_dispatch_notice" } & GoalDispatchNoticeDto)
   | ({ widget: "question_prompt" } & QuestionPromptDto);
 
+export interface ReplyContextDto {
+  reply_to_message_id?: string | null;
+  prompt_id?: string | null;
+  project_id?: string | null;
+  question_title?: string | null;
+  question_preview?: string | null;
+}
+
 export interface DesktopChatMessage {
   id: string;
   seq: number;
@@ -233,6 +241,7 @@ export interface DesktopChatMessage {
   widgets: ChatWidgetDto[];
   requires_reply: boolean;
   source_surface?: string | null;
+  reply_context?: ReplyContextDto | null;
   delivery_state: "sending" | "sent" | "failed";
   idempotency_key?: string | null;
   processing_error?: string | null;

@@ -95,6 +95,7 @@ import type {
   QuestionPromptWidget,
   RecordedSimulation,
   RenderScene,
+  ReplyContextDto,
   RouteDecisionViz,
   SavedRecordingMeta,
   SceneTelemetry,
@@ -1133,6 +1134,52 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
   }
 }
 
+function parseReplyContext(raw: unknown): ReplyContextDto | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const str = (k: string): string | null =>
+    typeof obj[k] === "string" && (obj[k] as string).trim().length > 0
+      ? (obj[k] as string).trim()
+      : null;
+  const ctx: ReplyContextDto = {
+    reply_to_message_id: str("reply_to_message_id"),
+    prompt_id: str("prompt_id"),
+    project_id: str("project_id"),
+    question_title: str("question_title"),
+    question_preview: str("question_preview"),
+  };
+  if (
+    !ctx.reply_to_message_id &&
+    !ctx.prompt_id &&
+    !ctx.project_id &&
+    !ctx.question_title &&
+    !ctx.question_preview
+  ) {
+    return null;
+  }
+  return ctx;
+}
+
+function buildStudioReplyContextFromMsg(m: ChatMessageItem): ReplyContextDto {
+  const qp = (m.widgets ?? []).find((w) => w.kind === "question_prompt");
+  const projectId =
+    m.project_id ?? (qp && qp.kind === "question_prompt" ? qp.project_id : null) ?? null;
+  const title =
+    (qp && qp.kind === "question_prompt" ? qp.title : null) ||
+    (projectId ? `Project Floor (${projectId})` : m.lane ? `Anvil (${m.lane})` : "Anvil Question");
+  const rawPreview =
+    (qp && qp.kind === "question_prompt" && qp.questions?.[0]?.question) || m.content || "";
+  const cleaned = rawPreview.replace(/[`*#]+/g, "").replace(/\s+/g, " ").trim();
+  const preview = cleaned.length > 180 ? `${cleaned.slice(0, 179).trimEnd()}…` : cleaned;
+  return {
+    reply_to_message_id: m.id,
+    prompt_id: qp && qp.kind === "question_prompt" ? qp.prompt_id : null,
+    project_id: projectId,
+    question_title: title,
+    question_preview: preview || null,
+  };
+}
+
 function extractChatItem(ev: VizEvent): ChatMessageItem | null {
   if (ev.type === "message_stored") {
     const seq = Number(ev.seq ?? 0);
@@ -1151,7 +1198,18 @@ function extractChatItem(ev: VizEvent): ChatMessageItem | null {
       typeof ev.destination === "string" && ev.destination.trim().length > 0
         ? ev.destination.trim()
         : "local_chat";
-    return { id, seq, sender, content, source_surface, origin_node, destination };
+    const reply_context = parseReplyContext(ev.reply_context);
+    return {
+      id,
+      seq,
+      sender,
+      content,
+      source_surface,
+      origin_node,
+      destination,
+      project_id: reply_context?.project_id ?? null,
+      reply_context,
+    };
   }
   if (ev.type === "history_message_seeded") {
     const seq = Number(ev.seq ?? 0);
@@ -1796,6 +1854,24 @@ export default function App() {
   const [workbenchEpoch, setWorkbenchEpoch] = useState(0);
   const [executionInbox, setExecutionInbox] = useState<ExecutionInboxDto | null>(null);
   const [inboxLoading, setInboxLoading] = useState(false);
+  const [chatReplyTarget, setChatReplyTarget] = useState<ReplyContextDto | null>(null);
+  const [highlightedChatMsgId, setHighlightedChatMsgId] = useState<string | null>(null);
+  const chatHighlightTimerRef = useRef<number | null>(null);
+  const jumpToStudioChatMessage = useCallback((messageId: string) => {
+    const target =
+      document.getElementById(`studio-chat-msg-${messageId}`) ||
+      document.getElementById(`det-chat-msg-${messageId}`);
+    if (!target) return;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightedChatMsgId(messageId);
+    if (chatHighlightTimerRef.current !== null) {
+      window.clearTimeout(chatHighlightTimerRef.current);
+    }
+    chatHighlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedChatMsgId((cur) => (cur === messageId ? null : cur));
+      chatHighlightTimerRef.current = null;
+    }, 2400);
+  }, []);
   const [capacityReport, setCapacityReport] = useState<ClusterCapacityReportDto | null>(null);
   const [capacityLoading, setCapacityLoading] = useState(false);
   const [debuggerBuildingId, setDebuggerBuildingId] = useState<string>("belt");
@@ -4431,6 +4507,7 @@ export default function App() {
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? `studio-${crypto.randomUUID()}`
         : `studio-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const activeReply = chatReplyTarget;
     const sent = await runServerAction(async () => {
       await bridgeApi.sendMessage(
         content,
@@ -4439,12 +4516,14 @@ export default function App() {
         undefined,
         selectedTargetWorker,
         activeChatDestination,
-        idempotencyKey
+        idempotencyKey,
+        activeReply
       );
       return true;
     });
     if (sent) {
       setMsgInput("");
+      if (activeReply) setChatReplyTarget(null);
       bridgeApi
         .listChats(50)
         .then((res) => {
@@ -6883,10 +6962,12 @@ export default function App() {
                 onInspectBuilding={(bid, initialTab) =>
                   openBuildingDebugger(bid, initialTab ?? "debug")
                 }
-                onOpenChat={(dest) => {
+                onOpenChat={(dest, replyCtx) => {
                   if (dest) setActiveChatDestination(dest);
+                  setChatReplyTarget(replyCtx ?? null);
                   setActiveView("factory");
                   openChatWindow();
+                  window.setTimeout(() => chatInputRef.current?.focus(), 80);
                 }}
                 onOpenResources={() => {
                   setActiveView("resources");
@@ -7410,9 +7491,10 @@ export default function App() {
                       return (
                         <div
                           key={`${m.id}-${m.seq}`}
+                          id={`studio-chat-msg-${m.id}`}
                           className={`chat-row ${isAssistant ? "assistant" : "user"} ${
                             isClarify ? "clarify" : ""
-                          }`}
+                          }${highlightedChatMsgId === m.id ? " is-highlighted" : ""}`}
                           data-chat={`${isAssistant ? "a" : "m"}${m.seq}`}
                           data-delivery={m.delivery_mode ?? undefined}
                         >
@@ -7441,6 +7523,19 @@ export default function App() {
                                       ? "0ms LLM"
                                       : `${m.telemetry.model_ms}ms LLM`}
                                   </span>
+                                )}
+                                {m.requires_reply && !showcaseMode && (
+                                  <button
+                                    type="button"
+                                    className="chat-route-link"
+                                    onClick={() => {
+                                      setChatReplyTarget(buildStudioReplyContextFromMsg(m));
+                                      chatInputRef.current?.focus();
+                                    }}
+                                    title="Reply directly to this question with routing metadata"
+                                  >
+                                    ↩ reply
+                                  </button>
                                 )}
                                 {linkedRoute && (
                                   <button
@@ -7489,6 +7584,44 @@ export default function App() {
                               </>
                             )}
                           </div>
+                          {!isAssistant && m.reply_context && (
+                            <div
+                              className={`chat-reply-ref ${
+                                m.reply_context.reply_to_message_id ? "is-clickable" : ""
+                              }`}
+                              onClick={() => {
+                                if (m.reply_context?.reply_to_message_id) {
+                                  jumpToStudioChatMessage(m.reply_context.reply_to_message_id);
+                                }
+                              }}
+                              title={
+                                m.reply_context.question_preview ||
+                                m.reply_context.question_title ||
+                                "Answered question"
+                              }
+                            >
+                              <span className="chat-reply-ref-arrow" aria-hidden="true">
+                                ↩
+                              </span>
+                              {m.reply_context.project_id && (
+                                <span className="chat-reply-ref-project">
+                                  {m.reply_context.project_id}
+                                </span>
+                              )}
+                              {m.reply_context.question_title && (
+                                <span className="chat-reply-ref-title">
+                                  {m.reply_context.question_title}
+                                </span>
+                              )}
+                              {m.reply_context.question_preview &&
+                                m.reply_context.question_preview !==
+                                  m.reply_context.question_title && (
+                                  <span className="chat-reply-ref-preview">
+                                    {m.reply_context.question_preview}
+                                  </span>
+                                )}
+                            </div>
+                          )}
                           <div className="chat-bubble">
                             {isAssistant ? (
                               <>
@@ -7671,18 +7804,56 @@ export default function App() {
                     }}
                   />
 
-                  <OpsCodeInlineChatStream
-                    runs={opsRuns}
-                    onCancel={(execId) => {
-                      void bridgeApi.cancelOpsCode(execId).catch(() => {});
-                    }}
-                    onOpenOpsTab={() => setTab("ops")}
-                  />
-
                   <div ref={chatEndRef} />
                 </div>
 
+                <OpsCodeInlineChatStream
+                  runs={opsRuns}
+                  onCancel={(execId) => {
+                    void bridgeApi.cancelOpsCode(execId).catch(() => {});
+                  }}
+                  onOpenOpsTab={() => setTab("ops")}
+                />
+
                 <form className="chat-composer" onSubmit={handleSendMessage}>
+                  {chatReplyTarget && (
+                    <div className="chat-composer-reply-bar">
+                      <div className="chat-composer-reply-copy">
+                        <span className="chat-reply-ref-arrow" aria-hidden="true">
+                          ↩
+                        </span>
+                        <span className="chat-composer-reply-label">Replying to</span>
+                        {chatReplyTarget.project_id && (
+                          <span className="chat-reply-ref-project">
+                            {chatReplyTarget.project_id}
+                          </span>
+                        )}
+                        {chatReplyTarget.question_title && (
+                          <span className="chat-reply-ref-title">
+                            {chatReplyTarget.question_title}
+                          </span>
+                        )}
+                        {chatReplyTarget.question_preview &&
+                          chatReplyTarget.question_preview !== chatReplyTarget.question_title && (
+                            <span
+                              className="chat-reply-ref-preview"
+                              title={chatReplyTarget.question_preview}
+                            >
+                              {chatReplyTarget.question_preview}
+                            </span>
+                          )}
+                      </div>
+                      <button
+                        type="button"
+                        className="chat-composer-reply-clear"
+                        onClick={() => setChatReplyTarget(null)}
+                        title="Clear reply target"
+                        aria-label="Clear reply target"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  )}
                   {activeTimer && (
                     <div className="countdown-bar-track">
                       <div className="countdown-bar-fill" style={{ width: `${quietPct}%` }} />
@@ -7740,9 +7911,11 @@ export default function App() {
                       ref={chatInputRef}
                       type="text"
                       placeholder={
-                        selectedTargetWorker
-                          ? `Message Anvil (targeting ${selectedTargetWorker})…`
-                          : "Message Anvil (Auto node routing · ask about projects, nodes, or config)…"
+                        chatReplyTarget
+                          ? `Reply to ${chatReplyTarget.question_title || chatReplyTarget.project_id || "question"}…`
+                          : selectedTargetWorker
+                            ? `Message Anvil (targeting ${selectedTargetWorker})…`
+                            : "Message Anvil (Auto node routing · ask about projects, nodes, or config)…"
                       }
                       value={msgInput}
                       onChange={(e) => setMsgInput(e.target.value)}
@@ -11008,7 +11181,10 @@ export default function App() {
                   return (
                     <div
                       key={`det-${m.id}-${m.seq}`}
-                      className={`chat-row ${isAssistant ? "assistant" : "user"}`}
+                      id={`det-chat-msg-${m.id}`}
+                      className={`chat-row ${isAssistant ? "assistant" : "user"}${
+                        highlightedChatMsgId === m.id ? " is-highlighted" : ""
+                      }`}
                     >
                       <div className="chat-meta">
                         {isAssistant ? (
@@ -11017,6 +11193,17 @@ export default function App() {
                               {formatLaneTag(m)}
                             </span>
                             <span>a{m.seq}</span>
+                            {m.requires_reply && !showcaseMode && (
+                              <button
+                                type="button"
+                                className="chat-route-link"
+                                onClick={() =>
+                                  setChatReplyTarget(buildStudioReplyContextFromMsg(m))
+                                }
+                              >
+                                ↩ reply
+                              </button>
+                            )}
                           </>
                         ) : (
                           <>
@@ -11033,6 +11220,44 @@ export default function App() {
                           </>
                         )}
                       </div>
+                      {!isAssistant && m.reply_context && (
+                        <div
+                          className={`chat-reply-ref ${
+                            m.reply_context.reply_to_message_id ? "is-clickable" : ""
+                          }`}
+                          onClick={() => {
+                            if (m.reply_context?.reply_to_message_id) {
+                              jumpToStudioChatMessage(m.reply_context.reply_to_message_id);
+                            }
+                          }}
+                          title={
+                            m.reply_context.question_preview ||
+                            m.reply_context.question_title ||
+                            "Answered question"
+                          }
+                        >
+                          <span className="chat-reply-ref-arrow" aria-hidden="true">
+                            ↩
+                          </span>
+                          {m.reply_context.project_id && (
+                            <span className="chat-reply-ref-project">
+                              {m.reply_context.project_id}
+                            </span>
+                          )}
+                          {m.reply_context.question_title && (
+                            <span className="chat-reply-ref-title">
+                              {m.reply_context.question_title}
+                            </span>
+                          )}
+                          {m.reply_context.question_preview &&
+                            m.reply_context.question_preview !==
+                              m.reply_context.question_title && (
+                              <span className="chat-reply-ref-preview">
+                                {m.reply_context.question_preview}
+                              </span>
+                            )}
+                        </div>
+                      )}
                       <div className="chat-bubble">
                         {isAssistant ? (
                           <>
@@ -11105,15 +11330,43 @@ export default function App() {
                       .catch(() => {});
                   }}
                 />
-                <OpsCodeInlineChatStream
-                  runs={opsRuns}
-                  onCancel={(execId) => {
-                    void bridgeApi.cancelOpsCode(execId).catch(() => {});
-                  }}
-                  onOpenOpsTab={() => detachPanel("ops")}
-                />
               </div>
+              <OpsCodeInlineChatStream
+                runs={opsRuns}
+                onCancel={(execId) => {
+                  void bridgeApi.cancelOpsCode(execId).catch(() => {});
+                }}
+                onOpenOpsTab={() => detachPanel("ops")}
+              />
               <form className="chat-composer" onSubmit={handleSendMessage}>
+                {chatReplyTarget && (
+                  <div className="chat-composer-reply-bar">
+                    <div className="chat-composer-reply-copy">
+                      <span className="chat-reply-ref-arrow" aria-hidden="true">
+                        ↩
+                      </span>
+                      <span className="chat-composer-reply-label">Replying to</span>
+                      {chatReplyTarget.project_id && (
+                        <span className="chat-reply-ref-project">
+                          {chatReplyTarget.project_id}
+                        </span>
+                      )}
+                      {chatReplyTarget.question_title && (
+                        <span className="chat-reply-ref-title">
+                          {chatReplyTarget.question_title}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="chat-composer-reply-clear"
+                      onClick={() => setChatReplyTarget(null)}
+                      title="Clear reply target"
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
                 <div className="row">
                   <input
                     type="text"

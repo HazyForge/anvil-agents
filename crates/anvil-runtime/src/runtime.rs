@@ -76,7 +76,8 @@ use anvil_protocol::{
     ProjectQuotaAllocationInput, ProjectQuotaAllocationInsightDto, ProviderBackoffDto,
     QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto, QuestionPromptSource,
     QuestionPromptStatus, ReconciliationStrategy, ReconciliationSummaryDto, ReplicatedKbDoc,
-    RuntimeProfileDto, RuntimeSnapshotDto, StructuredQuestionDto, SubscriptionQuotasSnapshot,
+    ReplyContextDto, RuntimeProfileDto, RuntimeSnapshotDto, StructuredQuestionDto,
+    SubscriptionQuotasSnapshot,
     TelemetryThresholdBreach, TelemetryWatchConfig, WireError, WireErrorCode, WorkspaceHostStatus,
     WorkspaceReplicaDto, WorkspaceSyncConflictDto, WorkspaceSyncResolution,
     compute_project_quota_allocations,
@@ -8010,6 +8011,7 @@ impl AnvilRuntime {
                 destination,
                 source_surface,
                 target_worker,
+                reply_context,
             } => {
                 let trimmed = content.trim();
                 if trimmed.is_empty() {
@@ -8030,6 +8032,7 @@ impl AnvilRuntime {
                     .unwrap_or("local_chat")
                     .to_string();
 
+                let enriched_reply_ctx = self.enrich_reply_context(reply_context, &dest_key);
                 let is_user_msg = sender_enum == Sender::User;
                 let mut inbound = InboundMessage::new(sender_enum, trimmed)
                     .with_metadata("destination", json!(&dest_key))
@@ -8047,6 +8050,9 @@ impl AnvilRuntime {
                 {
                     inbound = inbound.with_metadata("target_worker", json!(host));
                 }
+                if let Some(ref rc) = enriched_reply_ctx {
+                    inbound = attach_reply_context_metadata(inbound, rc);
+                }
 
                 if is_user_msg {
                     self.mark_user_activity();
@@ -8060,11 +8066,28 @@ impl AnvilRuntime {
                             message_id: stored_msg_id.clone(),
                             history_seq: stored.seq,
                             sender: stored.sender.to_string(),
-                            destination: dest_key,
+                            destination: dest_key.clone(),
                             content: stored.content,
                             idempotency_key,
                             source_surface,
+                            bypasses_burst_crate: false,
+                            reply_context: enriched_reply_ctx.clone(),
                         });
+                        // Automatically mark the targeted pending reply resolved so every client
+                        // clears the prompt immediately and atomically on explicit reply.
+                        if let Some(target_mid) = enriched_reply_ctx
+                            .as_ref()
+                            .and_then(|rc| rc.reply_to_message_id.as_deref())
+                            && let Ok(Some(pending_dest)) =
+                                self.daemon_store.resolve_pending_reply(target_mid)
+                        {
+                            let resolved_by = self.head_cursor().seq + 1;
+                            let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
+                                message_id: target_mid.to_string(),
+                                destination: pending_dest,
+                                resolved_by_seq: resolved_by,
+                            });
+                        }
                         // Only record a placement decision on SendMessage when the caller explicitly
                         // targeted a specific worker machine (real task/builder dispatches record
                         // project- and work-item-linked placements in `FeederDispatched` / `ReassignMachine`).
@@ -12011,6 +12034,7 @@ impl AnvilRuntime {
                 sender,
                 destination,
                 content,
+                reply_context,
                 ..
             } => {
                 let mid = anvil_messages::MessageId::new(message_id.clone());
@@ -12020,11 +12044,14 @@ impl AnvilRuntime {
                         "system" => Sender::System,
                         _ => Sender::User,
                     };
-                    let inbound = InboundMessage::new(s, content.clone())
+                    let mut inbound = InboundMessage::new(s, content.clone())
                         .with_id(mid)
                         .with_timestamp(envelope.timestamp)
                         .with_metadata("destination", json!(destination))
                         .with_metadata("origin_node", json!(envelope.origin_node.as_str()));
+                    if let Some(rc) = reply_context {
+                        inbound = attach_reply_context_metadata(inbound, rc);
+                    }
                     let _ = self.history().append(inbound).await;
                 }
             }
@@ -18720,7 +18747,7 @@ impl AnvilRuntime {
             .unwrap_or_else(|| "local_chat".to_string());
 
         let formatted_visible = format_question_answers_for_chat(&prompt, &answers, true);
-        let formatted_agent = format_question_answers_for_chat(&prompt, &answers, false);
+        let formatted_agent = format_question_answers_for_agent(&prompt, &answers);
 
         if prompt.source == QuestionPromptSource::BuilderHarness {
             let pending = self
@@ -18805,16 +18832,22 @@ impl AnvilRuntime {
         prompt.destination = Some(dest.clone());
 
         self.daemon_store.upsert_question_prompt(&prompt, None)?;
-        if let Ok(Some(msg_id)) = self.daemon_store.find_message_id_for_prompt(prompt_id)
-            && let Ok(Some(pending_dest)) = self.daemon_store.resolve_pending_reply(&msg_id)
+        let source_msg_id = self
+            .daemon_store
+            .find_message_id_for_prompt(prompt_id)
+            .ok()
+            .flatten();
+        if let Some(ref msg_id) = source_msg_id
+            && let Ok(Some(pending_dest)) = self.daemon_store.resolve_pending_reply(msg_id)
         {
             let resolved_by = self.head_cursor().seq + 1;
             let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
-                message_id: msg_id,
+                message_id: msg_id.clone(),
                 destination: pending_dest,
                 resolved_by_seq: resolved_by,
             });
         }
+        let reply_ctx = build_question_prompt_reply_context(&prompt, source_msg_id);
         let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
             destination: dest.clone(),
             prompt: prompt.clone(),
@@ -18824,11 +18857,14 @@ impl AnvilRuntime {
         if prompt.source == QuestionPromptSource::BuilderHarness {
             // Log the user's visible answer into Chat History so the timeline & future PM turns
             // see the decision without launching a duplicate Categorizer burst.
-            let msg = InboundMessage::new(Sender::User, formatted_visible)
-                .with_metadata("destination", json!(&dest))
-                .with_metadata("origin_node", json!(self.identity.node_id.as_str()))
-                .with_metadata("answered_prompt_id", json!(prompt_id))
-                .with_metadata("builder_question_reply", json!(true));
+            let msg = attach_reply_context_metadata(
+                InboundMessage::new(Sender::User, formatted_visible)
+                    .with_metadata("destination", json!(&dest))
+                    .with_metadata("origin_node", json!(self.identity.node_id.as_str()))
+                    .with_metadata("answered_prompt_id", json!(prompt_id))
+                    .with_metadata("builder_question_reply", json!(true)),
+                &reply_ctx,
+            );
             if let Ok(stored) = self.history().append(msg).await {
                 let _ = self.emit_event(DaemonEvent::UserMessageAccepted {
                     message_id: stored.id.to_string(),
@@ -18838,6 +18874,8 @@ impl AnvilRuntime {
                     content: stored.content,
                     idempotency_key: None,
                     source_surface: None,
+                    bypasses_burst_crate: true,
+                    reply_context: Some(reply_ctx),
                 });
             }
         } else if let Some(ref pid_str) = prompt.project_id
@@ -18847,11 +18885,14 @@ impl AnvilRuntime {
             // Project-scoped Anvil-native question (PM publish_update / AskProjectQuestion):
             // persist the masked visible answer in chat history and wake the asking project's PM
             // deterministically (zero Categorizer calls, immune to interleaved messages, secret-safe).
-            let msg = InboundMessage::new(Sender::User, formatted_visible)
-                .with_metadata("destination", json!(&dest))
-                .with_metadata("origin_node", json!(self.identity.node_id.as_str()))
-                .with_metadata("answered_prompt_id", json!(prompt_id))
-                .with_metadata("project_id", json!(pid.as_str()));
+            let msg = attach_reply_context_metadata(
+                InboundMessage::new(Sender::User, formatted_visible)
+                    .with_metadata("destination", json!(&dest))
+                    .with_metadata("origin_node", json!(self.identity.node_id.as_str()))
+                    .with_metadata("answered_prompt_id", json!(prompt_id))
+                    .with_metadata("project_id", json!(pid.as_str())),
+                &reply_ctx,
+            );
             let mut source_message_ids = Vec::new();
             if let Ok(stored) = self.history().append(msg).await {
                 source_message_ids.push(stored.id.to_string());
@@ -18863,6 +18904,8 @@ impl AnvilRuntime {
                     content: stored.content,
                     idempotency_key: None,
                     source_surface: None,
+                    bypasses_burst_crate: true,
+                    reply_context: Some(reply_ctx),
                 });
             }
             let history_tail = self
@@ -18906,10 +18949,13 @@ impl AnvilRuntime {
         } else {
             // Unscoped Anvil-native question (? Clarifier, discovery_ai) -> route straight through
             // MessageIngress + flush now so the Categorizer routes the clarified choice immediately.
-            let inbound = InboundMessage::new(Sender::User, formatted_agent)
-                .with_metadata("destination", json!(&dest))
-                .with_metadata("origin_node", json!(self.identity.node_id.as_str()))
-                .with_metadata("answered_prompt_id", json!(prompt_id));
+            let inbound = attach_reply_context_metadata(
+                InboundMessage::new(Sender::User, formatted_agent)
+                    .with_metadata("destination", json!(&dest))
+                    .with_metadata("origin_node", json!(self.identity.node_id.as_str()))
+                    .with_metadata("answered_prompt_id", json!(prompt_id)),
+                &reply_ctx,
+            );
             if let Ok(stored) = self.ingress().ingest(inbound).await {
                 let _ = self.emit_event(DaemonEvent::UserMessageAccepted {
                     message_id: stored.id.to_string(),
@@ -18919,6 +18965,8 @@ impl AnvilRuntime {
                     content: formatted_visible,
                     idempotency_key: None,
                     source_surface: None,
+                    bypasses_burst_crate: false,
+                    reply_context: Some(reply_ctx),
                 });
                 let _ = self.ingress().flush_now().await;
             }
@@ -18991,6 +19039,93 @@ impl AnvilRuntime {
         });
         Ok(prompt)
     }
+
+    fn enrich_reply_context(
+        &self,
+        raw: Option<ReplyContextDto>,
+        destination: &str,
+    ) -> Option<ReplyContextDto> {
+        let mut ctx = raw?.normalized()?;
+        if let Some(ref target_mid) = ctx.reply_to_message_id
+            && (ctx.project_id.is_none()
+                || ctx.question_title.is_none()
+                || ctx.question_preview.is_none()
+                || ctx.prompt_id.is_none())
+            && let Ok(items) = self.daemon_store.list_pending_replies(Some(destination))
+            && let Some(item) = items.into_iter().find(|p| p.message_id == *target_mid)
+        {
+            if ctx.project_id.is_none() {
+                ctx.project_id = item.project_id.clone();
+            }
+            if ctx.prompt_id.is_none() {
+                ctx.prompt_id = item.question_prompt.as_ref().map(|q| q.prompt_id.clone());
+            }
+            if ctx.question_title.is_none() {
+                ctx.question_title = item.title.clone().or_else(|| {
+                    item.question_prompt.as_ref().map(|q| q.title.clone())
+                });
+            }
+            if ctx.question_preview.is_none() {
+                let preview = item
+                    .question
+                    .as_deref()
+                    .filter(|q| !(item.kind == "blocker" && is_generic_blocker_question(q)))
+                    .or_else(|| {
+                        item.question_prompt
+                            .as_ref()
+                            .and_then(|q| q.questions.first().map(|sq| sq.question.as_str()))
+                    })
+                    .unwrap_or(item.content.as_str());
+                ctx.question_preview = Some(preview.to_string());
+            }
+        }
+        ctx.normalized()
+    }
+}
+
+fn attach_reply_context_metadata(
+    mut inbound: InboundMessage,
+    ctx: &ReplyContextDto,
+) -> InboundMessage {
+    if let Ok(val) = serde_json::to_value(ctx) {
+        inbound = inbound.with_metadata("reply_context", val);
+    }
+    if let Some(ref mid) = ctx.reply_to_message_id {
+        inbound = inbound.with_metadata("reply_to_message_id", json!(mid));
+    }
+    if let Some(ref pid) = ctx.project_id {
+        inbound = inbound.with_metadata("reply_to_project_id", json!(pid));
+    }
+    if let Some(ref qid) = ctx.prompt_id {
+        inbound = inbound.with_metadata("answered_prompt_id", json!(qid));
+    }
+    if let Some(ref title) = ctx.question_title {
+        inbound = inbound.with_metadata("reply_to_question_title", json!(title));
+    }
+    if let Some(ref preview) = ctx.question_preview {
+        inbound = inbound.with_metadata("reply_to_question_preview", json!(preview));
+    }
+    inbound
+}
+
+fn build_question_prompt_reply_context(
+    prompt: &QuestionPromptDto,
+    source_msg_id: Option<String>,
+) -> ReplyContextDto {
+    let preview = prompt
+        .questions
+        .first()
+        .map(|q| q.question.clone())
+        .or_else(|| prompt.summary.clone());
+    ReplyContextDto {
+        reply_to_message_id: source_msg_id,
+        prompt_id: Some(prompt.prompt_id.clone()),
+        project_id: prompt.project_id.clone(),
+        question_title: Some(prompt.title.clone()),
+        question_preview: preview,
+    }
+    .normalized()
+    .unwrap_or_default()
 }
 
 fn builder_question_to_dto(q: &BuilderQuestionItem) -> StructuredQuestionDto {
@@ -19169,6 +19304,49 @@ fn format_question_answers_for_chat(
     } else {
         parts.join("\n")
     }
+}
+
+/// Format a structured Q&A payload for downstream PM / Categorizer LLMs so even a single-choice
+/// answer (e.g. `"Yes"` or `"Option A"`) always arrives with its originating question title,
+/// project scope, prompt ID, and exact question prompt text.
+fn format_question_answers_for_agent(
+    prompt: &QuestionPromptDto,
+    answers: &[QuestionAnswerDto],
+) -> String {
+    let mut out = format!(
+        "[Answer to Structured Question: \"{}\" (prompt_id=`{}`{})]\n",
+        prompt.title.trim(),
+        prompt.prompt_id,
+        prompt
+            .project_id
+            .as_deref()
+            .map(|pid| format!(" | project=`{pid}`"))
+            .unwrap_or_default()
+    );
+    let mut qa_lines = Vec::new();
+    for q in &prompt.questions {
+        if let Some(a) = answers.iter().find(|ans| ans.question_id == q.id) {
+            let vals = a.flattened_values();
+            if !vals.is_empty() {
+                let prefix = q
+                    .header
+                    .as_deref()
+                    .map(|h| format!("[{h}] "))
+                    .unwrap_or_default();
+                qa_lines.push(format!(
+                    "- Q: {prefix}{}\n  User Answer: {}",
+                    q.question.trim(),
+                    vals.join(", ")
+                ));
+            }
+        }
+    }
+    if qa_lines.is_empty() {
+        out.push_str(&format_question_answers_for_chat(prompt, answers, false));
+    } else {
+        out.push_str(&qa_lines.join("\n"));
+    }
+    out
 }
 
 /// Deduplicates back-to-back `CanonicalThreadEvent::Error` frames emitted by a single failing

@@ -1,6 +1,12 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { desktopApi } from "./ipc";
-import type { BrowserHandoffSessionDto, DesktopSnapshot, PendingReplyItem } from "./types";
+import type {
+  BrowserHandoffSessionDto,
+  DesktopSnapshot,
+  PendingReplyItem,
+  ReplyContextDto,
+} from "./types";
+import { buildReplyContextFromPending } from "./utils/pendingReply";
 import { Sidebar } from "./components/Sidebar";
 import { ChatPane } from "./components/ChatPane";
 import { RunsProjectsDrawer, type DrawerTab } from "./components/RunsProjectsDrawer";
@@ -64,6 +70,11 @@ export const App: React.FC = () => {
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeHandoff, setActiveHandoff] = useState<BrowserHandoffSessionDto | null>(null);
   const [diffProject, setDiffProject] = useState<{ id: string; name: string } | null>(null);
+  const [replyTarget, setReplyTarget] = useState<ReplyContextDto | null>(null);
+  const [jumpToMessageReq, setJumpToMessageReq] = useState<{
+    messageId: string;
+    nonce: number;
+  } | null>(null);
 
   const openConnections = useCallback((tab: ConnectionsModalTab = "connections") => {
     setConnectionsTab(tab);
@@ -185,8 +196,54 @@ export const App: React.FC = () => {
     if (item.destination !== snapshot.active_destination) {
       await desktopApi.selectChat(item.destination);
     }
-    await desktopApi.sendMessage(choice, item.destination, null);
-    await desktopApi.resolvePendingReply(item.message_id);
+    if (
+      item.question_prompt &&
+      item.question_prompt.status === "pending" &&
+      (item.question_prompt.questions?.length ?? 0) === 1
+    ) {
+      const q = item.question_prompt.questions![0];
+      const matchesOpt = (q.options ?? []).some((o) => o.label === choice);
+      const next = await desktopApi.answerQuestion(
+        item.question_prompt.prompt_id,
+        [
+          {
+            question_id: q.id,
+            selected: matchesOpt ? [choice] : [],
+            other_text: matchesOpt ? null : choice,
+          },
+        ],
+        item.destination
+      );
+      setSnapshot(next);
+      return;
+    }
+    const replyCtx = buildReplyContextFromPending(item);
+    const next = await desktopApi.sendMessage(choice, item.destination, null, replyCtx);
+    setSnapshot(next);
+    try {
+      const resolvedSnap = await desktopApi.resolvePendingReply(item.message_id);
+      setSnapshot(resolvedSnap);
+    } catch {
+      // Daemon already auto-resolves pending_reply when reply_to_message_id is supplied.
+    }
+  };
+
+  const handleJumpToMessage = async (destination: string, messageId?: string | null) => {
+    if (destination && destination !== snapshot.active_destination) {
+      const next = await desktopApi.selectChat(destination);
+      setSnapshot(next);
+    }
+    if (messageId) {
+      setJumpToMessageReq({ messageId, nonce: Date.now() });
+    }
+  };
+
+  const handleReplyInComposer = async (item: PendingReplyItem) => {
+    if (item.destination !== snapshot.active_destination) {
+      const next = await desktopApi.selectChat(item.destination);
+      setSnapshot(next);
+    }
+    setReplyTarget(buildReplyContextFromPending(item));
   };
 
   return (
@@ -195,7 +252,10 @@ export const App: React.FC = () => {
         snapshot={snapshot}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed(true)}
-        onSelectChat={(dest) => void desktopApi.selectChat(dest)}
+        onSelectChat={(dest) => {
+          setReplyTarget(null);
+          void desktopApi.selectChat(dest);
+        }}
         onNewChat={() => void handleNewChat()}
         onOpenSearch={() => setSearchOpen(true)}
         onOpenConnections={openConnections}
@@ -220,11 +280,17 @@ export const App: React.FC = () => {
         snapshot={snapshot}
         sidebarCollapsed={sidebarCollapsed}
         drawerOpen={drawerOpen}
+        replyTarget={replyTarget}
+        jumpToMessageReq={jumpToMessageReq}
+        onSetReplyTarget={setReplyTarget}
         onExpandSidebar={() => setSidebarCollapsed(false)}
         onToggleDrawer={handleToggleDrawer}
-        onSendMessage={async (content) => {
-          const next = await desktopApi.sendMessage(content);
+        onSendMessage={async (content, replyCtx) => {
+          const next = await desktopApi.sendMessage(content, null, null, replyCtx ?? null);
           setSnapshot(next);
+          if (replyCtx?.reply_to_message_id) {
+            setReplyTarget(null);
+          }
         }}
         onRetryMessage={async (id) => {
           const next = await desktopApi.retryMessage(id);
@@ -292,7 +358,27 @@ export const App: React.FC = () => {
           const next = await desktopApi.resolvePendingReply(id);
           setSnapshot(next);
         }}
-        onJumpToChat={(dest) => void desktopApi.selectChat(dest)}
+        onJumpToChat={(dest, msgId) => void handleJumpToMessage(dest, msgId)}
+        onReplyInComposer={(item) => void handleReplyInComposer(item)}
+        onSelectProject={handleSelectProject}
+        onAnswerQuestion={async (promptId, answers, destination) => {
+          const next = await desktopApi.answerQuestion(promptId, answers, destination);
+          setSnapshot(next);
+        }}
+        onDismissQuestion={async (promptId, reason) => {
+          const next = await desktopApi.dismissQuestion(promptId, reason);
+          setSnapshot(next);
+        }}
+        onVetoGoalDispatch={async (id) => {
+          await desktopApi.vetoGoalDispatch(id, "Stopped from Desktop Inbox");
+          const next = await desktopApi.refreshGoalsOverview(7);
+          setSnapshot(next);
+        }}
+        onRunGoalDispatchNow={async (id) => {
+          await desktopApi.executeGoalDispatchNow(id);
+          const next = await desktopApi.refreshGoalsOverview(7);
+          setSnapshot(next);
+        }}
         onOpenHandoff={(session) => setActiveHandoff(session)}
         onCompleteHandoff={async (sessionId) => {
           const next = await desktopApi.completeHandoff(sessionId);
@@ -380,7 +466,10 @@ export const App: React.FC = () => {
         open={searchOpen}
         snapshot={snapshot}
         onClose={() => setSearchOpen(false)}
-        onSelectChat={(dest) => void desktopApi.selectChat(dest)}
+        onSelectChat={(dest) => {
+          setReplyTarget(null);
+          void desktopApi.selectChat(dest);
+        }}
         onSelectProject={handleSelectProject}
         onNewChat={() => void handleNewChat()}
         onOpenConnections={() => openConnections("connections")}

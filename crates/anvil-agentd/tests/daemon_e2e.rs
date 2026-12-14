@@ -3053,6 +3053,8 @@ async fn anv08_complete_paginated_event_delivery_exceeds_2000_events_and_gap_rec
                 content: format!("event #{seq}"),
                 source_surface: Some(ClientSurface::Cli),
                 idempotency_key: None,
+                bypasses_burst_crate: false,
+                reply_context: None,
             },
         });
     }

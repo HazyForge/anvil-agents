@@ -2177,7 +2177,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     }, delay);
   }
 
-  async function sendOptimistic(content, existingLocalId, existingIdem) {
+  async function sendOptimistic(content, existingLocalId, existingIdem, replyContext) {
     const trimmed = content.trim();
     if (!trimmed) return;
     const localId = existingLocalId || ("local-" + uuid().slice(0, 10));
@@ -2191,6 +2191,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       content: trimmed,
       widgets: [],
       requires_reply: false,
+      reply_context: replyContext || null,
       created_at: new Date().toISOString(),
       createdMs: Date.now(),
       delivery: "sending",
@@ -2204,6 +2205,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         destination: DEST,
         source_surface: "mobile",
         ...(state.targetWorker ? { target_worker: state.targetWorker } : {}),
+        ...(replyContext ? { reply_context: replyContext } : {}),
       }, idem);
       if (resp.ok && resp.payload?.kind === "message_accepted") {
         state.entries.delete(localId);
@@ -2215,6 +2217,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
           content: trimmed,
           widgets: [],
           requires_reply: false,
+          reply_context: replyContext || null,
           created_at: new Date().toISOString(),
           createdMs: Date.now(),
           delivery: "sent",
@@ -2230,7 +2233,16 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
   }
 
   async function replyPending(pendingMessageId, choiceText) {
-    await sendOptimistic(choiceText);
+    const pending = state.pendingReplies.find((p) => p.message_id === pendingMessageId);
+    const replyContext = {
+      reply_to_message_id: pendingMessageId,
+      ...(pending?.project_id ? { project_id: pending.project_id } : {}),
+      ...(pending?.title ? { question_title: pending.title } : {}),
+      ...(pending?.question || pending?.content
+        ? { question_preview: String(pending.question || pending.content).slice(0, 180) }
+        : {}),
+    };
+    await sendOptimistic(choiceText, null, null, replyContext);
     try {
       await apiRpc({ op: "resolve_pending_reply", message_id: pendingMessageId });
       state.pendingReplies = state.pendingReplies.filter((p) => p.message_id !== pendingMessageId);

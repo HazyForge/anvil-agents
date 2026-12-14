@@ -5,6 +5,7 @@
 //! including workspace seeding, BurstConfig updates, clean-slate runtime resets (preserving node
 //! identity, paired devices, notification hooks, and cluster topology), and all live scenarios.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -18,9 +19,9 @@ use anvil_iso::{
 };
 use anvil_projects::GlobalProjectContext;
 use anvil_protocol::{
-    BrowserHandoffSessionDto, ChatWidgetDto, ClientRequest, ClientResponsePayload, ClientSurface,
-    DaemonEvent, DaemonEventEnvelope, DaemonWireFrame, EventCursor, SubscriptionTopic,
-    WorkspaceHostStatus,
+    BrowserHandoffSessionDto, ChatProcessingStage, ChatWidgetDto, ClientRequest,
+    ClientResponsePayload, ClientSurface, DaemonEvent, DaemonEventEnvelope, DaemonWireFrame,
+    EventCursor, SubscriptionTopic, WorkspaceHostStatus,
 };
 
 use serde::{Deserialize, Serialize};
@@ -157,9 +158,18 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             destination,
             content,
             source_surface,
+            bypasses_burst_crate,
+            reply_context,
             ..
         } => {
             let surface_str = source_surface.as_ref().map(|s| s.as_label().to_string());
+            let reply_viz = reply_context.as_ref().map(|rc| anvil_iso::ReplyContextViz {
+                reply_to_message_id: rc.reply_to_message_id.clone(),
+                prompt_id: rc.prompt_id.clone(),
+                project_id: rc.project_id.clone(),
+                question_title: rc.question_title.clone(),
+                question_preview: rc.question_preview.clone(),
+            });
             vec![VizEvent::MessageStored {
                 seq: *history_seq,
                 id: message_id.clone(),
@@ -168,6 +178,8 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                 source_surface: surface_str,
                 origin_node: Some(env.origin_node.to_string()),
                 destination: Some(destination.clone()),
+                bypasses_burst_crate: *bypasses_burst_crate,
+                reply_context: reply_viz,
             }]
         }
         DaemonEvent::BurstFlushed {
@@ -1031,11 +1043,71 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             destination: destination.clone(),
             prompt: question_prompt_dto_to_viz(prompt),
         }],
+        DaemonEvent::ExecutionSpanRecorded { span } => {
+            let is_categorizer = span.building_id == "belt" || span.kind == "categorizer";
+            if is_categorizer
+                && let Some(burst_id) = span
+                    .burst_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                match span.status.as_str() {
+                    "completed" => vec![VizEvent::BurstCategorized {
+                        burst_id: burst_id.to_string(),
+                        model: span.model.clone(),
+                        clause_count: count_clauses_in_span_output(&span.output_text),
+                        input_tokens: span.input_tokens,
+                        output_tokens: span.output_tokens,
+                    }],
+                    "failed" => vec![VizEvent::CategorizationFailed {
+                        burst_id: burst_id.to_string(),
+                        model: (!span.model.trim().is_empty()).then(|| span.model.clone()),
+                        error: span
+                            .failure_detail
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "categorization failed".to_string()),
+                    }],
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            }
+        }
+        DaemonEvent::MessageProcessingFailed {
+            burst_id: Some(burst_id),
+            stage: ChatProcessingStage::Categorization,
+            error,
+            ..
+        } if !burst_id.trim().is_empty() => vec![VizEvent::CategorizationFailed {
+            burst_id: burst_id.clone(),
+            model: None,
+            error: error.clone(),
+        }],
         DaemonEvent::VizTelemetry { kind, payload } => match kind.as_str() {
             "categorizer_event" => serde_json::from_value::<CategorizerEvent>(payload.clone())
                 .ok()
                 .and_then(map_categorizer_event)
                 .map(|ev| vec![ev])
+                .unwrap_or_default(),
+            "categorization_failed" => payload
+                .get("burst_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|burst_id| {
+                    let error = payload
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("categorization failed")
+                        .to_string();
+                    vec![VizEvent::CategorizationFailed {
+                        burst_id: burst_id.to_string(),
+                        model: None,
+                        error,
+                    }]
+                })
                 .unwrap_or_default(),
             "outbound_bus_event" => serde_json::from_value::<OutboundBusEvent>(payload.clone())
                 .ok()
@@ -1045,6 +1117,45 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
         },
         _ => Vec::new(),
     }
+}
+
+fn count_clauses_in_span_output(output_text: &str) -> usize {
+    let numbered = output_text
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+            digits > 0 && trimmed[digits..].starts_with(". [")
+        })
+        .count();
+    if numbered > 0 {
+        numbered
+    } else if !output_text.trim().is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Filter out redundant `BurstCategorized` / `CategorizationFailed` events for the same
+/// `(burst_id, failed)` outcome when durable (`ExecutionSpanRecorded` / `MessageProcessingFailed`)
+/// and live ephemeral (`VizTelemetry`) streams both arrive on the Leader.
+fn dedup_categorizer_outcomes(
+    seen: &mut HashSet<(String, bool)>,
+    events: Vec<VizEvent>,
+) -> Vec<VizEvent> {
+    events
+        .into_iter()
+        .filter(|ev| match ev {
+            VizEvent::BurstCategorized { burst_id, .. } if !burst_id.trim().is_empty() => {
+                seen.insert((burst_id.clone(), false))
+            }
+            VizEvent::CategorizationFailed { burst_id, .. } if !burst_id.trim().is_empty() => {
+                seen.insert((burst_id.clone(), true))
+            }
+            _ => true,
+        })
+        .collect()
 }
 
 pub fn question_prompt_dto_to_viz(p: &anvil_protocol::QuestionPromptDto) -> QuestionPromptViz {
@@ -1156,6 +1267,7 @@ where
         let mut state_reload_pending = false;
         let mut reload_events: Vec<VizEvent> = Vec::new();
         let mut reload_ops_events: Vec<OpsCodeStreamEventDto> = Vec::new();
+        let mut seen_categorizer_outcomes: HashSet<(String, bool)> = HashSet::new();
         loop {
             let mut immediate_reconnect = false;
             if let Ok(mut stream) = client
@@ -1208,11 +1320,14 @@ where
                                                 {
                                                     cursor = env.cursor;
                                                 }
+                                                let mapped = dedup_categorizer_outcomes(
+                                                    &mut seen_categorizer_outcomes,
+                                                    map_daemon_event_to_viz(&env),
+                                                );
                                                 if state_reload_pending {
-                                                    reload_events
-                                                        .extend(map_daemon_event_to_viz(&env));
+                                                    reload_events.extend(mapped);
                                                 } else {
-                                                    for viz in map_daemon_event_to_viz(&env) {
+                                                    for viz in mapped {
                                                         on_update(DaemonPumpUpdate::Viz(viz)).await;
                                                     }
                                                 }
@@ -1243,6 +1358,7 @@ where
                                 state_reload_pending = true;
                                 reload_events.clear();
                                 reload_ops_events.clear();
+                                seen_categorizer_outcomes.clear();
                                 immediate_reconnect = true;
                                 break;
                             }
@@ -1302,7 +1418,10 @@ where
                                         });
                                     }
                                     _ => {
-                                        reload_events.extend(map_daemon_event_to_viz(&envelope));
+                                        reload_events.extend(dedup_categorizer_outcomes(
+                                            &mut seen_categorizer_outcomes,
+                                            map_daemon_event_to_viz(&envelope),
+                                        ));
                                     }
                                 }
                                 continue;
@@ -1310,6 +1429,7 @@ where
                             match &envelope.event {
                                 DaemonEvent::RuntimeReset => {
                                     cursor = EventCursor::ZERO;
+                                    seen_categorizer_outcomes.clear();
                                     on_update(DaemonPumpUpdate::RuntimeReset).await;
                                 }
                                 DaemonEvent::ProfilesCatalogChanged => {
@@ -1355,6 +1475,12 @@ where
                                 } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                    }
+                                    for viz in dedup_categorizer_outcomes(
+                                        &mut seen_categorizer_outcomes,
+                                        map_daemon_event_to_viz(&envelope),
+                                    ) {
+                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
                                     }
                                     on_update(DaemonPumpUpdate::MessageProcessingFailed {
                                         message_ids: message_ids.clone(),
@@ -1413,7 +1539,10 @@ where
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
                                     }
-                                    for viz in map_daemon_event_to_viz(&envelope) {
+                                    for viz in dedup_categorizer_outcomes(
+                                        &mut seen_categorizer_outcomes,
+                                        map_daemon_event_to_viz(&envelope),
+                                    ) {
                                         on_update(DaemonPumpUpdate::Viz(viz)).await;
                                     }
                                     on_update(DaemonPumpUpdate::WorkbenchChanged).await;
@@ -1532,7 +1661,10 @@ where
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
                                     }
-                                    for viz in map_daemon_event_to_viz(&envelope) {
+                                    for viz in dedup_categorizer_outcomes(
+                                        &mut seen_categorizer_outcomes,
+                                        map_daemon_event_to_viz(&envelope),
+                                    ) {
                                         on_update(DaemonPumpUpdate::Viz(viz)).await;
                                     }
                                 }
@@ -1547,4 +1679,192 @@ where
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anvil_protocol::{ExecutionSpanDto, NodeId};
+    use chrono::Utc;
+
+    fn wrap_event(seq: u64, event: DaemonEvent) -> DaemonEventEnvelope {
+        DaemonEventEnvelope {
+            cursor: EventCursor::new(1, seq),
+            timestamp: Utc::now(),
+            origin_node: NodeId::new("node-leader"),
+            topic: event.topic(),
+            destination: event.destination().map(ToString::to_string),
+            event,
+        }
+    }
+
+    fn make_belt_span(burst_id: &str, status: &str, output_text: &str) -> ExecutionSpanDto {
+        ExecutionSpanDto {
+            span_id: format!("cat-{burst_id}"),
+            building_id: "belt".to_string(),
+            building_label: "Cutter & Categorizer AI".to_string(),
+            kind: "categorizer".to_string(),
+            project_id: None,
+            work_item_id: None,
+            burst_id: Some(burst_id.to_string()),
+            source_message_ids: vec!["msg-1".to_string()],
+            status: status.to_string(),
+            input_text: "hello".to_string(),
+            output_text: output_text.to_string(),
+            actual_prompt: String::new(),
+            supplied_context: String::new(),
+            context_report: None,
+            model: "gpt-6.3-astra".to_string(),
+            requested_model: None,
+            harness: None,
+            input_tokens: 7204,
+            output_tokens: 929,
+            cached_input_tokens: 0,
+            uncached_input_tokens: 7204,
+            latency: None,
+            reasoning_summary: None,
+            tool_calls: Vec::new(),
+            started_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+            duration_ms: 450,
+            failure_detail: (status == "failed").then(|| "rate limited".to_string()),
+            db_changes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn maps_durable_categorizer_spans_and_deduplicates_outcomes() {
+        let span_env = wrap_event(
+            4517,
+            DaemonEvent::ExecutionSpanRecorded {
+                span: make_belt_span(
+                    "burst-abc",
+                    "completed",
+                    "1. [NewWork -> Project { label: \"world-economy\" }] First clause — line 1\ncontinued directive\n2. [Steer -> Project { label: \"world-economy\" }] Second clause — go",
+                ),
+            },
+        );
+        let mapped = map_daemon_event_to_viz(&span_env);
+        assert_eq!(mapped.len(), 1);
+        match &mapped[0] {
+            VizEvent::BurstCategorized {
+                burst_id,
+                model,
+                clause_count,
+                input_tokens,
+                output_tokens,
+            } => {
+                assert_eq!(burst_id, "burst-abc");
+                assert_eq!(model, "gpt-6.3-astra");
+                assert_eq!(*clause_count, 2);
+                assert_eq!(*input_tokens, 7204);
+                assert_eq!(*output_tokens, 929);
+            }
+            other => panic!("expected BurstCategorized, got {other:?}"),
+        }
+
+        // Deduplication suppresses redundant BurstCategorized (e.g. live VizTelemetry right after span).
+        let mut seen = HashSet::new();
+        let first = dedup_categorizer_outcomes(&mut seen, mapped.clone());
+        let second = dedup_categorizer_outcomes(&mut seen, mapped);
+        assert_eq!(first.len(), 1);
+        assert!(second.is_empty());
+
+        // Failed categorizer span and Categorization MessageProcessingFailed deduplicate cleanly.
+        let failed_span_env = wrap_event(
+            4600,
+            DaemonEvent::ExecutionSpanRecorded {
+                span: make_belt_span("burst-err", "failed", ""),
+            },
+        );
+        let failed_msg_env = wrap_event(
+            4601,
+            DaemonEvent::MessageProcessingFailed {
+                message_ids: vec!["msg-2".into()],
+                burst_id: Some("burst-err".into()),
+                destination: "local_chat".into(),
+                stage: ChatProcessingStage::Categorization,
+                error: "rate limited".into(),
+                actionable_hint: String::new(),
+                retryable: true,
+                failed_at: Utc::now(),
+            },
+        );
+        let f1 = dedup_categorizer_outcomes(&mut seen, map_daemon_event_to_viz(&failed_span_env));
+        let f2 = dedup_categorizer_outcomes(&mut seen, map_daemon_event_to_viz(&failed_msg_env));
+        assert!(matches!(
+            f1.as_slice(),
+            [VizEvent::CategorizationFailed { burst_id, .. }] if burst_id == "burst-err"
+        ));
+        assert!(f2.is_empty());
+
+        // Non-categorizer execution spans must not emit BurstCategorized.
+        let mut pm_span = make_belt_span("burst-pm", "completed", "1. [Steer -> Project] ok");
+        pm_span.building_id = "project:world-economy".to_string();
+        pm_span.kind = "project_pm".to_string();
+        let pm_env = wrap_event(4602, DaemonEvent::ExecutionSpanRecorded { span: pm_span });
+        assert!(map_daemon_event_to_viz(&pm_env).is_empty());
+    }
+
+    #[test]
+    fn maps_bypasses_burst_crate_on_user_message_accepted() {
+        let env = wrap_event(
+            1347,
+            DaemonEvent::UserMessageAccepted {
+                message_id: "msg-44".into(),
+                history_seq: 44,
+                sender: "user".into(),
+                destination: "local_chat".into(),
+                content: "Approve PATH change".into(),
+                idempotency_key: None,
+                source_surface: None,
+                bypasses_burst_crate: true,
+                reply_context: None,
+            },
+        );
+        let mapped = map_daemon_event_to_viz(&env);
+        assert!(matches!(
+            mapped.as_slice(),
+            [VizEvent::MessageStored {
+                seq: 44,
+                bypasses_burst_crate: true,
+                reply_context: None,
+                ..
+            }]
+        ));
+
+        let env_with_reply = wrap_event(
+            1348,
+            DaemonEvent::UserMessageAccepted {
+                message_id: "msg-45".into(),
+                history_seq: 45,
+                sender: "user".into(),
+                destination: "local_chat".into(),
+                content: "Staging".into(),
+                idempotency_key: None,
+                source_surface: Some(anvil_protocol::ClientSurface::Desktop),
+                bypasses_burst_crate: false,
+                reply_context: Some(anvil_protocol::ReplyContextDto {
+                    reply_to_message_id: Some("msg-40".into()),
+                    prompt_id: Some("qprompt-abc".into()),
+                    project_id: Some("hazy-trade".into()),
+                    question_title: Some("Deploy Target".into()),
+                    question_preview: Some("Staging or prod?".into()),
+                }),
+            },
+        );
+        let mapped_reply = map_daemon_event_to_viz(&env_with_reply);
+        assert!(matches!(
+            mapped_reply.as_slice(),
+            [VizEvent::MessageStored {
+                seq: 45,
+                reply_context: Some(anvil_iso::ReplyContextViz {
+                    project_id: Some(pid),
+                    question_title: Some(title),
+                    ..
+                }),
+                ..
+            }] if pid == "hazy-trade" && title == "Deploy Target"
+        ));
+    }
 }

@@ -732,6 +732,7 @@ async fn aa018_complete_operator_journey_chat_placement_studio_controls_and_fail
                     destination: Some("local_chat".into()),
                     source_surface: Some(ClientSurface::Studio),
                     target_worker,
+                    reply_context: None,
                 },
                 None,
             )

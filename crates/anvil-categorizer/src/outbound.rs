@@ -1941,7 +1941,15 @@ fn build_outbound_composer_prompt(ctx: &OutboundComposeContext) -> String {
         if !triggering_users.is_empty() {
             prompt.push_str("## Triggering User Message(s) For This Batch (ONLY answer these)\n");
             for m in triggering_users {
-                prompt.push_str(&format!("- [user u{}] {}\n", m.seq, m.content.trim()));
+                let reply_tag = m
+                    .reply_context_prompt_tag()
+                    .map(|tag| format!(" {tag}"))
+                    .unwrap_or_default();
+                prompt.push_str(&format!(
+                    "- [user u{}{reply_tag}] {}\n",
+                    m.seq,
+                    m.content.trim()
+                ));
             }
             prompt.push('\n');
         } else {
