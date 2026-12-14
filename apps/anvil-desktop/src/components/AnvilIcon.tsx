@@ -84,3 +84,19 @@ export const ChevronDownIcon: React.FC<IconProps> = ({ size = 13, className }) =
     <path d="m6 9 6 6 6-6" />
   </svg>
 );
+
+export const IsoCubeIcon: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M12 2.8 3.5 7.6v8.8L12 21.2l8.5-4.8V7.6L12 2.8Z" />
+    <path d="M3.5 7.6 12 12.4l8.5-4.8" />
+    <path d="M12 12.4v8.8" />
+  </svg>
+);
+
+export const ExternalLinkIcon: React.FC<IconProps> = ({ size = 12, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M15 3h6v6" />
+    <path d="M10 14 21 3" />
+    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+  </svg>
+);

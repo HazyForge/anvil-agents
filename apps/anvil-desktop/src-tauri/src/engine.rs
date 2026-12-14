@@ -20,7 +20,7 @@ use tracing::{info, warn};
 
 use crate::config::{
     ConnectionKind, ConnectionProfile, DesktopConfig, DesktopPreferences, normalize_base_url,
-    save_config,
+    resolve_studio_url, save_config,
 };
 use crate::notify;
 use crate::state::{ConnectionPhase, DesktopSnapshot, DesktopStateStore};
@@ -66,6 +66,28 @@ impl DesktopEngine {
 
     pub fn snapshot(&self) -> DesktopSnapshot {
         self.store.lock().unwrap().snapshot()
+    }
+
+    pub fn open_iso_studio(
+        &self,
+        view: Option<String>,
+        project_id: Option<String>,
+    ) -> Result<String, String> {
+        let (base_url, studio_override) = {
+            let guard = self.store.lock().unwrap();
+            match guard.config.active_profile() {
+                Some(p) => (p.base_url.clone(), p.studio_url.clone()),
+                None => ("http://127.0.0.1:4180".to_string(), None),
+            }
+        };
+        let url = resolve_studio_url(
+            &base_url,
+            studio_override.as_deref(),
+            view.as_deref(),
+            project_id.as_deref(),
+        );
+        crate::commands::open_external_url(url.clone())?;
+        Ok(url)
     }
 
     pub fn trigger_reconnect(&self) {
@@ -132,11 +154,19 @@ impl DesktopEngine {
         id: Option<String>,
         name: String,
         base_url: String,
+        studio_url: Option<String>,
         kind: ConnectionKind,
         bearer_token: Option<String>,
         switch_immediately: bool,
     ) -> Result<DesktopSnapshot, String> {
         let normalized_url = normalize_base_url(&base_url)?;
+        let clean_studio_url = match studio_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(normalize_base_url(&raw)?),
+            None => None,
+        };
         let clean_name = if name.trim().is_empty() {
             normalized_url.clone()
         } else {
@@ -152,6 +182,7 @@ impl DesktopEngine {
                 id: id.unwrap_or_default(),
                 name: clean_name,
                 base_url: normalized_url,
+                studio_url: clean_studio_url,
                 bearer_token: clean_token,
                 device_id: None,
                 device_label: None,
@@ -248,6 +279,7 @@ impl DesktopEngine {
                 id: existing_id.unwrap_or_default(),
                 name,
                 base_url: normalized_url,
+                studio_url: None,
                 bearer_token: Some(claimed.token),
                 device_id: Some(claimed.device.device_id),
                 device_label: Some(claimed.device.label),

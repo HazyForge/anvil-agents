@@ -75,6 +75,7 @@ export const desktopApi = {
     id?: string | null;
     name: string;
     baseUrl: string;
+    studioUrl?: string | null;
     kind: ConnectionKind;
     bearerToken?: string | null;
     switchImmediately: boolean;
@@ -83,6 +84,7 @@ export const desktopApi = {
       id: args.id ?? null,
       name: args.name,
       baseUrl: args.baseUrl,
+      studioUrl: args.studioUrl ?? null,
       kind: args.kind,
       bearerToken: args.bearerToken ?? null,
       switchImmediately: args.switchImmediately,
@@ -189,6 +191,12 @@ export const desktopApi = {
 
   inspectWorkspaceFileDiff: (projectId: string, path: string) =>
     invoke<PeerFsDiffResponse>("inspect_workspace_file_diff", { projectId, path }),
+
+  openIsoStudio: (opts?: { view?: string | null; projectId?: string | null }) =>
+    invoke<string>("open_iso_studio", {
+      view: opts?.view ?? null,
+      projectId: opts?.projectId ?? null,
+    }),
 
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 

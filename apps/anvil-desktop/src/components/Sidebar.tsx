@@ -3,6 +3,8 @@ import type { DesktopSnapshot, SubscriptionQuotasSnapshot } from "../types";
 import {
   AnvilBrandMark,
   ChevronDownIcon,
+  ExternalLinkIcon,
+  IsoCubeIcon,
   PanelLeftIcon,
   PlusIcon,
   SearchIcon,
@@ -20,6 +22,7 @@ interface SidebarProps {
   onOpenInbox: () => void;
   onOpenQuotas: () => void;
   onOpenGoals: () => void;
+  onOpenIsoStudio: () => void;
   onSelectProject: (projectId: string) => void;
   onSwitchRuntimeProfile: (profileId: string) => void;
 }
@@ -66,6 +69,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenInbox,
   onOpenQuotas,
   onOpenGoals,
+  onOpenIsoStudio,
   onSelectProject,
   onSwitchRuntimeProfile,
 }) => {
@@ -263,6 +267,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       <div className="sidebar-footer" style={{ flexWrap: "wrap", gap: 6 }}>
+        <button
+          type="button"
+          className="footer-telemetry-btn"
+          style={{ flexBasis: "100%" }}
+          onClick={onOpenIsoStudio}
+          title={`Launch Iso Studio in browser (${activeProfile?.resolved_studio_url || "http://127.0.0.1:4177/"}) · Ctrl+Shift+O`}
+        >
+          <div className="footer-profile-row" style={{ justifyContent: "space-between", width: "100%" }}>
+            <span className="footer-profile-name" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <IsoCubeIcon size={13} />
+              <span>Iso Studio</span>
+            </span>
+            <span className="footer-quota-line" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <span>Browser</span>
+              <ExternalLinkIcon size={11} />
+            </span>
+          </div>
+        </button>
+
         <button
           type="button"
           className="footer-telemetry-btn"

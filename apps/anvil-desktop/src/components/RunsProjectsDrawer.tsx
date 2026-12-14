@@ -29,6 +29,7 @@ interface RunsProjectsDrawerProps {
   onCompleteHandoff: (sessionId: string) => Promise<void>;
   onCloseHandoff: (sessionId: string) => Promise<void>;
   onInspectDiff: (projectId: string, projectName: string) => void;
+  onOpenIsoStudio: (opts?: { view?: string; projectId?: string }) => void;
 }
 
 export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
@@ -51,6 +52,7 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
   onCompleteHandoff,
   onCloseHandoff,
   onInspectDiff,
+  onOpenIsoStudio,
 }) => {
   const [expandedProject, setExpandedProject] = useState<string | null>(focusedProjectId);
   const [steerDrafts, setSteerDrafts] = useState<Record<string, string>>({});
@@ -377,6 +379,16 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
                             onClick={() => onInspectDiff(p.project_id, p.name)}
                           >
                             Files &amp; Diff
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost-xs"
+                            title={`Open ${p.name} in Iso Studio`}
+                            onClick={() =>
+                              onOpenIsoStudio({ view: "factory", projectId: p.project_id })
+                            }
+                          >
+                            Studio ↗
                           </button>
                         </div>
 

@@ -36,6 +36,7 @@ export const ConnectionsModal: React.FC<ConnectionsModalProps> = ({
   const [showAddForm, setShowAddForm] = useState(false);
   const [newName, setNewName] = useState("");
   const [newUrl, setNewUrl] = useState("http://127.0.0.1:4180");
+  const [newStudioUrl, setNewStudioUrl] = useState("");
   const [newKind, setNewKind] = useState<ConnectionKind>("remote");
   const [newToken, setNewToken] = useState("");
 
@@ -106,6 +107,7 @@ export const ConnectionsModal: React.FC<ConnectionsModalProps> = ({
       const snap = await desktopApi.upsertConnectionProfile({
         name: newName.trim() || newUrl.trim(),
         baseUrl: newUrl.trim(),
+        studioUrl: newStudioUrl.trim() || null,
         kind: newKind,
         bearerToken: newToken.trim() || null,
         switchImmediately,
@@ -113,6 +115,7 @@ export const ConnectionsModal: React.FC<ConnectionsModalProps> = ({
       onSnapshot(snap);
       setShowAddForm(false);
       setNewName("");
+      setNewStudioUrl("");
       setNewToken("");
       setStatusMsg(switchImmediately ? "Saved and connected." : "Connection saved.");
     } catch (e) {
@@ -291,6 +294,15 @@ export const ConnectionsModal: React.FC<ConnectionsModalProps> = ({
                     />
                   </label>
                   <label className="field-label">
+                    <span>Iso Studio URL (optional — defaults to port 4177 on daemon host)</span>
+                    <input
+                      className="text-input mono-input"
+                      placeholder="Auto (http://<host>:4177)"
+                      value={newStudioUrl}
+                      onChange={(e) => setNewStudioUrl(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-label">
                     <span>Bearer Token (optional — or use Pair with Code)</span>
                     <input
                       type="password"
@@ -348,6 +360,16 @@ export const ConnectionsModal: React.FC<ConnectionsModalProps> = ({
                         )}
                       </div>
                       <div className="profile-row-actions">
+                        {p.resolved_studio_url && (
+                          <button
+                            type="button"
+                            className="btn-ghost-xs"
+                            title={`Open Iso Studio (${p.resolved_studio_url})`}
+                            onClick={() => void desktopApi.openExternalUrl(p.resolved_studio_url!)}
+                          >
+                            Studio ↗
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn-ghost-xs"

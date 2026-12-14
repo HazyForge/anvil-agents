@@ -646,6 +646,33 @@ button {
   color: var(--text-primary);
 }
 
+.studio-launch-btn {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.studio-launch-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+  border-color: var(--border-emerald);
+}
+
+.studio-launch-ext {
+  opacity: 0.65;
+}
+
 .drawer-toggle-btn {
   position: relative;
   height: 30px;

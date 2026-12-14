@@ -20,11 +20,15 @@ impl Default for ConnectionKind {
     }
 }
 
+pub const DEFAULT_ISO_STUDIO_PORT: u16 = 4177;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionProfile {
     pub id: String,
     pub name: String,
     pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,6 +47,9 @@ pub struct PublicConnectionProfile {
     pub id: String,
     pub name: String,
     pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_url: Option<String>,
+    pub resolved_studio_url: String,
     pub has_token: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
@@ -59,6 +66,13 @@ impl From<&ConnectionProfile> for PublicConnectionProfile {
             id: p.id.clone(),
             name: p.name.clone(),
             base_url: p.base_url.clone(),
+            studio_url: p.studio_url.clone(),
+            resolved_studio_url: resolve_studio_url(
+                &p.base_url,
+                p.studio_url.as_deref(),
+                None,
+                None,
+            ),
             has_token: p
                 .bearer_token
                 .as_deref()
@@ -136,6 +150,7 @@ impl Default for DesktopConfig {
                     id: "local-wsl".to_string(),
                     name: "Local WSL Prod".to_string(),
                     base_url: "http://127.0.0.1:4180".to_string(),
+                    studio_url: None,
                     bearer_token: None,
                     device_id: None,
                     device_label: None,
@@ -146,6 +161,7 @@ impl Default for DesktopConfig {
                     id: "arch-peer".to_string(),
                     name: "Arch Linux Peer".to_string(),
                     base_url: "http://127.0.0.1:4181".to_string(),
+                    studio_url: None,
                     bearer_token: None,
                     device_id: None,
                     device_label: None,
@@ -199,6 +215,9 @@ impl DesktopConfig {
                     profile.device_label = existing.device_label.clone();
                 }
             }
+            if profile.studio_url.is_none() && existing.base_url == profile.base_url {
+                profile.studio_url = existing.studio_url.clone();
+            }
             *existing = profile.clone();
         } else {
             self.profiles.push(profile.clone());
@@ -247,6 +266,59 @@ pub fn normalize_base_url(raw: &str) -> Result<String, String> {
         return Err("Daemon URL is missing a hostname.".to_string());
     }
     Ok(trimmed.to_string())
+}
+
+/// Resolve the Iso Studio browser URL for a connection profile.
+///
+/// Uses an explicit `studio_url` override when configured; otherwise derives
+/// `<scheme>://<host>:4177/` from the daemon's `base_url` (falling back to
+/// `http://127.0.0.1:4177/`). Optional `view` and `project_id` query parameters
+/// are appended cleanly for deep-linking straight to a project or Studio view.
+pub fn resolve_studio_url(
+    base_url: &str,
+    studio_url_override: Option<&str>,
+    view: Option<&str>,
+    project_id: Option<&str>,
+) -> String {
+    let mut url = studio_url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| {
+            let candidate = if raw.starts_with("http://") || raw.starts_with("https://") {
+                raw.to_string()
+            } else {
+                format!("http://{raw}")
+            };
+            reqwest::Url::parse(&candidate).ok()
+        })
+        .unwrap_or_else(|| {
+            let mut derived = reqwest::Url::parse(base_url.trim())
+                .ok()
+                .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+                .unwrap_or_else(|| {
+                    reqwest::Url::parse(&format!("http://127.0.0.1:{DEFAULT_ISO_STUDIO_PORT}/"))
+                        .expect("default studio URL is valid")
+                });
+            let _ = derived.set_port(Some(DEFAULT_ISO_STUDIO_PORT));
+            derived.set_path("/");
+            derived.set_query(None);
+            derived.set_fragment(None);
+            derived
+        });
+
+    let clean_view = view.map(str::trim).filter(|s| !s.is_empty());
+    let clean_project = project_id.map(str::trim).filter(|s| !s.is_empty());
+    if clean_view.is_some() || clean_project.is_some() {
+        let mut pairs = url.query_pairs_mut();
+        if let Some(v) = clean_view {
+            pairs.append_pair("view", v);
+        }
+        if let Some(p) = clean_project {
+            pairs.append_pair("project", p);
+        }
+    }
+
+    url.to_string()
 }
 
 pub fn config_file_path() -> PathBuf {
@@ -333,6 +405,7 @@ mod tests {
             id: "netbird-1".into(),
             name: "NetBird Home".into(),
             base_url: "http://100.64.0.10:4180".into(),
+            studio_url: None,
             bearer_token: Some("secret-token-xyz".into()),
             device_id: Some("dev-1".into()),
             device_label: Some("Windows Desktop".into()),
@@ -343,6 +416,32 @@ mod tests {
         let serialized = serde_json::to_string(&pub_view).unwrap();
         assert!(!serialized.contains("secret-token-xyz"));
         assert!(pub_view.has_token);
+        assert_eq!(pub_view.resolved_studio_url, "http://100.64.0.10:4177/");
+    }
+
+    #[test]
+    fn resolve_studio_url_derives_host_port_4177_supports_override_and_deep_links() {
+        assert_eq!(
+            resolve_studio_url("http://127.0.0.1:4180", None, None, None),
+            "http://127.0.0.1:4177/"
+        );
+        assert_eq!(
+            resolve_studio_url("http://127.0.0.1:4181", None, Some("factory"), Some("hazy-trade")),
+            "http://127.0.0.1:4177/?view=factory&project=hazy-trade"
+        );
+        assert_eq!(
+            resolve_studio_url("https://anvil.example.com:4180/api", None, None, None),
+            "https://anvil.example.com:4177/"
+        );
+        assert_eq!(
+            resolve_studio_url(
+                "http://127.0.0.1:4180",
+                Some("http://100.64.0.5:5177"),
+                None,
+                Some("anvil-agents"),
+            ),
+            "http://100.64.0.5:5177/?project=anvil-agents"
+        );
     }
 
     #[test]
@@ -354,6 +453,7 @@ mod tests {
             id: "remote-1".into(),
             name: "Office".into(),
             base_url: "https://anvil.example.com".into(),
+            studio_url: None,
             bearer_token: Some("tok-123".into()),
             device_id: Some("d1".into()),
             device_label: Some("Laptop".into()),
@@ -365,6 +465,7 @@ mod tests {
             id: "remote-1".into(),
             name: "Office Renamed".into(),
             base_url: "https://anvil.example.com".into(),
+            studio_url: None,
             bearer_token: None,
             device_id: None,
             device_label: None,

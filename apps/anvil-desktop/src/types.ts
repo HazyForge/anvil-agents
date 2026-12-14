@@ -11,6 +11,8 @@ export interface PublicConnectionProfile {
   id: string;
   name: string;
   base_url: string;
+  studio_url?: string | null;
+  resolved_studio_url?: string;
   has_token: boolean;
   device_id?: string | null;
   device_label?: string | null;

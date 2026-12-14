@@ -78,6 +78,17 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const handleOpenIsoStudio = useCallback(
+    async (opts?: { view?: string; projectId?: string }) => {
+      try {
+        await desktopApi.openIsoStudio(opts);
+      } catch (e) {
+        console.error("openIsoStudio failed:", e);
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     let unlistenSnap: (() => void) | undefined;
     let unlistenNav: (() => void) | undefined;
@@ -142,11 +153,14 @@ export const App: React.FC = () => {
       } else if (key === ",") {
         e.preventDefault();
         openConnections("connections");
+      } else if (e.shiftKey && key === "o") {
+        e.preventDefault();
+        void handleOpenIsoStudio();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleNewChat, openConnections]);
+  }, [handleNewChat, handleOpenIsoStudio, openConnections]);
 
   const handleSelectProject = (projectId: string) => {
     setFocusedProjectId(projectId);
@@ -197,6 +211,7 @@ export const App: React.FC = () => {
           setGoalsOpen(true);
           void desktopApi.refreshGoalsOverview(7).then(setSnapshot);
         }}
+        onOpenIsoStudio={() => void handleOpenIsoStudio()}
         onSelectProject={handleSelectProject}
         onSwitchRuntimeProfile={(id) => void desktopApi.switchRuntimeProfile(id)}
       />
@@ -233,6 +248,7 @@ export const App: React.FC = () => {
         }}
         onCancelOps={(execId) => desktopApi.cancelOpsCode(execId)}
         onOpenConnections={openConnections}
+        onOpenIsoStudio={(opts) => void handleOpenIsoStudio(opts)}
         onReconnect={() => void desktopApi.reconnectNow()}
         onSelectProject={handleSelectProject}
         onVetoGoalDispatch={async (id) => {
@@ -287,6 +303,7 @@ export const App: React.FC = () => {
           setSnapshot(next);
         }}
         onInspectDiff={(id, name) => setDiffProject({ id, name })}
+        onOpenIsoStudio={(opts) => void handleOpenIsoStudio(opts)}
       />
 
       <ConnectionsModal

@@ -171,6 +171,7 @@ pub fn upsert_connection_profile(
     id: Option<String>,
     name: String,
     base_url: String,
+    studio_url: Option<String>,
     kind: ConnectionKind,
     bearer_token: Option<String>,
     switch_immediately: bool,
@@ -180,6 +181,7 @@ pub fn upsert_connection_profile(
         id,
         name,
         base_url,
+        studio_url,
         kind,
         bearer_token,
         switch_immediately,
@@ -417,6 +419,15 @@ pub async fn inspect_workspace_file_diff(
     path: String,
 ) -> Result<PeerFsDiffResponse, String> {
     engine.inspect_workspace_file_diff(project_id, path).await
+}
+
+#[tauri::command]
+pub fn open_iso_studio(
+    engine: State<'_, Arc<DesktopEngine>>,
+    view: Option<String>,
+    project_id: Option<String>,
+) -> Result<String, String> {
+    engine.open_iso_studio(view, project_id)
 }
 
 #[tauri::command]

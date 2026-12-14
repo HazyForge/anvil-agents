@@ -117,6 +117,11 @@ pub fn setup_tray(app: &AppHandle, engine: Arc<DesktopEngine>) -> tauri::Result<
                     show_and_focus_main_window(app);
                     let _ = app.emit("desktop:navigate", json!({ "view": "new_chat" }));
                 }
+                "tray:iso_studio" => {
+                    if let Err(err) = engine_for_menu.open_iso_studio(None, None) {
+                        warn!("tray open_iso_studio failed: {err}");
+                    }
+                }
                 "tray:connections" => {
                     show_and_focus_main_window(app);
                     let _ = app.emit("desktop:navigate", json!({ "view": "connections" }));
@@ -189,6 +194,13 @@ fn build_tray_menu<R: Runtime>(
     let sep1 = PredefinedMenuItem::separator(app)?;
     let open_item = MenuItem::with_id(app, "tray:show", "Open Anvil Agents", true, None::<&str>)?;
     let new_chat_item = MenuItem::with_id(app, "tray:new_chat", "New Chat", true, None::<&str>)?;
+    let studio_item = MenuItem::with_id(
+        app,
+        "tray:iso_studio",
+        "Open Iso Studio",
+        true,
+        None::<&str>,
+    )?;
 
     let mut switch_items: Vec<CheckMenuItem<R>> = Vec::with_capacity(profiles.len());
     for p in profiles {
@@ -260,6 +272,7 @@ fn build_tray_menu<R: Runtime>(
                 &sep1,
                 &open_item,
                 &new_chat_item,
+                &studio_item,
                 &switch_submenu,
                 &connections_item,
                 &sep2,
@@ -275,6 +288,7 @@ fn build_tray_menu<R: Runtime>(
                 &sep1,
                 &open_item,
                 &new_chat_item,
+                &studio_item,
                 &switch_submenu,
                 &connections_item,
                 &sep2,

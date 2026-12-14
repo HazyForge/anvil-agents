@@ -5,7 +5,13 @@ import type {
   PendingReplyItem,
   QuestionAnswerDto,
 } from "../types";
-import { AnvilBrandMark, PanelLeftIcon, PanelRightIcon } from "./AnvilIcon";
+import {
+  AnvilBrandMark,
+  ExternalLinkIcon,
+  IsoCubeIcon,
+  PanelLeftIcon,
+  PanelRightIcon,
+} from "./AnvilIcon";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { OpsInlineCard } from "./OpsInlineCard";
 import { QuestionPromptCard } from "./QuestionPromptCard";
@@ -32,6 +38,7 @@ interface ChatPaneProps {
   onCompleteHandoff: (sessionId: string) => Promise<void>;
   onCancelOps: (execId: string) => Promise<void>;
   onOpenConnections: (tab?: "connections" | "pair" | "preferences") => void;
+  onOpenIsoStudio: (opts?: { view?: string; projectId?: string }) => void;
   onReconnect: () => void;
   onSelectProject: (projectId: string) => void;
   onVetoGoalDispatch?: (dispatchId: string) => Promise<void>;
@@ -72,6 +79,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onCompleteHandoff,
   onCancelOps,
   onOpenConnections,
+  onOpenIsoStudio,
   onReconnect,
   onSelectProject,
   onVetoGoalDispatch,
@@ -95,6 +103,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const prevMsgCountRef = useRef(0);
 
   const activeChat = snapshot.chats.find((c) => c.destination === snapshot.active_destination);
+  const activeProfile = snapshot.profiles.find((p) => p.id === snapshot.active_profile_id);
+  const studioUrlLabel = activeProfile?.resolved_studio_url || "http://127.0.0.1:4177/";
   const chatTitle = activeChat?.title || (snapshot.active_destination === "local_chat" ? "Main Chat" : snapshot.active_destination);
 
   const waitingHandoffs = useMemo(
@@ -342,6 +352,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               </option>
             ))}
           </select>
+
+          <button
+            type="button"
+            className="studio-launch-btn"
+            onClick={() => onOpenIsoStudio()}
+            title={`Launch Iso Studio in browser (${studioUrlLabel}) · Ctrl+Shift+O`}
+          >
+            <IsoCubeIcon size={14} />
+            <span>Iso Studio</span>
+            <ExternalLinkIcon size={11} className="studio-launch-ext" />
+          </button>
 
           <button
             type="button"
