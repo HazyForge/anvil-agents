@@ -9933,6 +9933,251 @@ impl AnvilRuntime {
                     ),
                 }
             }
+            ClientRequest::InvokeAgentProfile {
+                project_id,
+                profile_id,
+                directive,
+                harness_override,
+                model_override,
+                target_url,
+                launch_hint,
+                target_node,
+            } => {
+                let pid = ProjectId::new(project_id.trim());
+                let clean_profile_id = profile_id.trim().to_string();
+                if pid.as_str().is_empty() || clean_profile_id.is_empty() {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            "project_id and profile_id are required",
+                        ),
+                    );
+                }
+                let Some(profile) = self
+                    .registry()
+                    .get_agent_profile(&pid, &clean_profile_id)
+                    .await
+                    .ok()
+                    .flatten()
+                else {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("agent profile `{clean_profile_id}` not found on `{pid}`"),
+                        ),
+                    );
+                };
+                if !profile.enabled {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            format!("agent profile `{clean_profile_id}` is currently disabled"),
+                        ),
+                    );
+                }
+
+                let effective_directive = directive
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        if profile.is_human_trier() {
+                            format!(
+                                "Test `{}` end-to-end as a real human user following your persona instructions and surface every visual, functional, data, or UX issue.",
+                                pid
+                            )
+                        } else {
+                            format!("Run `{}` on `{}`.", profile.name, pid)
+                        }
+                    });
+                let eff_harness = harness_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| profile.harness.map(|h| h.as_str().to_string()));
+                let eff_model = model_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| profile.model.clone());
+
+                if profile.is_human_trier() {
+                    let Some(trier_agent) = self.resolve_human_trier_agent() else {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Internal,
+                                "Human Trier agent is not configured on this daemon",
+                            ),
+                        );
+                    };
+                    let run_id = format!(
+                        "trier-run-{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                    );
+                    let rt = self.clone();
+                    let rid = run_id.clone();
+                    let pid_bg = pid.clone();
+                    let prof_clone = profile.clone();
+                    let eff_url = target_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| profile.target_url.clone());
+                    let eff_hint = launch_hint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| profile.launch_hint.clone());
+                    let eff_node = target_node
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let eff_h_bg = eff_harness.clone();
+                    let eff_m_bg = eff_model.clone();
+                    tokio::spawn(async move {
+                        let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
+                        let rt_fwd = rt.clone();
+                        let fwd_task = tokio::spawn(async move {
+                            while let Ok(ev) = ev_rx.recv().await {
+                                rt_fwd.forward_categorizer_event(ev);
+                            }
+                        });
+                        let mut global_context =
+                            rt.registry().global_context().await.unwrap_or_default();
+                        global_context.nodes = rt.cluster_node_summaries().await;
+                        global_context.quota_summary = rt.cached_quota_summary_line().await;
+                        let history_tail = rt.history().recent(6).await.unwrap_or_default();
+                        let burst_id = anvil_messages::BurstId::generate();
+                        let configured_model = eff_m_bg
+                            .clone()
+                            .or_else(|| trier_agent.resolved_model_name());
+                        let _ = ev_tx.send(CategorizerEvent::ResponderStarted {
+                            call_id: rid.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "human_trier".to_string(),
+                            project_id: Some(pid_bg.to_string()),
+                            model: configured_model.clone(),
+                            uses_global_context: true,
+                            input_preview: format!(
+                                "[Agent Hall Trier: {} ({})] {}",
+                                prof_clone.name,
+                                prof_clone.origin.as_str(),
+                                effective_directive
+                            ),
+                            context_preview: global_context.render_for_prompt(),
+                        });
+                        let req = anvil_categorizer::HumanTrierRequest {
+                            call_id: rid.clone(),
+                            burst_id: burst_id.clone(),
+                            project_id: Some(pid_bg.to_string()),
+                            topic: prof_clone.name.clone(),
+                            directive: effective_directive,
+                            target_url: eff_url,
+                            launch_hint: eff_hint,
+                            target_node: eff_node,
+                            focus_areas: Vec::new(),
+                            question: None,
+                            work_ids: Vec::new(),
+                            harness_override: eff_h_bg,
+                            model_override: eff_m_bg,
+                            profile_id: Some(prof_clone.id.clone()),
+                            persona_name: Some(prof_clone.name.clone()),
+                            persona_instructions: Some(prof_clone.job_instructions.clone()),
+                            origin: Some(prof_clone.origin.as_str().to_string()),
+                            auto_deploy_feedback_packet: true,
+                            history_tail,
+                            global_context,
+                        };
+                        match trier_agent.handle(req, Some(&ev_tx)).await {
+                            Ok(out) => {
+                                let _ = ev_tx.send(CategorizerEvent::ResponderCompleted {
+                                    call_id: rid,
+                                    burst_id,
+                                    lane: "human_trier".to_string(),
+                                    project_id: Some(pid_bg.to_string()),
+                                    model: out.model.or(configured_model),
+                                    input_tokens: out.input_tokens,
+                                    output_tokens: out.output_tokens,
+                                    output_preview: out.content,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = ev_tx.send(CategorizerEvent::ResponderFailed {
+                                    call_id: rid,
+                                    burst_id,
+                                    lane: "human_trier".to_string(),
+                                    project_id: Some(pid_bg.to_string()),
+                                    model: configured_model,
+                                    error: err.to_string(),
+                                    destination: None,
+                                    message_ids: Vec::new(),
+                                });
+                            }
+                        }
+                        drop(ev_tx);
+                        let _ = fwd_task.await;
+                    });
+                    DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "dispatched": true,
+                            "run_id": run_id,
+                            "agent_kind": "human_trier",
+                            "origin": profile.origin.as_str(),
+                            "project_id": pid.as_str(),
+                            "profile_id": profile.id,
+                            "harness": eff_harness.unwrap_or_else(|| "native".to_string()),
+                            "model": eff_model,
+                        })),
+                    )
+                } else {
+                    let wake_id = format!(
+                        "wake-ui-{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                    );
+                    let _ = self.agent_wake_tx().send(AgentWakeRequest {
+                        wake_id: wake_id.clone(),
+                        source_kind: "agent".to_string(),
+                        source_id: profile.id.clone(),
+                        source_label: format!(
+                            "{} [{}]",
+                            profile.name,
+                            profile.origin.as_str()
+                        ),
+                        project_id: pid.clone(),
+                        profile_id: profile.id.clone(),
+                        trigger_reason: "operator_manual_run".to_string(),
+                        context_prompt: effective_directive,
+                        completed_work_ids: Vec::new(),
+                        required_harness: eff_harness.clone(),
+                        required_model: eff_model.clone(),
+                        skills: profile.skills.clone(),
+                    });
+                    DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "dispatched": true,
+                            "run_id": wake_id,
+                            "agent_kind": "specialist",
+                            "origin": profile.origin.as_str(),
+                            "project_id": pid.as_str(),
+                            "profile_id": profile.id,
+                            "harness": eff_harness.unwrap_or_else(|| "native".to_string()),
+                            "model": eff_model,
+                        })),
+                    )
+                }
+            }
             ClientRequest::FireProjectSignal {
                 project_id,
                 source_kind,
@@ -11439,260 +11684,6 @@ impl AnvilRuntime {
             let _ = self
                 .registry()
                 .kb()
-                .write_doc(&pid, &doc.slug, &doc.title, &doc.content)
-                .await;
-        }
-        for env in self.daemon_store.insert_replicated_events_batch(&snapshot.events)? {
-            let _ = self.events_tx.send(env);
-        }
-        for pending in snapshot.pending_replies {
-            let _ = self.daemon_store.upsert_pending_reply(&pending);
-        }
-        for raw_qp in snapshot.question_prompts_json {
-            if let Ok(row) = serde_json::from_value::<StoredQuestionPromptRow>(raw_qp) {
-                let _ = self
-                    .daemon_store
-                    .upsert_question_prompt(&row.prompt, row.message_id.as_deref());
-            }
-        }
-        let idem_rows: Vec<StoredIdempotencyRow> = snapshot
-            .idempotency_keys_json
-            .into_iter()
-            .filter_map(|v| serde_json::from_value::<StoredIdempotencyRow>(v).ok())
-            .collect();
-        let _ = self.daemon_store.restore_idempotency_keys(&idem_rows);
-        for raw_goal in snapshot.global_goals_json {
-            if let Ok(goal) = serde_json::from_value::<GlobalGoalDto>(raw_goal) {
-                let _ = self.daemon_store.upsert_global_goal(goal);
-            }
-        }
-        for raw_dispatch in snapshot.goal_dispatches_json {
-            if let Ok(dispatch) = serde_json::from_value::<GoalDispatchDto>(raw_dispatch) {
-                let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
-            }
-        }
-        for raw_cp in snapshot.execution_checkpoints_json {
-            if let Ok(cp) = serde_json::from_value::<anvil_protocol::ExecutionCheckpointDto>(raw_cp) {
-                let _ = self.daemon_store.upsert_execution_checkpoint(&cp);
-            }
-        }
-        for raw_sp in snapshot.execution_spans_json {
-            if let Ok(sp) = serde_json::from_value::<anvil_protocol::ExecutionSpanDto>(raw_sp) {
-                let _ = self.daemon_store.upsert_execution_span(&sp);
-            }
-        }
-        for raw_iv in snapshot.interventions_json {
-            if let Ok(iv) = serde_json::from_value::<anvil_protocol::InterventionRecordDto>(raw_iv) {
-                let _ = self.daemon_store.upsert_intervention(&iv);
-            }
-        }
-        for raw_pd in snapshot.placement_decisions_json {
-            if let Ok(pd) = serde_json::from_value::<anvil_protocol::PlacementDecisionRecordDto>(raw_pd) {
-                let _ = self.daemon_store.insert_placement_decision(&pd);
-            }
-        }
-        for notif in snapshot.completion_notifications_json {
-            if let (Some(pid), Some(wid)) = (
-                notif.get("project_id").and_then(|v| v.as_str()),
-                notif.get("work_item_id").and_then(|v| v.as_str()),
-            ) {
-                let mid = notif.get("message_id").and_then(|v| v.as_str());
-                let ts = notif
-                    .get("delivered_at")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(Utc::now);
-                let _ = self
-                    .daemon_store
-                    .record_completion_notification(pid, wid, mid, ts);
-            }
-        }
-        // ANV-28: Authoritatively reconcile open workspace sync conflicts on additive snapshot hydration
-        // so conflicts resolved on the leader are removed from the follower too!
-        let effective_conflicts = if snapshot.workspace_sync_conflicts.is_empty() {
-            self.daemon_store
-                .rebuild_open_workspace_sync_conflicts_from_events()
-                .unwrap_or_default()
-        } else {
-            snapshot.workspace_sync_conflicts
-        };
-        let _ = self
-            .daemon_store
-            .replace_workspace_sync_conflicts(&effective_conflicts);
-        if let Ok(mut map) = self.workspace_sync_conflicts.write() {
-            map.clear();
-            for conflict in effective_conflicts {
-                map.insert(conflict.conflict_id.clone(), conflict);
-            }
-        }
-        if let Some(gd_cfg) = snapshot.goal_director_config {
-            *self
-                .goal_director_config
-                .write()
-                .expect("goal_director_config lock") = gd_cfg.clamped();
-        }
-        if !snapshot.building_models.is_empty() {
-            let restored = self.apply_building_models_state(snapshot.building_models);
-            let _ = self.emit_event(DaemonEvent::BuildingModelsUpdated { models: restored });
-        }
-
-        self.refresh_workspace_host_statuses().await;
-        Ok(())
-    }
-
-    /// Apply one replicated `(term, seq)` event from the Leader onto a Follower peer's local stores.
-    /// Returns `Ok(true)` if newly applied.
-    pub async fn apply_replicated_event(&self, envelope: DaemonEventEnvelope) -> Result<bool> {
-        let inserted = self.daemon_store.insert_replicated_event(&envelope)?;
-        if !inserted {
-            return Ok(false);
-        }
-
-        match &envelope.event {
-            DaemonEvent::UserMessageAccepted {
-                message_id,
-                sender,
-                destination,
-                content,
-                ..
-            } => {
-                let mid = anvil_messages::MessageId::new(message_id.clone());
-                if self.history().get(&mid).await.ok().flatten().is_none() {
-                    let s = match sender.as_str() {
-                        "assistant" => Sender::Assistant,
-                        "system" => Sender::System,
-                        _ => Sender::User,
-                    };
-                    let inbound = InboundMessage::new(s, content.clone())
-                        .with_id(mid)
-                        .with_timestamp(envelope.timestamp)
-                        .with_metadata("destination", json!(destination))
-                        .with_metadata("origin_node", json!(envelope.origin_node.as_str()));
-                    let _ = self.history().append(inbound).await;
-                }
-            }
-            DaemonEvent::OutboundDelivered {
-                message_id,
-                destination,
-                content,
-                metadata_json,
-                ..
-            } => {
-                let mid = anvil_messages::MessageId::new(message_id.clone());
-                if self.history().get(&mid).await.ok().flatten().is_none() {
-                    let mut inbound = InboundMessage::new(Sender::Assistant, content.clone())
-                        .with_id(mid)
-                        .with_timestamp(envelope.timestamp)
-                        .with_metadata("destination", json!(destination));
-                    if let Some(serde_json::Value::Object(map)) = metadata_json {
-                        for (k, v) in map {
-                            inbound = inbound.with_metadata(k.clone(), v.clone());
-                        }
-                        if let Some(ledger) = map.get("receipt_ledger").and_then(|v| v.as_array()) {
-                            for entry in ledger {
-                                if entry.get("status").and_then(|s| s.as_str()) == Some("completed")
-                                    && let Some(pid) =
-                                        entry.get("project_id").and_then(|s| s.as_str())
-                                    && let Some(wids) =
-                                        entry.get("work_ids").and_then(|w| w.as_array())
-                                {
-                                    for wid in wids.iter().filter_map(|w| w.as_str()) {
-                                        let _ = self.daemon_store.record_completion_notification(
-                                            pid,
-                                            wid,
-                                            Some(message_id.as_str()),
-                                            envelope.timestamp,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let _ = self.history().append(inbound).await;
-                }
-            }
-            DaemonEvent::ProjectUpserted {
-                project_id,
-                name,
-                summary,
-                aliases,
-                workspace_host,
-                workspace_path,
-                preferred_harness,
-                preferred_model,
-                builder_paused,
-                stack_revision,
-                properties_json,
-                ..
-            } => {
-                let pid = ProjectId::new(project_id.clone());
-                let mut proj = self
-                    .registry()
-                    .store()
-                    .get_project(&pid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| Project::new(pid.clone(), name.clone()));
-                let prev_replicas = proj.properties.workspace_replicas.clone();
-                let prev_max_gen = prev_replicas
-                    .iter()
-                    .map(|r| r.sync_generation)
-                    .max()
-                    .unwrap_or(0);
-                let prev_binding = proj.properties.git_repo.clone();
-                proj.name = name.clone();
-                proj.summary = summary.clone();
-                proj.aliases = aliases.clone();
-                if *stack_revision >= proj.stack_revision {
-                    proj.stack_revision = *stack_revision;
-                }
-                if let Some(raw_props) = properties_json
-                    && let Ok(mut incoming_props) =
-                        serde_json::from_value::<anvil_projects::ProjectProperties>(
-                            raw_props.clone(),
-                        )
-                {
-                    let incoming_max_gen = incoming_props
-                        .workspace_replicas
-                        .iter()
-                        .map(|r| r.sync_generation)
-                        .max()
-                        .unwrap_or(0);
-                    // Guard against an async out-of-order ProjectUpserted regressing fresher
-                    // WorkspaceReplicated replica metadata or primary promotion (AA-005).
-                    if prev_max_gen > incoming_max_gen {
-                        for prev_rep in prev_replicas {
-                            let incoming_gen = incoming_props
-                                .replica_for_worker(prev_rep.worker_id.as_str())
-                                .map(|r| r.sync_generation)
-                                .unwrap_or(0);
-                            if prev_rep.sync_generation > incoming_gen {
-                                incoming_props.upsert_replica(prev_rep);
-                            }
-                        }
-                        if prev_binding.is_acquired() && incoming_props.git_repo.is_acquired() {
-                            incoming_props.git_repo = prev_binding;
-                        }
-                    }
-                    proj.properties = incoming_props;
-                } else {
-                    proj.properties.builder_paused = *builder_paused;
-                    if let Some(h) = HarnessKind::parse_loose(preferred_harness) {
-                        proj.properties.preferred_harness = h;
-                    }
-                    if !preferred_model.is_empty() {
-                        proj.properties.preferred_model = preferred_model.clone();
-                    }
-                    if let (Some(host), Some(path)) = (workspace_host, workspace_path) {
-                        let new_wid = WorkerId::new(host.as_str());
-                        let mut binding = WorkspaceBinding::on_worker(new_wid.clone(), path.clone());
-                        if let Some(prev) = proj.properties.git_repo.as_acquired()
-                            && prev.worker_id == new_wid
-                            && prev.path == *path
-                        {
-                            binding.verified_git = prev.verified_git;
                             binding.default_branch = prev.default_branch.clone();
                             binding.git_remote = prev.git_remote.clone();
                         }
@@ -15908,6 +15899,9 @@ impl AnvilRuntime {
                 target_url,
                 launch_hint,
                 target_node,
+                profile_id,
+                harness_override,
+                model_override,
             } => {
                 let run_id = format!(
                     "trier-sch-{}",
@@ -15923,6 +15917,13 @@ impl AnvilRuntime {
                     let url = target_url.clone();
                     let hint = launch_hint.clone();
                     let node = target_node.clone();
+                    let prof_id = profile_id.clone();
+                    let h_ov = harness_override
+                        .clone()
+                        .or_else(|| task.required_harness.clone());
+                    let m_ov = model_override
+                        .clone()
+                        .or_else(|| task.required_model.clone());
                     let rid = run_id.clone();
                     in_flight.lock().await.insert(key.clone());
                     tokio::spawn(async move {
@@ -15939,7 +15940,9 @@ impl AnvilRuntime {
                         global_context.quota_summary = rt.cached_quota_summary_line().await;
                         let history_tail = rt.history().recent(6).await.unwrap_or_default();
                         let burst_id = anvil_messages::BurstId::generate();
-                        let configured_model = trier_agent.resolved_model_name();
+                        let configured_model = m_ov
+                            .clone()
+                            .or_else(|| trier_agent.resolved_model_name());
                         let _ = ev_tx.send(CategorizerEvent::ResponderStarted {
                             call_id: rid.clone(),
                             burst_id: burst_id.clone(),
@@ -15962,6 +15965,12 @@ impl AnvilRuntime {
                             focus_areas: Vec::new(),
                             question: None,
                             work_ids: Vec::new(),
+                            harness_override: h_ov,
+                            model_override: m_ov,
+                            profile_id: prof_id,
+                            persona_name: None,
+                            persona_instructions: None,
+                            origin: None,
                             auto_deploy_feedback_packet: true,
                             history_tail,
                             global_context,
@@ -17050,6 +17059,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::SetBuildingModel { .. }
         | ClientRequest::UpsertAgentProfile { .. }
         | ClientRequest::DeleteAgentProfile { .. }
+        | ClientRequest::InvokeAgentProfile { .. }
         | ClientRequest::UpsertScheduledTask { .. }
         | ClientRequest::DeleteScheduledTask { .. }
         | ClientRequest::UpsertComposableContext { .. }
@@ -17134,6 +17144,7 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::TriggerFeeder { .. }
             | ClientRequest::UpsertAgentProfile { .. }
             | ClientRequest::DeleteAgentProfile { .. }
+            | ClientRequest::InvokeAgentProfile { .. }
             | ClientRequest::FireProjectSignal { .. }
             | ClientRequest::ListScheduledTasks { .. }
             | ClientRequest::UpsertScheduledTask { .. }

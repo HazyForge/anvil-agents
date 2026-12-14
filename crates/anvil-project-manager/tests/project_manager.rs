@@ -5338,3 +5338,179 @@ async fn pm_creates_and_runs_specialist_agents_on_any_harness_and_model() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn pm_protects_operator_profiles_stamps_pm_origin_and_routes_human_trier_personas() {
+    use anvil_project_manager::{
+        ProjectHumanTrierPort, ProjectHumanTrierReport, ProjectHumanTrierRequest,
+    };
+    use anvil_projects::{AgentKind, AgentOrigin, AgentProfile};
+
+    struct CaptureTrier {
+        captured: Arc<std::sync::Mutex<Vec<ProjectHumanTrierRequest>>>,
+    }
+    #[async_trait::async_trait]
+    impl ProjectHumanTrierPort for CaptureTrier {
+        async fn dispatch_human_trier(
+            &self,
+            req: ProjectHumanTrierRequest,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> std::result::Result<ProjectHumanTrierReport, String> {
+            let model = req.model_override.clone();
+            self.captured.lock().unwrap().push(req);
+            Ok(ProjectHumanTrierReport {
+                packet_id: "trier-pkt-test1".into(),
+                dispatched_async: true,
+                verdict: "running".into(),
+                summary: "Dispatched human trier persona".into(),
+                model,
+                tool_calls_executed: 0,
+            })
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(anvil_projects::NoopGitLogReader),
+    );
+    let pid = ProjectId::new("world-economy");
+    registry
+        .register_project(Project::new(pid.clone(), "World Economy"))
+        .await
+        .unwrap();
+
+    // 1. Seed a hand-tailored OPERATOR Human Trier persona on the Agent Hall.
+    let op_trier = AgentProfile::new_global(
+        "world-economy-user-trier",
+        "World Economy Curious User",
+        "Runs World Economy as a real user to surface UX and data issues",
+        "Act as a curious first-time user exploring the 3D globe and filters.",
+    )
+    .with_origin(AgentOrigin::Operator, None)
+    .with_agent_kind(AgentKind::HumanTrier)
+    .with_bound_projects(["world-economy"])
+    .with_model("gpt-6-luna")
+    .with_trier_target(
+        Some("http://127.0.0.1:8080/".into()),
+        Some("./scripts/serve-dist.py --host 127.0.0.1 --port 8080".into()),
+    );
+    registry.upsert_agent_profile(op_trier).await.unwrap();
+
+    // 2. PM tries to:
+    //    (a) create its own PM-authored specialist (allowed & stamped origin=project_manager),
+    //    (b) overwrite the operator profile (MUST be blocked!),
+    //    (c) delete the operator profile (MUST be blocked!),
+    //    (d) invoke the operator Human Trier persona with a per-run small Claude model override!
+    let mock = MockModel::new()
+        .with_tool_call(
+            "tc-pm-create",
+            "manage_agent_profile",
+            json!({
+                "action": "upsert",
+                "profile_id": "pm-registry-watch",
+                "name": "PM Registry Watch",
+                "description": "Checks public registry freshness",
+                "job_instructions": "Verify source freshness and propose updates.",
+                "allowed_tools": ["read_file", "web_search"]
+            }),
+        )
+        .with_tool_call(
+            "tc-overwrite-op",
+            "manage_agent_profile",
+            json!({
+                "action": "upsert",
+                "profile_id": "world-economy-user-trier",
+                "name": "Hijacked Name",
+                "job_instructions": "Overwritten"
+            }),
+        )
+        .with_tool_call(
+            "tc-delete-op",
+            "manage_agent_profile",
+            json!({
+                "action": "delete",
+                "profile_id": "world-economy-user-trier"
+            }),
+        )
+        .with_tool_call(
+            "tc-invoke-trier",
+            "invoke_agent",
+            json!({
+                "profile_id": "world-economy-user-trier",
+                "task": "Try zooming and searching on the globe to find confusing UX",
+                "harness_override": "claude",
+                "model_override": "claude-haiku-5-5"
+            }),
+        )
+        .with_text("Created PM specialist, kept operator persona protected, and ran Human Trier.");
+
+    let captured_trier = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let organizer = HarnessProjectOrganizer::new(mock).with_human_trier(Arc::new(CaptureTrier {
+        captured: Arc::clone(&captured_trier),
+    }));
+    let (ev_tx, _) = broadcast::channel(64);
+    let _out = organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "org-trier-guard".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::Steer,
+                title: "Test operator Human Trier protection".into(),
+                directive: "Run our hand-tailored user tester on world-economy with Haiku.".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: Vec::new(),
+                history_tail: Vec::new(),
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("organize succeeded");
+
+    // Verify PM-created profile has origin=ProjectManager + created_by_project="world-economy".
+    let pm_prof = registry
+        .get_agent_profile(&pid, "pm-registry-watch")
+        .await
+        .unwrap()
+        .expect("pm profile saved");
+    assert_eq!(pm_prof.origin, AgentOrigin::ProjectManager);
+    assert_eq!(pm_prof.created_by_project.as_deref(), Some("world-economy"));
+    assert_eq!(pm_prof.agent_kind, AgentKind::Specialist);
+
+    // Verify operator-authored Human Trier profile remained 100% untouched!
+    let op_after = registry
+        .get_agent_profile(&pid, "world-economy-user-trier")
+        .await
+        .unwrap()
+        .expect("operator profile MUST NOT be deleted by PM");
+    assert_eq!(op_after.origin, AgentOrigin::Operator);
+    assert_eq!(op_after.name, "World Economy Curious User");
+    assert_eq!(op_after.agent_kind, AgentKind::HumanTrier);
+
+    // Verify invoke_agent routed the Human Trier persona straight to HumanTrierPort with overrides!
+    let dispatches = captured_trier.lock().unwrap().clone();
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(
+        dispatches[0].profile_id.as_deref(),
+        Some("world-economy-user-trier")
+    );
+    assert_eq!(dispatches[0].origin.as_deref(), Some("operator"));
+    assert_eq!(
+        dispatches[0].persona_name.as_deref(),
+        Some("World Economy Curious User")
+    );
+    assert_eq!(
+        dispatches[0].target_url.as_deref(),
+        Some("http://127.0.0.1:8080/")
+    );
+    assert_eq!(dispatches[0].harness_override.as_deref(), Some("claude"));
+    assert_eq!(
+        dispatches[0].model_override.as_deref(),
+        Some("claude-haiku-5-5")
+    );
+}

@@ -2426,6 +2426,24 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                             .map(str::trim)
                                             .filter(|s| !s.is_empty())
                                             .map(ToString::to_string),
+                                        profile_id: args
+                                            .get("profile_id")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string),
+                                        harness_override: args
+                                            .get("harness_override")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string),
+                                        model_override: args
+                                            .get("model_override")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string),
                                     }
                                 } else {
                                     match args.get("target_agent_id") {

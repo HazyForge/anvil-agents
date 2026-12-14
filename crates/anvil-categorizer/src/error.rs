@@ -24,4 +24,7 @@ pub enum CategorizerError {
 
     #[error("outbound chat bus error: {0}")]
     Outbound(String),
+
+    #[error("{0}")]
+    Other(String),
 }

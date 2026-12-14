@@ -23,7 +23,8 @@ pub use store::InMemoryProjectStore;
 #[cfg(feature = "sqlite")]
 pub use store::SqliteProjectStore;
 pub use types::{
-    AgentProfile, AgentTrigger, BUILTIN_MASTER_PAIR_PRESETS, ClusterNodeSummary, ContextPolicy,
+    AgentKind, AgentOrigin, AgentProfile, AgentTrigger, BUILTIN_MASTER_PAIR_PRESETS,
+    ClusterNodeSummary, ContextPolicy,
     DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT, DEFAULT_MASTER_PAIR_SPEC,
     DetailedNodePlacement, EffectiveLaunchPermissions, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE,
     GitCommitSummary, GitRepoSnapshot, GlobalProjectContext, HUMAN_TRIER_AGENT_NAME,

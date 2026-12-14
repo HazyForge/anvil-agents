@@ -34,7 +34,7 @@ export type DetachedPanelId =
   | "events"
   | "time_travel";
 
-export type AutomationSubTab = "contexts" | "schedules" | "goals";
+export type AutomationSubTab = "contexts" | "schedules" | "goals" | "agents";
 
 export interface FloatingPanelRect {
   open: boolean;

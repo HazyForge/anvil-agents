@@ -894,15 +894,25 @@ export interface StackLeaseSnapshot {
   updated_at: string;
 }
 
+export type AgentOriginSnapshot = "operator" | "project_manager" | "builtin" | string;
+export type AgentKindSnapshot = "specialist" | "human_trier" | string;
+
 export interface AgentProfileSnapshot {
   id: string;
   project_id: string;
+  bound_projects?: string[];
+  origin?: AgentOriginSnapshot;
+  created_by_project?: string | null;
+  agent_kind?: AgentKindSnapshot;
   name: string;
   description: string;
   job_instructions: string;
+  target_url?: string | null;
+  launch_hint?: string | null;
   access: "read_write" | "read_only" | string;
   context_policy: "project_only" | "strict" | "host_default" | string;
   skills?: string[];
+  process_contexts?: string[];
   allowed_tools?: string[];
   allowed_commands?: string[];
   triggers?: Array<
@@ -1537,6 +1547,9 @@ export type ScheduleTargetSnapshot =
       target_url?: string | null;
       launch_hint?: string | null;
       target_node?: string | null;
+      profile_id?: string | null;
+      harness_override?: string | null;
+      model_override?: string | null;
     }
   | {
       kind: "ask_project_question";

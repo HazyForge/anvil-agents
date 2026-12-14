@@ -29,14 +29,16 @@ use anvil_project_manager::{
     compose_project_contexts, run_readonly_pm_consult,
 };
 use anvil_projects::{
-    ProjectId, ProjectSignalPacket, ProjectSignalSourceKind, ScheduleTarget, ScheduledTask,
-    WorkItemId, WorkItemStatus,
+    HarnessKind, ProjectId, ProjectSignalPacket, ProjectSignalSourceKind, ScheduleTarget,
+    ScheduledTask, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
+    default_specialist_model_for_harness, infer_specialist_harness_from_model,
 };
 use anvil_protocol::{
     BrowserBackendKind, BrowserHandoffInput, OpsCallerPrincipal, OpsCodeExecRequest,
     OpsCodeLanguage, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
 };
 use anvil_tools::{CapabilityKind, CompositionRole, HarnessFactoryId, HumanTrierTool};
+use anvil_workers::EphemeralHarnessRunSpec;
 use async_trait::async_trait;
 use base64::Engine as _;
 use harness::openai::{META_IMAGE_DATA_URL, response_model};
@@ -197,10 +199,265 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
     }
 
     fn active_model(&self) -> DynamicModel {
+        self.active_model_for_override(None)
+    }
+
+    fn active_model_for_override(&self, model_override: Option<&str>) -> DynamicModel {
         match &self.building_models {
-            Some(reg) => DynamicModel::from_model(reg.resolve_model_for_slot(SLOT_HUMAN_TRIER)),
+            Some(reg) => DynamicModel::from_model(
+                reg.resolve_model_for_override(model_override, SLOT_HUMAN_TRIER),
+            ),
             None => DynamicModel::from_model(self.model.clone()),
         }
+    }
+
+    /// Execute a black-box Human Trier run through an external worker harness (`claude`, `agy`,
+    /// `pi`, `codex`, `master`) in strict read-only mode with BrowserOS neo MCP so users and PMs
+    /// can test their apps as real human users across EVERY model family (big or small, smart or dumb).
+    #[allow(clippy::too_many_arguments)]
+    async fn run_via_worker_harness(
+        &self,
+        exec_harness: HarnessKind,
+        model_override: Option<&str>,
+        req: &HumanTrierRequest,
+        target_project: Option<&ProjectId>,
+        project_summary: Option<&str>,
+        project_binding: Option<&WorkspaceBinding>,
+        workspace_root: Option<&Path>,
+        default_node: Option<&str>,
+        system_prompt: &str,
+        persona_badge: &str,
+        events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> CategorizerResult<HumanTrierOutput> {
+        let workers = self.runtime.workers();
+        let requested_model = resolve_harness_model_slug(exec_harness, model_override);
+        let model_badge = format!("{exec_harness}:{requested_model}");
+
+        // Resolve worker host with `exec_harness`, honoring explicit `default_node` (including
+        // explicit Sandbox targeting!) while NEVER silently spilling onto untargeted sandboxes.
+        let mut chosen_binding: Option<WorkspaceBinding> = None;
+        if let Some(node_sel) = default_node.map(str::trim).filter(|s| !s.is_empty()) {
+            for host in workers.list_worker_hosts().await {
+                let matches = host.worker_id.as_str().eq_ignore_ascii_case(node_sel)
+                    || host.label.eq_ignore_ascii_case(node_sel)
+                    || (node_sel.eq_ignore_ascii_case("local") && host.is_local);
+                if matches && host.online && workers.has_adapter(&host.worker_id, exec_harness).await {
+                    let path = project_binding
+                        .filter(|b| b.worker_id == host.worker_id)
+                        .map(|b| b.path.clone())
+                        .or_else(|| workspace_root.map(|p| p.to_string_lossy().to_string()))
+                        .unwrap_or_else(|| "/tmp".to_string());
+                    chosen_binding = Some(WorkspaceBinding::on_worker(host.worker_id, path));
+                    break;
+                }
+            }
+        }
+        if chosen_binding.is_none()
+            && let Some(b) = project_binding
+            && workers.has_adapter(&b.worker_id, exec_harness).await
+        {
+            chosen_binding = Some(b.clone());
+        }
+        if chosen_binding.is_none() && workers.has_adapter(&WorkerId::local(), exec_harness).await {
+            let local_dir = workspace_root
+                .filter(|p| p.is_dir())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().to_string());
+            chosen_binding = Some(WorkspaceBinding::local(local_dir));
+        }
+        if chosen_binding.is_none() {
+            for host in workers.list_worker_hosts().await {
+                if host.online
+                    && !host
+                        .capabilities
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case("sandbox"))
+                    && host.harnesses.contains(&exec_harness)
+                    && workers.has_adapter(&host.worker_id, exec_harness).await
+                {
+                    let path = project_binding
+                        .filter(|b| b.worker_id == host.worker_id)
+                        .map(|b| b.path.clone())
+                        .unwrap_or_else(|| "/tmp".to_string());
+                    chosen_binding = Some(WorkspaceBinding::on_worker(host.worker_id, path));
+                    break;
+                }
+            }
+        }
+
+        let Some(binding) = chosen_binding else {
+            return Err(CategorizerError::Other(format!(
+                "Human Trier requested harness `{exec_harness}` (`{requested_model}`), which is not available on any online worker node (refusing silent model substitution)."
+            )));
+        };
+
+        // If a local loopback `target_url` isn't listening yet and a safe `launch_hint` was
+        // provided, spin up the preview server cleanly for the duration of this black-box test run.
+        let _preview_guard = maybe_start_loopback_preview(
+            req.target_url.as_deref(),
+            req.launch_hint.as_deref(),
+            workspace_root,
+        )
+        .await;
+
+        let mut prompt = String::new();
+        prompt.push_str(system_prompt);
+        prompt.push_str(
+            "\n\n## External Harness Black-Box Human Trier Execution Rules\n\
+             - You are running inside a strictly READ-ONLY sandboxed harness with BrowserOS neo MCP access.\n\
+             - NEVER edit, write, or modify any source files or git history. Test the live running app strictly like a human user!\n\
+             - Use BrowserOS neo (`navigate`, `snapshot`, `screenshot`, `act`, `read`, `evaluate_in_page`) to open the target URL, click real buttons, test real user journeys, inspect console/network/visual errors, and verify edge cases.\n\
+             - When finished, end your response with ONE valid JSON object (fenced in ```json ... ```) matching:\n\
+               ```json\n\
+               {\n\
+                 \"verdict\": \"looks_good\" | \"issues_found\" | \"blocked\" | \"needs_clarification\",\n\
+                 \"summary\": \"2-4 sentence human-tester impression of what you tested and found\",\n\
+                 \"recommended_focus\": \"optional concise pointer for the Project Manager\",\n\
+                 \"open_questions\": [\"optional product/UX ambiguity questions\"],\n\
+                 \"observations\": [\n\
+                   {\n\
+                     \"category\": \"pass|bug|visual|ux_friction|error|performance|question\",\n\
+                     \"severity\": \"info|low|medium|high|blocker\",\n\
+                     \"title\": \"short concrete title\",\n\
+                     \"what_i_did\": \"exact action taken\",\n\
+                     \"what_i_saw\": \"exact behavior observed\",\n\
+                     \"expected\": \"optional human expectation\",\n\
+                     \"evidence\": \"optional URL/viewport/console error\"\n\
+                   }\n\
+                 ],\n\
+                 \"steps_taken\": [\n\
+                   { \"step\": 1, \"tool_name\": \"browser\", \"action_summary\": \"...\", \"outcome_summary\": \"...\", \"success\": true }\n\
+                 ]\n\
+               }\n\
+               ```\n",
+        );
+        prompt.push_str("\n## Human Trier Testing Assignment\n");
+        if let Some(pid) = target_project {
+            prompt.push_str(&format!("- Target Project: `{pid}`"));
+            if let Some(sum) = project_summary.map(str::trim).filter(|s| !s.is_empty()) {
+                prompt.push_str(&format!(" — {sum}"));
+            }
+            prompt.push('\n');
+        }
+        prompt.push_str(&format!("- Active Tester Identity: {persona_badge} (`{model_badge}`)\n"));
+        if let Some(ref url) = req.target_url {
+            prompt.push_str(&format!("- Starting URL: `{url}`\n"));
+        }
+        if let Some(ref hint) = req.launch_hint {
+            prompt.push_str(&format!("- Launch Hint: `{hint}`\n"));
+        }
+        if !req.focus_areas.is_empty() {
+            prompt.push_str(&format!("- Focus Areas: {}\n", req.focus_areas.join("; ")));
+        }
+        if let Some(ref q) = req.question {
+            prompt.push_str(&format!("- Specific Question To Test & Answer: {q}\n"));
+        }
+        prompt.push_str(&format!(
+            "\n### Testing Directive (topic=`{}`)\n{}\n",
+            req.topic, req.directive
+        ));
+
+        let spec = EphemeralHarnessRunSpec {
+            model: requested_model.clone(),
+            prompt,
+            allow_web_research: false,
+            allow_browseros: true,
+            timeout_secs: 240,
+        };
+        let run_out = workers
+            .run_ephemeral_specialist(&binding, exec_harness, &spec)
+            .await
+            .map_err(|e| {
+                CategorizerError::Other(format!(
+                    "Human Trier external harness `{exec_harness}` (`{requested_model}`) failed: {e}"
+                ))
+            })?;
+
+        let resolved_model_str = run_out
+            .resolved_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|m| format!("{exec_harness}:{m}"))
+            .unwrap_or_else(|| model_badge.clone());
+
+        let parsed = parse_external_trier_feedback(&run_out.final_text);
+        let summary_with_badge = format!("[{persona_badge} · `{resolved_model_str}`] {}", parsed.summary);
+
+        let mut packet_id: Option<String> = None;
+        let mut packet_deployed = false;
+
+        if let Some(pid) = target_project {
+            let pid_owned = pid.clone();
+            let auto_id = format!("trier-pkt-{}", &Uuid::new_v4().simple().to_string()[..10]);
+            let body = render_feedback_packet_markdown(
+                &auto_id,
+                &parsed.verdict,
+                &summary_with_badge,
+                &parsed.observations,
+                &parsed.steps_taken,
+                &parsed.open_questions,
+                parsed.recommended_focus.as_deref(),
+                Some(&req.directive),
+            );
+            let completed_ids = record_trier_outcome_on_linked_work_items_with_artifacts(
+                &self.runtime,
+                &pid_owned,
+                &req.work_ids,
+                &auto_id,
+                &parsed.verdict,
+                &summary_with_badge,
+                &parsed.observations,
+                &parsed.steps_taken,
+                &[],
+            )
+            .await;
+
+            if req.auto_deploy_feedback_packet {
+                let mut signal = ProjectSignalPacket::new(
+                    auto_id.clone(),
+                    pid_owned.clone(),
+                    ProjectSignalSourceKind::HumanTrier,
+                    req.profile_id.clone().unwrap_or_else(|| auto_id.clone()),
+                    format!("{persona_badge} ({})", parsed.verdict),
+                    format!("human_trier:{}", parsed.verdict),
+                    body,
+                );
+                signal.completed_work_ids = completed_ids;
+                let _ = self.runtime.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                    project_id: pid_owned,
+                    signal: Box::new(signal),
+                });
+                packet_id = Some(auto_id);
+                packet_deployed = true;
+            }
+        }
+
+        if let Some(ev_tx) = events {
+            let _ = ev_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
+                factory_id: HarnessFactoryId::HumanTrier.as_str().to_string(),
+                call_id: req.call_id.clone(),
+                invocation_id: format!("ext-trier-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                capability_name: format!("external_harness:{exec_harness}"),
+                capability_kind: "tool".to_string(),
+                success: true,
+                result_summary: truncate_chars(&summary_with_badge, 140),
+            });
+        }
+
+        Ok(HumanTrierOutput {
+            content: summary_with_badge,
+            verdict: parsed.verdict,
+            target_project_id: target_project.map(|p| p.to_string()),
+            packet_deployed,
+            packet_id,
+            observations: parsed.observations,
+            steps_taken: parsed.steps_taken,
+            model: Some(resolved_model_str),
+            input_tokens: run_out.input_tokens,
+            output_tokens: run_out.output_tokens,
+            tool_calls_executed: 1,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1402,6 +1659,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                     .filter(|s| !s.is_empty())
                                     .map(ToString::to_string),
                                 target_node: default_node,
+                                profile_id: None,
+                                harness_override: None,
+                                model_override: None,
                             }
                         } else {
                             ScheduleTarget::PingProject
@@ -1468,7 +1728,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
 
     async fn handle(
         &self,
-        req: HumanTrierRequest,
+        mut req: HumanTrierRequest,
         events: Option<&broadcast::Sender<CategorizerEvent>>,
     ) -> CategorizerResult<HumanTrierOutput> {
         let target_project = req
@@ -1477,6 +1737,42 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ProjectId::new);
+
+        // If a Human Trier Agent Hall profile ID was provided, hydrate any unset persona,
+        // origin, URL, launch_hint, harness, and model defaults directly from the profile.
+        if let Some(ref prof_id) = req.profile_id.clone() {
+            let lookup_pid = target_project
+                .clone()
+                .unwrap_or_else(|| ProjectId::new(anvil_projects::GLOBAL_AGENT_SCOPE));
+            if let Ok(Some(profile)) = self
+                .runtime
+                .registry()
+                .get_agent_profile(&lookup_pid, prof_id)
+                .await
+            {
+                if req.persona_name.is_none() {
+                    req.persona_name = Some(profile.name.clone());
+                }
+                if req.persona_instructions.is_none() && !profile.job_instructions.trim().is_empty() {
+                    req.persona_instructions = Some(profile.job_instructions.clone());
+                }
+                if req.origin.is_none() {
+                    req.origin = Some(profile.origin.as_str().to_string());
+                }
+                if req.target_url.is_none() {
+                    req.target_url = profile.target_url.clone();
+                }
+                if req.launch_hint.is_none() {
+                    req.launch_hint = profile.launch_hint.clone();
+                }
+                if req.harness_override.is_none() {
+                    req.harness_override = profile.harness.map(|h| h.as_str().to_string());
+                }
+                if req.model_override.is_none() {
+                    req.model_override = profile.model.clone();
+                }
+            }
+        }
 
         let project_record = match target_project.as_ref() {
             Some(pid) => self.runtime.registry().get_project(pid).await.ok().flatten(),
@@ -1499,6 +1795,71 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 .unwrap_or("general")
         ));
 
+        let composed = compose_project_contexts(
+            &self.runtime.registry(),
+            target_project.as_ref(),
+            &[],
+            &[],
+            CompositionRole::HumanTrier,
+            None,
+        )
+        .await;
+
+        let origin_tag = req
+            .origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("builtin");
+        let persona_badge = match req.persona_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => format!("Human Trier · {name} [{origin_tag}]"),
+            None => "Human Trier".to_string(),
+        };
+
+        let mut system_prompt = if composed.prompt_markdown.is_empty() {
+            HUMAN_TRIER_SYSTEM_PROMPT.to_string()
+        } else {
+            format!("{HUMAN_TRIER_SYSTEM_PROMPT}\n\n{}", composed.prompt_markdown)
+        };
+        if let Some(persona_instr) = req
+            .persona_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            system_prompt.push_str(&format!(
+                "\n\n## Active User Persona ({persona_badge})\n\
+                 Adopt this exact human-user mindset, level of expertise, and evaluation priorities while strictly maintaining the zero-code-edit black-box boundary:\n\
+                 {persona_instr}\n"
+            ));
+        }
+
+        // Route to an external worker harness (`claude`, `agy`, `pi`, `codex`, `master`) whenever
+        // requested explicitly or implied by a non-OpenAI/non-local model slug.
+        let (external_harness, effective_model_override) = resolve_trier_execution_target(
+            req.harness_override.as_deref(),
+            req.model_override.as_deref(),
+        )
+        .map_err(CategorizerError::Other)?;
+
+        if let Some(exec_harness) = external_harness {
+            return self
+                .run_via_worker_harness(
+                    exec_harness,
+                    effective_model_override.as_deref(),
+                    &req,
+                    target_project.as_ref(),
+                    project_record.as_ref().map(|p| p.summary.as_str()),
+                    binding,
+                    workspace_root.as_deref(),
+                    default_node.as_deref(),
+                    &system_prompt,
+                    &persona_badge,
+                    events,
+                )
+                .await;
+        }
+
         let tool_calls_executed = Arc::new(AtomicUsize::new(0));
         let observations: Arc<StdMutex<Vec<HumanTrierObservation>>> =
             Arc::new(StdMutex::new(Vec::new()));
@@ -1519,23 +1880,20 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             pending_args: Arc::new(StdMutex::new(HashMap::new())),
         };
 
-        let composed = compose_project_contexts(
-            &self.runtime.registry(),
-            target_project.as_ref(),
-            &[],
-            &[],
-            CompositionRole::HumanTrier,
-            None,
+        let active_model = self.active_model_for_override(effective_model_override.as_deref());
+        let fallback_name = effective_model_override
+            .clone()
+            .unwrap_or_else(|| active_model.name().trim().to_string());
+
+        // Auto-start a local loopback preview server when `target_url` isn't listening yet so even
+        // small/fast models can immediately call `open_target_app` without wrestling with `setsid`.
+        let _native_preview_guard = maybe_start_loopback_preview(
+            req.target_url.as_deref(),
+            req.launch_hint.as_deref(),
+            workspace_root.as_deref(),
         )
         .await;
-        let system_prompt = if composed.prompt_markdown.is_empty() {
-            HUMAN_TRIER_SYSTEM_PROMPT.to_string()
-        } else {
-            format!("{HUMAN_TRIER_SYSTEM_PROMPT}\n\n{}", composed.prompt_markdown)
-        };
 
-        let active_model = self.active_model();
-        let fallback_name = active_model.name().trim().to_string();
         let mut builder = Harness::builder(active_model)
             .system_prompt(system_prompt)
             .hook(hook)
@@ -1703,8 +2061,8 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 auto_id.clone(),
                 pid.clone(),
                 ProjectSignalSourceKind::HumanTrier,
-                auto_id.clone(),
-                format!("Human Trier ({verdict})"),
+                req.profile_id.clone().unwrap_or_else(|| auto_id.clone()),
+                format!("{persona_badge} ({verdict})"),
                 format!("human_trier:{verdict}"),
                 body,
             );
@@ -1833,7 +2191,10 @@ impl RuntimeProjectHumanTrierBridge {
             req.project_id,
             &packet_id[..packet_id.len().min(12)]
         );
-        let configured_model = trier_agent.resolved_model_name();
+        let configured_model = req
+            .model_override
+            .clone()
+            .or_else(|| trier_agent.resolved_model_name());
         let _ = events.send(CategorizerEvent::ResponderStarted {
             call_id: call_id.clone(),
             burst_id: burst_id.clone(),
@@ -1857,6 +2218,12 @@ impl RuntimeProjectHumanTrierBridge {
             focus_areas: req.focus_areas,
             question: req.question,
             work_ids: req.work_ids,
+            harness_override: req.harness_override,
+            model_override: req.model_override,
+            profile_id: req.profile_id,
+            persona_name: req.persona_name,
+            persona_instructions: req.persona_instructions,
+            origin: req.origin,
             auto_deploy_feedback_packet,
             history_tail,
             global_context,
@@ -2466,6 +2833,315 @@ fn truncate_chars(s: &str, max: usize) -> String {
     format!("{head}…")
 }
 
+/// Resolve whether a Human Trier request executes via an external worker harness (`Some(h)`) or
+/// via Anvil's in-process `HazyForge/harness` (`None`, supporting OpenAI/Codex `gpt-*`, `local/*`,
+/// `ollama/*`, and the configured `SLOT_HUMAN_TRIER` default).
+pub fn resolve_trier_execution_target(
+    harness_override: Option<&str>,
+    model_override: Option<&str>,
+) -> std::result::Result<(Option<HarnessKind>, Option<String>), String> {
+    let clean_model = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if let Some(raw_h) = harness_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw_h.to_ascii_lowercase();
+        if lower == "native" || lower == "default" {
+            return Ok((None, clean_model));
+        }
+        let parsed = HarnessKind::parse_loose(&lower).ok_or_else(|| {
+            format!(
+                "unsupported Human Trier harness_override `{raw_h}` (expected native|codex|claude|agy|pi|master)"
+            )
+        })?;
+        return Ok((Some(parsed), clean_model));
+    }
+    if let Some(ref m) = clean_model {
+        let lower = m.to_ascii_lowercase();
+        if lower.starts_with("local/") || lower.starts_with("ollama/") {
+            return Ok((None, Some(m.clone())));
+        }
+        if let Some(inferred) = infer_specialist_harness_from_model(Some(m.as_str())) {
+            return Ok((Some(inferred), Some(m.clone())));
+        }
+    }
+    Ok((None, clean_model))
+}
+
+fn resolve_harness_model_slug(harness: HarnessKind, model_override: Option<&str>) -> String {
+    if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if harness != HarnessKind::Master
+            && let Some((prefix, rest)) = m.split_once(':')
+            && HarnessKind::parse_loose(prefix) == Some(harness)
+            && !rest.trim().is_empty()
+        {
+            return rest.trim().to_string();
+        }
+        return m.to_string();
+    }
+    default_specialist_model_for_harness(harness).to_string()
+}
+
+pub struct ParsedExternalTrierFeedback {
+    pub verdict: String,
+    pub summary: String,
+    pub recommended_focus: Option<String>,
+    pub open_questions: Vec<String>,
+    pub observations: Vec<HumanTrierObservation>,
+    pub steps_taken: Vec<HumanTrierStepRecord>,
+}
+
+/// Parse structured JSON feedback returned by an external-harness Human Trier run (with graceful
+/// fallback to plain prose so even small/simple models produce a clean Feedback Packet!).
+pub fn parse_external_trier_feedback(raw: &str) -> ParsedExternalTrierFeedback {
+    let trimmed = raw.trim();
+    let json_candidate = extract_last_json_object(trimmed);
+    if let Some(val) = json_candidate.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        && val.is_object()
+    {
+        let verdict = match val["verdict"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "looks_good" | "issues_found" | "blocked" | "needs_clarification" => {
+                val["verdict"].as_str().unwrap().trim().to_ascii_lowercase()
+            }
+            _ => "issues_found".to_string(),
+        };
+        let summary = val["summary"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| truncate_chars(trimmed, 600));
+        let recommended_focus = val["recommended_focus"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let open_questions = val["open_questions"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let observations = val["observations"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        let title = v["title"].as_str()?.trim();
+                        if title.is_empty() {
+                            return None;
+                        }
+                        Some(HumanTrierObservation {
+                            category: v["category"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("ux_friction")
+                                .to_string(),
+                            severity: v["severity"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("medium")
+                                .to_string(),
+                            title: title.to_string(),
+                            what_i_did: v["what_i_did"]
+                                .as_str()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string(),
+                            what_i_saw: v["what_i_saw"]
+                                .as_str()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string(),
+                            expected: v["expected"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string),
+                            evidence: v["evidence"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let steps_taken = val["steps_taken"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| {
+                        let action = v["action_summary"].as_str()?.trim();
+                        if action.is_empty() {
+                            return None;
+                        }
+                        Some(HumanTrierStepRecord {
+                            step: v["step"].as_u64().map(|n| n as usize).unwrap_or(i + 1),
+                            tool_name: v["tool_name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("browser")
+                                .to_string(),
+                            action_summary: action.to_string(),
+                            outcome_summary: v["outcome_summary"]
+                                .as_str()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string(),
+                            success: v["success"].as_bool().unwrap_or(true),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        return ParsedExternalTrierFeedback {
+            verdict,
+            summary,
+            recommended_focus,
+            open_questions,
+            observations,
+            steps_taken,
+        };
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let verdict = if lower.contains("blocked") || lower.contains("failed to load") {
+        "blocked"
+    } else if lower.contains("bug")
+        || lower.contains("error")
+        || lower.contains("broken")
+        || lower.contains("issue")
+        || lower.contains("clip")
+        || lower.contains("confusing")
+    {
+        "issues_found"
+    } else {
+        "looks_good"
+    };
+    ParsedExternalTrierFeedback {
+        verdict: verdict.to_string(),
+        summary: if trimmed.is_empty() {
+            "External Human Trier session completed with no text summary.".to_string()
+        } else {
+            truncate_chars(trimmed, 800)
+        },
+        recommended_focus: None,
+        open_questions: Vec::new(),
+        observations: Vec::new(),
+        steps_taken: Vec::new(),
+    }
+}
+
+fn extract_last_json_object(raw: &str) -> Option<String> {
+    if raw.starts_with('{') && raw.ends_with('}') {
+        return Some(raw.to_string());
+    }
+    if let Some(fence_pos) = raw.rfind("```json") {
+        let after = &raw[fence_pos + "```json".len()..];
+        if let Some(end_pos) = after.find("```") {
+            let block = after[..end_pos].trim();
+            if block.starts_with('{') && block.ends_with('}') {
+                return Some(block.to_string());
+            }
+        }
+    }
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    if end > start {
+        Some(raw[start..=end].to_string())
+    } else {
+        None
+    }
+}
+
+struct LoopbackPreviewGuard {
+    child: tokio::process::Child,
+}
+
+impl Drop for LoopbackPreviewGuard {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+fn parse_loopback_host_port(raw_url: &str) -> Option<(String, u16)> {
+    let trimmed = raw_url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?.split('?').next()?;
+    let (host, port_str) = authority.rsplit_once(':')?;
+    let host_norm = host.trim().to_ascii_lowercase();
+    if host_norm != "127.0.0.1" && host_norm != "localhost" {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    Some((host_norm, port))
+}
+
+async fn maybe_start_loopback_preview(
+    target_url: Option<&str>,
+    launch_hint: Option<&str>,
+    workspace_root: Option<&Path>,
+) -> Option<LoopbackPreviewGuard> {
+    let (host, port) = parse_loopback_host_port(target_url?)?;
+    // Already listening? Reuse it without spawning a second server!
+    if tokio::time::timeout(
+        Duration::from_millis(350),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok())
+    {
+        return None;
+    }
+    let hint = launch_hint?.trim();
+    if hint.is_empty() || validate_trier_user_command(hint).is_err() {
+        return None;
+    }
+    let ws = workspace_root.filter(|p| p.is_dir())?;
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-lc")
+        .arg(hint)
+        .current_dir(ws)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let child = cmd.spawn().ok()?;
+    let guard = LoopbackPreviewGuard { child };
+    for _ in 0..35 {
+        if tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect((host.as_str(), port)),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    Some(guard)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2519,5 +3195,86 @@ mod tests {
         assert!(md.contains("Submit button clipped on mobile"));
         assert!(md.contains("Should guest checkout remain enabled"));
         assert!(md.contains("Step 1 [`open_target_app` · ok]"));
+    }
+
+    #[test]
+    fn resolves_any_model_and_harness_and_parses_external_trier_feedback() {
+        // 1. Native models (default, OpenAI small/big, local/Ollama) stay on native HazyForge/harness.
+        assert_eq!(resolve_trier_execution_target(None, None).unwrap(), (None, None));
+        assert_eq!(
+            resolve_trier_execution_target(None, Some("gpt-6-luna")).unwrap(),
+            (None, Some("gpt-6-luna".into()))
+        );
+        assert_eq!(
+            resolve_trier_execution_target(None, Some("local/qwen2.5:3b")).unwrap(),
+            (None, Some("local/qwen2.5:3b".into()))
+        );
+        assert_eq!(
+            resolve_trier_execution_target(Some("native"), Some("gpt-6.3-astra")).unwrap(),
+            (None, Some("gpt-6.3-astra".into()))
+        );
+
+        // 2. Non-OpenAI models automatically route to their owning worker harness (big & small!).
+        assert_eq!(
+            resolve_trier_execution_target(None, Some("claude-haiku-5-5")).unwrap(),
+            (Some(HarnessKind::Claude), Some("claude-haiku-5-5".into()))
+        );
+        assert_eq!(
+            resolve_trier_execution_target(None, Some("google-ai-ultra/gemini-3.5-flash-lite")).unwrap(),
+            (
+                Some(HarnessKind::Pi),
+                Some("google-ai-ultra/gemini-3.5-flash-lite".into())
+            )
+        );
+        assert_eq!(
+            resolve_trier_execution_target(None, Some("gemini-4-neon-high")).unwrap(),
+            (Some(HarnessKind::Agy), Some("gemini-4-neon-high".into()))
+        );
+        assert_eq!(
+            resolve_trier_execution_target(Some("codex"), Some("gpt-6-luna")).unwrap(),
+            (Some(HarnessKind::Codex), Some("gpt-6-luna".into()))
+        );
+
+        // 3. Unknown harness fails closed.
+        assert!(resolve_trier_execution_target(Some("bogus_harness"), None).is_err());
+
+        // 4. Structured fenced JSON feedback packet parses cleanly.
+        let fenced = r#"Here are my findings after testing the globe:
+```json
+{
+  "verdict": "issues_found",
+  "summary": "Globe loaded cleanly, but mobile filter drawer overlaps the search box.",
+  "recommended_focus": "Fix filter drawer z-index on 390px viewport",
+  "open_questions": ["Should zoom reset when switching packs?"],
+  "observations": [
+    {
+      "category": "visual",
+      "severity": "high",
+      "title": "Mobile filter drawer overlaps search input",
+      "what_i_did": "Resized to 390x844 and clicked Filters",
+      "what_i_saw": "Filter drawer covered the search text box",
+      "expected": "Search box shifts or collapses cleanly",
+      "evidence": "http://127.0.0.1:8080/ @ 390x844"
+    }
+  ],
+  "steps_taken": [
+    { "step": 1, "tool_name": "browser", "action_summary": "Opened atlas", "outcome_summary": "Loaded 1112 businesses", "success": true }
+  ]
+}
+```"#;
+        let parsed = parse_external_trier_feedback(fenced);
+        assert_eq!(parsed.verdict, "issues_found");
+        assert!(parsed.summary.contains("mobile filter drawer"));
+        assert_eq!(parsed.observations.len(), 1);
+        assert_eq!(parsed.observations[0].severity, "high");
+        assert_eq!(parsed.open_questions.len(), 1);
+        assert_eq!(parsed.steps_taken.len(), 1);
+
+        // 5. Even a tiny/dumb model returning plain prose still yields a valid structured packet!
+        let prose = parse_external_trier_feedback(
+            "I clicked the globe zoom button and got a confusing error popup when searching empty text.",
+        );
+        assert_eq!(prose.verdict, "issues_found");
+        assert!(prose.summary.contains("confusing error"));
     }
 }

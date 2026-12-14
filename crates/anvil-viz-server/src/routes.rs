@@ -262,6 +262,7 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/projects/agents", get(list_project_agents))
         .route("/api/projects/agents/upsert", post(upsert_project_agent))
         .route("/api/projects/agents/delete", post(delete_project_agent))
+        .route("/api/projects/agents/run", post(invoke_project_agent))
         .route("/api/process-contexts", get(list_process_contexts))
         .route("/api/process-contexts/upsert", post(upsert_composable_context))
         .route("/api/process-contexts/delete", post(delete_composable_context))
@@ -1902,6 +1903,46 @@ async fn delete_project_agent(
             StatusCode::OK,
             Json(json!({ "ok": true, "deleted": deleted })),
         ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct InvokeProjectAgentReq {
+    project_id: String,
+    profile_id: String,
+    #[serde(default)]
+    directive: Option<String>,
+    #[serde(default)]
+    harness_override: Option<String>,
+    #[serde(default)]
+    model_override: Option<String>,
+    #[serde(default)]
+    target_url: Option<String>,
+    #[serde(default)]
+    launch_hint: Option<String>,
+    #[serde(default)]
+    target_node: Option<String>,
+}
+
+async fn invoke_project_agent(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<InvokeProjectAgentReq>,
+) -> impl IntoResponse {
+    match bridge
+        .invoke_agent_profile(
+            req.project_id,
+            req.profile_id,
+            req.directive,
+            req.harness_override,
+            req.model_override,
+            req.target_url,
+            req.launch_hint,
+            req.target_node,
+        )
+        .await
+    {
+        Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
 }

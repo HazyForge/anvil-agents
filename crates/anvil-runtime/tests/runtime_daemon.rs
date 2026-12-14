@@ -2492,6 +2492,9 @@ async fn scheduled_pm_asking_question_re_routes_reply_deterministically_and_sche
             target_url: Some("http://127.0.0.1:5173".into()),
             launch_hint: None,
             target_node: None,
+            profile_id: None,
+            harness_override: None,
+            model_override: None,
         },
     );
     let saved_trier = rt.registry().upsert_scheduled_task(trier_task).await.unwrap();

@@ -26,6 +26,7 @@ import { ChatWidgetList, parseChatWidgets, parseQuestionPromptObject } from "./C
 import { ContextsPanel } from "./ContextsPanel";
 import { SchedulerPanel } from "./SchedulerPanel";
 import { GoalsPanel } from "./GoalsPanel";
+import { AgentHallPanel } from "./AgentHallPanel";
 import {
   OpsCodeInlineChatStream,
   OpsCodeTabView,
@@ -1745,8 +1746,12 @@ export default function App() {
   const [adminMenuOpen, setAdminMenuOpen] = useState(false);
   const adminMenuRef = useRef<HTMLDivElement | null>(null);
   const [devToolsModalOpen, setDevToolsModalOpen] = useState(false);
-  const [automationSubTab, setAutomationSubTab] = useState<"schedules" | "goals">(
-    initialLayoutPrefs.automationSubTab === "schedules" ? "schedules" : "goals"
+  const [automationSubTab, setAutomationSubTab] = useState<"schedules" | "goals" | "agents">(
+    initialLayoutPrefs.automationSubTab === "schedules"
+      ? "schedules"
+      : initialLayoutPrefs.automationSubTab === "agents"
+        ? "agents"
+        : "goals"
   );
 
   const [renderScene, setRenderScene] = useState<RenderScene | null>(null);
@@ -2299,7 +2304,11 @@ export default function App() {
     setConveyorMotion(loaded.conveyorMotion);
     setStackBuilderEvents(loaded.stackBuilderEvents);
     setShowParallelTracks(loaded.showParallelTracks);
-    if (loaded.automationSubTab === "schedules" || loaded.automationSubTab === "goals") {
+    if (
+      loaded.automationSubTab === "schedules" ||
+      loaded.automationSubTab === "goals" ||
+      loaded.automationSubTab === "agents"
+    ) {
       setAutomationSubTab(loaded.automationSubTab);
     }
   }, [layoutUserScope, showcaseMode, liveIsoMode, initialUrlParams.view]);
@@ -6901,9 +6910,10 @@ export default function App() {
               <div className="wb-fullscreen-view">
                 <header className="wb-view-header">
                   <div>
-                    <h2>Automation · Goal Director &amp; Schedules</h2>
+                    <h2>Automation · Goals, Schedules &amp; Agent Hall</h2>
                     <p className="wb-muted">
-                      Manage autonomous goals, dispatch approvals/vetoes, and recurring schedules.
+                      Manage autonomous goals, recurring schedules, and hand-tailored vs PM-created
+                      Agent Hall personas (including multi-model Human Triers).
                     </p>
                   </div>
                   <div className="wb-subtabs inline">
@@ -6927,6 +6937,16 @@ export default function App() {
                     >
                       Schedules ({armedSchedulesCount})
                     </button>
+                    <button
+                      type="button"
+                      className={automationSubTab === "agents" ? "active" : ""}
+                      onClick={() => {
+                        setAutomationSubTab("agents");
+                        setSchedulesRefreshNonce((n) => n + 1);
+                      }}
+                    >
+                      Agent Hall
+                    </button>
                   </div>
                 </header>
                 <div className="wb-view-scroll">
@@ -6938,6 +6958,14 @@ export default function App() {
                       onFocusGoalDirectorOnMap={() => focusIsoFromAnywhere("goal_director")}
                       onToast={showToast}
                       onOverviewChanged={applyGoalsOverviewState}
+                    />
+                  ) : automationSubTab === "agents" ? (
+                    <AgentHallPanel
+                      connected={connectedToRustServer}
+                      projects={globalContext.projects}
+                      refreshVersion={schedulesRefreshNonce}
+                      onFocusAgentHallOnMap={() => focusIsoFromAnywhere("agent_hall")}
+                      onToast={showToast}
                     />
                   ) : (
                     <SchedulerPanel

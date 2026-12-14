@@ -12,8 +12,9 @@ use anvil_categorizer::{
 };
 use anvil_messages::{BurstId, DEFAULT_CHAT_DESTINATION, HistoryStore};
 use anvil_projects::{
-    AgentProfile, AgentTrigger, ContextPolicy, DEFAULT_MASTER_PAIR_SPEC, GLOBAL_AGENT_SCOPE,
-    HUMAN_TRIER_AGENT_NAME, HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseState,
+    AgentKind, AgentOrigin, AgentProfile, AgentTrigger, ContextPolicy, DEFAULT_MASTER_PAIR_SPEC,
+    GLOBAL_AGENT_SCOPE, HUMAN_TRIER_AGENT_NAME, HarnessKind, LOCAL_WORKER_ID, LeaseAccess,
+    LeaseState,
     MasterHarnessSpec, NewWorkItem, NodePlacementDecision, ProjectId, ProjectRegistry,
     ProjectSignalPacket, ProjectSignalSourceKind, PropertyState, ScheduleTarget, ScheduledTask,
     StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
@@ -61,6 +62,18 @@ pub struct ProjectHumanTrierRequest {
     /// Optional linked stack `WorkItemId`s (e.g. `["wi-4"]`) when executing a stack-queued
     /// Human Trier QA review checkpoint (`agent_name="human_trier"`).
     pub work_ids: Vec<String>,
+    /// Optional harness override (`"native"`, `"codex"`, `"claude"`, `"agy"`, `"pi"`, `"master"`).
+    pub harness_override: Option<String>,
+    /// Optional model override (any model big or small, smart or dumb).
+    pub model_override: Option<String>,
+    /// Optional Agent Hall Human Trier profile ID.
+    pub profile_id: Option<String>,
+    /// Optional persona display name.
+    pub persona_name: Option<String>,
+    /// Optional persona-specific black-box testing instructions.
+    pub persona_instructions: Option<String>,
+    /// Optional authorship provenance (`"operator"`, `"project_manager"`, `"builtin"`).
+    pub origin: Option<String>,
     /// `"async_packet"` (default & recommended — runs in background and docks its Feedback Packet
     /// back into this project's PM Inbox Queue as `ProjectSignalSourceKind::HumanTrier`) or `"sync"`.
     pub delivery_mode: String,
@@ -1973,7 +1986,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             );
         }
 
-        // --- 2c. Floor Specialist Agent Invocation (Hub-and-Spoke) ---
+        // --- 2c. Floor Specialist / Human Trier Agent Invocation (Hub-and-Spoke) ---
         if tool_scope.includes(ProjectManagerTool::InvokeAgent) {
             let reg = registry.clone();
             let pid = project_id.clone();
@@ -1983,6 +1996,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let hist_opt = self.history.clone();
             let browser_mcp_opt = self.browser_mcp.clone();
             let spec_dest = active_chat_dest.clone();
+            let trier_port_for_invoke = self.human_trier.clone();
             let ev_tx = events.clone();
             builder = builder.tool_fn(
                 spec_for(
@@ -1992,16 +2006,25 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "properties": {
                             "profile_id": {
                                 "type": "string",
-                                "description": "Configured Floor Specialist Agent profile ID (see Configured Specialist Floor Agents)"
+                                "description": "Configured Agent Hall profile ID (either a Read-Only Specialist or a Human Trier user persona)"
                             },
                             "task": {
                                 "type": "string",
-                                "description": "Focused job request or question for this specialist agent"
+                                "description": "Focused job request, user journey to try, or question for this agent"
                             },
                             "target_harness": {
                                 "type": ["string", "null"],
                                 "enum": ["pi", "codex", "claude", "agy", "master", null],
                                 "description": "Optional builder harness whose work/worktree is being audited or checked"
+                            },
+                            "harness_override": {
+                                "type": ["string", "null"],
+                                "enum": ["native", "codex", "claude", "agy", "pi", "master", null],
+                                "description": "Optional per-run harness override (lets you run a Human Trier or specialist across different models/quota pools)"
+                            },
+                            "model_override": {
+                                "type": ["string", "null"],
+                                "description": "Optional per-run model override (e.g. 'gpt-6-luna', 'claude-haiku-5-5', 'gemini-3.5-flash-lite', 'gemini-4-neon-high', 'gpt-6.3-astra', 'local/<model>')"
                             }
                         },
                         "required": ["profile_id", "task"],
@@ -2017,6 +2040,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let hist_opt = hist_opt.clone();
                     let browser_mcp_opt = browser_mcp_opt.clone();
                     let spec_dest = spec_dest.clone();
+                    let trier_port_for_invoke = trier_port_for_invoke.clone();
                     let ev_tx = ev_tx.clone();
                     async move {
                         let profile_id = args["profile_id"].as_str().unwrap_or("").trim().to_string();
@@ -2026,7 +2050,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "invoke_agent requires non-empty `profile_id` and `task`",
                             ));
                         }
-                        let Some(profile) = reg
+                        let Some(mut profile) = reg
                             .get_agent_profile(&pid, &profile_id)
                             .await
                             .ok()
@@ -2048,6 +2072,74 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             return Ok(ToolOutput::error(format!(
                                 "agent profile `{profile_id}` is currently disabled"
                             )));
+                        }
+                        let harness_override = args["harness_override"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let model_override = args["model_override"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+
+                        // Human Trier personas on the Agent Hall route straight into the real
+                        // black-box Human Trier engine so they run the live app like a human user!
+                        if profile.is_human_trier() {
+                            let Some(port) = trier_port_for_invoke else {
+                                return Ok(ToolOutput::error(format!(
+                                    "agent profile `{profile_id}` is a Human Trier persona, but the Human Trier bridge is not attached"
+                                )));
+                            };
+                            let req = ProjectHumanTrierRequest {
+                                project_id: pid.clone(),
+                                goal: task,
+                                target_url: profile.target_url.clone(),
+                                launch_hint: profile.launch_hint.clone(),
+                                target_node: None,
+                                focus_areas: Vec::new(),
+                                question: None,
+                                work_ids: Vec::new(),
+                                harness_override: harness_override
+                                    .or_else(|| profile.harness.map(|h| h.as_str().to_string())),
+                                model_override: model_override.or_else(|| profile.model.clone()),
+                                profile_id: Some(profile.id.clone()),
+                                persona_name: Some(profile.name.clone()),
+                                persona_instructions: Some(profile.job_instructions.clone()),
+                                origin: Some(profile.origin.as_str().to_string()),
+                                delivery_mode: "async_packet".to_string(),
+                            };
+                            return match port.dispatch_human_trier(req, &ev_tx).await {
+                                Ok(report) => Ok(ToolOutput::text(
+                                    serde_json::to_string_pretty(&json!({
+                                        "ok": true,
+                                        "agent_kind": "human_trier",
+                                        "origin": profile.origin.as_str(),
+                                        "profile_id": profile.id,
+                                        "packet_id": report.packet_id,
+                                        "dispatched_async": report.dispatched_async,
+                                        "verdict": report.verdict,
+                                        "model": report.model,
+                                        "summary": report.summary,
+                                    }))
+                                    .unwrap_or(report.summary),
+                                )),
+                                Err(err) => Ok(ToolOutput::error(format!(
+                                    "invoke_agent human_trier `{profile_id}` failed: {err}"
+                                ))),
+                            };
+                        }
+
+                        if let Some(ref ho) = harness_override {
+                            if ho.eq_ignore_ascii_case("native") {
+                                profile.harness = None;
+                            } else if let Some(parsed) = HarnessKind::parse_loose(ho) {
+                                profile.harness = Some(parsed);
+                            }
+                        }
+                        if let Some(ref mo) = model_override {
+                            profile.model = Some(mo.clone());
                         }
                         let target_harness = args["target_harness"]
                             .as_str()
@@ -2128,7 +2220,20 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "job_instructions": {
                                 "type": ["string", "null"],
-                                "description": "Focused system instructions defining this specialist's job, evidence criteria, and how it should use `propose_work_item` and `submit_report`."
+                                "description": "Focused system instructions defining this specialist's job or Human Trier user persona, evidence criteria, and output rules."
+                            },
+                            "agent_kind": {
+                                "type": ["string", "null"],
+                                "enum": ["specialist", "human_trier", null],
+                                "description": "'specialist' (default: read-only code/web research agent) or 'human_trier' (black-box user persona that runs the live app/UI/CLI as a real human user on any model and deploys Feedback Packets to your Docking Pad)."
+                            },
+                            "target_url": {
+                                "type": ["string", "null"],
+                                "description": "Optional default starting URL when `agent_kind='human_trier'` (e.g. 'http://127.0.0.1:8080/')."
+                            },
+                            "launch_hint": {
+                                "type": ["string", "null"],
+                                "description": "Optional default app launch command when `agent_kind='human_trier'` (e.g. './scripts/serve-dist.py --host 127.0.0.1 --port 8080')."
                             },
                             "harness": {
                                 "type": ["string", "null"],
@@ -2213,9 +2318,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                                 json!({
                                                     "profile_id": p.id,
                                                     "name": p.name,
+                                                    "origin": p.origin.as_str(),
+                                                    "created_by_project": p.created_by_project,
+                                                    "agent_kind": p.agent_kind.as_str(),
                                                     "enabled": p.enabled,
                                                     "harness": p.harness.map(|h| h.as_str()).unwrap_or("native"),
                                                     "model": p.model,
+                                                    "target_url": p.target_url,
+                                                    "launch_hint": p.launch_hint,
                                                     "allowed_tools": p.allowed_tools,
                                                     "process_contexts": p.process_contexts,
                                                     "bound_projects": p.bound_projects,
@@ -2254,6 +2364,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         "agent profile `{profile_id}` not found on `{pid}`"
                                     )));
                                 };
+                                if existing.is_operator_authored() {
+                                    return Ok(ToolOutput::error(format!(
+                                        "agent profile `{profile_id}` is hand-tailored by the operator (`origin=operator`) and cannot be {action}d by a Project Manager LLM — invoke or schedule it read-only, or create your own PM-authored profile under a distinct ID."
+                                    )));
+                                }
                                 existing.enabled = action == "resume";
                                 existing.updated_at = chrono::Utc::now();
                                 match reg.upsert_agent_profile(existing).await {
@@ -2276,6 +2391,17 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     return Ok(ToolOutput::error(
                                         "manage_agent_profile(action='delete') requires `profile_id`",
                                     ));
+                                }
+                                if let Some(existing_del) = reg
+                                    .get_agent_profile(&pid, &profile_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    && existing_del.is_operator_authored()
+                                {
+                                    return Ok(ToolOutput::error(format!(
+                                        "agent profile `{profile_id}` is hand-tailored by the operator (`origin=operator`) and cannot be deleted by a Project Manager LLM."
+                                    )));
                                 }
                                 let mut deleted = reg
                                     .delete_agent_profile(&pid, &profile_id)
@@ -2325,6 +2451,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     .ok()
                                     .flatten();
 
+                                if let Some(ref ex) = existing
+                                    && ex.is_operator_authored()
+                                {
+                                    return Ok(ToolOutput::error(format!(
+                                        "agent profile `{effective_id}` is hand-tailored by the operator (`origin=operator`) and protected from Project Manager modification — you may invoke or schedule it as-is, or create a new PM-authored profile under a distinct `profile_id`."
+                                    )));
+                                }
+
                                 let name = if !raw_name.is_empty() {
                                     raw_name.to_string()
                                 } else if let Some(ref ex) = existing {
@@ -2364,9 +2498,18 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     name,
                                     description,
                                     job_instructions,
-                                );
+                                )
+                                .with_origin(AgentOrigin::ProjectManager, Some(pid.to_string()));
                                 if let Some(ref ex) = existing {
                                     profile.created_at = ex.created_at;
+                                    profile.origin = ex.origin;
+                                    profile.created_by_project = ex
+                                        .created_by_project
+                                        .clone()
+                                        .or_else(|| Some(pid.to_string()));
+                                    profile.agent_kind = ex.agent_kind;
+                                    profile.target_url = ex.target_url.clone();
+                                    profile.launch_hint = ex.launch_hint.clone();
                                     profile.bound_projects = ex.bound_projects.clone();
                                     profile.skills = ex.skills.clone();
                                     profile.process_contexts = ex.process_contexts.clone();
@@ -2381,6 +2524,32 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         "project-stacks".to_string(),
                                         "schedule-self-tune".to_string(),
                                     ];
+                                }
+
+                                if let Some(kind_raw) =
+                                    args.get("agent_kind").and_then(|v| v.as_str())
+                                {
+                                    if let Some(parsed) = AgentKind::parse_loose(kind_raw) {
+                                        profile.agent_kind = parsed;
+                                    } else {
+                                        return Ok(ToolOutput::error(format!(
+                                            "unsupported agent_kind `{kind_raw}` (expected specialist|human_trier)"
+                                        )));
+                                    }
+                                }
+                                if let Some(url_val) = args.get("target_url") {
+                                    profile.target_url = url_val
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string);
+                                }
+                                if let Some(hint_val) = args.get("launch_hint") {
+                                    profile.launch_hint = hint_val
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string);
                                 }
 
                                 if scope == "global" {
@@ -2843,6 +3012,21 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         target_url,
                                         launch_hint,
                                         target_node,
+                                        profile_id: args["target_agent_id"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string),
+                                        harness_override: args["required_harness"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string),
+                                        model_override: args["required_model"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string),
                                     }
                                 } else {
                                     match args["target_agent_id"]
@@ -2950,6 +3134,19 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "directive": {
                                 "type": "string",
                                 "description": "Self-contained ops request describing what System Ops should inspect, fix, or verify on the target node before you proceed."
+                            },
+                            "profile_id": {
+                                "type": ["string", "null"],
+                                "description": "Optional Agent Hall Human Trier persona profile ID (inherits its persona instructions, default URL/launch hint, and model/harness)."
+                            },
+                            "harness_override": {
+                                "type": ["string", "null"],
+                                "enum": ["native", "codex", "claude", "agy", "pi", "master", null],
+                                "description": "Optional harness override so you can test as a user with ANY model family ('claude', 'agy', 'pi', 'codex', 'native')."
+                            },
+                            "model_override": {
+                                "type": ["string", "null"],
+                                "description": "Optional model override for this Human Trier pass — works with big or small, smart or dumb models (e.g. 'gpt-6-luna', 'claude-haiku-5-5', 'gemini-3.5-flash-lite', 'gemini-4-neon-high', 'gpt-6.3-astra', 'local/<model>')."
                             },
                             "delivery_mode": {
                                 "type": ["string", "null"],
@@ -3080,6 +3277,19 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "question": {
                                 "type": ["string", "null"],
                                 "description": "Optional concrete question you want the Human Trier to answer by actually trying the software."
+                            },
+                            "profile_id": {
+                                "type": ["string", "null"],
+                                "description": "Optional Agent Hall Human Trier persona profile ID (inherits its persona instructions, default URL/launch hint, and model/harness)."
+                            },
+                            "harness_override": {
+                                "type": ["string", "null"],
+                                "enum": ["native", "codex", "claude", "agy", "pi", "master", null],
+                                "description": "Optional harness override so you can test as a user with ANY model family ('claude', 'agy', 'pi', 'codex', 'native')."
+                            },
+                            "model_override": {
+                                "type": ["string", "null"],
+                                "description": "Optional model override for this Human Trier pass — works with big or small, smart or dumb models (e.g. 'gpt-6-luna', 'claude-haiku-5-5', 'gemini-3.5-flash-lite', 'gemini-4-neon-high', 'gpt-6.3-astra', 'local/<model>')."
                             },
                             "delivery_mode": {
                                 "type": ["string", "null"],
@@ -3216,15 +3426,55 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             }
                         }
 
+                        let profile_id_arg = args["profile_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let profile_opt = match profile_id_arg.as_deref() {
+                            Some(id) => reg.get_agent_profile(&pid, id).await.ok().flatten(),
+                            None => None,
+                        };
+                        let harness_override = args["harness_override"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or_else(|| {
+                                profile_opt
+                                    .as_ref()
+                                    .and_then(|p| p.harness.map(|h| h.as_str().to_string()))
+                            });
+                        let model_override = args["model_override"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or_else(|| profile_opt.as_ref().and_then(|p| p.model.clone()));
+                        let effective_target_url = target_url
+                            .or_else(|| profile_opt.as_ref().and_then(|p| p.target_url.clone()));
+                        let effective_launch_hint = launch_hint
+                            .or_else(|| profile_opt.as_ref().and_then(|p| p.launch_hint.clone()));
+
                         let req = ProjectHumanTrierRequest {
                             project_id: pid.clone(),
                             goal,
-                            target_url,
-                            launch_hint,
+                            target_url: effective_target_url,
+                            launch_hint: effective_launch_hint,
                             target_node: target_node.clone(),
                             focus_areas,
                             question,
                             work_ids: linked_work_ids.clone(),
+                            harness_override,
+                            model_override,
+                            profile_id: profile_opt.as_ref().map(|p| p.id.clone()).or(profile_id_arg),
+                            persona_name: profile_opt.as_ref().map(|p| p.name.clone()),
+                            persona_instructions: profile_opt
+                                .as_ref()
+                                .map(|p| p.job_instructions.clone()),
+                            origin: profile_opt
+                                .as_ref()
+                                .map(|p| p.origin.as_str().to_string()),
                             delivery_mode,
                         };
                         let mut undelivered_coding_ids: Vec<String> = Vec::new();
@@ -5726,7 +5976,8 @@ pub(crate) async fn render_builder_context_snapshot(
     if let Ok(profiles) = registry.list_agent_profiles(project_id).await {
         let enabled: Vec<_> = profiles.into_iter().filter(|p| p.enabled).collect();
         if !enabled.is_empty() {
-            out.push_str("\n## Shared Read-Only Agent Hall Profiles (pass as `target_agent_id` in `schedule_task`, or call via `invoke_agent`)\n");
+            out.push_str("\n## Shared Agent Hall Profiles (pass as `target_agent_id` in `schedule_task`, or call via `invoke_agent` / `dispatch_human_trier(profile_id=...)`)\n");
+            out.push_str("NOTE: `[OPERATOR]` profiles are hand-tailored by the human user — you may invoke or schedule them, NEVER modify/pause/delete them. `[PM]` profiles were created by Project Managers from context and may be refined/retired.\n");
             for p in enabled {
                 let trigger_tags: Vec<String> = p
                     .triggers
@@ -5791,8 +6042,25 @@ pub(crate) async fn render_builder_context_snapshot(
                 } else {
                     format!(" | cmds=[{}]", p.allowed_commands.join(", "))
                 };
+                let origin_badge = match p.origin {
+                    AgentOrigin::Operator => "OPERATOR · hand-tailored".to_string(),
+                    AgentOrigin::ProjectManager => match p.created_by_project.as_deref() {
+                        Some(creator) if !creator.trim().is_empty() => format!("PM · {creator}"),
+                        _ => "PM".to_string(),
+                    },
+                    AgentOrigin::Builtin => "BUILTIN".to_string(),
+                };
+                let kind_badge = if p.is_human_trier() {
+                    "HUMAN_TRIER · runs app as user"
+                } else {
+                    "SPECIALIST"
+                };
+                let url_part = match p.target_url.as_deref() {
+                    Some(u) if !u.trim().is_empty() => format!(" | url={}", u.trim()),
+                    _ => String::new(),
+                };
                 out.push_str(&format!(
-                    "- `{}` ({}) [access={} | triggers=[{}]{model_part}{tools_part}{skills_part}{ctx_part}{cmds_part}] — {}\n",
+                    "- `{}` ({}) [{origin_badge} | {kind_badge} | access={} | triggers=[{}]{model_part}{url_part}{tools_part}{skills_part}{ctx_part}{cmds_part}] — {}\n",
                     p.id,
                     p.name,
                     p.access.as_str(),
@@ -6969,6 +7237,39 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             return Ok(None);
         };
         if !profile.enabled {
+            return Ok(None);
+        }
+
+        // If this Agent Hall profile is a Black-Box Human Trier user persona, dispatch it
+        // straight through the real Human Trier engine (which runs the live app like a human user
+        // on the profile's chosen harness/model and deploys a Feedback Packet to this PM's DOCK).
+        if profile.is_human_trier() {
+            if let Some(ref port) = self.human_trier {
+                let trier_req = ProjectHumanTrierRequest {
+                    project_id: req.project_id.clone(),
+                    goal: req.context_prompt.clone(),
+                    target_url: profile.target_url.clone(),
+                    launch_hint: profile.launch_hint.clone(),
+                    target_node: None,
+                    focus_areas: Vec::new(),
+                    question: None,
+                    work_ids: req.completed_work_ids.clone(),
+                    harness_override: req
+                        .required_harness
+                        .clone()
+                        .or_else(|| profile.harness.map(|h| h.as_str().to_string())),
+                    model_override: req
+                        .required_model
+                        .clone()
+                        .or_else(|| profile.model.clone()),
+                    profile_id: Some(profile.id.clone()),
+                    persona_name: Some(profile.name.clone()),
+                    persona_instructions: Some(profile.job_instructions.clone()),
+                    origin: Some(profile.origin.as_str().to_string()),
+                    delivery_mode: "async_packet".to_string(),
+                };
+                let _ = port.dispatch_human_trier(trier_req, events).await;
+            }
             return Ok(None);
         }
 

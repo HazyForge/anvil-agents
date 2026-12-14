@@ -119,6 +119,17 @@ pub enum ScheduleTarget {
         launch_hint: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_node: Option<String>,
+        /// Optional Agent Hall Human Trier persona profile ID to run (supplies persona instructions,
+        /// origin provenance, and default harness/model/URL).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+        /// Optional harness override (`native`, `codex`, `claude`, `agy`, `pi`, `master`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness_override: Option<String>,
+        /// Optional model override (any model big or small, e.g. `gpt-6-luna`, `claude-haiku-5-5`,
+        /// `gemini-3.5-flash-lite`, `gemini-4-neon-high`, `gpt-6.3-astra`, or `local/<model>`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_override: Option<String>,
     },
     /// Deliver a scheduled asking question from this project's Project Manager into Chat
     /// (`requires_reply = true`) stamped with deterministic `asking_project_id` provenance so the
@@ -456,17 +467,87 @@ impl ProjectSignalPacket {
     }
 }
 
+/// Who authored and owns an [`AgentProfile`] on the Agent Hall.
+///
+/// Clearly differentiates hand-tailored agents designed by the human operator from dynamic
+/// context-driven agents created by a Project Manager LLM, and prevents PMs from silently
+/// overwriting or deleting operator-authored agents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentOrigin {
+    /// Hand-tailored by the human operator (protected from silent PM edits/deletions).
+    #[default]
+    Operator,
+    /// Dynamically created by a Project Manager LLM from project context.
+    ProjectManager,
+    /// System built-in preset.
+    Builtin,
+}
+
+impl AgentOrigin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::ProjectManager => "project_manager",
+            Self::Builtin => "builtin",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "operator" | "user" | "human" | "custom" | "hand_tailored" => Some(Self::Operator),
+            "project_manager" | "pm" | "llm" | "auto" => Some(Self::ProjectManager),
+            "builtin" | "built_in" | "system" => Some(Self::Builtin),
+            _ => None,
+        }
+    }
+}
+
+/// Execution archetype for an [`AgentProfile`] on the Agent Hall.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    /// Read-only code, web, research, or review specialist (runs via `specialist.rs` on native or
+    /// any external worker harness).
+    #[default]
+    Specialist,
+    /// Black-box Human Trier user persona that runs the real application as a human user
+    /// (browser/visual inspection, `run_app_as_user`, observations, and Feedback Packet delivery
+    /// straight to the PM's Docking Pad) on any chosen model/harness (big or small, smart or dumb).
+    HumanTrier,
+}
+
+impl AgentKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Specialist => "specialist",
+            Self::HumanTrier => "human_trier",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "specialist" | "research" | "reviewer" | "read_only" => Some(Self::Specialist),
+            "human_trier" | "trier" | "user_tester" | "qa_user" | "human_user" => {
+                Some(Self::HumanTrier)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Reusable Floor / Specialist Agent profile with a focused job, low-pollution skill/tool
 /// envelope, and hub-and-spoke reporting back to the Project Manager.
 ///
 /// Unlike general coding builders (`codex`, `claude`, `agy`, `pi`) where the PM dynamically
 /// composes skills per task, these lightweight `harness-core` agents each own one specific
 /// recurring job (e.g. Lean 4 proof verification, spec/contract conformance, coding rule
-/// enforcement, release-note drafting, or momentum checks) and pass structured findings
-/// back to the Project Manager so the PM decides how to steer or update builders.
+/// enforcement, release-note drafting, momentum checks, or black-box Human Trier user personas)
+/// and pass structured findings back to the Project Manager so the PM decides how to steer or
+/// update builders.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentProfile {
-    /// Stable slug (`"post-batch-griller"`, `"lean-verifier"`, `"drift-watch"`).
+    /// Stable slug (`"post-batch-griller"`, `"lean-verifier"`, `"world-economy-user-trier"`).
     pub id: String,
     /// Owning scope (`"*"` = shared global read-only agent on the Agent Hall; legacy per-project IDs still deserialize cleanly).
     #[serde(default = "default_global_project_id")]
@@ -474,12 +555,27 @@ pub struct AgentProfile {
     /// Optional subset of project IDs this global agent applies to (empty = reusable across ALL projects).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bound_projects: Vec<String>,
+    /// Authorship provenance: `operator` (hand-tailored by human) vs `project_manager` (created by PM LLM) vs `builtin`.
+    #[serde(default)]
+    pub origin: AgentOrigin,
+    /// When `origin == ProjectManager`, records which project's PM created this agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_project: Option<String>,
+    /// Execution archetype (`specialist` vs `human_trier`).
+    #[serde(default)]
+    pub agent_kind: AgentKind,
     /// Human-readable display name shown in the PM prompt and Iso Studio.
     pub name: String,
     /// Concise 1-2 line description of the agent's job so the PM knows when to invoke it.
     pub description: String,
-    /// Focused system/job instructions defining this agent's opinionated standards and output criteria.
+    /// Focused system/job instructions defining this agent's opinionated standards, persona, and output criteria.
     pub job_instructions: String,
+    /// Optional default URL when `agent_kind == HumanTrier` (e.g. `"http://127.0.0.1:8080/"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_url: Option<String>,
+    /// Optional default launch command hint when `agent_kind == HumanTrier` (e.g. `"./scripts/serve-dist.py --host 127.0.0.1 --port 8080"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_hint: Option<String>,
     /// Lease/workspace access mode (`ReadOnly` by default so it runs concurrently with builders).
     #[serde(default = "default_profile_access")]
     pub access: LeaseAccess,
@@ -557,9 +653,14 @@ impl AgentProfile {
             id: sanitize_profile_id(&id.into()),
             project_id: project_id.into(),
             bound_projects: Vec::new(),
+            origin: AgentOrigin::Operator,
+            created_by_project: None,
+            agent_kind: AgentKind::Specialist,
             name: name.into().trim().to_string(),
             description: description.into().trim().to_string(),
             job_instructions: job_instructions.into().trim().to_string(),
+            target_url: None,
+            launch_hint: None,
             access: LeaseAccess::ReadOnly,
             context_policy: ContextPolicy::Strict,
             skills: Vec::new(),
@@ -690,6 +791,41 @@ impl AgentProfile {
         let trimmed = m.trim();
         self.model = (!trimmed.is_empty()).then(|| trimmed.to_string());
         self
+    }
+
+    pub fn with_origin(mut self, origin: AgentOrigin, created_by_project: Option<String>) -> Self {
+        self.origin = origin;
+        self.created_by_project = created_by_project;
+        self
+    }
+
+    pub fn with_agent_kind(mut self, kind: AgentKind) -> Self {
+        self.agent_kind = kind;
+        self
+    }
+
+    pub fn with_trier_target(
+        mut self,
+        target_url: Option<String>,
+        launch_hint: Option<String>,
+    ) -> Self {
+        self.target_url = target_url.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+        self.launch_hint = launch_hint.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+        self
+    }
+
+    pub fn is_human_trier(&self) -> bool {
+        self.agent_kind == AgentKind::HumanTrier
+    }
+
+    pub fn is_operator_authored(&self) -> bool {
+        self.origin == AgentOrigin::Operator
     }
 
     /// Resolve which worker harness should execute this Specialist Agent (`None` = built-in

@@ -657,11 +657,20 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
                 onChange={(e) => setDraft((d) => ({ ...d, target_agent_id: e.target.value }))}
               >
                 <option value="">Select an Agent Hall profile…</option>
-                {globalAgents.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.id} — {a.name}
-                  </option>
-                ))}
+                {globalAgents.map((a) => {
+                  const originTag =
+                    a.origin === "project_manager"
+                      ? `PM${a.created_by_project ? `·${a.created_by_project}` : ""}`
+                      : a.origin === "builtin"
+                        ? "BUILT-IN"
+                        : "YOU";
+                  const kindTag = a.agent_kind === "human_trier" ? "Trier" : "Specialist";
+                  return (
+                    <option key={a.id} value={a.id}>
+                      [{originTag} · {kindTag}] {a.name} ({a.id})
+                    </option>
+                  );
+                })}
               </select>
             </label>
           )}

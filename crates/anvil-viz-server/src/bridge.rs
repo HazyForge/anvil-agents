@@ -7039,6 +7039,41 @@ impl LiveBridge {
             .map_err(|e| e.to_string())
     }
 
+    /// Immediately invoke an Agent Hall profile (Specialist or Human Trier persona) against a
+    /// project, optionally overriding harness/model/URL for testing across any model tier.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_agent_profile(
+        &self,
+        project_id: String,
+        profile_id: String,
+        directive: Option<String>,
+        harness_override: Option<String>,
+        model_override: Option<String>,
+        target_url: Option<String>,
+        launch_hint: Option<String>,
+        target_node: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("daemon client not attached (cannot invoke live Agent Hall profile)".into());
+        };
+        let frame = cli
+            .call(
+                anvil_protocol::ClientRequest::InvokeAgentProfile {
+                    project_id,
+                    profile_id,
+                    directive,
+                    harness_override,
+                    model_override,
+                    target_url,
+                    launch_hint,
+                    target_node,
+                },
+                None,
+            )
+            .await?;
+        parse_daemon_response_json(frame, "InvokeAgentProfile")
+    }
+
     /// Return all persisted per-building LLM model overrides plus the control-plane default model.
     pub async fn get_building_models(&self) -> Result<(BTreeMap<String, String>, String), String> {
         if let Some(ref cli) = self.daemon_client {

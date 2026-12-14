@@ -625,6 +625,29 @@ export const bridgeApi = {
       project_id,
       profile_id,
     }),
+  runProjectAgent: (payload: {
+    project_id: string;
+    profile_id: string;
+    directive?: string | null;
+    harness_override?: string | null;
+    model_override?: string | null;
+    target_url?: string | null;
+    launch_hint?: string | null;
+    target_node?: string | null;
+  }) =>
+    postJson<{
+      ok: boolean;
+      result: {
+        dispatched: boolean;
+        run_id: string;
+        agent_kind: string;
+        origin: string;
+        project_id: string;
+        profile_id: string;
+        harness: string;
+        model?: string | null;
+      };
+    }>("/api/projects/agents/run", payload),
   listProcessContexts: () =>
     getJson<{
       ok: boolean;

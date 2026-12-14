@@ -42,6 +42,20 @@ pub struct HumanTrierRequest {
     /// Optional linked stack `WorkItemId`s (e.g. `["wi-4"]`) when executing a stack-queued
     /// Human Trier QA review checkpoint so the runtime marks them Completed upon packet deploy.
     pub work_ids: Vec<String>,
+    /// Optional explicit harness override (`"native"`, `"codex"`, `"claude"`, `"agy"`, `"pi"`, `"master"`).
+    /// Enables running Human Trier with ANY model family (big or small, smart or dumb).
+    pub harness_override: Option<String>,
+    /// Optional explicit model override (e.g. `"gpt-6-luna"`, `"claude-haiku-5-5"`,
+    /// `"gemini-3.5-flash-lite"`, `"gemini-4-neon-high"`, `"gpt-6.3-astra"`, `"local/qwen2.5:3b"`).
+    pub model_override: Option<String>,
+    /// Optional Agent Hall profile ID when invoked via a hand-tailored or PM-authored Human Trier persona.
+    pub profile_id: Option<String>,
+    /// Optional persona display name (e.g. `"World Economy Curious Novice"`).
+    pub persona_name: Option<String>,
+    /// Optional persona-specific instructions layered on top of the black-box Human Trier contract.
+    pub persona_instructions: Option<String>,
+    /// Optional authorship origin (`"operator"`, `"project_manager"`, `"builtin"`) carried into packets.
+    pub origin: Option<String>,
     /// Whether the Human Trier should automatically deploy its Feedback Packet to the target
     /// project's PM Docking Pad (`DOCK`) upon finishing (defaults to `true`).
     pub auto_deploy_feedback_packet: bool,

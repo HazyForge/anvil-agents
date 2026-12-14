@@ -719,6 +719,25 @@ pub enum ClientRequest {
         project_id: String,
         profile_id: String,
     },
+    /// Immediately invoke an Agent Hall profile (either a Read-Only Specialist or a Black-Box
+    /// Human Trier user persona) against `project_id`, with optional per-run harness/model/URL
+    /// overrides so the operator can test with any model (big or small, smart or dumb).
+    InvokeAgentProfile {
+        project_id: String,
+        profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directive: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness_override: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_override: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_node: Option<String>,
+    },
     FireProjectSignal {
         project_id: String,
         /// `"listener"`, `"timer"`, `"scheduler"`, or `"agent"`.

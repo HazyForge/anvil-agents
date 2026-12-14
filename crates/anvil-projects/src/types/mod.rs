@@ -9,9 +9,9 @@ pub mod work_item;
 pub mod worker;
 
 pub use agent_profile::{
-    AgentProfile, AgentTrigger, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE, ProjectSignalPacket,
-    ProjectSignalSourceKind, ProposedWorkItem, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind,
-    ScheduleTarget, ScheduledTask, SpecialistAgentReport, SpecialistCommandOutcome,
+    AgentKind, AgentOrigin, AgentProfile, AgentTrigger, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE,
+    ProjectSignalPacket, ProjectSignalSourceKind, ProposedWorkItem, SYSTEM_OPS_SCHEDULE_SCOPE,
+    ScheduleKind, ScheduleTarget, ScheduledTask, SpecialistAgentReport, SpecialistCommandOutcome,
     default_specialist_model_for_harness, infer_specialist_harness_from_model, sanitize_profile_id,
 };
 pub use context::{
