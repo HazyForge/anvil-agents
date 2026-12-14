@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { bridgeApi } from "./client";
 import type {
   ExecutionInboxDto,
@@ -14,7 +14,7 @@ interface StructuredInboxQuestion {
   id: string;
   header?: string;
   question?: string;
-  options?: Array<{ id?: string; label?: string; description?: string }>;
+  options?: Array<{ id?: string; label?: string; description?: string; recommended?: boolean }>;
   allow_multiple?: boolean;
   is_secret?: boolean;
 }
@@ -76,6 +76,10 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   onNotify,
 }) => {
   const [filter, setFilter] = useState<"all" | InboxCategory>("all");
+  const [viewMode, setViewMode] = useState<"triage" | "grid">("triage");
+  const [triageIndex, setTriageIndex] = useState(0);
+  const [addressedCount, setAddressedCount] = useState(0);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [busyEntryId, setBusyEntryId] = useState<string | null>(null);
   const [questionDrafts, setQuestionDrafts] = useState<
     Record<string, Record<string, QuestionDraftAnswer>>
@@ -138,6 +142,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
         return next;
       });
       onNotify("Reply sent with routing metadata.");
+      setAddressedCount((c) => c + 1);
       onRefresh();
     } catch (err) {
       onNotify(
@@ -159,9 +164,14 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           header: typeof q.header === "string" ? q.header : undefined,
           question: typeof q.question === "string" ? q.question : undefined,
           options: Array.isArray(q.options)
-            ? (q.options as Array<{ id?: string; label?: string; description?: string }>)
+            ? (q.options as Array<{
+                id?: string;
+                label?: string;
+                description?: string;
+                recommended?: boolean;
+              }>)
             : [],
-          allow_multiple: Boolean(q.allow_multiple),
+          allow_multiple: Boolean(q.multi_select ?? q.allow_multiple),
           is_secret: Boolean(q.is_secret),
         };
       });
@@ -198,6 +208,75 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     if (filter === "all") return entries;
     return entries.filter((e) => e.category === filter);
   }, [inbox, filter]);
+
+  const reviewableInFilter = useMemo(
+    () =>
+      filteredEntries.filter(
+        (e) =>
+          e.category === "completed_awaiting_inspection" &&
+          Boolean(e.project_id) &&
+          Boolean(e.work_item_id)
+      ),
+    [filteredEntries]
+  );
+
+  // Clamp triage index cleanly as items are resolved or filter changes.
+  const clampedTriageIndex =
+    filteredEntries.length === 0
+      ? 0
+      : Math.min(triageIndex, filteredEntries.length - 1);
+
+  useEffect(() => {
+    setTriageIndex(0);
+  }, [filter]);
+
+  useEffect(() => {
+    if (viewMode !== "triage" || filteredEntries.length <= 1) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "]" || (e.altKey && e.key === "ArrowRight")) {
+        e.preventDefault();
+        setTriageIndex((i) => (i + 1) % filteredEntries.length);
+      } else if (e.key === "[" || (e.altKey && e.key === "ArrowLeft")) {
+        e.preventDefault();
+        setTriageIndex((i) => (i - 1 + filteredEntries.length) % filteredEntries.length);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [viewMode, filteredEntries.length]);
+
+  const approveAllReviewed = async () => {
+    if (reviewableInFilter.length === 0 || batchBusy) return;
+    setBatchBusy(true);
+    let okCount = 0;
+    try {
+      for (const entry of reviewableInFilter) {
+        if (!entry.project_id || !entry.work_item_id) continue;
+        await bridgeApi.acknowledgeWorkReview(
+          entry.project_id,
+          entry.work_item_id,
+          true,
+          "Batch approved from Execution Inbox"
+        );
+        okCount += 1;
+      }
+      if (okCount > 0) {
+        setAddressedCount((c) => c + okCount);
+        onNotify(`Approved ${okCount} completed work item${okCount === 1 ? "" : "s"}.`);
+        onRefresh();
+      }
+    } catch (err) {
+      onNotify(
+        `Batch approve failed after ${okCount} item(s): ${err instanceof Error ? err.message : String(err)}`,
+        true
+      );
+      if (okCount > 0) onRefresh();
+    } finally {
+      setBatchBusy(false);
+    }
+  };
 
   const executeAction = async (entry: InboxEntryDto, action: InboxActionDto) => {
     const p = action.payload ?? {};
@@ -296,9 +375,52 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           onNotify("Browser handoff marked complete.");
           break;
         }
+        case "close_browser_handoff": {
+          await bridgeApi.closeBrowserHandoff(String(p.session_id ?? ""));
+          onNotify("Browser handoff closed.");
+          break;
+        }
         case "retry_message": {
-          await bridgeApi.retryMessageProcessing(String(p.message_id ?? ""));
+          await bridgeApi.retryMessageProcessing(
+            String(p.message_id ?? ""),
+            p.destination ? String(p.destination) : undefined
+          );
           onNotify("Retry requested.");
+          break;
+        }
+        case "cancel_work": {
+          const projId = String(p.project_id ?? entry.project_id ?? "");
+          const wid = String(p.work_item_id ?? entry.work_item_id ?? "");
+          if (!projId || !wid) {
+            onNotify("Missing project or work item ID.", true);
+            return;
+          }
+          await bridgeApi.cancel(projId, "Cancelled from Execution Inbox", wid);
+          onNotify(`Cancelled ${wid}.`);
+          break;
+        }
+        case "ask_ops_disk_cleanup": {
+          const nodeLabel = String(p.node_label ?? "local");
+          await bridgeApi.sendMessage(
+            `Please run safe regenerable disk cache & untouched target/ cleanup on ${nodeLabel} and report before/after free GiB.`,
+            "user",
+            "studio"
+          );
+          await bridgeApi
+            .dismissInboxEntry(entry.id, undefined, 7200)
+            .catch(() => {});
+          onNotify(`Requested System Ops safe disk cleanup on ${nodeLabel}.`);
+          break;
+        }
+        case "dismiss_inbox_entry": {
+          const entryId = String(p.entry_id ?? entry.id);
+          const fp = p.fingerprint ? String(p.fingerprint) : undefined;
+          const snooze =
+            typeof p.snooze_secs === "number" && Number.isFinite(p.snooze_secs)
+              ? p.snooze_secs
+              : undefined;
+          await bridgeApi.dismissInboxEntry(entryId, fp, snooze);
+          onNotify(snooze ? "Alert snoozed for 2h." : "Inbox item dismissed.");
           break;
         }
         case "resolve_conflict": {
@@ -404,6 +526,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           return;
         }
       }
+      setAddressedCount((c) => c + 1);
       onRefresh();
     } catch (err) {
       onNotify(
@@ -415,6 +538,255 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     }
   };
 
+  const renderEntryCard = (entry: InboxEntryDto, focused = false) => {
+    const busy = busyEntryId === entry.id;
+    const isQuestion =
+      entry.category === "question_awaiting_answer" &&
+      entry.actions.some((a) => a.kind === "answer_question");
+    const isPendingReply =
+      !isQuestion &&
+      entry.actions.some((a) => a.kind === "open_chat_reply") &&
+      entry.id.startsWith("pending_reply:");
+    const pendingChoices =
+      isPendingReply &&
+      Array.isArray((entry.metadata as Record<string, unknown> | undefined)?.choices)
+        ? ((entry.metadata as Record<string, unknown>).choices as unknown[])
+            .map(String)
+            .filter(Boolean)
+        : [];
+    const parsedQuestions = isQuestion ? parseEntryQuestions(entry) : [];
+    const entryDraft = questionDrafts[entry.id] ?? {};
+    const answerAction = entry.actions.find((a) => a.kind === "answer_question");
+
+    return (
+      <article
+        key={entry.id}
+        className={`wb-inbox-card sev-${entry.severity} ${focused ? "is-triage-focused" : ""}`}
+      >
+        <div className="wb-inbox-card-head">
+          <div className="wb-chip-wrap">
+            <span className={`wb-sev-badge sev-${entry.severity}`}>{entry.severity}</span>
+            <span className="wb-pill-muted">{entry.category.replace(/_/g, " ")}</span>
+            {entry.project_id && <span className="wb-pill-blue">{entry.project_id}</span>}
+          </div>
+          <span className="wb-meta-xs">{fmtTime(entry.created_at)}</span>
+        </div>
+
+        <h3 className="wb-inbox-title">{entry.title}</h3>
+        <p className="wb-inbox-summary">{entry.summary}</p>
+        {entry.detail && (
+          <div className="wb-meta-xs" style={{ overflowWrap: "anywhere" }}>
+            {entry.detail.replace(/https?:\/\/\S+/g, (raw) => {
+              try {
+                const u = new URL(raw);
+                const clean = `${u.origin}${u.pathname}`;
+                return clean.length > 96 ? `${clean.slice(0, 93)}…` : clean;
+              } catch {
+                return raw.length > 96 ? `${raw.slice(0, 93)}…` : raw;
+              }
+            })}
+          </div>
+        )}
+
+        {isQuestion && (
+          <div className="wb-inline-reply-box">
+            {parsedQuestions.map((q, qIdx) => {
+              const qDraft = entryDraft[q.id] ?? { selected: [], other_text: "" };
+              const opts = (q.options ?? []).filter((o) => o.label || o.id);
+              return (
+                <div
+                  key={q.id}
+                  style={{
+                    display: "grid",
+                    gap: 6,
+                    paddingTop: qIdx > 0 ? 8 : 0,
+                    borderTop: qIdx > 0 ? "1px solid #e2e8f0" : undefined,
+                  }}
+                >
+                  {(parsedQuestions.length > 1 || q.header || q.question) && (
+                    <div className="wb-meta-xs" style={{ fontWeight: 600, color: "#0f172a" }}>
+                      {q.header ? `${q.header}: ` : ""}
+                      {q.question || `Question ${qIdx + 1}`}
+                      {q.allow_multiple ? " (select multiple)" : ""}
+                      {q.is_secret ? " (secret)" : ""}
+                    </div>
+                  )}
+                  {opts.length > 0 && (
+                    <div className="wb-chip-wrap">
+                      {opts.map((opt) => {
+                        const optVal = opt.label || opt.id || "";
+                        const isPicked = qDraft.selected.includes(optVal);
+                        return (
+                          <button
+                            key={opt.id || optVal}
+                            type="button"
+                            className={isPicked ? "btn-primary-sm" : "btn-link-chip"}
+                            title={opt.description || optVal}
+                            onClick={() =>
+                              updateQuestionDraft(entry.id, q.id, (cur) => {
+                                if (q.allow_multiple) {
+                                  const nextSel = cur.selected.includes(optVal)
+                                    ? cur.selected.filter((x) => x !== optVal)
+                                    : [...cur.selected, optVal];
+                                  return { ...cur, selected: nextSel };
+                                }
+                                return {
+                                  ...cur,
+                                  selected: cur.selected.includes(optVal) ? [] : [optVal],
+                                };
+                              })
+                            }
+                          >
+                            {isPicked ? "✓ " : ""}
+                            {optVal}
+                            {opt.recommended ? " ★" : ""}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <input
+                    type={q.is_secret ? "password" : "text"}
+                    className="wb-input"
+                    autoComplete={q.is_secret ? "off" : undefined}
+                    value={qDraft.other_text}
+                    onChange={(e) =>
+                      updateQuestionDraft(entry.id, q.id, (cur) => ({
+                        ...cur,
+                        other_text: e.target.value,
+                      }))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && parsedQuestions.length === 1 && answerAction) {
+                        e.preventDefault();
+                        void executeAction(entry, answerAction);
+                      }
+                    }}
+                    placeholder={
+                      q.is_secret
+                        ? "Enter secret value (masked)..."
+                        : opts.length > 0
+                          ? "Or type a custom answer..."
+                          : "Type your answer directly..."
+                    }
+                  />
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {isPendingReply && (
+          <div className="wb-inline-reply-box">
+            {pendingChoices.length > 0 && (
+              <div className="wb-chip-wrap" style={{ marginBottom: 6 }}>
+                {pendingChoices.map((choice, cIdx) => (
+                  <button
+                    key={`${entry.id}-ch-${cIdx}`}
+                    type="button"
+                    disabled={busy}
+                    className={cIdx === 0 ? "btn-primary-sm" : "btn-link-chip"}
+                    onClick={() => void submitPendingInlineReply(entry, choice)}
+                  >
+                    {choice}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                type="text"
+                className="wb-input"
+                style={{ flex: 1 }}
+                value={pendingReplyDrafts[entry.id] ?? ""}
+                onChange={(e) =>
+                  setPendingReplyDrafts((prev) => ({
+                    ...prev,
+                    [entry.id]: e.target.value,
+                  }))
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void submitPendingInlineReply(entry, pendingReplyDrafts[entry.id] ?? "");
+                  }
+                }}
+                placeholder={
+                  pendingChoices.length > 0
+                    ? "Or type a custom tagged reply…"
+                    : "Type a direct tagged reply…"
+                }
+              />
+              <button
+                type="button"
+                className="btn-primary-sm"
+                disabled={busy || !(pendingReplyDrafts[entry.id] ?? "").trim()}
+                onClick={() =>
+                  void submitPendingInlineReply(entry, pendingReplyDrafts[entry.id] ?? "")
+                }
+              >
+                Send
+              </button>
+            </div>
+          </div>
+        )}
+
+        {reopenOpenId === entry.id && (
+          <div className="wb-inline-reply-box">
+            <input
+              type="text"
+              className="wb-input"
+              value={reopenDrafts[entry.id] ?? ""}
+              onChange={(e) =>
+                setReopenDrafts((prev) => ({
+                  ...prev,
+                  [entry.id]: e.target.value,
+                }))
+              }
+              placeholder="Why is this work being reopened?"
+            />
+          </div>
+        )}
+
+        <div className="wb-inbox-actions">
+          {entry.actions.map((act, idx) => (
+            <button
+              key={`${act.kind}-${idx}`}
+              type="button"
+              disabled={busy}
+              className={
+                act.style === "primary"
+                  ? "btn-primary-sm"
+                  : act.style === "danger"
+                    ? "btn-danger-sm"
+                    : "btn-secondary-sm"
+              }
+              onClick={() => void executeAction(entry, act)}
+            >
+              {act.kind === "reopen_work" && reopenOpenId === entry.id
+                ? "Confirm Reopen"
+                : act.label}
+            </button>
+          ))}
+          {entry.iso_node_id && (
+            <button
+              type="button"
+              className="btn-ghost-xs"
+              onClick={() => onFocusIsoNode(entry.iso_node_id!)}
+            >
+              Show in Factory
+            </button>
+          )}
+        </div>
+      </article>
+    );
+  };
+
+  const focusedEntry = filteredEntries[clampedTriageIndex] ?? null;
+  const totalWithAddressed = filteredEntries.length + addressedCount;
+  const progressPct =
+    totalWithAddressed > 0 ? Math.round((addressedCount / totalWithAddressed) * 100) : 100;
+
   return (
     <div className="wb-fullscreen-view">
       <header className="wb-view-header">
@@ -425,6 +797,38 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           </p>
         </div>
         <div className="wb-header-stats">
+          <div className="wb-mode-toggle" role="tablist" aria-label="Inbox layout">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "triage"}
+              className={viewMode === "triage" ? "active" : ""}
+              onClick={() => setViewMode("triage")}
+              title="Go through items one by one swiftly with auto-advance ([ / ] to skip)"
+            >
+              Swift Triage
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "grid"}
+              className={viewMode === "grid" ? "active" : ""}
+              onClick={() => setViewMode("grid")}
+            >
+              All Cards
+            </button>
+          </div>
+          {reviewableInFilter.length >= 2 && (
+            <button
+              type="button"
+              className="btn-primary-sm"
+              disabled={batchBusy}
+              onClick={() => void approveAllReviewed()}
+              title="Approve all completed work items awaiting inspection in this view"
+            >
+              {batchBusy ? "Approving…" : `✓ Approve All (${reviewableInFilter.length})`}
+            </button>
+          )}
           <span className="wb-pill-muted">{inbox?.total_count ?? 0} total</span>
           {(inbox?.critical_count ?? 0) > 0 && (
             <span className="wb-pill-danger">{inbox!.critical_count} critical</span>
@@ -465,251 +869,89 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           <div className="wb-empty-hero">
             <h3>Inbox zero</h3>
             <p className="wb-muted">
-              No items currently require attention in this category.
+              {addressedCount > 0
+                ? `All clear — you addressed ${addressedCount} item${addressedCount === 1 ? "" : "s"} in this sweep.`
+                : "No items currently require attention in this category."}
             </p>
+          </div>
+        ) : viewMode === "triage" && focusedEntry ? (
+          <div className="wb-triage-shell">
+            <div className="wb-triage-bar">
+              <div className="wb-triage-meta">
+                <strong>
+                  Item {clampedTriageIndex + 1} of {filteredEntries.length}
+                </strong>
+                {addressedCount > 0 && (
+                  <span className="wb-pill-ok">{addressedCount} addressed</span>
+                )}
+                <span className="wb-meta-xs">Use [ / ] to skip · actions auto-advance</span>
+              </div>
+              <div className="wb-triage-nav">
+                <button
+                  type="button"
+                  className="btn-secondary-sm"
+                  disabled={filteredEntries.length <= 1}
+                  onClick={() =>
+                    setTriageIndex(
+                      (clampedTriageIndex - 1 + filteredEntries.length) % filteredEntries.length
+                    )
+                  }
+                >
+                  ← Prev
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary-sm"
+                  disabled={filteredEntries.length <= 1}
+                  onClick={() =>
+                    setTriageIndex((clampedTriageIndex + 1) % filteredEntries.length)
+                  }
+                >
+                  Skip →
+                </button>
+              </div>
+            </div>
+            <div className="wb-triage-progress" aria-hidden="true">
+              <div
+                className="wb-triage-progress-fill"
+                style={{ width: `${Math.max(4, progressPct)}%` }}
+              />
+            </div>
+
+            <div className="wb-triage-card-wrap">{renderEntryCard(focusedEntry, true)}</div>
+
+            {filteredEntries.length > 1 && (
+              <div className="wb-triage-queue">
+                <div className="wb-meta-xs" style={{ fontWeight: 700, marginBottom: 6 }}>
+                  Up Next ({filteredEntries.length - 1} remaining)
+                </div>
+                <div className="wb-triage-queue-list">
+                  {filteredEntries.map((item, idx) => {
+                    if (idx === clampedTriageIndex) return null;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`wb-triage-queue-item sev-${item.severity}`}
+                        onClick={() => setTriageIndex(idx)}
+                      >
+                        <span className={`wb-sev-badge sev-${item.severity}`}>
+                          {item.severity}
+                        </span>
+                        {item.project_id && (
+                          <span className="wb-pill-blue">{item.project_id}</span>
+                        )}
+                        <span className="wb-triage-queue-title">{item.title}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <div className="wb-inbox-grid">
-            {filteredEntries.map((entry) => {
-              const busy = busyEntryId === entry.id;
-              const isQuestion = entry.category === "question_awaiting_answer" &&
-                entry.actions.some((a) => a.kind === "answer_question");
-              const isPendingReply =
-                !isQuestion && entry.actions.some((a) => a.kind === "open_chat_reply");
-              const pendingChoices = isPendingReply && Array.isArray((entry.metadata as Record<string, unknown> | undefined)?.choices)
-                ? ((entry.metadata as Record<string, unknown>).choices as unknown[]).map(String).filter(Boolean)
-                : [];
-              const parsedQuestions = isQuestion ? parseEntryQuestions(entry) : [];
-              const entryDraft = questionDrafts[entry.id] ?? {};
-
-              return (
-                <article
-                  key={entry.id}
-                  className={`wb-inbox-card sev-${entry.severity}`}
-                >
-                  <div className="wb-inbox-card-head">
-                    <div className="wb-chip-wrap">
-                      <span className={`wb-sev-badge sev-${entry.severity}`}>
-                        {entry.severity}
-                      </span>
-                      <span className="wb-pill-muted">
-                        {entry.category.replace(/_/g, " ")}
-                      </span>
-                      {entry.project_id && (
-                        <span className="wb-pill-blue">{entry.project_id}</span>
-                      )}
-                    </div>
-                    <span className="wb-meta-xs">{fmtTime(entry.created_at)}</span>
-                  </div>
-
-                  <h3 className="wb-inbox-title">{entry.title}</h3>
-                  <p className="wb-inbox-summary">{entry.summary}</p>
-                  {entry.detail && (
-                    <div className="wb-meta-xs" style={{ overflowWrap: "anywhere" }}>
-                      {entry.detail.replace(/https?:\/\/\S+/g, (raw) => {
-                        try {
-                          const u = new URL(raw);
-                          const clean = `${u.origin}${u.pathname}`;
-                          return clean.length > 96 ? `${clean.slice(0, 93)}…` : clean;
-                        } catch {
-                          return raw.length > 96 ? `${raw.slice(0, 93)}…` : raw;
-                        }
-                      })}
-                    </div>
-                  )}
-
-                  {isQuestion && (
-                    <div className="wb-inline-reply-box">
-                      {parsedQuestions.map((q, qIdx) => {
-                        const qDraft = entryDraft[q.id] ?? { selected: [], other_text: "" };
-                        const opts = (q.options ?? []).filter((o) => o.label || o.id);
-                        return (
-                          <div
-                            key={q.id}
-                            style={{
-                              display: "grid",
-                              gap: 6,
-                              paddingTop: qIdx > 0 ? 8 : 0,
-                              borderTop: qIdx > 0 ? "1px solid #e2e8f0" : undefined,
-                            }}
-                          >
-                            {(parsedQuestions.length > 1 || q.header || q.question) && (
-                              <div className="wb-meta-xs" style={{ fontWeight: 600, color: "#0f172a" }}>
-                                {q.header ? `${q.header}: ` : ""}
-                                {q.question || `Question ${qIdx + 1}`}
-                                {q.allow_multiple ? " (select multiple)" : ""}
-                                {q.is_secret ? " (secret)" : ""}
-                              </div>
-                            )}
-                            {opts.length > 0 && (
-                              <div className="wb-chip-wrap">
-                                {opts.map((opt) => {
-                                  const optVal = opt.label || opt.id || "";
-                                  const isPicked = qDraft.selected.includes(optVal);
-                                  return (
-                                    <button
-                                      key={opt.id || optVal}
-                                      type="button"
-                                      className={isPicked ? "btn-primary-sm" : "btn-link-chip"}
-                                      title={opt.description || optVal}
-                                      onClick={() =>
-                                        updateQuestionDraft(entry.id, q.id, (cur) => {
-                                          if (q.allow_multiple) {
-                                            const nextSel = cur.selected.includes(optVal)
-                                              ? cur.selected.filter((x) => x !== optVal)
-                                              : [...cur.selected, optVal];
-                                            return { ...cur, selected: nextSel };
-                                          }
-                                          return {
-                                            ...cur,
-                                            selected: cur.selected.includes(optVal) ? [] : [optVal],
-                                          };
-                                        })
-                                      }
-                                    >
-                                      {isPicked ? "✓ " : ""}
-                                      {optVal}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-                            <input
-                              type={q.is_secret ? "password" : "text"}
-                              className="wb-input"
-                              autoComplete={q.is_secret ? "off" : undefined}
-                              value={qDraft.other_text}
-                              onChange={(e) =>
-                                updateQuestionDraft(entry.id, q.id, (cur) => ({
-                                  ...cur,
-                                  other_text: e.target.value,
-                                }))
-                              }
-                              placeholder={
-                                q.is_secret
-                                  ? "Enter secret value (masked)..."
-                                  : opts.length > 0
-                                    ? "Or type a custom answer..."
-                                    : "Type your answer directly..."
-                              }
-                            />
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {isPendingReply && (
-                    <div className="wb-inline-reply-box">
-                      {pendingChoices.length > 0 && (
-                        <div className="wb-chip-wrap" style={{ marginBottom: 6 }}>
-                          {pendingChoices.map((choice, cIdx) => (
-                            <button
-                              key={`${entry.id}-ch-${cIdx}`}
-                              type="button"
-                              disabled={busy}
-                              className={cIdx === 0 ? "btn-primary-sm" : "btn-link-chip"}
-                              onClick={() => void submitPendingInlineReply(entry, choice)}
-                            >
-                              {choice}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <input
-                          type="text"
-                          className="wb-input"
-                          style={{ flex: 1 }}
-                          value={pendingReplyDrafts[entry.id] ?? ""}
-                          onChange={(e) =>
-                            setPendingReplyDrafts((prev) => ({
-                              ...prev,
-                              [entry.id]: e.target.value,
-                            }))
-                          }
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              void submitPendingInlineReply(
-                                entry,
-                                pendingReplyDrafts[entry.id] ?? ""
-                              );
-                            }
-                          }}
-                          placeholder={
-                            pendingChoices.length > 0
-                              ? "Or type a custom tagged reply…"
-                              : "Type a direct tagged reply…"
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="btn-primary-sm"
-                          disabled={busy || !(pendingReplyDrafts[entry.id] ?? "").trim()}
-                          onClick={() =>
-                            void submitPendingInlineReply(
-                              entry,
-                              pendingReplyDrafts[entry.id] ?? ""
-                            )
-                          }
-                        >
-                          Send
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {reopenOpenId === entry.id && (
-                    <div className="wb-inline-reply-box">
-                      <input
-                        type="text"
-                        className="wb-input"
-                        value={reopenDrafts[entry.id] ?? ""}
-                        onChange={(e) =>
-                          setReopenDrafts((prev) => ({
-                            ...prev,
-                            [entry.id]: e.target.value,
-                          }))
-                        }
-                        placeholder="Why is this work being reopened?"
-                      />
-                    </div>
-                  )}
-
-                  <div className="wb-inbox-actions">
-                    {entry.actions.map((act, idx) => (
-                      <button
-                        key={`${act.kind}-${idx}`}
-                        type="button"
-                        disabled={busy}
-                        className={
-                          act.style === "primary"
-                            ? "btn-primary-sm"
-                            : act.style === "danger"
-                              ? "btn-danger-sm"
-                              : "btn-secondary-sm"
-                        }
-                        onClick={() => void executeAction(entry, act)}
-                      >
-                        {act.kind === "reopen_work" && reopenOpenId === entry.id
-                          ? "Confirm Reopen"
-                          : act.label}
-                      </button>
-                    ))}
-                    {entry.iso_node_id && (
-                      <button
-                        type="button"
-                        className="btn-ghost-xs"
-                        onClick={() => onFocusIsoNode(entry.iso_node_id!)}
-                      >
-                        Show in Factory
-                      </button>
-                    )}
-                  </div>
-                </article>
-              );
-            })}
+            {filteredEntries.map((entry) => renderEntryCard(entry, false))}
           </div>
         )}
       </div>

@@ -2313,6 +2313,35 @@ impl DaemonClient {
         }
     }
 
+    pub async fn dismiss_inbox_entry(
+        &self,
+        entry_id: &str,
+        fingerprint: Option<String>,
+        snooze_secs: Option<u64>,
+    ) -> Result<String, String> {
+        match self
+            .call(
+                ClientRequest::DismissInboxEntry {
+                    entry_id: entry_id.to_string(),
+                    fingerprint,
+                    snooze_secs,
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::Ack { message }),
+                ..
+            } => Ok(message),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected dismiss_inbox_entry response: {other:?}")),
+        }
+    }
+
     pub async fn get_work_item_detail(
         &self,
         project_id: &str,

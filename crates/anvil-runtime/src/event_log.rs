@@ -61,6 +61,19 @@ pub struct StoredQuestionPromptRow {
     pub message_id: Option<String>,
 }
 
+/// Recent user message whose processing failed and has not yet been retried (`ANV-16`).
+#[derive(Debug, Clone)]
+pub struct UnresolvedFailedMessage {
+    pub message_id: String,
+    pub destination: String,
+    pub stage: String,
+    pub error: String,
+    pub actionable_hint: String,
+    pub retryable: bool,
+    pub failed_seq: u64,
+    pub failed_at: DateTime<Utc>,
+}
+
 fn sqlite_err(err: rusqlite::Error) -> RuntimeError {
     RuntimeError::Storage(err.to_string())
 }
@@ -371,6 +384,13 @@ impl DaemonStore {
                 work_item_id TEXT NOT NULL,
                 message_id TEXT,
                 delivered_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS inbox_dismissals (
+                entry_id TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL DEFAULT '',
+                expires_at TEXT,
+                dismissed_at TEXT NOT NULL
             );",
         )
         .map_err(sqlite_err)?;
@@ -466,7 +486,8 @@ impl DaemonStore {
                  DELETE FROM placement_decisions;
                  DELETE FROM burst_traces;
                  DELETE FROM workspace_sync_conflicts;
-                 DELETE FROM completion_notifications;",
+                 DELETE FROM completion_notifications;
+                 DELETE FROM inbox_dismissals;",
             )
             .map_err(sqlite_err)?;
             Ok(())
@@ -3295,6 +3316,173 @@ impl DaemonStore {
         })
     }
 
+    /// Persist an operator dismissal or snooze for an Execution Inbox entry (`ANV-16`).
+    pub fn dismiss_inbox_entry(
+        &self,
+        entry_id: &str,
+        fingerprint: Option<&str>,
+        snooze_secs: Option<u64>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let eid = entry_id.trim();
+        if eid.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "entry_id cannot be empty".to_string(),
+            ));
+        }
+        let fp = fingerprint.map(str::trim).unwrap_or("");
+        let expires_at = snooze_secs
+            .filter(|s| *s > 0)
+            .map(|s| format_ts(&(now + Duration::seconds(s.min(86_400 * 30) as i64))));
+        let now_s = format_ts(&now);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO inbox_dismissals (entry_id, fingerprint, expires_at, dismissed_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(entry_id) DO UPDATE SET
+                    fingerprint = excluded.fingerprint,
+                    expires_at = excluded.expires_at,
+                    dismissed_at = excluded.dismissed_at",
+                params![eid, fp, expires_at, now_s],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    /// Load all active (non-expired) inbox entry dismissals keyed by `entry_id -> fingerprint`.
+    pub fn list_active_inbox_dismissals(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT entry_id, fingerprint, expires_at FROM inbox_dismissals")
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(sqlite_err)?;
+            let mut out = std::collections::HashMap::new();
+            for row in rows {
+                let (eid, fp, exp) = row.map_err(sqlite_err)?;
+                if let Some(exp_s) = exp
+                    && parse_ts(&exp_s) <= now
+                {
+                    continue;
+                }
+                out.insert(eid, fp);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Query recent unresolved `MessageProcessingFailed` user messages (failures that have NOT
+    /// been followed by a newer `MessageProcessingRetrying` for the same `message_id`).
+    pub fn list_unresolved_failed_messages(
+        &self,
+        max_age_hours: i64,
+        limit: usize,
+    ) -> Result<Vec<UnresolvedFailedMessage>> {
+        let cutoff = Utc::now() - Duration::hours(max_age_hours.max(1));
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT seq, envelope_json, created_at
+                     FROM daemon_events
+                     WHERE event_kind IN ('message_processing_failed', 'message_processing_retrying')
+                     ORDER BY seq DESC
+                     LIMIT 300",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(sqlite_err)?;
+
+            let mut retried_seq: std::collections::HashMap<String, u64> =
+                std::collections::HashMap::new();
+            let mut latest_fail: std::collections::HashMap<String, UnresolvedFailedMessage> =
+                std::collections::HashMap::new();
+
+            for row in rows {
+                let (seq, json, created_at_s) = row.map_err(sqlite_err)?;
+                let created_at = parse_ts(&created_at_s);
+                let Ok(env) = serde_json::from_str::<DaemonEventEnvelope>(&json) else {
+                    continue;
+                };
+                match env.event {
+                    DaemonEvent::MessageProcessingRetrying { message_id, .. } => {
+                        retried_seq
+                            .entry(message_id)
+                            .and_modify(|prev| *prev = (*prev).max(seq))
+                            .or_insert(seq);
+                    }
+                    DaemonEvent::MessageProcessingFailed {
+                        message_ids,
+                        destination,
+                        stage,
+                        error,
+                        actionable_hint,
+                        retryable,
+                        ..
+                    } => {
+                        if created_at < cutoff {
+                            continue;
+                        }
+                        for mid in message_ids {
+                            if mid.trim().is_empty() {
+                                continue;
+                            }
+                            if latest_fail
+                                .get(&mid)
+                                .is_some_and(|existing| existing.failed_seq >= seq)
+                            {
+                                continue;
+                            }
+                            latest_fail.insert(
+                                mid.clone(),
+                                UnresolvedFailedMessage {
+                                    message_id: mid,
+                                    destination: destination.clone(),
+                                    stage: stage.as_str().to_string(),
+                                    error: error.clone(),
+                                    actionable_hint: actionable_hint.clone(),
+                                    retryable,
+                                    failed_seq: seq,
+                                    failed_at: created_at,
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut out: Vec<UnresolvedFailedMessage> = latest_fail
+                .into_values()
+                .filter(|f| {
+                    retried_seq
+                        .get(&f.message_id)
+                        .is_none_or(|&r_seq| f.failed_seq > r_seq)
+                })
+                .collect();
+            out.sort_by(|a, b| b.failed_seq.cmp(&a.failed_seq));
+            out.truncate(limit.clamp(1, 50));
+            Ok(out)
+        })
+    }
+
     pub fn upsert_intervention(&self, rec: &InterventionRecordDto) -> Result<()> {
         let json = serde_json::to_string(rec)?;
         let created = format_ts(&rec.created_at);
@@ -3625,6 +3813,7 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::GoalDirectorConfigUpdated { .. } => "goal_director_config_updated",
         DaemonEvent::GoalDispatchUpdated { .. } => "goal_dispatch_updated",
         DaemonEvent::GoalDirectorRunStatus { .. } => "goal_director_run_status",
+        DaemonEvent::InboxEntryDismissed { .. } => "inbox_entry_dismissed",
     }
 }
 

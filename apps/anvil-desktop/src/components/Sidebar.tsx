@@ -183,10 +183,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
           type="button"
           className="needs-you-banner"
           onClick={onOpenInbox}
-          title="Open pending replies and browser handoffs"
+          title="Open Execution Inbox — swiftly triage everything needing your attention (Ctrl+I)"
         >
           <span className="needs-you-dot" />
-          <span className="needs-you-label">Needs You ({needsCount})</span>
+          <span className="needs-you-label">
+            Inbox · {needsCount} needs you
+            {(snapshot.attention.critical_attention_count ?? 0) > 0
+              ? ` (${snapshot.attention.critical_attention_count} critical)`
+              : ""}
+          </span>
         </button>
       )}
 

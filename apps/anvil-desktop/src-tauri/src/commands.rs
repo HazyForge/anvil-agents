@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
-    DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto, PeerFsDiffResponse,
-    PeerFsTreeResponse, QuestionAnswerDto, ReplyContextDto,
+    DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto,
+    InterventionActionDto, PeerFsDiffResponse, PeerFsTreeResponse, QuestionAnswerDto,
+    ReconciliationStrategy, ReplyContextDto, WorkspaceSyncResolution,
 };
 use tauri::{AppHandle, State};
 
@@ -65,8 +66,9 @@ pub async fn retry_message(
     app: AppHandle,
     engine: State<'_, Arc<DesktopEngine>>,
     message_id: String,
+    destination: Option<String>,
 ) -> Result<DesktopSnapshot, String> {
-    engine.retry_message(&app, message_id).await
+    engine.retry_message(&app, message_id, destination).await
 }
 
 #[tauri::command]
@@ -122,10 +124,11 @@ pub async fn abort_builder(
 
 #[tauri::command]
 pub async fn trigger_feeder(
+    app: AppHandle,
     engine: State<'_, Arc<DesktopEngine>>,
     project_id: String,
 ) -> Result<(), String> {
-    engine.trigger_feeder(project_id).await
+    engine.trigger_feeder(&app, project_id).await
 }
 
 #[tauri::command]
@@ -140,12 +143,13 @@ pub async fn steer_work(
 
 #[tauri::command]
 pub async fn cancel_work(
+    app: AppHandle,
     engine: State<'_, Arc<DesktopEngine>>,
     project_id: String,
     work_item_id: String,
     reason: String,
 ) -> Result<(), String> {
-    engine.cancel_work(project_id, work_item_id, reason).await
+    engine.cancel_work(&app, project_id, work_item_id, reason).await
 }
 
 #[tauri::command]
@@ -265,6 +269,93 @@ pub async fn refresh_goals_overview(
     days: Option<u32>,
 ) -> Result<DesktopSnapshot, String> {
     engine.refresh_goals_overview(&app, days.unwrap_or(7)).await
+}
+
+#[tauri::command]
+pub async fn refresh_execution_inbox(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+) -> Result<DesktopSnapshot, String> {
+    engine.refresh_execution_inbox(&app).await
+}
+
+#[tauri::command]
+pub async fn dismiss_inbox_entry(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    entry_id: String,
+    fingerprint: Option<String>,
+    snooze_secs: Option<u64>,
+) -> Result<DesktopSnapshot, String> {
+    engine
+        .dismiss_inbox_entry(&app, entry_id, fingerprint, snooze_secs)
+        .await
+}
+
+#[tauri::command]
+pub async fn acknowledge_work_review(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+    work_item_id: String,
+    accepted: bool,
+    note: Option<String>,
+) -> Result<DesktopSnapshot, String> {
+    engine
+        .acknowledge_work_review(&app, project_id, work_item_id, accepted, note)
+        .await
+}
+
+#[tauri::command]
+pub async fn reopen_work_item(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+    work_item_id: String,
+    reason: String,
+) -> Result<DesktopSnapshot, String> {
+    engine
+        .reopen_work_item(&app, project_id, work_item_id, reason)
+        .await
+}
+
+#[tauri::command]
+pub async fn resume_checkpoint(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    checkpoint_id: String,
+) -> Result<DesktopSnapshot, String> {
+    engine.resume_checkpoint(&app, checkpoint_id).await
+}
+
+#[tauri::command]
+pub async fn resolve_workspace_sync_conflict(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    conflict_id: String,
+    resolution: WorkspaceSyncResolution,
+) -> Result<DesktopSnapshot, String> {
+    engine
+        .resolve_workspace_sync_conflict(&app, conflict_id, resolution)
+        .await
+}
+
+#[tauri::command]
+pub async fn reconcile_cluster(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    strategy: ReconciliationStrategy,
+) -> Result<DesktopSnapshot, String> {
+    engine.reconcile_cluster(&app, strategy).await
+}
+
+#[tauri::command]
+pub async fn execute_intervention(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    action: InterventionActionDto,
+) -> Result<DesktopSnapshot, String> {
+    engine.execute_intervention(&app, action).await
 }
 
 #[tauri::command]

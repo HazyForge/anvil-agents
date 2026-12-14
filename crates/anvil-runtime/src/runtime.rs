@@ -3391,6 +3391,15 @@ impl AnvilRuntime {
         snap
     }
 
+    /// Return the most recently sampled cluster node resources snapshot without blocking.
+    pub(crate) async fn cached_node_resources_snapshot(&self) -> Option<ClusterResourcesSnapshot> {
+        self.resource_cache
+            .read()
+            .await
+            .as_ref()
+            .map(|(_, s)| s.clone())
+    }
+
     /// Return the current deterministic resource/quota threshold watcher config.
     pub fn telemetry_watch_config(&self) -> TelemetryWatchConfig {
         self.telemetry_watch_config
@@ -4084,15 +4093,16 @@ impl AnvilRuntime {
         Ok(dispatch)
     }
 
-    /// Execute a staged pre-flight or awaiting-approval Goal Director dispatch immediately.
+    /// Execute a staged pre-flight, awaiting-approval, or failed Goal Director dispatch immediately.
     pub async fn execute_goal_dispatch_now(&self, dispatch_id: &str) -> Result<GoalDispatchDto> {
-        let dispatch = self
+        let mut dispatch = self
             .daemon_store
             .get_goal_dispatch(dispatch_id)?
             .ok_or_else(|| {
                 RuntimeError::NotFound(format!("Goal dispatch `{dispatch_id}` not found"))
             })?;
-        if !dispatch.status.is_pending() {
+        let is_retry_failed = dispatch.status == GoalDispatchStatus::Failed;
+        if !dispatch.status.is_pending() && !is_retry_failed {
             return Err(RuntimeError::InvalidArgument(format!(
                 "Goal dispatch `{dispatch_id}` is already `{}`",
                 dispatch.status.as_str()
@@ -4104,6 +4114,16 @@ impl AnvilRuntime {
                 "Parent Global Goal `{}` was deleted or is no longer active",
                 dispatch.goal_id
             )));
+        }
+        if is_retry_failed {
+            dispatch.status = GoalDispatchStatus::PendingVeto;
+            dispatch.execute_at = None;
+            dispatch.resolved_at = None;
+            dispatch.resolution_note = None;
+            self.daemon_store.upsert_goal_dispatch(&dispatch)?;
+            let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+                dispatch: dispatch.clone(),
+            });
         }
         self.dispatch_goal_to_project(dispatch, true).await
     }
@@ -11069,6 +11089,7 @@ impl AnvilRuntime {
             | ClientRequest::GetMessageTrace { .. }
             | ClientRequest::ListRecentMessageTraces { .. }
             | ClientRequest::GetExecutionInbox
+            | ClientRequest::DismissInboxEntry { .. }
             | ClientRequest::GetWorkItemDetail { .. }
             | ClientRequest::ListAllWorkItems { .. }
             | ClientRequest::RecordWorkEvidence { .. }
@@ -11163,6 +11184,35 @@ impl AnvilRuntime {
                     WireError::new(WireErrorCode::Internal, err.to_string()),
                 ),
             },
+            ClientRequest::DismissInboxEntry {
+                entry_id,
+                fingerprint,
+                snooze_secs,
+            } => {
+                let eid = entry_id.trim().to_string();
+                match self.daemon_store.dismiss_inbox_entry(
+                    &eid,
+                    fingerprint.as_deref(),
+                    snooze_secs,
+                    Utc::now(),
+                ) {
+                    Ok(()) => {
+                        let _ = self.emit_event(DaemonEvent::InboxEntryDismissed {
+                            entry_id: eid.clone(),
+                        });
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Ack {
+                                message: format!("Dismissed inbox entry '{eid}'"),
+                            },
+                        )
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::GetWorkItemDetail {
                 project_id,
                 work_item_id,
@@ -17839,6 +17889,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::PublishOutbound { .. }
         | ClientRequest::FlushOutbound
         | ClientRequest::ResolvePendingReply { .. }
+        | ClientRequest::DismissInboxEntry { .. }
         | ClientRequest::AnswerQuestion { .. }
         | ClientRequest::DismissQuestion { .. }
         | ClientRequest::CreateChat { .. }
@@ -17961,6 +18012,7 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::PublishOutbound { .. }
             | ClientRequest::FlushOutbound
             | ClientRequest::ResolvePendingReply { .. }
+        | ClientRequest::DismissInboxEntry { .. }
             | ClientRequest::AnswerQuestion { .. }
             | ClientRequest::DismissQuestion { .. }
             | ClientRequest::RegisterProject { .. }
@@ -19954,6 +20006,223 @@ mod builder_error_tests {
             .expect("should allow dispatch when weekly & 5h are both healthy");
         assert_eq!(ok_dispatch.window_id.as_deref(), Some("claude-seven_day"));
         assert_eq!(ok_dispatch.remaining_percent_at_plan, Some(85.0));
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execution_inbox_failed_goal_retry_low_disk_and_handoff_dedupe() {
+        use anvil_protocol::{
+            BrowserBackendKind, BrowserHandoffSessionDto, BrowserHandoffStatus,
+            ClusterResourcesSnapshot, GlobalGoalKind, GoalDispatchDto, GoalDispatchStatus,
+            InboxCategory, InboxSeverity, NodeResourceSnapshot, PendingReplyItem,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-inbox-unit-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-inbox-u".into()),
+            node_label: Some("ubuntu-wsl".into()),
+            advertise_addr: Some("http://127.0.0.1:4194".into()),
+            mesh_provider: MeshProviderKind::Static,
+            checkpoint_interval_secs: 0,
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        };
+        let rt = AnvilRuntime::start(cfg).await.expect("start runtime");
+
+        rt.registry()
+            .register_project(
+                Project::new("demo-proj", "Demo Proj")
+                    .with_summary("Demo")
+                    .with_default_agent("claude"),
+            )
+            .await
+            .unwrap();
+
+        // 1. Failed Goal Director dispatch -> surfaces in inbox with Retry + Dismiss, and
+        //    execute_goal_dispatch_now accepts Failed status (no longer errors "already failed").
+        let goal = rt
+            .upsert_global_goal(GlobalGoalDto {
+                id: String::new(),
+                title: "Nightly audit".into(),
+                description: "Audit demo-proj".into(),
+                kind: GlobalGoalKind::Evergreen,
+                status: GlobalGoalStatus::Active,
+                priority: 50,
+                target_projects: vec!["demo-proj".into()],
+                excluded_projects: vec![],
+                preferred_providers: vec!["anthropic-claude".into()],
+                preferred_harnesses: vec!["claude".into()],
+                autonomy: GoalAutonomyMode::PreFlightVeto,
+                cooldown_secs: 600,
+                last_dispatched_at: None,
+                dispatch_count: 0,
+                completed_count: 0,
+                vetoed_count: 0,
+                progress_notes: vec![],
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .expect("upsert goal");
+
+        let failed_dispatch = GoalDispatchDto {
+            id: "gdisp-failed-1".into(),
+            goal_id: goal.id.clone(),
+            goal_title: goal.title.clone(),
+            project_id: "demo-proj".into(),
+            title: "Audit docs".into(),
+            prompt: "Audit README".into(),
+            provider: "anthropic-claude".into(),
+            window_id: Some("claude-seven_day".into()),
+            required_harness: "claude".into(),
+            required_model: None,
+            rationale: "Weekly has spare quota".into(),
+            status: GoalDispatchStatus::Failed,
+            created_at: Utc::now(),
+            execute_at: None,
+            dispatched_at: None,
+            resolved_at: Some(Utc::now()),
+            resolution_note: Some("temporary host offline".into()),
+            signal_id: None,
+            work_item_id: None,
+            remaining_percent_at_plan: Some(80.0),
+            reset_after_secs_at_plan: Some(3600),
+        };
+        rt.daemon_store.upsert_goal_dispatch(&failed_dispatch).unwrap();
+
+        // 2. Cached node resource with critical low disk (3% free < 4%) -> surfaces low_disk entry
+        //    with `ask_ops_disk_cleanup` + `dismiss_inbox_entry`.
+        let low_disk_node: NodeResourceSnapshot = serde_json::from_value(json!({
+            "node_id": "node-inbox-u",
+            "node_label": "ubuntu-wsl",
+            "role": "leader",
+            "online": true,
+            "physical_host_id": "host-win-1",
+            "logical_cpus": 16,
+            "cpu_usage_percent": 25.0,
+            "load_avg_1m": 1.2,
+            "mem_total_mib": 32768,
+            "mem_used_mib": 12000,
+            "mem_used_percent": 36.6,
+            "disk_path": "/",
+            "disk_total_gib": 1000.0,
+            "disk_used_gib": 970.0,
+            "disk_available_gib": 30.0,
+            "disk_used_percent": 97.0,
+            "disk_available_percent": 3.0,
+            "sampled_at": Utc::now().to_rfc3339(),
+        }))
+        .expect("deserialize test NodeResourceSnapshot");
+        // Seed quota_cache so the unit test stays hermetic (never shells out to host CLIs)
+        // and write resource_cache immediately before calling get_execution_inbox().
+        *rt.quota_cache.write().await = Some((
+            std::time::Instant::now(),
+            anvil_protocol::SubscriptionQuotasSnapshot {
+                fetched_at: Utc::now().to_rfc3339(),
+                cached: true,
+                subscriptions: vec![],
+            },
+        ));
+        *rt.resource_cache.write().await = Some((
+            std::time::Instant::now(),
+            ClusterResourcesSnapshot {
+                sampled_at: Utc::now().to_rfc3339(),
+                shared_host_pools: vec![],
+                nodes: vec![low_disk_node],
+            },
+        ));
+
+        // 3. Blocker pending_reply covered by a WaitingForUser browser handoff is deduplicated.
+        rt.browser
+            .upsert_handoff(BrowserHandoffSessionDto {
+                session_id: "brw-dedupe-1".into(),
+                node_id: NodeId::from("node-inbox-u".to_string()),
+                node_label: "ubuntu-wsl".into(),
+                project_id: Some("demo-proj".into()),
+                backend: BrowserBackendKind::CuaDriver,
+                status: BrowserHandoffStatus::WaitingForUser,
+                title: "Sign in to Claude".into(),
+                reason: "Complete OAuth sign-in".into(),
+                target_url: None,
+                current_url: None,
+                page_title: None,
+                oauth_url: None,
+                callback_port: None,
+                profile: "default".into(),
+                cdp_port: None,
+                interactive_stream: true,
+                completion_note: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .await;
+        rt.daemon_store
+            .upsert_pending_reply(&PendingReplyItem {
+                seq: 1,
+                message_id: "msg-dup-blocker".into(),
+                destination: "local_chat".into(),
+                project_id: Some("demo-proj".into()),
+                kind: "blocker".into(),
+                title: Some("Sign-in needed".into()),
+                content: "Blocked on brw-dedupe-1".into(),
+                question: None,
+                choices: vec![],
+                question_prompt: None,
+                created_at: Utc::now(),
+                resolved: false,
+            })
+            .unwrap();
+
+        let inbox = rt.get_execution_inbox().await.expect("get_execution_inbox");
+
+        // Verify goal_failed has Retry + Dismiss
+        let gf = inbox
+            .entries
+            .iter()
+            .find(|e| e.id == "goal_failed:gdisp-failed-1")
+            .expect("goal_failed entry missing");
+        assert!(gf.actions.iter().any(|a| a.kind == "approve_goal_dispatch"));
+        assert!(gf.actions.iter().any(|a| a.kind == "dismiss_inbox_entry"));
+
+        // Verify low_disk is Critical and offers ask_ops_disk_cleanup + dismiss_inbox_entry
+        let ld = inbox
+            .entries
+            .iter()
+            .find(|e| e.id.starts_with("low_disk:"))
+            .expect("low_disk entry missing");
+        assert_eq!(ld.category, InboxCategory::AgentWaitingResources);
+        assert_eq!(ld.severity, InboxSeverity::Critical);
+        assert!(ld.actions.iter().any(|a| a.kind == "ask_ops_disk_cleanup"));
+        assert!(ld.actions.iter().any(|a| a.kind == "dismiss_inbox_entry"));
+
+        // Verify browser_handoff appears (with close_browser_handoff) and duplicate pending_reply is hidden
+        let bh = inbox
+            .entries
+            .iter()
+            .find(|e| e.id == "browser_handoff:brw-dedupe-1")
+            .expect("browser_handoff entry missing");
+        assert!(bh.actions.iter().any(|a| a.kind == "close_browser_handoff"));
+        assert!(
+            !inbox
+                .entries
+                .iter()
+                .any(|e| e.id == "pending_reply:msg-dup-blocker"),
+            "blocker pending_reply covered by WaitingForUser browser handoff must be deduplicated"
+        );
+
+        // Verify execute_goal_dispatch_now succeeds on Failed dispatch (no longer fails with "already `failed`")
+        let retried = rt
+            .execute_goal_dispatch_now("gdisp-failed-1")
+            .await
+            .expect("retrying a failed goal dispatch should succeed");
+        assert_ne!(retried.status, GoalDispatchStatus::Failed);
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

@@ -3373,11 +3373,20 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCommandPaletteOpen((open) => !open);
+      } else if (
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "i"
+      ) {
+        e.preventDefault();
+        setActiveView("inbox");
+        void refreshExecutionInbox();
       }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, [showcaseMode]);
+  }, [showcaseMode, refreshExecutionInbox]);
 
   // Keyboard shortcuts for effortless timeline scrubbing (← / → to step, P to play/pause)
   useEffect(() => {

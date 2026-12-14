@@ -415,11 +415,14 @@ pub enum InboxSeverity {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InboxActionDto {
-    /// Action discriminator handled directly by Studio UI (`"answer_question"`, `"dismiss_question"`,
-    /// `"resolve_pending_reply"`, `"open_browser_handoff"`, `"retry_message"`, `"reopen_work"`,
-    /// `"approve_work"`, `"inspect_work"`, `"resume_checkpoint"`, `"resolve_conflict"`,
-    /// `"reconcile_cluster"`, `"approve_goal_dispatch"`, `"veto_goal_dispatch"`,
-    /// `"unpause_builder"`, `"trigger_feeder"`, `"reassign_machine"`, `"focus_iso_node"`).
+    /// Action discriminator handled directly by Studio & Desktop UIs (`"answer_question"`,
+    /// `"dismiss_question"`, `"resolve_pending_reply"`, `"open_browser_handoff"`,
+    /// `"complete_browser_handoff"`, `"close_browser_handoff"`, `"retry_message"`,
+    /// `"reopen_work"`, `"cancel_work"`, `"approve_work"`, `"inspect_work"`,
+    /// `"resume_checkpoint"`, `"resolve_conflict"`, `"reconcile_cluster"`,
+    /// `"approve_goal_dispatch"`, `"veto_goal_dispatch"`, `"unpause_builder"`,
+    /// `"trigger_feeder"`, `"reassign_machine"`, `"open_resources_view"`,
+    /// `"ask_ops_disk_cleanup"`, `"dismiss_inbox_entry"`, `"focus_iso_node"`).
     pub kind: String,
     pub label: String,
     /// `"primary"`, `"danger"`, `"secondary"`.

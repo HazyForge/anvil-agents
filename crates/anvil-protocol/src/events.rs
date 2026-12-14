@@ -175,7 +175,8 @@ pub enum DaemonEvent {
         retryable: bool,
         failed_at: DateTime<Utc>,
     },
-    /// Ephemeral notice emitted when an already-ingested message is re-queued for retry without duplication.
+    /// Durable notice emitted when an already-ingested message is re-queued for retry without duplication,
+    /// clearing earlier `MessageProcessingFailed` attention entries for that `message_id`.
     MessageProcessingRetrying {
         message_id: String,
         destination: String,
@@ -696,6 +697,10 @@ pub enum DaemonEvent {
         #[serde(default)]
         output_tokens: u64,
     },
+    /// Operator dismissed or snoozed an Execution Inbox attention item (`ANV-16`).
+    InboxEntryDismissed {
+        entry_id: String,
+    },
 }
 
 impl DaemonEvent {
@@ -737,7 +742,8 @@ impl DaemonEvent {
             | Self::GoalDispatchUpdated { .. }
             | Self::GoalDirectorRunStatus { .. }
             | Self::ExecutionCheckpointUpdated { .. }
-            | Self::InterventionUpdated { .. } => SubscriptionTopic::Projects,
+            | Self::InterventionUpdated { .. }
+            | Self::InboxEntryDismissed { .. } => SubscriptionTopic::Projects,
 
             Self::BuilderThreadChanged { .. }
             | Self::BuilderToolActivity { .. }
@@ -814,6 +820,7 @@ impl DaemonEvent {
             | Self::GoalDispatchUpdated { .. }
             | Self::ExecutionCheckpointUpdated { .. }
             | Self::InterventionUpdated { .. }
+            | Self::InboxEntryDismissed { .. }
             | Self::ProfilesCatalogChanged
             | Self::BurstConfigUpdated { .. }
             | Self::BuildingModelsUpdated { .. } => true,
@@ -854,7 +861,6 @@ impl DaemonEvent {
         !matches!(
             self,
             Self::ChatActivityChanged { .. }
-                | Self::MessageProcessingRetrying { .. }
                 | Self::VizTelemetry { .. }
                 | Self::RuntimeReset
                 | Self::RuntimeStateLoaded { .. }

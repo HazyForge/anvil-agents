@@ -27,6 +27,8 @@ pub struct TrayFingerprint {
     pub status_line: String,
     pub pending_reply_count: usize,
     pub waiting_handoff_count: usize,
+    pub total_attention_count: usize,
+    pub critical_attention_count: usize,
     pub active_profile_id: String,
     pub profile_ids_and_names: Vec<(String, String)>,
 }
@@ -42,6 +44,8 @@ impl TrayFingerprint {
             status_line: attention.status_line.clone(),
             pending_reply_count: attention.pending_reply_count,
             waiting_handoff_count: attention.waiting_handoff_count,
+            total_attention_count: attention.total_attention_count,
+            critical_attention_count: attention.critical_attention_count,
             active_profile_id: active_profile_id.to_string(),
             profile_ids_and_names: profiles
                 .iter()
@@ -257,10 +261,24 @@ fn build_tray_menu<R: Runtime>(
                 }
             ));
         }
+        let other_count = attention
+            .total_attention_count
+            .saturating_sub(attention.pending_reply_count + attention.waiting_handoff_count);
+        if other_count > 0 {
+            label_parts.push(format!(
+                "{other_count} inbox {}",
+                if other_count == 1 { "item" } else { "items" }
+            ));
+        }
+        let inbox_label = if label_parts.is_empty() {
+            format!("Inbox ({} needs you)", attention.total_attention_count)
+        } else {
+            format!("Needs You: {}", label_parts.join(" · "))
+        };
         let inbox_item = MenuItem::with_id(
             app,
             "tray:inbox",
-            format!("Needs You: {}", label_parts.join(" · ")),
+            inbox_label,
             true,
             None::<&str>,
         )?;

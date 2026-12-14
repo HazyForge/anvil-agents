@@ -21,7 +21,7 @@ use anvil_projects::{
     WorkVerificationEvidence, WorkerId, resolve_node_placement_detailed,
 };
 use anvil_protocol::{
-    BrowserHandoffStatus, BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto,
+    BrowserHandoffSessionDto, BrowserHandoffStatus, BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto,
     CheckpointResumeResultDto, ClusterCapacityReportDto, ContextCompositionReportDto,
     ContextExclusionItemDto, ContextSelectionItemDto, ContextTokenBreakdownDto, DaemonEvent,
     DbChangeRecordDto, ExecutionCheckpointDto, ExecutionInboxDto, ExecutionSpanDto,
@@ -3000,7 +3000,17 @@ impl AnvilRuntime {
     // ========================================================================
 
     pub async fn get_execution_inbox(&self) -> Result<ExecutionInboxDto> {
+        let now = Utc::now();
         let mut entries: Vec<InboxEntryDto> = Vec::new();
+        let dismissals = self
+            .store()
+            .list_active_inbox_dismissals(now)
+            .unwrap_or_default();
+        let is_dismissed = |entry_id: &str, fingerprint: &str| -> bool {
+            dismissals
+                .get(entry_id)
+                .is_some_and(|saved_fp| saved_fp.is_empty() || saved_fp == fingerprint)
+        };
         let global_ctx = self.registry().global_context().await.unwrap_or_default();
         // Canonical project node IDs (zero index drift!)
         let project_iso_map: HashMap<String, String> = global_ctx
@@ -3014,6 +3024,14 @@ impl AnvilRuntime {
             .into_iter()
             .filter(|p| p.online)
             .map(|p| (p.node_id, p.label))
+            .collect();
+
+        // Pre-fetch active browser handoffs so we can deduplicate overlapping blocker pending_replies.
+        let handoffs = self.list_browser_handoffs().await;
+        let waiting_handoffs: Vec<BrowserHandoffSessionDto> = handoffs
+            .iter()
+            .filter(|h| h.status == BrowserHandoffStatus::WaitingForUser)
+            .cloned()
             .collect();
 
         // 1. Questions awaiting answers (`question_prompts` + `pending_replies`)
@@ -3075,6 +3093,19 @@ impl AnvilRuntime {
                 .question_prompt
                 .as_ref()
                 .is_some_and(|qp| open_prompt_ids.contains(&qp.prompt_id))
+            {
+                continue;
+            }
+            if !waiting_handoffs.is_empty()
+                && crate::runtime::blocker_covered_by_handoffs(
+                    &waiting_handoffs,
+                    pr.project_id.as_deref(),
+                    &pr.kind,
+                    &pr.content,
+                    pr.question.as_deref(),
+                    pr.question_prompt.is_some(),
+                    !pr.choices.is_empty(),
+                )
             {
                 continue;
             }
@@ -3141,8 +3172,7 @@ impl AnvilRuntime {
         }
 
         // 2. Blocked agents (WaitingForUser leases, offline hosts, waiting browser handoffs)
-        let handoffs = self.list_browser_handoffs().await;
-        for h in handoffs {
+        for h in &handoffs {
             if h.status == BrowserHandoffStatus::WaitingForUser {
                 entries.push(InboxEntryDto {
                     id: format!("browser_handoff:{}", h.session_id),
@@ -3163,7 +3193,9 @@ impl AnvilRuntime {
                         .and_then(|p| project_iso_map.get(p).cloned())
                         .or_else(|| Some("lane_ops".to_string())),
                     created_at: h.created_at,
-                    metadata: json!({ "session_id": h.session_id, "node_label": h.node_label }),
+                    metadata: serde_json::to_value(h).unwrap_or_else(|_| {
+                        json!({ "session_id": h.session_id, "node_label": h.node_label })
+                    }),
                     actions: vec![
                         InboxActionDto {
                             kind: "open_browser_handoff".to_string(),
@@ -3174,6 +3206,12 @@ impl AnvilRuntime {
                         InboxActionDto {
                             kind: "complete_browser_handoff".to_string(),
                             label: "Mark Complete".to_string(),
+                            style: "secondary".to_string(),
+                            payload: json!({ "session_id": h.session_id }),
+                        },
+                        InboxActionDto {
+                            kind: "close_browser_handoff".to_string(),
+                            label: "Close".to_string(),
                             style: "secondary".to_string(),
                             payload: json!({ "session_id": h.session_id }),
                         },
@@ -3306,8 +3344,16 @@ impl AnvilRuntime {
                     });
                 }
                 GoalDispatchStatus::Failed => {
+                    let entry_id = format!("goal_failed:{}", d.id);
+                    let fp = d
+                        .resolved_at
+                        .unwrap_or(d.created_at)
+                        .to_rfc3339();
+                    if is_dismissed(&entry_id, &fp) {
+                        continue;
+                    }
                     entries.push(InboxEntryDto {
-                        id: format!("goal_failed:{}", d.id),
+                        id: entry_id.clone(),
                         category: InboxCategory::FailedTask,
                         severity: InboxSeverity::Normal,
                         title: format!("Goal dispatch failed: {}", d.goal_title),
@@ -3315,12 +3361,15 @@ impl AnvilRuntime {
                             .resolution_note
                             .clone()
                             .unwrap_or_else(|| "Goal dispatch failed".to_string()),
-                        detail: Some(format!("Project: {}", d.project_id)),
+                        detail: Some(format!(
+                            "Project: {} · Task: {}",
+                            d.project_id, d.title
+                        )),
                         project_id: Some(d.project_id.clone()),
                         work_item_id: d.work_item_id.clone(),
                         iso_node_id: Some("goal_director".to_string()),
-                        created_at: d.created_at,
-                        metadata: json!({ "dispatch_id": d.id }),
+                        created_at: d.resolved_at.unwrap_or(d.created_at),
+                        metadata: json!({ "dispatch_id": d.id, "fingerprint": fp }),
                         actions: vec![
                             InboxActionDto {
                                 kind: "approve_goal_dispatch".to_string(),
@@ -3329,16 +3378,86 @@ impl AnvilRuntime {
                                 payload: json!({ "dispatch_id": d.id }),
                             },
                             InboxActionDto {
-                                kind: "focus_iso_node".to_string(),
-                                label: "Inspect Goal Director".to_string(),
+                                kind: "dismiss_inbox_entry".to_string(),
+                                label: "Dismiss".to_string(),
                                 style: "secondary".to_string(),
-                                payload: json!({ "node_id": "goal_director" }),
+                                payload: json!({ "entry_id": entry_id, "fingerprint": fp }),
                             },
                         ],
                     });
                 }
                 _ => {}
             }
+        }
+
+        // 6b. Unresolved failed user chat messages (`MessageProcessingFailed`) -> FailedTask
+        let failed_msgs = self
+            .store()
+            .list_unresolved_failed_messages(48, 25)
+            .unwrap_or_default();
+        for fm in failed_msgs {
+            let entry_id = format!("failed_message:{}", fm.message_id);
+            let fp = fm.failed_seq.to_string();
+            if is_dismissed(&entry_id, &fp) {
+                continue;
+            }
+            let stored_preview = self
+                .history()
+                .get(&anvil_messages::MessageId::new(&fm.message_id))
+                .await
+                .ok()
+                .flatten()
+                .map(|m| truncate_preview(&m.content, 120));
+            let title = match stored_preview {
+                Some(ref p) if !p.is_empty() => format!("Message failed ({}): {}", fm.stage, p),
+                _ => format!("Chat message failed during {}", fm.stage),
+            };
+            let mut actions = Vec::new();
+            if fm.retryable {
+                actions.push(InboxActionDto {
+                    kind: "retry_message".to_string(),
+                    label: "Retry Message".to_string(),
+                    style: "primary".to_string(),
+                    payload: json!({
+                        "message_id": fm.message_id,
+                        "destination": fm.destination,
+                    }),
+                });
+            }
+            actions.push(InboxActionDto {
+                kind: "open_chat_reply".to_string(),
+                label: "Open in Chat".to_string(),
+                style: if actions.is_empty() { "primary" } else { "secondary" }.to_string(),
+                payload: json!({
+                    "message_id": fm.message_id,
+                    "destination": fm.destination,
+                }),
+            });
+            actions.push(InboxActionDto {
+                kind: "dismiss_inbox_entry".to_string(),
+                label: "Dismiss".to_string(),
+                style: "secondary".to_string(),
+                payload: json!({ "entry_id": entry_id, "fingerprint": fp }),
+            });
+            entries.push(InboxEntryDto {
+                id: entry_id,
+                category: InboxCategory::FailedTask,
+                severity: InboxSeverity::High,
+                title,
+                summary: truncate_preview(&fm.error, 200),
+                detail: (!fm.actionable_hint.trim().is_empty()).then_some(fm.actionable_hint),
+                project_id: None,
+                work_item_id: None,
+                iso_node_id: Some("belt".to_string()),
+                created_at: fm.failed_at,
+                metadata: json!({
+                    "message_id": fm.message_id,
+                    "destination": fm.destination,
+                    "stage": fm.stage,
+                    "retryable": fm.retryable,
+                }),
+                actions,
+            });
         }
 
         // Per-project scan for Blocked Agents, Failed Tasks, Completed awaiting inspection, and Waiting on Resources
@@ -3436,6 +3555,11 @@ impl AnvilRuntime {
             let threads = self.registry().list_threads(pid).await.unwrap_or_default();
             for t in &threads {
                 if t.status == ThreadStatus::Error {
+                    let entry_id = format!("thread_error:{pid_str}:{}", t.thread_id);
+                    let fp = t.updated_at.to_rfc3339();
+                    if is_dismissed(&entry_id, &fp) {
+                        continue;
+                    }
                     let latest_cp = checkpoints
                         .iter()
                         .find(|c| c.project_id == pid_str && c.status == "active");
@@ -3456,8 +3580,14 @@ impl AnvilRuntime {
                             },
                         );
                     }
+                    actions.push(InboxActionDto {
+                        kind: "dismiss_inbox_entry".to_string(),
+                        label: "Dismiss".to_string(),
+                        style: "secondary".to_string(),
+                        payload: json!({ "entry_id": entry_id, "fingerprint": fp }),
+                    });
                     entries.push(InboxEntryDto {
-                        id: format!("thread_error:{pid_str}:{}", t.thread_id),
+                        id: entry_id,
                         category: InboxCategory::FailedTask,
                         severity: InboxSeverity::High,
                         title: format!("Builder {} errored on {}", t.harness_kind, snap.project.name),
@@ -3467,7 +3597,7 @@ impl AnvilRuntime {
                         work_item_id: t.active_work_ids.first().map(|w| w.to_string()),
                         iso_node_id: Some(format!("fs:{pid_str}@{}", t.worker_id)),
                         created_at: t.updated_at,
-                        metadata: json!({ "thread_id": t.thread_id, "harness": t.harness_kind.to_string() }),
+                        metadata: json!({ "thread_id": t.thread_id, "harness": t.harness_kind.to_string(), "fingerprint": fp }),
                         actions,
                     });
                 } else if t.status == ThreadStatus::Waiting {
@@ -3589,18 +3719,31 @@ impl AnvilRuntime {
                             iso_node_id: iso_node.clone(),
                             created_at: wi.updated_at,
                             metadata: json!({ "blocked_on": broken_deps }),
-                            actions: vec![InboxActionDto {
-                                kind: "inspect_work".to_string(),
-                                label: "Inspect Dependencies".to_string(),
-                                style: "primary".to_string(),
-                                payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
-                            }],
+                            actions: vec![
+                                InboxActionDto {
+                                    kind: "inspect_work".to_string(),
+                                    label: "Inspect Dependencies".to_string(),
+                                    style: "primary".to_string(),
+                                    payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
+                                },
+                                InboxActionDto {
+                                    kind: "cancel_work".to_string(),
+                                    label: "Cancel Item".to_string(),
+                                    style: "danger".to_string(),
+                                    payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
+                                },
+                            ],
                         });
                     }
                 }
             }
             for wi in all_items {
                 if wi.status == WorkItemStatus::Failed {
+                    let entry_id = format!("failed_work:{pid_str}:{}", wi.id);
+                    let fp = wi.updated_at.to_rfc3339();
+                    if is_dismissed(&entry_id, &fp) {
+                        continue;
+                    }
                     let latest_cp = checkpoints.iter().find(|c| {
                         c.project_id == pid_str
                             && (c.work_item_ids.is_empty()
@@ -3628,8 +3771,14 @@ impl AnvilRuntime {
                             payload: json!({ "checkpoint_id": cp.checkpoint_id }),
                         });
                     }
+                    actions.push(InboxActionDto {
+                        kind: "dismiss_inbox_entry".to_string(),
+                        label: "Dismiss".to_string(),
+                        style: "secondary".to_string(),
+                        payload: json!({ "entry_id": entry_id, "fingerprint": fp }),
+                    });
                     entries.push(InboxEntryDto {
-                        id: format!("failed_work:{pid_str}:{}", wi.id),
+                        id: entry_id,
                         category: InboxCategory::FailedTask,
                         severity: InboxSeverity::High,
                         title: format!("Failed: {} ({})", wi.title, wi.id),
@@ -3642,7 +3791,7 @@ impl AnvilRuntime {
                         work_item_id: Some(wi.id.to_string()),
                         iso_node_id: iso_node.clone(),
                         created_at: wi.updated_at,
-                        metadata: json!({ "work_item_id": wi.id.to_string() }),
+                        metadata: json!({ "work_item_id": wi.id.to_string(), "fingerprint": fp }),
                         actions,
                     });
                 } else if wi.status == WorkItemStatus::Completed
@@ -3697,14 +3846,74 @@ impl AnvilRuntime {
             }
         }
 
-        // Low provider quotas -> AgentWaitingResources
+        // Low provider quotas & broken subscription auth errors -> AgentWaitingResources
+        let watch_cfg = self.telemetry_watch_config().clamped();
+        let quota_warn_pct = if watch_cfg.quota_remaining_warn_percent > 0.0 {
+            watch_cfg.quota_remaining_warn_percent
+        } else {
+            10.0
+        };
         let quotas = self.inspect_subscription_quotas(false).await;
         for sub in &quotas.subscriptions {
+            if sub.status == "error" {
+                let err_msg = sub.error.as_deref().unwrap_or("Subscription telemetry error");
+                let err_low = err_msg.to_ascii_lowercase();
+                // Skip transient 429 rate-limit cooldowns or brief network timeouts; surface auth/broken-session errors!
+                let is_transient = err_low.contains("429")
+                    || err_low.contains("too many requests")
+                    || err_low.contains("timed out")
+                    || err_low.contains("cooling down");
+                if !is_transient {
+                    let entry_id = format!("quota_error:{}", sub.provider);
+                    if !is_dismissed(&entry_id, "") {
+                        entries.push(InboxEntryDto {
+                            id: entry_id.clone(),
+                            category: InboxCategory::AgentWaitingResources,
+                            severity: InboxSeverity::High,
+                            title: format!("{} subscription needs attention", sub.display_name),
+                            summary: truncate_preview(err_msg, 180),
+                            detail: Some(format!(
+                                "Node: {} · Harnesses: {}",
+                                sub.source_node,
+                                sub.harnesses.join(", ")
+                            )),
+                            project_id: None,
+                            work_item_id: None,
+                            iso_node_id: Some("cluster_mesh".to_string()),
+                            created_at: now,
+                            metadata: json!({ "provider": sub.provider }),
+                            actions: vec![
+                                InboxActionDto {
+                                    kind: "open_resources_view".to_string(),
+                                    label: "Inspect Quotas".to_string(),
+                                    style: "primary".to_string(),
+                                    payload: json!({}),
+                                },
+                                InboxActionDto {
+                                    kind: "dismiss_inbox_entry".to_string(),
+                                    label: "Snooze 2h".to_string(),
+                                    style: "secondary".to_string(),
+                                    payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
+                                },
+                            ],
+                        });
+                    }
+                }
+                continue;
+            }
+            if sub.status != "ok" {
+                continue;
+            }
             if let Some(low) = sub
                 .windows
                 .iter()
-                .find(|w| w.metered && w.remaining_percent <= 10.0)
+                .filter(|w| w.metered && w.remaining_percent < quota_warn_pct)
+                .min_by(|a, b| a.remaining_percent.total_cmp(&b.remaining_percent))
             {
+                let entry_id = format!("low_quota:{}:{}", sub.provider, low.id);
+                if is_dismissed(&entry_id, "") {
+                    continue;
+                }
                 let summary = if low.is_short_burst_window() {
                     format!(
                         "Short-window rate limit '{}' is running low — switch to another provider/harness until reset (affects [{}]).",
@@ -3719,7 +3928,7 @@ impl AnvilRuntime {
                     )
                 };
                 entries.push(InboxEntryDto {
-                    id: format!("low_quota:{}:{}", sub.provider, low.id),
+                    id: entry_id.clone(),
                     category: InboxCategory::AgentWaitingResources,
                     severity: InboxSeverity::High,
                     title: format!(
@@ -3731,15 +3940,201 @@ impl AnvilRuntime {
                     project_id: None,
                     work_item_id: None,
                     iso_node_id: Some("cluster_mesh".to_string()),
-                    created_at: Utc::now(),
-                    metadata: json!({ "provider": sub.provider, "remaining_percent": low.remaining_percent }),
-                    actions: vec![InboxActionDto {
-                        kind: "open_resources_view".to_string(),
-                        label: "Inspect Capacity & Quotas".to_string(),
-                        style: "primary".to_string(),
-                        payload: json!({}),
-                    }],
+                    created_at: now,
+                    metadata: json!({
+                        "provider": sub.provider,
+                        "window_id": low.id,
+                        "window_kind": low.window,
+                        "remaining_percent": low.remaining_percent,
+                    }),
+                    actions: vec![
+                        InboxActionDto {
+                            kind: "open_resources_view".to_string(),
+                            label: "Inspect Capacity & Quotas".to_string(),
+                            style: "primary".to_string(),
+                            payload: json!({}),
+                        },
+                        InboxActionDto {
+                            kind: "dismiss_inbox_entry".to_string(),
+                            label: "Snooze 2h".to_string(),
+                            style: "secondary".to_string(),
+                            payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
+                        },
+                    ],
                 });
+            }
+        }
+
+        // Cached cluster node resource pressure (low disk / high RAM / high CPU) -> AgentWaitingResources
+        if watch_cfg.enabled
+            && let Some(res_snap) = self.cached_node_resources_snapshot().await
+        {
+            let mut seen_mem_hosts = std::collections::HashSet::<String>::new();
+            let mut seen_cpu_hosts = std::collections::HashSet::<String>::new();
+            for node in &res_snap.nodes {
+                if !node.online {
+                    continue;
+                }
+                let host_key = node
+                    .physical_host_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&node.node_id)
+                    .to_string();
+                let host_label = if node.shared_hardware_peers.is_empty() {
+                    node.node_label.clone()
+                } else {
+                    node.physical_host_label
+                        .clone()
+                        .unwrap_or_else(|| node.node_label.clone())
+                };
+
+                if watch_cfg.disk_free_warn_percent > 0.0
+                    && let Some(free_exact) = node.canonical_disk_available_percent_exact()
+                    && free_exact < watch_cfg.disk_free_warn_percent
+                {
+                    let entry_id = format!("low_disk:{}", node.node_id);
+                    if !is_dismissed(&entry_id, "") {
+                        let free_disp = node.canonical_disk_available_percent().unwrap_or(free_exact);
+                        entries.push(InboxEntryDto {
+                            id: entry_id.clone(),
+                            category: InboxCategory::AgentWaitingResources,
+                            severity: if free_exact < 4.0 {
+                                InboxSeverity::Critical
+                            } else {
+                                InboxSeverity::High
+                            },
+                            title: format!(
+                                "Disk space low on `{}` ({:.1}% free)",
+                                node.node_label, free_disp
+                            ),
+                            summary: format!(
+                                "{:.1} GiB available / {:.1} GiB total on {} (threshold < {:.1}%).",
+                                node.disk_available_gib,
+                                node.disk_total_gib,
+                                node.disk_path,
+                                watch_cfg.disk_free_warn_percent
+                            ),
+                            detail: Some(format!("Node: {} ({})", node.node_label, node.role)),
+                            project_id: None,
+                            work_item_id: None,
+                            iso_node_id: Some("cluster_mesh".to_string()),
+                            created_at: now,
+                            metadata: json!({
+                                "node_id": node.node_id,
+                                "node_label": node.node_label,
+                                "disk_available_percent": free_disp,
+                                "disk_available_gib": node.disk_available_gib,
+                            }),
+                            actions: vec![
+                                InboxActionDto {
+                                    kind: "ask_ops_disk_cleanup".to_string(),
+                                    label: "Ask Ops to Clean Disk".to_string(),
+                                    style: "primary".to_string(),
+                                    payload: json!({ "node_label": node.node_label }),
+                                },
+                                InboxActionDto {
+                                    kind: "open_resources_view".to_string(),
+                                    label: "Inspect Resources".to_string(),
+                                    style: "secondary".to_string(),
+                                    payload: json!({}),
+                                },
+                                InboxActionDto {
+                                    kind: "dismiss_inbox_entry".to_string(),
+                                    label: "Snooze 2h".to_string(),
+                                    style: "secondary".to_string(),
+                                    payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
+                                },
+                            ],
+                        });
+                    }
+                }
+
+                if watch_cfg.mem_used_warn_percent > 0.0
+                    && node.mem_total_mib > 0
+                    && node.mem_used_percent > watch_cfg.mem_used_warn_percent
+                    && seen_mem_hosts.insert(host_key.clone())
+                {
+                    let entry_id = format!("memory_high:{host_key}");
+                    if !is_dismissed(&entry_id, "") {
+                        entries.push(InboxEntryDto {
+                            id: entry_id.clone(),
+                            category: InboxCategory::AgentWaitingResources,
+                            severity: InboxSeverity::High,
+                            title: format!(
+                                "High RAM pressure on `{}` ({:.0}% used)",
+                                host_label, node.mem_used_percent
+                            ),
+                            summary: format!(
+                                "{:.1}/{:.1} GiB RAM used across host (threshold > {:.0}%).",
+                                node.mem_used_mib as f64 / 1024.0,
+                                node.mem_total_mib as f64 / 1024.0,
+                                watch_cfg.mem_used_warn_percent
+                            ),
+                            detail: None,
+                            project_id: None,
+                            work_item_id: None,
+                            iso_node_id: Some("cluster_mesh".to_string()),
+                            created_at: now,
+                            metadata: json!({ "host": host_label, "mem_used_percent": node.mem_used_percent }),
+                            actions: vec![
+                                InboxActionDto {
+                                    kind: "open_resources_view".to_string(),
+                                    label: "Inspect Resources".to_string(),
+                                    style: "primary".to_string(),
+                                    payload: json!({}),
+                                },
+                                InboxActionDto {
+                                    kind: "dismiss_inbox_entry".to_string(),
+                                    label: "Snooze 2h".to_string(),
+                                    style: "secondary".to_string(),
+                                    payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
+                                },
+                            ],
+                        });
+                    }
+                }
+
+                if watch_cfg.cpu_used_warn_percent > 0.0
+                    && let Some(cpu_pct) = node.cpu_usage_percent
+                    && cpu_pct > watch_cfg.cpu_used_warn_percent
+                    && seen_cpu_hosts.insert(host_key.clone())
+                {
+                    let entry_id = format!("cpu_high:{host_key}");
+                    if !is_dismissed(&entry_id, "") {
+                        entries.push(InboxEntryDto {
+                            id: entry_id.clone(),
+                            category: InboxCategory::AgentWaitingResources,
+                            severity: InboxSeverity::Normal,
+                            title: format!("High CPU load on `{}` ({:.0}%)", host_label, cpu_pct),
+                            summary: format!(
+                                "{} vCPU sustained above {:.0}% threshold.",
+                                node.logical_cpus, watch_cfg.cpu_used_warn_percent
+                            ),
+                            detail: None,
+                            project_id: None,
+                            work_item_id: None,
+                            iso_node_id: Some("cluster_mesh".to_string()),
+                            created_at: now,
+                            metadata: json!({ "host": host_label, "cpu_usage_percent": cpu_pct }),
+                            actions: vec![
+                                InboxActionDto {
+                                    kind: "open_resources_view".to_string(),
+                                    label: "Inspect Resources".to_string(),
+                                    style: "primary".to_string(),
+                                    payload: json!({}),
+                                },
+                                InboxActionDto {
+                                    kind: "dismiss_inbox_entry".to_string(),
+                                    label: "Snooze 2h".to_string(),
+                                    style: "secondary".to_string(),
+                                    payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
+                                },
+                            ],
+                        });
+                    }
+                }
             }
         }
 

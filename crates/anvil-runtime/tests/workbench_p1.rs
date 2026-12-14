@@ -631,3 +631,149 @@ async fn p1_regression_suite_dependencies_branch_rewind_exact_ids_and_all_roles(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn execution_inbox_failed_message_work_dismissal_and_blocked_dep_cancel() {
+    use anvil_protocol::{ChatProcessingStage, DaemonEvent, InboxCategory, InboxSeverity};
+
+    let dir = temp_dir("inbox-universal");
+    let rt = AnvilRuntime::start(test_config(dir.clone(), "node-inbox-test"))
+        .await
+        .expect("start runtime");
+
+    let pid = ProjectId::new("inbox-proj");
+    rt.registry()
+        .register_project(
+            Project::new("inbox-proj", "Inbox Proj")
+                .with_summary("Project for Execution Inbox tests")
+                .with_default_agent("codex"),
+        )
+        .await
+        .expect("register project");
+
+    // 1. Failed work item surfaces with `dismiss_inbox_entry` (with fingerprint) and disappears when dismissed.
+    let w_fail = rt
+        .registry()
+        .enqueue(&pid, NewWorkItem::new("Flaky migration", "Run db migrate"))
+        .await
+        .expect("enqueue fail item");
+    rt.registry()
+        .claim_next(&pid)
+        .await
+        .expect("claim fail item");
+    rt.registry()
+        .fail(&pid, &w_fail.id, "migration script exited 1")
+        .await
+        .expect("fail item");
+
+    // 2. Dependent queued work item blocked by failed dependency surfaces with `cancel_work`.
+    let mut dep_nwi = NewWorkItem::new("Post-migration smoke", "Verify schema");
+    dep_nwi.depends_on = vec![w_fail.id.clone()];
+    let w_dep = rt
+        .registry()
+        .enqueue(&pid, dep_nwi)
+        .await
+        .expect("enqueue dep item");
+
+    // 3. Post-ingest failed chat message surfaces in FailedTask with `retry_message` and `dismiss_inbox_entry`.
+    let failed_msg_id = "msg-failed-001".to_string();
+    rt.emit_event(DaemonEvent::MessageProcessingFailed {
+        burst_id: Some(Uuid::new_v4().to_string()),
+        message_ids: vec![failed_msg_id.clone()],
+        destination: "local_chat".into(),
+        stage: ChatProcessingStage::Responder,
+        error: "provider timed out after 30s".into(),
+        actionable_hint: "Retry or switch model".into(),
+        retryable: true,
+        failed_at: chrono::Utc::now(),
+    })
+    .expect("emit failed message");
+
+    let inbox = match req(&rt, ClientRequest::GetExecutionInbox).await {
+        ClientResponsePayload::ExecutionInbox(i) => i,
+        other => panic!("expected ExecutionInbox, got {other:?}"),
+    };
+
+    let failed_work_entry = inbox
+        .entries
+        .iter()
+        .find(|e| e.id == format!("failed_work:inbox-proj:{}", w_fail.id))
+        .expect("failed_work entry must appear in inbox");
+    assert_eq!(failed_work_entry.category, InboxCategory::FailedTask);
+    let dismiss_act = failed_work_entry
+        .actions
+        .iter()
+        .find(|a| a.kind == "dismiss_inbox_entry")
+        .expect("failed_work must offer dismiss_inbox_entry");
+    let fp = dismiss_act
+        .payload
+        .get("fingerprint")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+
+    let blocked_dep_entry = inbox
+        .entries
+        .iter()
+        .find(|e| e.id == format!("blocked_dep:inbox-proj:{}", w_dep.id))
+        .expect("blocked_dep entry must appear in inbox");
+    assert!(
+        blocked_dep_entry
+            .actions
+            .iter()
+            .any(|a| a.kind == "cancel_work"),
+        "blocked_dep must offer cancel_work"
+    );
+
+    let failed_msg_entry = inbox
+        .entries
+        .iter()
+        .find(|e| e.id == format!("failed_message:{failed_msg_id}"))
+        .expect("failed_message entry must appear in inbox");
+    assert_eq!(failed_msg_entry.category, InboxCategory::FailedTask);
+    assert_eq!(failed_msg_entry.severity, InboxSeverity::High);
+    assert!(failed_msg_entry.actions.iter().any(|a| a.kind == "retry_message"));
+    assert!(failed_msg_entry
+        .actions
+        .iter()
+        .any(|a| a.kind == "dismiss_inbox_entry"));
+
+    // Dismiss failed_work with its fingerprint -> disappears from inbox!
+    let _ = req(
+        &rt,
+        ClientRequest::DismissInboxEntry {
+            entry_id: failed_work_entry.id.clone(),
+            fingerprint: fp,
+            snooze_secs: None,
+        },
+    )
+    .await;
+
+    // Emit MessageProcessingRetrying -> failed_message disappears automatically!
+    rt.emit_event(DaemonEvent::MessageProcessingRetrying {
+        message_id: failed_msg_id.clone(),
+        destination: "local_chat".into(),
+    })
+    .expect("emit retrying");
+
+    let inbox_after = match req(&rt, ClientRequest::GetExecutionInbox).await {
+        ClientResponsePayload::ExecutionInbox(i) => i,
+        other => panic!("expected ExecutionInbox, got {other:?}"),
+    };
+    assert!(
+        !inbox_after
+            .entries
+            .iter()
+            .any(|e| e.id == failed_work_entry.id),
+        "dismissed failed_work must not re-appear while fingerprint is unchanged"
+    );
+    assert!(
+        !inbox_after
+            .entries
+            .iter()
+            .any(|e| e.id == format!("failed_message:{failed_msg_id}")),
+        "retried failed_message must clear automatically"
+    );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

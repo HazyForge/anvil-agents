@@ -7,8 +7,9 @@ use anvil_protocol::{
     ChatStackSummaryDto, ChatTimelinePage, ClaimedDeviceTokenDto, ClientIdentity, ClientRequest,
     ClientRequestFrame, ClientResponsePayload, ClientSurface, ClusterResourcesSnapshot,
     ClusterStatus, DaemonHealthDto, DaemonWireFrame, DiscoveredMeshPeer, EventCursor,
-    PROTOCOL_VERSION, PeerFsDiffResponse, PeerFsTreeResponse, PendingReplyItem, ProfileCatalogDto,
-    ProjectOverviewDto, SubscriptionQuotasSnapshot, SubscriptionTopic, WireErrorCode,
+    ExecutionInboxDto, GoalDirectorOverviewDto, PROTOCOL_VERSION, PeerFsDiffResponse,
+    PeerFsTreeResponse, PendingReplyItem, ProfileCatalogDto, ProjectOverviewDto,
+    SubscriptionQuotasSnapshot, SubscriptionTopic, WireErrorCode,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -468,6 +469,49 @@ pub async fn fetch_resources(
     resp.json::<ClusterResourcesSnapshot>()
         .await
         .map_err(|e| TransportError::Protocol(format!("Invalid /v1/resources JSON: {e}")))
+}
+
+pub async fn fetch_execution_inbox(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+) -> Result<ExecutionInboxDto, TransportError> {
+    match call_rpc(
+        http,
+        base_url,
+        token,
+        ClientRequest::GetExecutionInbox,
+        None,
+    )
+    .await?
+    {
+        ClientResponsePayload::ExecutionInbox(inbox) => Ok(inbox),
+        other => Err(TransportError::Protocol(format!(
+            "Unexpected GetExecutionInbox payload: {other:?}"
+        ))),
+    }
+}
+
+pub async fn fetch_goals_overview(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+    days: u32,
+) -> Result<GoalDirectorOverviewDto, TransportError> {
+    match call_rpc(
+        http,
+        base_url,
+        token,
+        ClientRequest::GetGoalDirectorOverview { days },
+        None,
+    )
+    .await?
+    {
+        ClientResponsePayload::GoalDirectorOverview(ov) => Ok(ov),
+        other => Err(TransportError::Protocol(format!(
+            "Unexpected GetGoalDirectorOverview payload: {other:?}"
+        ))),
+    }
 }
 
 pub async fn call_rpc(

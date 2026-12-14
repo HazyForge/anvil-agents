@@ -50,6 +50,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "drive" => cmd_drive(rest).await,
         "schedule" | "schedules" => cmd_schedules(rest).await,
         "goal" | "goals" => cmd_goals(rest).await,
+        "inbox" => cmd_inbox(rest).await,
         "sync" => cmd_sync(rest).await,
         "recover" => cmd_recover(rest).await,
         "ops" => cmd_ops(rest).await,
@@ -3173,6 +3174,71 @@ async fn cmd_resources(args: Vec<String>) -> Result<(), String> {
                 pool.combined_active_builders,
                 pool.independent_disks_count
             );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_inbox(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    if rest.first().map(String::as_str) == Some("dismiss") {
+        let entry_id = rest
+            .get(1)
+            .ok_or_else(|| "usage: anvil-agentd inbox dismiss <entry-id> [--snooze-secs N]".to_string())?;
+        let mut snooze_secs: Option<u64> = None;
+        let mut i = 2;
+        while i < rest.len() {
+            if rest[i] == "--snooze-secs" && i + 1 < rest.len() {
+                snooze_secs = rest[i + 1].parse::<u64>().ok();
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        let msg = client
+            .dismiss_inbox_entry(entry_id, None, snooze_secs)
+            .await?;
+        println!("{msg}");
+        return Ok(());
+    }
+    let as_json = rest.iter().any(|a| a == "--json");
+    let inbox = client.get_execution_inbox().await?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&inbox).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "Execution Inbox: {} total ({} critical/high)",
+        inbox.total_count, inbox.critical_count
+    );
+    if inbox.entries.is_empty() {
+        println!("  Inbox zero — nothing currently requires your attention.");
+        return Ok(());
+    }
+    for (idx, e) in inbox.entries.iter().enumerate() {
+        let proj = e
+            .project_id
+            .as_deref()
+            .map(|p| format!(" [{p}]"))
+            .unwrap_or_default();
+        let acts: Vec<&str> = e.actions.iter().map(|a| a.label.as_str()).collect();
+        println!(
+            "  {}. [{:?}] {:?}{} {} ({})",
+            idx + 1,
+            e.severity,
+            e.category,
+            proj,
+            e.title,
+            e.id
+        );
+        if !e.summary.trim().is_empty() {
+            println!("     {}", e.summary.trim());
+        }
+        if !acts.is_empty() {
+            println!("     Actions: {}", acts.join(" | "));
         }
     }
     Ok(())

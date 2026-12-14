@@ -1,27 +1,21 @@
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import type {
   BrowserHandoffSessionDto,
   DesktopSnapshot,
   PendingReplyItem,
-  QuestionAnswerDto,
 } from "../types";
-import {
-  formatPendingReplySummary,
-  isPendingReplyCoveredByHandoff,
-} from "../utils/pendingReply";
 import { XIcon } from "./AnvilIcon";
-import { ChatMarkdown } from "./ChatMarkdown";
+import { ExecutionInboxPane } from "./ExecutionInboxPane";
 import { OpsInlineCard } from "./OpsInlineCard";
-import { QuestionPromptCard } from "./QuestionPromptCard";
 
 export type DrawerTab = "runs" | "projects" | "inbox";
-type InboxFilter = "all" | "questions" | "blockers" | "handoffs" | "goals";
 
 interface RunsProjectsDrawerProps {
   open: boolean;
   tab: DrawerTab;
   focusedProjectId: string | null;
   snapshot: DesktopSnapshot;
+  onSnapshot: (snap: DesktopSnapshot) => void;
   onChangeTab: (tab: DrawerTab) => void;
   onClose: () => void;
   onPauseBuilder: (projectId: string, paused: boolean) => Promise<void>;
@@ -31,21 +25,12 @@ interface RunsProjectsDrawerProps {
   onCancelWork: (projectId: string, workItemId: string, reason: string) => Promise<void>;
   onCancelOps: (execId: string) => Promise<void>;
   onReplyPending: (item: PendingReplyItem, choice: string) => Promise<void>;
-  onResolvePending: (messageId: string) => Promise<void>;
   onJumpToChat: (destination: string, messageId?: string | null) => void;
   onReplyInComposer: (item: PendingReplyItem) => void;
   onSelectProject: (projectId: string) => void;
-  onAnswerQuestion: (
-    promptId: string,
-    answers: QuestionAnswerDto[],
-    destination?: string | null
-  ) => Promise<void>;
-  onDismissQuestion: (promptId: string, reason?: string | null) => Promise<void>;
-  onVetoGoalDispatch?: (dispatchId: string) => Promise<void>;
-  onRunGoalDispatchNow?: (dispatchId: string) => Promise<void>;
   onOpenHandoff: (session: BrowserHandoffSessionDto) => void;
-  onCompleteHandoff: (sessionId: string) => Promise<void>;
-  onCloseHandoff: (sessionId: string) => Promise<void>;
+  onOpenQuotas: () => void;
+  onOpenInboxModal: () => void;
   onInspectDiff: (projectId: string, projectName: string) => void;
   onOpenIsoStudio: (opts?: { view?: string; projectId?: string }) => void;
 }
@@ -55,6 +40,7 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
   tab,
   focusedProjectId,
   snapshot,
+  onSnapshot,
   onChangeTab,
   onClose,
   onPauseBuilder,
@@ -64,67 +50,18 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
   onCancelWork,
   onCancelOps,
   onReplyPending,
-  onResolvePending,
   onJumpToChat,
   onReplyInComposer,
   onSelectProject,
-  onAnswerQuestion,
-  onDismissQuestion,
-  onVetoGoalDispatch,
-  onRunGoalDispatchNow,
   onOpenHandoff,
-  onCompleteHandoff,
-  onCloseHandoff,
+  onOpenQuotas,
+  onOpenInboxModal,
   onInspectDiff,
   onOpenIsoStudio,
 }) => {
   const [expandedProject, setExpandedProject] = useState<string | null>(focusedProjectId);
   const [steerDrafts, setSteerDrafts] = useState<Record<string, string>>({});
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
-  const [expandedInboxDetails, setExpandedInboxDetails] = useState<Record<string, boolean>>({});
-  const [inboxFilter, setInboxFilter] = useState<InboxFilter>("all");
   const [busyKey, setBusyKey] = useState<string | null>(null);
-
-  const waitingHandoffs = useMemo(
-    () => snapshot.browser_handoffs.filter((h) => h.status === "waiting_for_user"),
-    [snapshot.browser_handoffs]
-  );
-
-  const visiblePendingReplies = useMemo(
-    () =>
-      snapshot.pending_replies.filter(
-        (item) => !isPendingReplyCoveredByHandoff(item, waitingHandoffs)
-      ),
-    [snapshot.pending_replies, waitingHandoffs]
-  );
-
-  const questionPendingReplies = useMemo(
-    () =>
-      visiblePendingReplies.filter(
-        (item) =>
-          (item.question_prompt && item.question_prompt.status === "pending") ||
-          item.kind !== "blocker"
-      ),
-    [visiblePendingReplies]
-  );
-
-  const blockerPendingReplies = useMemo(
-    () =>
-      visiblePendingReplies.filter(
-        (item) =>
-          item.kind === "blocker" &&
-          !(item.question_prompt && item.question_prompt.status === "pending")
-      ),
-    [visiblePendingReplies]
-  );
-
-  const pendingGoalDispatches = useMemo(
-    () =>
-      (snapshot.goals_overview?.dispatches ?? []).filter(
-        (d) => d.status === "pending_veto" || d.status === "awaiting_approval"
-      ),
-    [snapshot.goals_overview]
-  );
 
   if (!open) return null;
 
@@ -539,366 +476,20 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
         )}
 
         {tab === "inbox" && (
-          <div className="drawer-section-stack">
-            <div className="inbox-filter-bar" role="tablist" aria-label="Filter attention items">
-              {(
-                [
-                  {
-                    id: "all" as const,
-                    label: "All",
-                    count:
-                      visiblePendingReplies.length +
-                      snapshot.browser_handoffs.filter((h) => h.status !== "closed").length +
-                      pendingGoalDispatches.length,
-                  },
-                  {
-                    id: "questions" as const,
-                    label: "Questions",
-                    count: questionPendingReplies.length,
-                  },
-                  {
-                    id: "blockers" as const,
-                    label: "Blockers",
-                    count: blockerPendingReplies.length,
-                  },
-                  {
-                    id: "handoffs" as const,
-                    label: "Handoffs",
-                    count: snapshot.browser_handoffs.filter((h) => h.status !== "closed").length,
-                  },
-                  ...(pendingGoalDispatches.length > 0
-                    ? [
-                        {
-                          id: "goals" as const,
-                          label: "Goals",
-                          count: pendingGoalDispatches.length,
-                        },
-                      ]
-                    : []),
-                ]
-              ).map((pill) => (
-                <button
-                  key={pill.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={inboxFilter === pill.id}
-                  className={`inbox-filter-pill ${inboxFilter === pill.id ? "active" : ""}`}
-                  onClick={() => setInboxFilter(pill.id)}
-                >
-                  <span>{pill.label}</span>
-                  {pill.count > 0 && <span className="inbox-filter-count">{pill.count}</span>}
-                </button>
-              ))}
-            </div>
-
-            {(inboxFilter === "all" || inboxFilter === "handoffs") &&
-              snapshot.browser_handoffs.length > 0 && (
-                <div className="drawer-section-stack">
-                  <div className="drawer-subhead">
-                    Browser Handoffs ({snapshot.browser_handoffs.length})
-                  </div>
-                  {snapshot.browser_handoffs.map((h) => (
-                    <div
-                      key={h.session_id}
-                      className={`inbox-card ${
-                        h.status === "waiting_for_user" ? "tone-amber" : ""
-                      }`}
-                    >
-                      <div className="inbox-card-head">
-                        <span className="inbox-card-title">{h.title}</span>
-                        <span className="inbox-card-badges">
-                          {h.project_id && (
-                            <button
-                              type="button"
-                              className="mono-chip"
-                              onClick={() => onSelectProject(h.project_id!)}
-                            >
-                              {h.project_id}
-                            </button>
-                          )}
-                          <span className="mono-chip">{h.node_label}</span>
-                        </span>
-                      </div>
-                      <p className="inbox-card-body">{h.reason}</p>
-                      <div className="inbox-card-actions">
-                        {h.status === "waiting_for_user" && (
-                          <>
-                            <button
-                              type="button"
-                              className="btn-amber-sm"
-                              onClick={() => onOpenHandoff(h)}
-                            >
-                              Open Browser
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-ghost-xs"
-                              onClick={() => void onCompleteHandoff(h.session_id)}
-                            >
-                              Done
-                            </button>
-                          </>
-                        )}
-                        {h.status !== "closed" && (
-                          <button
-                            type="button"
-                            className="btn-ghost-xs"
-                            onClick={() => void onCloseHandoff(h.session_id)}
-                          >
-                            Close
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-            {(inboxFilter === "all" || inboxFilter === "goals") &&
-              pendingGoalDispatches.length > 0 && (
-                <div className="drawer-section-stack">
-                  <div className="drawer-subhead">
-                    Goal Approvals ({pendingGoalDispatches.length})
-                  </div>
-                  {pendingGoalDispatches.map((d) => (
-                    <div key={d.id} className="inbox-card tone-amber">
-                      <div className="inbox-card-head">
-                        <span className="inbox-card-title">{d.title}</span>
-                        <button
-                          type="button"
-                          className="mono-chip"
-                          onClick={() => onSelectProject(d.project_id)}
-                        >
-                          {d.project_id}
-                        </button>
-                      </div>
-                      <p className="inbox-card-body">
-                        <strong>{d.goal_title}:</strong> {d.rationale}
-                      </p>
-                      <div className="inbox-card-actions">
-                        {onRunGoalDispatchNow && (
-                          <button
-                            type="button"
-                            className="btn-amber-sm"
-                            onClick={() => void onRunGoalDispatchNow(d.id)}
-                          >
-                            Run Now
-                          </button>
-                        )}
-                        {onVetoGoalDispatch && (
-                          <button
-                            type="button"
-                            className="btn-ghost-xs danger"
-                            onClick={() => void onVetoGoalDispatch(d.id)}
-                          >
-                            Stop / Veto
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-            {(() => {
-              const shownPending =
-                inboxFilter === "questions"
-                  ? questionPendingReplies
-                  : inboxFilter === "blockers"
-                    ? blockerPendingReplies
-                    : inboxFilter === "all"
-                      ? visiblePendingReplies
-                      : [];
-              if (inboxFilter === "handoffs" || inboxFilter === "goals") {
-                const count =
-                  inboxFilter === "handoffs"
-                    ? snapshot.browser_handoffs.length
-                    : pendingGoalDispatches.length;
-                return count === 0 ? (
-                  <div className="drawer-empty">Nothing waiting in this category.</div>
-                ) : null;
-              }
-              return (
-                <>
-                  <div className="drawer-subhead">
-                    {inboxFilter === "questions"
-                      ? `Questions (${shownPending.length})`
-                      : inboxFilter === "blockers"
-                        ? `Blockers (${shownPending.length})`
-                        : `Questions & Pending Replies (${shownPending.length})`}
-                  </div>
-                  {shownPending.length === 0 ? (
-                    <div className="drawer-empty">
-                      All clear — nothing awaiting your answer.
-                    </div>
-                  ) : (
-                    shownPending.map((item) => {
-                      if (item.question_prompt && item.question_prompt.status === "pending") {
-                        return (
-                          <div key={item.message_id} className="inbox-question-wrap">
-                            <div className="inbox-question-nav">
-                              <span className="inbox-kind-pill">Structured Question</span>
-                              <button
-                                type="button"
-                                className="btn-link-xs"
-                                onClick={() => onJumpToChat(item.destination, item.message_id)}
-                              >
-                                View in chat ↗
-                              </button>
-                            </div>
-                            <QuestionPromptCard
-                              prompt={item.question_prompt}
-                              onAnswer={onAnswerQuestion}
-                              onDismiss={onDismissQuestion}
-                              onSelectProject={onSelectProject}
-                            />
-                          </div>
-                        );
-                      }
-
-                      const summary = formatPendingReplySummary(item, 280);
-                      const isExpanded = Boolean(expandedInboxDetails[item.message_id]);
-                      const hasRichDetails =
-                        Boolean(item.content?.trim()) &&
-                        item.content.trim() !== summary.trim();
-                      const draftVal = replyDrafts[item.message_id] ?? "";
-
-                      return (
-                        <div key={item.message_id} className="inbox-card tone-amber">
-                          <div className="inbox-card-head">
-                            <div className="inbox-card-title-group">
-                              <span className="inbox-kind-pill">
-                                {item.kind === "blocker" ? "Blocker" : "Query"}
-                              </span>
-                              {item.project_id && (
-                                <button
-                                  type="button"
-                                  className="mono-chip"
-                                  onClick={() => onSelectProject(item.project_id!)}
-                                >
-                                  {item.project_id}
-                                </button>
-                              )}
-                            </div>
-                            <button
-                              type="button"
-                              className="btn-link-xs"
-                              onClick={() => onJumpToChat(item.destination, item.message_id)}
-                            >
-                              View in chat ↗
-                            </button>
-                          </div>
-                          <div className="inbox-card-title">
-                            {item.title ||
-                              (item.project_id
-                                ? `Project Floor (${item.project_id})`
-                                : "Needs Reply")}
-                          </div>
-                          <p className="inbox-card-body">{summary}</p>
-                          {isExpanded && item.content && (
-                            <div className="pending-banner-details">
-                              <ChatMarkdown content={item.content} />
-                            </div>
-                          )}
-                          {(item.choices ?? []).length > 0 && (
-                            <div className="inbox-card-actions">
-                              {(item.choices ?? []).map((c, idx) => (
-                                <button
-                                  key={c}
-                                  type="button"
-                                  className={idx === 0 ? "btn-amber-sm" : "btn-ghost-xs"}
-                                  onClick={() => void onReplyPending(item, c)}
-                                >
-                                  {c}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                          <div className="work-item-steer" style={{ width: "100%" }}>
-                            <input
-                              type="text"
-                              className="mini-input"
-                              placeholder={
-                                (item.choices ?? []).length > 0
-                                  ? "Or type custom answer…"
-                                  : "Type your answer…"
-                              }
-                              value={draftVal}
-                              onChange={(e) =>
-                                setReplyDrafts((prev) => ({
-                                  ...prev,
-                                  [item.message_id]: e.target.value,
-                                }))
-                              }
-                              onKeyDown={(e) => {
-                                const txt = draftVal.trim();
-                                if (e.key === "Enter" && txt) {
-                                  void onReplyPending(item, txt).then(() =>
-                                    setReplyDrafts((prev) => ({
-                                      ...prev,
-                                      [item.message_id]: "",
-                                    }))
-                                  );
-                                }
-                              }}
-                            />
-                            <button
-                              type="button"
-                              className="btn-amber-sm"
-                              disabled={!draftVal.trim()}
-                              onClick={() => {
-                                const txt = draftVal.trim();
-                                if (!txt) return;
-                                void onReplyPending(item, txt).then(() =>
-                                  setReplyDrafts((prev) => ({
-                                    ...prev,
-                                    [item.message_id]: "",
-                                  }))
-                                );
-                              }}
-                            >
-                              Send
-                            </button>
-                          </div>
-                          <div className="inbox-card-actions">
-                            <button
-                              type="button"
-                              className="btn-ghost-xs"
-                              onClick={() => onReplyInComposer(item)}
-                              title="Reply in the main chat composer with this question's routing metadata"
-                            >
-                              ↩ Reply in composer
-                            </button>
-                            {hasRichDetails && (
-                              <button
-                                type="button"
-                                className="btn-ghost-xs"
-                                onClick={() =>
-                                  setExpandedInboxDetails((prev) => ({
-                                    ...prev,
-                                    [item.message_id]: !prev[item.message_id],
-                                  }))
-                                }
-                              >
-                                {isExpanded ? "Hide details" : "Details"}
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="btn-ghost-xs"
-                              onClick={() => void onResolvePending(item.message_id)}
-                            >
-                              Dismiss
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </>
-              );
-            })()}
-          </div>
+          <ExecutionInboxPane
+            mode="drawer"
+            snapshot={snapshot}
+            onSnapshot={onSnapshot}
+            onExpandModal={onOpenInboxModal}
+            onSelectProject={onSelectProject}
+            onJumpToChat={onJumpToChat}
+            onReplyInComposer={onReplyInComposer}
+            onReplyPending={onReplyPending}
+            onOpenHandoff={onOpenHandoff}
+            onOpenQuotas={onOpenQuotas}
+            onInspectDiff={onInspectDiff}
+            onOpenIsoStudio={onOpenIsoStudio}
+          />
         )}
       </div>
     </aside>

@@ -1535,7 +1535,11 @@ where
                                 DaemonEvent::ExecutionSpanRecorded { .. }
                                 | DaemonEvent::ExecutionCheckpointUpdated { .. }
                                 | DaemonEvent::InterventionUpdated { .. }
-                                | DaemonEvent::PlacementDecisionRecorded { .. } => {
+                                | DaemonEvent::PlacementDecisionRecorded { .. }
+                                | DaemonEvent::InboxEntryDismissed { .. }
+                                | DaemonEvent::PendingReplyResolved { .. }
+                                | DaemonEvent::QuestionPromptUpdated { .. }
+                                | DaemonEvent::WorkReviewChanged { .. } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
                                     }

@@ -325,6 +325,7 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/traces/messages", get(list_message_traces_api))
         .route("/api/traces/messages/{message_id}", get(get_message_trace_api))
         .route("/api/inbox", get(get_execution_inbox_api))
+        .route("/api/inbox/dismiss", post(dismiss_inbox_entry_api))
         .route(
             "/api/pending-replies/{message_id}/resolve",
             post(resolve_pending_reply_api),
@@ -3150,6 +3151,32 @@ async fn get_execution_inbox_api(State(bridge): State<LiveBridge>) -> impl IntoR
     };
     match cli.get_execution_inbox().await {
         Ok(inbox) => (StatusCode::OK, Json(json!({ "ok": true, "inbox": inbox }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct DismissInboxEntryBody {
+    entry_id: String,
+    #[serde(default)]
+    fingerprint: Option<String>,
+    #[serde(default)]
+    snooze_secs: Option<u64>,
+}
+
+async fn dismiss_inbox_entry_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<DismissInboxEntryBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .dismiss_inbox_entry(&body.entry_id, body.fingerprint, body.snooze_secs)
+        .await
+    {
+        Ok(message) => (StatusCode::OK, Json(json!({ "ok": true, "message": message }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
     }
 }

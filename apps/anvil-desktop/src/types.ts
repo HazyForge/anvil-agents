@@ -648,12 +648,80 @@ export interface GoalDirectorOverviewDto {
   active_builders_count: number;
 }
 
+export type InboxCategory =
+  | "question_awaiting_answer"
+  | "blocked_agent"
+  | "failed_task"
+  | "conflicting_change"
+  | "completed_awaiting_inspection"
+  | "decision_awaiting_approval"
+  | "agent_waiting_resources";
+
+export type InboxSeverity = "critical" | "high" | "normal" | "low";
+
+export interface InboxActionDto {
+  kind: string;
+  label: string;
+  style?: "primary" | "danger" | "secondary" | string;
+  payload?: Record<string, unknown>;
+}
+
+export interface InboxEntryDto {
+  id: string;
+  category: InboxCategory;
+  severity: InboxSeverity;
+  title: string;
+  summary: string;
+  detail?: string | null;
+  project_id?: string | null;
+  work_item_id?: string | null;
+  iso_node_id?: string | null;
+  created_at: string;
+  metadata?: Record<string, unknown>;
+  actions: InboxActionDto[];
+}
+
+export interface ExecutionInboxDto {
+  total_count: number;
+  critical_count: number;
+  counts_by_category: Record<string, number>;
+  entries: InboxEntryDto[];
+  generated_at: string;
+}
+
+export type WorkspaceSyncResolution =
+  | "keep_destination"
+  | "backup_target_and_apply_source"
+  | "overwrite_target_with_source"
+  | "sync_destination_to_source";
+
+export type ReconciliationStrategy =
+  | "backup_and_adopt_leader"
+  | "adopt_leader"
+  | "acknowledge";
+
+export type InterventionActionDto =
+  | {
+      action: "pause_agent" | "resume_agent";
+      project_id: string;
+      harness?: string | null;
+      thread_id?: string | null;
+    }
+  | {
+      action: "reassign_machine";
+      project_id: string;
+      work_item_id?: string | null;
+      target_worker_id: string;
+      harness?: string | null;
+    };
+
 export interface AttentionSummary {
   pending_reply_count: number;
   waiting_handoff_count: number;
   active_run_count: number;
   unread_chat_count: number;
   total_attention_count: number;
+  critical_attention_count?: number;
   tray_mood: "offline" | "attention" | "active" | "online";
   status_line: string;
 }
@@ -685,6 +753,7 @@ export interface DesktopSnapshot {
   quotas?: SubscriptionQuotasSnapshot | null;
   resources?: ClusterResourcesSnapshot | null;
   goals_overview?: GoalDirectorOverviewDto | null;
+  execution_inbox?: ExecutionInboxDto | null;
   attention: AttentionSummary;
 }
 

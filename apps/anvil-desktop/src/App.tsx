@@ -16,6 +16,8 @@ import { QuotasModal } from "./components/QuotasModal";
 import { GoalsModal } from "./components/GoalsModal";
 import { SearchPalette } from "./components/SearchPalette";
 import { FileDiffModal } from "./components/FileDiffModal";
+import { ExecutionInboxPane } from "./components/ExecutionInboxPane";
+import { XIcon } from "./components/AnvilIcon";
 
 const EMPTY_SNAPSHOT: DesktopSnapshot = {
   connection_phase: "connecting",
@@ -67,6 +69,7 @@ export const App: React.FC = () => {
   const [connectionsTab, setConnectionsTab] = useState<ConnectionsModalTab>("connections");
   const [quotasOpen, setQuotasOpen] = useState(false);
   const [goalsOpen, setGoalsOpen] = useState(false);
+  const [inboxModalOpen, setInboxModalOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeHandoff, setActiveHandoff] = useState<BrowserHandoffSessionDto | null>(null);
   const [diffProject, setDiffProject] = useState<{ id: string; name: string } | null>(null);
@@ -122,6 +125,8 @@ export const App: React.FC = () => {
         if (view === "inbox") {
           setDrawerTab("inbox");
           setDrawerOpen(true);
+          setInboxModalOpen(true);
+          void desktopApi.refreshExecutionInbox().then(setSnapshot).catch(() => {});
         } else if (view === "new_chat") {
           void handleNewChat();
         } else if (view === "connections") {
@@ -146,12 +151,25 @@ export const App: React.FC = () => {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && inboxModalOpen) {
+        setInboxModalOpen(false);
+        return;
+      }
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
       const key = e.key.toLowerCase();
       if (key === "k") {
         e.preventDefault();
         setSearchOpen((v) => !v);
+      } else if (key === "i") {
+        e.preventDefault();
+        setInboxModalOpen((v) => {
+          const next = !v;
+          if (next) {
+            void desktopApi.refreshExecutionInbox().then(setSnapshot).catch(() => {});
+          }
+          return next;
+        });
       } else if (key === "n") {
         e.preventDefault();
         void handleNewChat();
@@ -171,7 +189,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleNewChat, handleOpenIsoStudio, openConnections]);
+  }, [handleNewChat, handleOpenIsoStudio, inboxModalOpen, openConnections]);
 
   const handleSelectProject = (projectId: string) => {
     setFocusedProjectId(projectId);
@@ -225,6 +243,7 @@ export const App: React.FC = () => {
       setSnapshot(resolvedSnap);
     } catch {
       // Daemon already auto-resolves pending_reply when reply_to_message_id is supplied.
+      await desktopApi.refreshExecutionInbox().then(setSnapshot).catch(() => {});
     }
   };
 
@@ -262,6 +281,8 @@ export const App: React.FC = () => {
         onOpenInbox={() => {
           setDrawerTab("inbox");
           setDrawerOpen(true);
+          setInboxModalOpen(true);
+          void desktopApi.refreshExecutionInbox().then(setSnapshot).catch(() => {});
         }}
         onOpenQuotas={() => {
           setQuotasOpen(true);
@@ -342,7 +363,13 @@ export const App: React.FC = () => {
         tab={drawerTab}
         focusedProjectId={focusedProjectId}
         snapshot={snapshot}
-        onChangeTab={setDrawerTab}
+        onSnapshot={setSnapshot}
+        onChangeTab={(nextTab) => {
+          setDrawerTab(nextTab);
+          if (nextTab === "inbox") {
+            void desktopApi.refreshExecutionInbox().then(setSnapshot).catch(() => {});
+          }
+        }}
         onClose={() => setDrawerOpen(false)}
         onPauseBuilder={async (pid, paused) => {
           const next = await desktopApi.setBuilderPaused(pid, paused);
@@ -354,39 +381,17 @@ export const App: React.FC = () => {
         onCancelWork={(pid, wid, reason) => desktopApi.cancelWork(pid, wid, reason)}
         onCancelOps={(execId) => desktopApi.cancelOpsCode(execId)}
         onReplyPending={handleReplyPending}
-        onResolvePending={async (id) => {
-          const next = await desktopApi.resolvePendingReply(id);
-          setSnapshot(next);
-        }}
         onJumpToChat={(dest, msgId) => void handleJumpToMessage(dest, msgId)}
         onReplyInComposer={(item) => void handleReplyInComposer(item)}
         onSelectProject={handleSelectProject}
-        onAnswerQuestion={async (promptId, answers, destination) => {
-          const next = await desktopApi.answerQuestion(promptId, answers, destination);
-          setSnapshot(next);
-        }}
-        onDismissQuestion={async (promptId, reason) => {
-          const next = await desktopApi.dismissQuestion(promptId, reason);
-          setSnapshot(next);
-        }}
-        onVetoGoalDispatch={async (id) => {
-          await desktopApi.vetoGoalDispatch(id, "Stopped from Desktop Inbox");
-          const next = await desktopApi.refreshGoalsOverview(7);
-          setSnapshot(next);
-        }}
-        onRunGoalDispatchNow={async (id) => {
-          await desktopApi.executeGoalDispatchNow(id);
-          const next = await desktopApi.refreshGoalsOverview(7);
-          setSnapshot(next);
-        }}
         onOpenHandoff={(session) => setActiveHandoff(session)}
-        onCompleteHandoff={async (sessionId) => {
-          const next = await desktopApi.completeHandoff(sessionId);
-          setSnapshot(next);
+        onOpenQuotas={() => {
+          setQuotasOpen(true);
+          void desktopApi.refreshTelemetry(false);
         }}
-        onCloseHandoff={async (sessionId) => {
-          const next = await desktopApi.closeHandoff(sessionId);
-          setSnapshot(next);
+        onOpenInboxModal={() => {
+          setInboxModalOpen(true);
+          void desktopApi.refreshExecutionInbox().then(setSnapshot).catch(() => {});
         }}
         onInspectDiff={(id, name) => setDiffProject({ id, name })}
         onOpenIsoStudio={(opts) => void handleOpenIsoStudio(opts)}
@@ -476,6 +481,67 @@ export const App: React.FC = () => {
       />
 
       <FileDiffModal project={diffProject} onClose={() => setDiffProject(null)} />
+
+      {inboxModalOpen && (
+        <div className="modal-backdrop" onClick={() => setInboxModalOpen(false)}>
+          <div
+            className="modal-card modal-lg inbox-modal-card"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-label="Execution Inbox Triage"
+          >
+            <div className="modal-head">
+              <div>
+                <h2 className="modal-title">
+                  Execution Inbox
+                  {snapshot.attention.total_attention_count > 0
+                    ? ` (${snapshot.attention.total_attention_count})`
+                    : ""}
+                </h2>
+                <p className="modal-subtitle">
+                  Everything across your cluster requiring an answer, decision, unblock, or review. Press [ / ] to skip · Ctrl+I to toggle.
+                </p>
+              </div>
+              <div className="modal-head-actions">
+                <button
+                  type="button"
+                  className="btn-ghost-sm"
+                  onClick={() => void handleOpenIsoStudio({ view: "inbox" })}
+                >
+                  Open in Studio ↗
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setInboxModalOpen(false)}
+                  aria-label="Close Execution Inbox"
+                >
+                  <XIcon size={16} />
+                </button>
+              </div>
+            </div>
+            <div className="modal-body inbox-modal-body">
+              <ExecutionInboxPane
+                mode="modal"
+                snapshot={snapshot}
+                onSnapshot={setSnapshot}
+                onCloseModal={() => setInboxModalOpen(false)}
+                onSelectProject={handleSelectProject}
+                onJumpToChat={(dest, msgId) => void handleJumpToMessage(dest, msgId)}
+                onReplyInComposer={(item) => void handleReplyInComposer(item)}
+                onReplyPending={handleReplyPending}
+                onOpenHandoff={(session) => setActiveHandoff(session)}
+                onOpenQuotas={() => {
+                  setQuotasOpen(true);
+                  void desktopApi.refreshTelemetry(false);
+                }}
+                onInspectDiff={(id, name) => setDiffProject({ id, name })}
+                onOpenIsoStudio={(opts) => void handleOpenIsoStudio(opts)}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

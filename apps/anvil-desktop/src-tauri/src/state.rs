@@ -6,8 +6,8 @@ use anvil_protocol::{
     BrowserHandoffSessionDto, BrowserHandoffStatus, ChatActivityState, ChatStackSummaryDto,
     ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClientSurface, ClusterResourcesSnapshot,
     ClusterStatus, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, EventCursor,
-    GoalDirectorOverviewDto, GoalDispatchStatus, NodeRole, PendingReplyItem, PmInboxItemDto,
-    ProfileCatalogDto, ProjectOverviewDto, QuestionPromptDto, ReplyContextDto,
+    ExecutionInboxDto, GoalDirectorOverviewDto, GoalDispatchStatus, NodeRole, PendingReplyItem,
+    PmInboxItemDto, ProfileCatalogDto, ProjectOverviewDto, QuestionPromptDto, ReplyContextDto,
     SubscriptionQuotasSnapshot, WorkspaceHostStatus,
 };
 use chrono::Utc;
@@ -179,6 +179,8 @@ pub struct AttentionSummary {
     pub active_run_count: usize,
     pub unread_chat_count: usize,
     pub total_attention_count: usize,
+    #[serde(default)]
+    pub critical_attention_count: usize,
     pub tray_mood: TrayMood,
     pub status_line: String,
 }
@@ -245,6 +247,8 @@ pub struct DesktopSnapshot {
     pub resources: Option<ClusterResourcesSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goals_overview: Option<GoalDirectorOverviewDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_inbox: Option<ExecutionInboxDto>,
     pub attention: AttentionSummary,
 }
 
@@ -293,6 +297,7 @@ pub struct DesktopStateStore {
     pub quotas: Option<SubscriptionQuotasSnapshot>,
     pub resources: Option<ClusterResourcesSnapshot>,
     pub goals_overview: Option<GoalDirectorOverviewDto>,
+    pub execution_inbox: Option<ExecutionInboxDto>,
     notified_keys: HashSet<String>,
 }
 
@@ -322,6 +327,7 @@ impl DesktopStateStore {
             quotas: None,
             resources: None,
             goals_overview: None,
+            execution_inbox: None,
             notified_keys: HashSet::new(),
         }
     }
@@ -346,6 +352,8 @@ impl DesktopStateStore {
         self.profile_catalog = None;
         self.quotas = None;
         self.resources = None;
+        self.goals_overview = None;
+        self.execution_inbox = None;
         self.notified_keys.clear();
     }
 
@@ -1394,6 +1402,8 @@ impl DesktopStateStore {
                 self.ops_runs.clear();
                 self.browser_handoffs.clear();
                 self.unread_by_destination.clear();
+                self.goals_overview = None;
+                self.execution_inbox = None;
                 self.notified_keys.clear();
             }
             DaemonEvent::MessageProcessingFailed {
@@ -1463,6 +1473,8 @@ impl DesktopStateStore {
                 self.ops_runs.clear();
                 self.browser_handoffs.clear();
                 self.unread_by_destination.clear();
+                self.goals_overview = None;
+                self.execution_inbox = None;
                 self.notified_keys.clear();
                 if let Some(ref mut h) = self.health {
                     h.active_profile_id = Some(active_profile_id);
@@ -1538,7 +1550,14 @@ impl DesktopStateStore {
             .count();
         let active_run_count = self.runs.values().filter(|r| r.is_active).count();
         let unread_chat_count: usize = self.unread_by_destination.values().sum();
-        let total_attention_count = pending_reply_count + waiting_handoff_count;
+        let (total_attention_count, critical_attention_count) = match self.execution_inbox.as_ref()
+        {
+            Some(inbox) => (inbox.total_count, inbox.critical_count),
+            None => (
+                pending_reply_count + waiting_handoff_count,
+                waiting_handoff_count,
+            ),
+        };
 
         let tray_mood = if self.connection_phase != ConnectionPhase::Connected {
             TrayMood::Offline
@@ -1587,6 +1606,7 @@ impl DesktopStateStore {
             active_run_count,
             unread_chat_count,
             total_attention_count,
+            critical_attention_count,
             tray_mood,
             status_line,
         }
@@ -1671,6 +1691,7 @@ impl DesktopStateStore {
             quotas: self.quotas.clone(),
             resources: self.resources.clone(),
             goals_overview: self.goals_overview.clone(),
+            execution_inbox: self.execution_inbox.clone(),
             attention: self.attention_summary(),
         }
     }
@@ -2405,5 +2426,46 @@ mod tests {
         assert!(snap.has_more_history);
         assert_eq!(snap.chats[0].message_count, 100);
         assert_eq!(snap.chats[0].last_preview, "Latest reply");
+    }
+
+    #[test]
+    fn attention_summary_reflects_canonical_execution_inbox_counts() {
+        let mut store = DesktopStateStore::new(DesktopConfig::default());
+        store.set_phase(ConnectionPhase::Connected, None);
+
+        // Even with 0 pending_replies and 0 browser_handoffs, canonical execution_inbox drives
+        // total_attention_count, critical_attention_count, tray_mood, and status_line.
+        store.execution_inbox = Some(ExecutionInboxDto {
+            total_count: 4,
+            critical_count: 2,
+            counts_by_category: BTreeMap::from([
+                ("conflicting_change".into(), 2),
+                ("completed_awaiting_inspection".into(), 2),
+            ]),
+            entries: vec![],
+            generated_at: Utc::now(),
+        });
+
+        let summary = store.attention_summary();
+        assert_eq!(summary.total_attention_count, 4);
+        assert_eq!(summary.critical_attention_count, 2);
+        assert_eq!(summary.tray_mood, TrayMood::Attention);
+        assert!(
+            summary.status_line.contains("4 needs you"),
+            "status_line should advertise canonical inbox count, got: {}",
+            summary.status_line
+        );
+
+        // Clearing execution_inbox to 0 returns tray_mood to Online.
+        store.execution_inbox = Some(ExecutionInboxDto {
+            total_count: 0,
+            critical_count: 0,
+            counts_by_category: BTreeMap::new(),
+            entries: vec![],
+            generated_at: Utc::now(),
+        });
+        let zero_summary = store.attention_summary();
+        assert_eq!(zero_summary.total_attention_count, 0);
+        assert_eq!(zero_summary.tray_mood, TrayMood::Online);
     }
 }

@@ -850,6 +850,12 @@ export const bridgeApi = {
     ),
   getExecutionInbox: () =>
     getJson<{ ok: boolean; inbox: ExecutionInboxDto }>("/api/inbox"),
+  dismissInboxEntry: (entry_id: string, fingerprint?: string | null, snooze_secs?: number | null) =>
+    postJson<{ ok: boolean; message: string }>("/api/inbox/dismiss", {
+      entry_id,
+      ...(fingerprint ? { fingerprint } : {}),
+      ...(typeof snooze_secs === "number" && snooze_secs > 0 ? { snooze_secs } : {}),
+    }),
   resolvePendingReply: (messageId: string) =>
     postJson<{ ok: boolean; message_id: string }>(
       `/api/pending-replies/${encodeURIComponent(messageId)}/resolve`,

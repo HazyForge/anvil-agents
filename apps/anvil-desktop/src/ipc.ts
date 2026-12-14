@@ -13,10 +13,13 @@ import type {
   GlobalGoalDto,
   GoalDirectorConfigDto,
   GoalDispatchDto,
+  InterventionActionDto,
   PeerFsDiffResponse,
   PeerFsTreeResponse,
   QuestionAnswerDto,
+  ReconciliationStrategy,
   ReplyContextDto,
+  WorkspaceSyncResolution,
 } from "./types";
 
 export const desktopApi = {
@@ -43,8 +46,11 @@ export const desktopApi = {
       replyContext: replyContext ?? null,
     }),
 
-  retryMessage: (messageId: string) =>
-    invoke<DesktopSnapshot>("retry_message", { messageId }),
+  retryMessage: (messageId: string, destination?: string | null) =>
+    invoke<DesktopSnapshot>("retry_message", {
+      messageId,
+      destination: destination ?? null,
+    }),
 
   flushBurst: () => invoke<void>("flush_burst"),
 
@@ -134,6 +140,58 @@ export const desktopApi = {
 
   refreshGoalsOverview: (days = 7) =>
     invoke<DesktopSnapshot>("refresh_goals_overview", { days }),
+
+  refreshExecutionInbox: () =>
+    invoke<DesktopSnapshot>("refresh_execution_inbox"),
+
+  dismissInboxEntry: (
+    entryId: string,
+    fingerprint?: string | null,
+    snoozeSecs?: number | null
+  ) =>
+    invoke<DesktopSnapshot>("dismiss_inbox_entry", {
+      entryId,
+      fingerprint: fingerprint ?? null,
+      snoozeSecs: snoozeSecs ?? null,
+    }),
+
+  acknowledgeWorkReview: (
+    projectId: string,
+    workItemId: string,
+    accepted: boolean,
+    note?: string | null
+  ) =>
+    invoke<DesktopSnapshot>("acknowledge_work_review", {
+      projectId,
+      workItemId,
+      accepted,
+      note: note ?? null,
+    }),
+
+  reopenWorkItem: (projectId: string, workItemId: string, reason: string) =>
+    invoke<DesktopSnapshot>("reopen_work_item", {
+      projectId,
+      workItemId,
+      reason,
+    }),
+
+  resumeCheckpoint: (checkpointId: string) =>
+    invoke<DesktopSnapshot>("resume_checkpoint", { checkpointId }),
+
+  resolveWorkspaceSyncConflict: (
+    conflictId: string,
+    resolution: WorkspaceSyncResolution
+  ) =>
+    invoke<DesktopSnapshot>("resolve_workspace_sync_conflict", {
+      conflictId,
+      resolution,
+    }),
+
+  reconcileCluster: (strategy: ReconciliationStrategy) =>
+    invoke<DesktopSnapshot>("reconcile_cluster", { strategy }),
+
+  executeIntervention: (action: InterventionActionDto) =>
+    invoke<DesktopSnapshot>("execute_intervention", { action }),
 
   upsertGlobalGoal: (goal: GlobalGoalDto) =>
     invoke<DesktopSnapshot>("upsert_global_goal", { goal }),

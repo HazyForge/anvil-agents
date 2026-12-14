@@ -8,8 +8,10 @@ use std::time::Duration;
 use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
     ClientRequest, ClientResponsePayload, ClientSurface, DaemonEvent, DaemonWireFrame,
-    DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto, GoalDirectorOverviewDto,
-    GoalDispatchDto, PeerFsDiffResponse, PeerFsTreeResponse, QuestionAnswerDto, QuestionPromptDto,
+    DiscoveredMeshPeer, ExecutionInboxDto, GlobalGoalDto, GoalDirectorConfigDto,
+    GoalDirectorOverviewDto, GoalDispatchDto, InterventionActionDto, PeerFsDiffResponse,
+    PeerFsTreeResponse, QuestionAnswerDto, QuestionPromptDto, ReconciliationStrategy,
+    WorkspaceSyncResolution,
 };
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -35,6 +37,8 @@ pub struct DesktopEngine {
     reconnect_tx: watch::Sender<u64>,
     last_tray: Mutex<Option<TrayFingerprint>>,
     quitting: AtomicBool,
+    inbox_refresh_in_flight: AtomicBool,
+    inbox_refresh_pending: AtomicBool,
 }
 
 impl DesktopEngine {
@@ -46,7 +50,38 @@ impl DesktopEngine {
             reconnect_tx,
             last_tray: Mutex::new(None),
             quitting: AtomicBool::new(false),
+            inbox_refresh_in_flight: AtomicBool::new(false),
+            inbox_refresh_pending: AtomicBool::new(false),
         })
+    }
+
+    pub fn schedule_inbox_refresh(self: &Arc<Self>, app: AppHandle) {
+        if self.inbox_refresh_in_flight.swap(true, Ordering::SeqCst) {
+            self.inbox_refresh_pending.store(true, Ordering::SeqCst);
+            return;
+        }
+        let eng = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                eng.inbox_refresh_pending.store(false, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if let Ok(conn) = eng.active_connection()
+                    && eng.refresh_execution_inbox_inner(&conn).await.is_ok()
+                {
+                    eng.emit_and_sync_tray(&app);
+                }
+                if eng.inbox_refresh_pending.swap(false, Ordering::SeqCst) {
+                    continue;
+                }
+                eng.inbox_refresh_in_flight.store(false, Ordering::SeqCst);
+                if eng.inbox_refresh_pending.load(Ordering::SeqCst)
+                    && !eng.inbox_refresh_in_flight.swap(true, Ordering::SeqCst)
+                {
+                    continue;
+                }
+                break;
+            }
+        });
     }
 
     pub fn is_quitting(&self) -> bool {
@@ -527,17 +562,26 @@ impl DesktopEngine {
         &self,
         app: &AppHandle,
         message_id: String,
+        destination: Option<String>,
     ) -> Result<DesktopSnapshot, String> {
         let conn = self.active_connection()?;
+        let explicit_dest = destination
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let is_post_ingest = {
             let guard = self.store.lock().unwrap();
-            let dest = guard.active_destination.clone();
+            let dest = explicit_dest
+                .clone()
+                .unwrap_or_else(|| guard.active_destination.clone());
             guard.is_post_ingest_processing_failure(&dest, &message_id)
+                || (!message_id.starts_with("local-") && explicit_dest.is_some())
         };
         if is_post_ingest {
             let dest = {
                 let mut guard = self.store.lock().unwrap();
-                let dest = guard.active_destination.clone();
+                let dest = explicit_dest.unwrap_or_else(|| guard.active_destination.clone());
                 guard.mark_processing_retrying(&dest, &message_id);
                 dest
             };
@@ -554,6 +598,7 @@ impl DesktopEngine {
             )
             .await
             .map_err(|e| e.to_string())?;
+            let _ = self.refresh_execution_inbox_inner(&conn).await;
             self.emit_and_sync_tray(app);
             return Ok(self.snapshot());
         }
@@ -653,6 +698,7 @@ impl DesktopEngine {
             .lock()
             .unwrap()
             .resolve_pending_local(&message_id);
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
         self.emit_and_sync_tray(app);
         Ok(self.snapshot())
     }
@@ -694,8 +740,9 @@ impl DesktopEngine {
                 .await
         {
             self.store.lock().unwrap().set_projects(projects);
-            self.emit_and_sync_tray(app);
         }
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
+        self.emit_and_sync_tray(app);
         Ok(self.snapshot())
     }
 
@@ -713,7 +760,11 @@ impl DesktopEngine {
         Ok(())
     }
 
-    pub async fn trigger_feeder(&self, project_id: String) -> Result<(), String> {
+    pub async fn trigger_feeder(
+        &self,
+        app: &AppHandle,
+        project_id: String,
+    ) -> Result<(), String> {
         let conn = self.active_connection()?;
         transport::call_rpc(
             &self.http,
@@ -724,6 +775,8 @@ impl DesktopEngine {
         )
         .await
         .map_err(|e| e.to_string())?;
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
+        self.emit_and_sync_tray(app);
         Ok(())
     }
 
@@ -752,6 +805,7 @@ impl DesktopEngine {
 
     pub async fn cancel_work(
         &self,
+        app: &AppHandle,
         project_id: String,
         work_item_id: String,
         reason: String,
@@ -770,6 +824,8 @@ impl DesktopEngine {
         )
         .await
         .map_err(|e| e.to_string())?;
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
+        self.emit_and_sync_tray(app);
         Ok(())
     }
 
@@ -835,6 +891,202 @@ impl DesktopEngine {
             }
         }
         let _ = self.refresh_goals_overview_inner(&conn, 7).await;
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    async fn refresh_execution_inbox_inner(
+        &self,
+        conn: &ConnectionProfile,
+    ) -> Result<ExecutionInboxDto, String> {
+        let inbox = transport::fetch_execution_inbox(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        self.store.lock().unwrap().execution_inbox = Some(inbox.clone());
+        Ok(inbox)
+    }
+
+    pub async fn refresh_execution_inbox(
+        &self,
+        app: &AppHandle,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        let _ = self.refresh_execution_inbox_inner(&conn).await?;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn dismiss_inbox_entry(
+        &self,
+        app: &AppHandle,
+        entry_id: String,
+        fingerprint: Option<String>,
+        snooze_secs: Option<u64>,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::DismissInboxEntry {
+                entry_id,
+                fingerprint,
+                snooze_secs,
+            },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn acknowledge_work_review(
+        &self,
+        app: &AppHandle,
+        project_id: String,
+        work_item_id: String,
+        accepted: bool,
+        note: Option<String>,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::AcknowledgeWorkReview {
+                project_id,
+                work_item_id,
+                accepted,
+                note,
+            },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn reopen_work_item(
+        &self,
+        app: &AppHandle,
+        project_id: String,
+        work_item_id: String,
+        reason: String,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::ReopenWork {
+                project_id,
+                work_item_id,
+                reason,
+            },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn resume_checkpoint(
+        &self,
+        app: &AppHandle,
+        checkpoint_id: String,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::ResumeFromCheckpoint {
+                checkpoint_id,
+                target_worker_id: None,
+                target_harness: None,
+                target_model: None,
+                extra_instructions: None,
+            },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn resolve_workspace_sync_conflict(
+        &self,
+        app: &AppHandle,
+        conflict_id: String,
+        resolution: WorkspaceSyncResolution,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::ResolveWorkspaceSyncConflict {
+                conflict_id,
+                resolution,
+            },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn reconcile_cluster(
+        &self,
+        app: &AppHandle,
+        strategy: ReconciliationStrategy,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::ReconcileCluster { strategy },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn execute_intervention(
+        &self,
+        app: &AppHandle,
+        action: InterventionActionDto,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::ExecuteIntervention { action },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
         self.emit_and_sync_tray(app);
         Ok(self.snapshot())
     }
@@ -982,6 +1234,7 @@ impl DesktopEngine {
             other => return Err(format!("unexpected veto response: {other:?}")),
         };
         let _ = self.refresh_goals_overview_inner(&conn, 7).await;
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
         self.emit_and_sync_tray(app);
         Ok(updated)
     }
@@ -1006,6 +1259,7 @@ impl DesktopEngine {
             other => return Err(format!("unexpected execute response: {other:?}")),
         };
         let _ = self.refresh_goals_overview_inner(&conn, 7).await;
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
         self.emit_and_sync_tray(app);
         Ok(updated)
     }
@@ -1049,6 +1303,7 @@ impl DesktopEngine {
         if let Ok(mut guard) = self.store.lock() {
             guard.apply_question_prompt_update(&dest_key, updated);
         }
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
         self.emit_and_sync_tray(app);
         Ok(self.snapshot())
     }
@@ -1080,6 +1335,7 @@ impl DesktopEngine {
         if let Ok(mut guard) = self.store.lock() {
             guard.apply_question_prompt_update(&dest_key, updated);
         }
+        let _ = self.refresh_execution_inbox_inner(&conn).await;
         self.emit_and_sync_tray(app);
         Ok(self.snapshot())
     }
@@ -1200,6 +1456,7 @@ impl DesktopEngine {
         {
             Ok(ClientResponsePayload::BrowserHandoff(session)) => {
                 self.store.lock().unwrap().upsert_browser_handoff(session);
+                let _ = self.refresh_execution_inbox_inner(&conn).await;
                 self.emit_and_sync_tray(app);
             }
             Ok(_) => {}
@@ -1207,6 +1464,7 @@ impl DesktopEngine {
                 let msg = err.to_string();
                 if is_unknown_handoff_error(&msg) {
                     if self.store.lock().unwrap().remove_browser_handoff(&session_id) {
+                        let _ = self.refresh_execution_inbox_inner(&conn).await;
                         self.emit_and_sync_tray(app);
                     }
                 } else {
@@ -1236,6 +1494,7 @@ impl DesktopEngine {
         {
             Ok(ClientResponsePayload::BrowserHandoff(session)) => {
                 self.store.lock().unwrap().upsert_browser_handoff(session);
+                let _ = self.refresh_execution_inbox_inner(&conn).await;
                 self.emit_and_sync_tray(app);
             }
             Ok(_) => {}
@@ -1243,6 +1502,7 @@ impl DesktopEngine {
                 let msg = err.to_string();
                 if is_unknown_handoff_error(&msg) {
                     if self.store.lock().unwrap().remove_browser_handoff(&session_id) {
+                        let _ = self.refresh_execution_inbox_inner(&conn).await;
                         self.emit_and_sync_tray(app);
                     }
                 } else {
@@ -1295,15 +1555,18 @@ impl DesktopEngine {
         let cluster = transport::fetch_cluster(&self.http, &conn.base_url, tok).await?;
 
         let active_dest = self.store.lock().unwrap().active_destination.clone();
-        let (chats, projects, pending, handoffs, profiles, quotas, resources) = tokio::join!(
-            transport::fetch_chats(&self.http, &conn.base_url, tok, 60),
-            transport::fetch_projects(&self.http, &conn.base_url, tok),
-            transport::fetch_pending_replies(&self.http, &conn.base_url, tok),
-            transport::fetch_browser_handoffs(&self.http, &conn.base_url, tok),
-            transport::fetch_profiles(&self.http, &conn.base_url, tok),
-            transport::fetch_quotas(&self.http, &conn.base_url, tok, false),
-            transport::fetch_resources(&self.http, &conn.base_url, tok),
-        );
+        let (chats, projects, pending, handoffs, profiles, quotas, resources, goals_ov, exec_inbox) =
+            tokio::join!(
+                transport::fetch_chats(&self.http, &conn.base_url, tok, 60),
+                transport::fetch_projects(&self.http, &conn.base_url, tok),
+                transport::fetch_pending_replies(&self.http, &conn.base_url, tok),
+                transport::fetch_browser_handoffs(&self.http, &conn.base_url, tok),
+                transport::fetch_profiles(&self.http, &conn.base_url, tok),
+                transport::fetch_quotas(&self.http, &conn.base_url, tok, false),
+                transport::fetch_resources(&self.http, &conn.base_url, tok),
+                transport::fetch_goals_overview(&self.http, &conn.base_url, tok, 7),
+                transport::fetch_execution_inbox(&self.http, &conn.base_url, tok),
+            );
 
         let resolved_dest = {
             let mut guard = self.store.lock().unwrap();
@@ -1328,6 +1591,12 @@ impl DesktopEngine {
             }
             if let Ok(r) = resources {
                 guard.resources = Some(r);
+            }
+            if let Ok(ov) = goals_ov {
+                guard.goals_overview = Some(ov);
+            }
+            if let Ok(inbox) = exec_inbox {
+                guard.execution_inbox = Some(inbox);
             }
             if guard.active_destination.is_empty() {
                 active_dest
@@ -1530,6 +1799,7 @@ pub fn spawn_daemon_loop(app: AppHandle, engine: Arc<DesktopEngine>) {
                                             DaemonEvent::RuntimeStateLoaded { .. }
                                                 | DaemonEvent::RuntimeReset
                                         );
+                                        let affects_inbox = event_affects_inbox(&envelope.event);
                                         let (notifs, prefs, should_emit) = {
                                             let mut guard = engine.store.lock().unwrap();
                                             let notifs = guard.apply_envelope(envelope);
@@ -1546,6 +1816,9 @@ pub fn spawn_daemon_loop(app: AppHandle, engine: Arc<DesktopEngine>) {
                                         }
                                         if should_emit {
                                             engine.emit_and_sync_tray(&app);
+                                            if affects_inbox {
+                                                engine.schedule_inbox_refresh(app.clone());
+                                            }
                                         }
                                         if needs_rehydrate {
                                             // ANV-09: Discard stale WS subscription & rehydrate cleanly for new profile!
@@ -1558,7 +1831,7 @@ pub fn spawn_daemon_loop(app: AppHandle, engine: Arc<DesktopEngine>) {
                                     DaemonWireFrame::ReplayComplete { head_cursor, complete, .. } => {
                                         if complete {
                                             engine.store.lock().unwrap().mark_replay_complete(head_cursor);
-                                            let (fresh_handoffs, fresh_pending) = tokio::join!(
+                                            let (fresh_handoffs, fresh_pending, fresh_inbox, fresh_goals) = tokio::join!(
                                                 transport::fetch_browser_handoffs(
                                                     &engine.http,
                                                     &conn.base_url,
@@ -1569,6 +1842,17 @@ pub fn spawn_daemon_loop(app: AppHandle, engine: Arc<DesktopEngine>) {
                                                     &conn.base_url,
                                                     conn.bearer_token.as_deref(),
                                                 ),
+                                                transport::fetch_execution_inbox(
+                                                    &engine.http,
+                                                    &conn.base_url,
+                                                    conn.bearer_token.as_deref(),
+                                                ),
+                                                transport::fetch_goals_overview(
+                                                    &engine.http,
+                                                    &conn.base_url,
+                                                    conn.bearer_token.as_deref(),
+                                                    7,
+                                                ),
                                             );
                                             let mut guard = engine.store.lock().unwrap();
                                             if let Ok(sessions) = fresh_handoffs {
@@ -1576,6 +1860,12 @@ pub fn spawn_daemon_loop(app: AppHandle, engine: Arc<DesktopEngine>) {
                                             }
                                             if let Ok(items) = fresh_pending {
                                                 guard.set_pending_replies(items);
+                                            }
+                                            if let Ok(inbox) = fresh_inbox {
+                                                guard.execution_inbox = Some(inbox);
+                                            }
+                                            if let Ok(ov) = fresh_goals {
+                                                guard.goals_overview = Some(ov);
                                             }
                                         }
                                         engine.emit_and_sync_tray(&app);
@@ -1619,6 +1909,32 @@ pub fn spawn_daemon_loop(app: AppHandle, engine: Arc<DesktopEngine>) {
             backoff_secs = (backoff_secs * 2).min(12);
         }
     });
+}
+
+fn event_affects_inbox(ev: &DaemonEvent) -> bool {
+    matches!(
+        ev,
+        DaemonEvent::OutboundDelivered {
+            requires_reply: true,
+            ..
+        } | DaemonEvent::PendingReplyResolved { .. }
+            | DaemonEvent::QuestionPromptUpdated { .. }
+            | DaemonEvent::BrowserHandoffUpdated { .. }
+            | DaemonEvent::WorkspaceSyncConflictDetected { .. }
+            | DaemonEvent::WorkspaceSyncConflictResolved { .. }
+            | DaemonEvent::GoalDispatchUpdated { .. }
+            | DaemonEvent::WorkItemChanged { .. }
+            | DaemonEvent::WorkReviewChanged { .. }
+            | DaemonEvent::LeaseChanged { .. }
+            | DaemonEvent::BuilderThreadChanged { .. }
+            | DaemonEvent::MessageProcessingFailed { .. }
+            | DaemonEvent::MessageProcessingRetrying { .. }
+            | DaemonEvent::InboxEntryDismissed { .. }
+            | DaemonEvent::LeadershipChanged { .. }
+            | DaemonEvent::PeerStatusChanged { .. }
+            | DaemonEvent::WorkspaceHostStatusChanged { .. }
+            | DaemonEvent::ProjectUpserted { .. }
+    )
 }
 
 fn is_unknown_handoff_error(err: &str) -> bool {

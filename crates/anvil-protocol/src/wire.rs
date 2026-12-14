@@ -916,6 +916,14 @@ pub enum ClientRequest {
     },
     /// Fetch the unified Execution Inbox aggregating all items requiring operator attention (`ANV-16`).
     GetExecutionInbox,
+    /// Dismiss or snooze an Execution Inbox entry by its canonical ID (and optional state fingerprint / snooze duration).
+    DismissInboxEntry {
+        entry_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snooze_secs: Option<u64>,
+    },
     /// Open one work item as a complete inspectable lifecycle object (`ANV-18`, `ANV-23`).
     GetWorkItemDetail {
         project_id: String,
