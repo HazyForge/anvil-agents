@@ -125,6 +125,7 @@ pub fn probe_local_platform(extra_capabilities: &[String]) -> NodePlatform {
 
     let (physical_host_id, physical_host_label) = detect_physical_host_fingerprint(&os, &environment);
     let toolchains = probe_local_toolchains();
+    let ready_harnesses = probe_local_ready_harnesses();
 
     NodePlatform {
         os,
@@ -134,6 +135,7 @@ pub fn probe_local_platform(extra_capabilities: &[String]) -> NodePlatform {
         physical_host_id,
         physical_host_label,
         toolchains,
+        ready_harnesses,
     }
 }
 
@@ -213,6 +215,156 @@ pub fn detect_physical_host_fingerprint(
         Some(format!("{os}-{}", hostname.to_ascii_lowercase())),
         Some(format!("{os} ({hostname})")),
     )
+}
+
+/// Fast, zero-network local check for coding harnesses that are BOTH installed on this machine
+/// (via `anvil_workers::resolve_cli_binary`) AND have non-empty local auth credentials or API keys.
+///
+/// Propagated via `NodePlatform` heartbeats so canonical placement routes new workloads to nodes
+/// whose harnesses are actually ready rather than failing immediately on unauthenticated hosts.
+pub fn probe_local_ready_harnesses() -> Vec<String> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let has_bin = |env_override: &str, bin_name: &str| {
+        let p = anvil_workers::resolve_cli_binary(env_override, bin_name);
+        is_executable_file(&p)
+    };
+    let has_env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    };
+    probe_local_ready_harnesses_with(home.as_deref(), codex_home.as_deref(), has_bin, has_env)
+}
+
+fn probe_local_ready_harnesses_with<FB, FE>(
+    home: Option<&Path>,
+    codex_home_override: Option<&Path>,
+    has_bin: FB,
+    has_env: FE,
+) -> Vec<String>
+where
+    FB: Fn(&str, &str) -> bool,
+    FE: Fn(&str) -> bool,
+{
+    let mut ready = BTreeSet::<String>::new();
+
+    if has_bin("ANVIL_AGY_BIN", "agy")
+        && (has_env("GEMINI_API_KEY")
+            || has_env("GOOGLE_API_KEY")
+            || home.is_some_and(has_agy_local_credentials))
+    {
+        ready.insert("agy".to_string());
+    }
+
+    if has_bin("ANVIL_CLAUDE_BIN", "claude")
+        && (has_env("ANTHROPIC_API_KEY")
+            || has_env("CLAUDE_CODE_OAUTH_TOKEN")
+            || home.is_some_and(has_claude_local_credentials))
+    {
+        ready.insert("claude".to_string());
+    }
+
+    if has_bin("ANVIL_CODEX_BIN", "codex")
+        && (has_env("OPENAI_API_KEY")
+            || home.is_some_and(|h| has_codex_local_credentials(h, codex_home_override)))
+    {
+        ready.insert("codex".to_string());
+    }
+
+    if has_bin("ANVIL_PI_BIN", "pi")
+        && (has_env("OPENAI_API_KEY")
+            || has_env("ANTHROPIC_API_KEY")
+            || has_env("GEMINI_API_KEY")
+            || home.is_some_and(has_pi_local_credentials))
+    {
+        ready.insert("pi".to_string());
+    }
+
+    if !ready.is_empty() {
+        ready.insert("master".to_string());
+    }
+
+    ready.into_iter().collect()
+}
+
+fn has_nonempty_str(val: &serde_json::Value, key: &str) -> bool {
+    val.get(key)
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn has_codex_local_credentials(home: &Path, codex_home_override: Option<&Path>) -> bool {
+    let codex_home = codex_home_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+    if let Ok(raw) = std::fs::read_to_string(codex_home.join("auth.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        if has_nonempty_str(&val, "OPENAI_API_KEY")
+            || has_nonempty_str(&val, "access_token")
+            || val.get("tokens").is_some_and(|t| {
+                has_nonempty_str(t, "access_token") || has_nonempty_str(t, "id_token")
+            })
+        {
+            return true;
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(home.join(".pi").join("agent").join("auth.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(entry) = val.get("openai-codex")
+        && (has_nonempty_str(entry, "access") || has_nonempty_str(entry, "access_token"))
+    {
+        return true;
+    }
+    false
+}
+
+fn has_claude_local_credentials(home: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(home.join(".claude").join(".credentials.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.get("claudeAiOauth")
+        .is_some_and(|oauth| has_nonempty_str(oauth, "accessToken"))
+}
+
+fn has_agy_local_credentials(home: &Path) -> bool {
+    for rel in [
+        ".gemini/jetski-standalone-oauth-token",
+        ".gemini/oauth_creds.json",
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(home.join(rel))
+            && !raw.trim().is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_pi_local_credentials(home: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(home.join(".pi").join("agent").join("auth.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.values().any(|entry| {
+        has_nonempty_str(entry, "access")
+            || has_nonempty_str(entry, "access_token")
+            || has_nonempty_str(entry, "key")
+            || has_nonempty_str(entry, "apiKey")
+    })
 }
 
 /// Discover installed build/runtime toolchains, versions, and resolved binary paths (AA-014).
@@ -612,6 +764,7 @@ mod tests {
             physical_host_id: None,
             physical_host_label: None,
             toolchains: Vec::new(),
+            ready_harnesses: Vec::new(),
         };
         let updated = apply_capability_updates(
             base,
@@ -623,5 +776,65 @@ mod tests {
         assert!(updated.has_capability("browser"));
         assert!(updated.has_capability("cua"));
         assert!(updated.capabilities.iter().all(|c| c != "archlinux"));
+    }
+
+    #[test]
+    fn probe_local_ready_harnesses_requires_both_binary_and_nonempty_credentials() {
+        let root = std::env::temp_dir().join(format!(
+            "anvil-ready-harnesses-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join(".codex")).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::create_dir_all(root.join(".gemini")).unwrap();
+        std::fs::create_dir_all(root.join(".pi/agent")).unwrap();
+
+        // Codex + Agy have valid credentials; Claude has empty creds; Pi has empty object.
+        std::fs::write(
+            root.join(".codex/auth.json"),
+            r#"{"tokens":{"access_token":"tok-123"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join(".gemini/jetski-standalone-oauth-token"), "oauth-tok").unwrap();
+        std::fs::write(
+            root.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":""}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join(".pi/agent/auth.json"), r#"{}"#).unwrap();
+
+        let ready = probe_local_ready_harnesses_with(
+            Some(&root),
+            None,
+            |_env, bin| matches!(bin, "codex" | "agy" | "claude" | "pi"),
+            |_env| false,
+        );
+        assert_eq!(ready, vec!["agy", "codex", "master"]);
+
+        // Now add valid Claude + Pi auth; all 5 harnesses become ready.
+        std::fs::write(
+            root.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"claude-tok"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".pi/agent/auth.json"),
+            r#"{"openai-codex":{"access":"pi-tok"}}"#,
+        )
+        .unwrap();
+        let all_ready = probe_local_ready_harnesses_with(
+            Some(&root),
+            None,
+            |_env, bin| matches!(bin, "codex" | "agy" | "claude" | "pi"),
+            |_env| false,
+        );
+        assert_eq!(all_ready, vec!["agy", "claude", "codex", "master", "pi"]);
+
+        // If no binaries exist on PATH, even valid credentials yield zero ready harnesses.
+        let none_ready =
+            probe_local_ready_harnesses_with(Some(&root), None, |_, _| false, |_| false);
+        assert!(none_ready.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -271,6 +271,10 @@ pub struct NodePlatform {
     /// Discovered toolchains and their exact versions/paths on this node (AA-014).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub toolchains: Vec<ToolchainInfo>,
+    /// Coding harnesses verified as locally installed and configured with credentials/auth on this
+    /// node (fast zero-network local check: CLI present + non-empty auth/credentials or API key).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ready_harnesses: Vec<String>,
 }
 
 impl NodePlatform {

@@ -489,6 +489,7 @@ checksum = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
             physical_host_id: Some("wsl2-abc".into()),
             physical_host_label: Some("WSL2 Shared VM".into()),
             toolchains: Vec::new(),
+            ready_harnesses: Vec::new(),
         };
 
         let report = inspect_workspace_readiness(&repo, &arch_platform, Some(&cargo_home), true);

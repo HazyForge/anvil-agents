@@ -167,6 +167,9 @@ pub struct NodePlacementTelemetry {
     /// Project IDs that have warm build caches (`target/`, `node_modules/`, `.venv/`) on this node (AA-010).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warm_cache_projects: Vec<String>,
+    /// Coding harnesses verified as locally installed and authenticated/ready on this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ready_harnesses: Vec<String>,
 }
 
 impl NodePlacementTelemetry {
@@ -225,6 +228,12 @@ impl NodePlacementTelemetry {
         self.warm_cache_projects
             .iter()
             .any(|p| p.eq_ignore_ascii_case(project_id))
+    }
+
+    pub fn has_ready_harness(&self, harness: &str) -> bool {
+        self.ready_harnesses
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(harness))
     }
 }
 
@@ -306,6 +315,11 @@ impl ClusterNodeSummary {
         } else {
             format!(" harnesses=[{}]", self.harnesses.join(", "))
         };
+        let ready_harnesses = if self.telemetry.ready_harnesses.is_empty() {
+            String::new()
+        } else {
+            format!(" ready=[{}]", self.telemetry.ready_harnesses.join(", "))
+        };
         let disk_tag = match (
             self.telemetry.disk_available_gib(),
             self.telemetry.disk_available_percent(),
@@ -321,7 +335,7 @@ impl ClusterNodeSummary {
             .map(|h| format!(" host={h}"))
             .unwrap_or_default();
         format!(
-            "- `{}` (id=`{}` · {}{local_tag} · {status} · {plat}{caps}{harnesses}{disk_tag}{host_tag})\n",
+            "- `{}` (id=`{}` · {}{local_tag} · {status} · {plat}{caps}{harnesses}{ready_harnesses}{disk_tag}{host_tag})\n",
             self.label, self.node_id, self.role
         )
     }
@@ -631,15 +645,33 @@ pub fn resolve_node_placement_detailed(
         .collect();
 
     let required_refs: Vec<&str> = required.iter().map(String::as_str).collect();
+    let requested_harnesses = infer_requested_harnesses(text_hint);
     let has_any_disk_telemetry = online_nodes
         .iter()
         .any(|n| n.telemetry.disk_available_mib.is_some());
+    let has_any_ready_harness_telemetry = online_nodes
+        .iter()
+        .any(|n| !n.telemetry.ready_harnesses.is_empty());
     let has_healthy_disk_alternative = online_nodes.iter().any(|n| {
         let caps_ok = required_refs.is_empty() || n.satisfies_all(&required_refs);
         let gib = n.telemetry.disk_available_gib_exact().unwrap_or(100.0);
         let pct = n.telemetry.disk_available_percent_exact().unwrap_or(50.0);
         caps_ok && gib >= 10.0 && pct >= 8.0
     });
+    let any_eligible_has_all_requested_harnesses = !requested_harnesses.is_empty()
+        && online_nodes.iter().any(|n| {
+            let caps_ok = required_refs.is_empty() || n.satisfies_all(&required_refs);
+            caps_ok
+                && requested_harnesses
+                    .iter()
+                    .all(|h| n.telemetry.has_ready_harness(h))
+        });
+    let any_eligible_has_default_pi_ready = requested_harnesses.is_empty()
+        && has_any_ready_harness_telemetry
+        && online_nodes.iter().any(|n| {
+            let caps_ok = required_refs.is_empty() || n.satisfies_all(&required_refs);
+            caps_ok && n.telemetry.has_ready_harness("pi")
+        });
 
     // Score every node uniformly for both decision making AND transparent audit explanations.
     let mut candidates = Vec::with_capacity(nodes.len());
@@ -783,6 +815,55 @@ pub fn resolve_node_placement_detailed(
             ));
         }
 
+        // 4. Local harness installation & auth readiness scoring (prevents routing new projects to
+        //    nodes with unauthenticated/missing harnesses when a ready peer is available)
+        if has_any_ready_harness_telemetry {
+            if node.telemetry.ready_harnesses.is_empty() {
+                score -= 45;
+                notes.push("no locally ready/authenticated harnesses (-45)".to_string());
+            } else {
+                let core_ready_count = ["agy", "claude", "codex", "pi"]
+                    .iter()
+                    .filter(|h| node.telemetry.has_ready_harness(h))
+                    .count();
+                if core_ready_count > 0 {
+                    score += (core_ready_count as i32) * 3;
+                    notes.push(format!(
+                        "{core_ready_count}/4 core harnesses ready [{}]",
+                        node.telemetry.ready_harnesses.join(", ")
+                    ));
+                }
+                if !requested_harnesses.is_empty() {
+                    let missing: Vec<&str> = requested_harnesses
+                        .iter()
+                        .copied()
+                        .filter(|h| !node.telemetry.has_ready_harness(h))
+                        .collect();
+                    if missing.is_empty() {
+                        score += 24;
+                        notes.push(format!(
+                            "requested harness(es) ready [{}]",
+                            requested_harnesses.join(", ")
+                        ));
+                    } else if any_eligible_has_all_requested_harnesses {
+                        score -= 36;
+                        notes.push(format!(
+                            "missing ready harness(es) [{}]",
+                            missing.join(", ")
+                        ));
+                    }
+                } else if any_eligible_has_default_pi_ready {
+                    if node.telemetry.has_ready_harness("pi") {
+                        score += 8;
+                        notes.push("default harness ready (pi)".to_string());
+                    } else {
+                        score -= 8;
+                        notes.push("default harness `pi` not ready".to_string());
+                    }
+                }
+            }
+        }
+
         // Gentle tie-breaker for local leader ONLY when disk telemetry is absent or disk is healthy
         if node.is_local
             && (!has_any_disk_telemetry
@@ -834,6 +915,28 @@ pub fn resolve_node_placement_detailed(
                     matched.label,
                     matched.telemetry.disk_available_percent().unwrap_or(0.0)
                 ));
+            }
+            if has_any_ready_harness_telemetry {
+                if matched.telemetry.ready_harnesses.is_empty() {
+                    warnings.push(format!(
+                        "Target node `{}` currently reports no locally authenticated/ready coding harnesses.",
+                        matched.label
+                    ));
+                } else if !requested_harnesses.is_empty() {
+                    let missing: Vec<&str> = requested_harnesses
+                        .iter()
+                        .copied()
+                        .filter(|h| !matched.telemetry.has_ready_harness(h))
+                        .collect();
+                    if !missing.is_empty() {
+                        warnings.push(format!(
+                            "Target node `{}` does not report requested harness(es) [{}] as locally ready (ready: [{}]).",
+                            matched.label,
+                            missing.join(", "),
+                            matched.telemetry.ready_harnesses.join(", ")
+                        ));
+                    }
+                }
             }
             let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
             let mut reasons = vec![format!(
@@ -988,6 +1091,58 @@ pub fn resolve_node_placement_detailed(
         reasons: vec![reason],
         candidates,
     }
+}
+
+/// Infer explicitly mentioned coding harnesses from a natural-language placement hint.
+///
+/// Uses strict token/phrase matching to avoid false positives on unrelated English words.
+pub fn infer_requested_harnesses(text_hint: &str) -> Vec<&'static str> {
+    let lower = text_hint.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_token = |needle: &str| tokens.iter().any(|t| *t == needle);
+    let mut out = Vec::new();
+    if has_token("codex")
+        || has_token("astra")
+        || lower.contains("gpt-6.3-astra")
+        || lower.contains("gpt-5.3-codex")
+        || lower.contains("gpt-5.4")
+    {
+        out.push("codex");
+    }
+    if has_token("agy")
+        || has_token("antigravity")
+        || lower.contains("gemini-4-neon")
+        || lower.contains("neon-xhigh")
+        || lower.contains("neon driver")
+    {
+        out.push("agy");
+    }
+    if has_token("claude")
+        || has_token("claude-code")
+        || has_token("opus")
+        || has_token("sonnet")
+        || has_token("haiku")
+    {
+        out.push("claude");
+    }
+    if contains_any_token(
+        &lower,
+        &[
+            "use pi",
+            "with pi",
+            "via pi",
+            "on pi",
+            "pi harness",
+            "pi builder",
+            "pi agent",
+        ],
+    ) {
+        out.push("pi");
+    }
+    out
 }
 
 /// Globally accessible snapshot of ALL tracked projects ordered most-recently-active first,
@@ -1194,6 +1349,7 @@ mod tests {
             combined_host_active_builders: 0,
             existing_repo_projects: vec!["forgeplan".into()],
             warm_cache_projects: vec!["forgeplan".into()],
+            ready_harnesses: Vec::new(),
         };
         nodes[1].telemetry = NodePlacementTelemetry {
             physical_host_id: Some("wsl2-shared".into()),
@@ -1209,6 +1365,7 @@ mod tests {
             combined_host_active_builders: 0,
             existing_repo_projects: vec![],
             warm_cache_projects: vec![],
+            ready_harnesses: Vec::new(),
         };
 
         // 1. Heavy Rust build MUST auto-place on Arch (950 GiB) over local Ubuntu (5.7 GiB / 0.6%)!
@@ -1278,6 +1435,111 @@ mod tests {
                 assert_eq!(node.label, "ubuntu-wsl");
             }
             other => panic!("expected Python task to auto-match ubuntu-wsl, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn placement_prefers_node_with_ready_authenticated_harnesses_over_larger_disk_unready_peer() {
+        let mut nodes = sample_nodes(false);
+        // Simulate exact world-economy incident:
+        // - archlinux is Raft leader with 947.5 GiB free, but lacks `pi` and `claude` auth
+        // - ubuntu-wsl has 253.6 GiB free (still >= 200 GiB / 20%), and all 4 harnesses ready
+        nodes[0].is_local = false;
+        nodes[0].role = "follower".into();
+        nodes[0].telemetry = NodePlacementTelemetry {
+            physical_host_id: Some("wsl2-shared".into()),
+            disk_available_mib: Some(253 * 1024),
+            disk_total_mib: Some(1_007 * 1024),
+            disk_available_tenths_pct: Some(252),
+            ready_harnesses: vec![
+                "agy".into(),
+                "claude".into(),
+                "codex".into(),
+                "master".into(),
+                "pi".into(),
+            ],
+            ..Default::default()
+        };
+
+        nodes[1].is_local = true;
+        nodes[1].role = "leader".into();
+        nodes[1].telemetry = NodePlacementTelemetry {
+            physical_host_id: Some("wsl2-shared".into()),
+            disk_available_mib: Some(947 * 1024),
+            disk_total_mib: Some(1_007 * 1024),
+            disk_available_tenths_pct: Some(941),
+            ready_harnesses: vec!["agy".into(), "codex".into(), "master".into()],
+            ..Default::default()
+        };
+
+        // 1. Default new app placement must pick ubuntu-wsl (all harnesses + default `pi` ready)
+        //    instead of archlinux (even though archlinux is local leader with more free disk).
+        let default_pick = resolve_node_placement_detailed(
+            &nodes,
+            None,
+            "Build a new app world-economy with an interactive 3D globe",
+            Some("world-economy"),
+            &[],
+        );
+        match default_pick.decision {
+            NodePlacementDecision::AutoDefault { ref node } => {
+                assert_eq!(node.label, "ubuntu-wsl");
+            }
+            other => panic!("expected AutoDefault ubuntu-wsl, got {other:?}"),
+        }
+
+        // 2. Requesting Claude must strongly route to ubuntu-wsl (archlinux lacks claude).
+        let claude_pick = resolve_node_placement_detailed(
+            &nodes,
+            None,
+            "Build a new service using claude opus",
+            None,
+            &[],
+        );
+        match claude_pick.decision {
+            NodePlacementDecision::AutoDefault { ref node } => {
+                assert_eq!(node.label, "ubuntu-wsl");
+            }
+            other => panic!("expected AutoDefault ubuntu-wsl for claude, got {other:?}"),
+        }
+
+        // 3. Explicit pin to archlinux with claude STILL honors archlinux AND emits a readiness warning.
+        let explicit_arch = resolve_node_placement_detailed(
+            &nodes,
+            Some("archlinux"),
+            "Run claude on archlinux",
+            None,
+            &[],
+        );
+        match explicit_arch.decision {
+            NodePlacementDecision::Explicit { node, warning } => {
+                assert_eq!(node.label, "archlinux");
+                assert!(
+                    warning.as_deref().unwrap_or("").contains("claude"),
+                    "expected missing-ready-harness warning, got {warning:?}"
+                );
+            }
+            other => panic!("expected Explicit archlinux, got {other:?}"),
+        }
+
+        // 4. When ubuntu-wsl is busy with 2 active builders and the user requests codex (which IS
+        //    ready on archlinux), load-balancing still cleanly places on archlinux!
+        nodes[0].telemetry.active_builders = 2;
+        nodes[0].telemetry.combined_host_active_builders = 2;
+        nodes[1].telemetry.active_builders = 0;
+        nodes[1].telemetry.combined_host_active_builders = 2;
+        let balanced_codex = resolve_node_placement_detailed(
+            &nodes,
+            None,
+            "Use codex to build a heavy Rust workspace",
+            None,
+            &[],
+        );
+        match balanced_codex.decision {
+            NodePlacementDecision::AutoDefault { ref node } => {
+                assert_eq!(node.label, "archlinux");
+            }
+            other => panic!("expected load-balanced codex on archlinux, got {other:?}"),
         }
     }
 }

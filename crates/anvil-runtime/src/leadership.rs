@@ -489,6 +489,7 @@ impl LeadershipController {
             advertise_addr: self.self_advertise_addr.clone(),
             telemetry: anvil_projects::NodePlacementTelemetry {
                 physical_host_id: guard.self_platform.physical_host_id.clone(),
+                ready_harnesses: guard.self_platform.ready_harnesses.clone(),
                 ..Default::default()
             },
         });
@@ -517,6 +518,7 @@ impl LeadershipController {
                 advertise_addr: (!p.advertise_addr.is_empty()).then(|| p.advertise_addr.clone()),
                 telemetry: anvil_projects::NodePlacementTelemetry {
                     physical_host_id: p.platform.physical_host_id.clone(),
+                    ready_harnesses: p.platform.ready_harnesses.clone(),
                     ..Default::default()
                 },
             });
