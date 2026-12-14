@@ -1175,6 +1175,8 @@ export interface NodePlatformSnapshot {
   arch?: string;
   environment?: string;
   capabilities?: string[];
+  sandbox?: boolean;
+  sandbox_root?: string | null;
 }
 
 export interface DaemonHealthSnapshot {

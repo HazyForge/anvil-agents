@@ -275,9 +275,23 @@ pub struct NodePlatform {
     /// node (fast zero-network local check: CLI present + non-empty auth/credentials or API key).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ready_harnesses: Vec<String>,
+    /// True when this node runs in isolated Sandbox Node mode (non-voting cluster observer,
+    /// explicit-only workload placement, jailed to `sandbox_root`).
+    #[serde(default)]
+    pub sandbox: bool,
+    /// Canonical host root directory confining workspaces, path syncs, and ops commands on a Sandbox Node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_root: Option<String>,
 }
 
 impl NodePlatform {
+    pub fn is_sandbox(&self) -> bool {
+        self.sandbox
+            || self
+                .capabilities
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("sandbox"))
+    }
     pub fn is_empty(&self) -> bool {
         self.os.trim().is_empty()
             && self.environment.trim().is_empty()
@@ -316,7 +330,13 @@ impl NodePlatform {
         } else {
             ""
         };
-        if self.has_capability("ios") || self.has_capability("xcode") {
+        if self.is_sandbox() {
+            if base.is_empty() {
+                "sandbox".to_string()
+            } else {
+                format!("{base}·sandbox")
+            }
+        } else if self.has_capability("ios") || self.has_capability("xcode") {
             if base.is_empty() {
                 "ios".to_string()
             } else {

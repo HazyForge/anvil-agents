@@ -81,6 +81,37 @@ pub struct PeerHeartbeatResponse {
     pub follower_platform: NodePlatform,
 }
 
+/// Non-disruptive peer announcement (`POST /v1/peer/announce`) used by non-voting Sandbox nodes
+/// to join a running cluster and advertise their endpoint, harnesses, and sandbox boundary
+/// without starting an election or disturbing the current Leader's term or voting quorum.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAnnounceRequest {
+    pub node_id: NodeId,
+    pub label: String,
+    pub advertise_addr: String,
+    #[serde(default)]
+    pub harnesses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_provider: Option<MeshProviderKind>,
+    #[serde(default)]
+    pub platform: NodePlatform,
+}
+
+/// Leader/peer acknowledgment to [`PeerAnnounceRequest`], returning the active leader endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAnnounceResponse {
+    pub accepted: bool,
+    pub term: u64,
+    pub responder_id: NodeId,
+    pub responder_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_addr: Option<String>,
+}
+
 /// Ephemeral live chat activity state mirrored from Leader to Followers so mobile clients
 /// attached to a Follower peer see live `Buffering`/`Thinking`/`Composing` indicators.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

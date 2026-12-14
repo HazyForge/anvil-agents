@@ -259,11 +259,21 @@ pub struct ClusterNodeSummary {
     pub harnesses: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise_addr: Option<String>,
+    /// True when this node runs in isolated Sandbox Node mode (non-voting observer,
+    /// explicit-only workload placement, jailed to `sandbox_root`).
+    #[serde(default)]
+    pub sandbox: bool,
+    /// Canonical host root directory confining workspaces, path syncs, and ops commands on a Sandbox Node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_root: Option<String>,
     #[serde(default)]
     pub telemetry: NodePlacementTelemetry,
 }
 
 impl ClusterNodeSummary {
+    pub fn is_sandbox(&self) -> bool {
+        self.sandbox || self.has_capability("sandbox")
+    }
     pub fn matches_target(&self, raw: &str) -> bool {
         let needle = raw.trim();
         if needle.is_empty() {
@@ -298,6 +308,11 @@ impl ClusterNodeSummary {
     pub fn render_compact(&self) -> String {
         let status = if self.online { "online" } else { "OFFLINE" };
         let local_tag = if self.is_local { ", local" } else { "" };
+        let sandbox_tag = if self.is_sandbox() {
+            " · SANDBOX (explicit-only)"
+        } else {
+            ""
+        };
         let plat = match (self.os.trim(), self.environment.trim()) {
             ("", "") => "unknown-os".to_string(),
             (os, "") => os.to_string(),
@@ -335,7 +350,7 @@ impl ClusterNodeSummary {
             .map(|h| format!(" host={h}"))
             .unwrap_or_default();
         format!(
-            "- `{}` (id=`{}` · {}{local_tag} · {status} · {plat}{caps}{harnesses}{ready_harnesses}{disk_tag}{host_tag})\n",
+            "- `{}` (id=`{}` · {}{local_tag}{sandbox_tag} · {status} · {plat}{caps}{harnesses}{ready_harnesses}{disk_tag}{host_tag})\n",
             self.label, self.node_id, self.role
         )
     }
@@ -619,8 +634,14 @@ pub fn resolve_node_placement_detailed(
         ],
     );
     let online_nodes: Vec<&ClusterNodeSummary> = nodes.iter().filter(|n| n.online).collect();
+    // Sandbox nodes are strictly explicit-only and NEVER enter automatic placement pools.
+    let auto_online_nodes: Vec<&ClusterNodeSummary> = online_nodes
+        .iter()
+        .copied()
+        .filter(|n| !n.is_sandbox())
+        .collect();
     if mentions_python
-        && online_nodes.iter().any(|n| n.has_capability("python"))
+        && auto_online_nodes.iter().any(|n| n.has_capability("python"))
         && !required.iter().any(|r| r.eq_ignore_ascii_case("python"))
     {
         required.push("python".to_string());
@@ -636,30 +657,31 @@ pub fn resolve_node_placement_detailed(
             } else {
                 "unknown"
             };
+            let sb = if n.is_sandbox() { ", sandbox:explicit-only" } else { "" };
             if let Some(gib) = n.telemetry.disk_available_gib() {
-                format!("{} ({env}, {gib:.1} GiB avail)", n.label)
+                format!("{} ({env}{sb}, {gib:.1} GiB avail)", n.label)
             } else {
-                format!("{} ({env})", n.label)
+                format!("{} ({env}{sb})", n.label)
             }
         })
         .collect();
 
     let required_refs: Vec<&str> = required.iter().map(String::as_str).collect();
     let requested_harnesses = infer_requested_harnesses(text_hint);
-    let has_any_disk_telemetry = online_nodes
+    let has_any_disk_telemetry = auto_online_nodes
         .iter()
         .any(|n| n.telemetry.disk_available_mib.is_some());
-    let has_any_ready_harness_telemetry = online_nodes
+    let has_any_ready_harness_telemetry = auto_online_nodes
         .iter()
         .any(|n| !n.telemetry.ready_harnesses.is_empty());
-    let has_healthy_disk_alternative = online_nodes.iter().any(|n| {
+    let has_healthy_disk_alternative = auto_online_nodes.iter().any(|n| {
         let caps_ok = required_refs.is_empty() || n.satisfies_all(&required_refs);
         let gib = n.telemetry.disk_available_gib_exact().unwrap_or(100.0);
         let pct = n.telemetry.disk_available_percent_exact().unwrap_or(50.0);
         caps_ok && gib >= 10.0 && pct >= 8.0
     });
     let any_eligible_has_all_requested_harnesses = !requested_harnesses.is_empty()
-        && online_nodes.iter().any(|n| {
+        && auto_online_nodes.iter().any(|n| {
             let caps_ok = required_refs.is_empty() || n.satisfies_all(&required_refs);
             caps_ok
                 && requested_harnesses
@@ -668,7 +690,7 @@ pub fn resolve_node_placement_detailed(
         });
     let any_eligible_has_default_pi_ready = requested_harnesses.is_empty()
         && has_any_ready_harness_telemetry
-        && online_nodes.iter().any(|n| {
+        && auto_online_nodes.iter().any(|n| {
             let caps_ok = required_refs.is_empty() || n.satisfies_all(&required_refs);
             caps_ok && n.telemetry.has_ready_harness("pi")
         });
@@ -693,9 +715,12 @@ pub fn resolve_node_placement_detailed(
         let low_disk_for_heavy = workload_size == WorkloadSizeClass::HeavyBuild
             && (disk_gib.is_some_and(|g| g < 10.0) || disk_pct.is_some_and(|p| p < 6.0));
 
-        let mut eligible = node.online && caps_ok;
+        let is_sandbox = node.is_sandbox();
+        let mut eligible = node.online && caps_ok && !is_sandbox;
         let mut rejection_reason = if !node.online {
             Some("Machine is offline".to_string())
+        } else if is_sandbox {
+            Some("Sandbox node — explicit targeting only (excluded from automatic placement)".to_string())
         } else if !caps_ok {
             Some(format!(
                 "Missing required capabilities/toolchains [{}]",
@@ -1219,6 +1244,8 @@ mod tests {
                 capabilities: vec!["linux".into(), "wsl".into(), "rust".into(), "node".into()],
                 harnesses: vec!["pi".into(), "codex".into(), "claude".into(), "agy".into()],
                 advertise_addr: Some("http://100.78.1.1:4180".into()),
+                sandbox: false,
+                sandbox_root: None,
                 telemetry: NodePlacementTelemetry::default(),
             },
             ClusterNodeSummary {
@@ -1238,6 +1265,8 @@ mod tests {
                 ],
                 harnesses: vec!["pi".into(), "codex".into()],
                 advertise_addr: Some("http://100.78.1.2:4180".into()),
+                sandbox: false,
+                sandbox_root: None,
                 telemetry: NodePlacementTelemetry::default(),
             },
         ];
@@ -1259,6 +1288,8 @@ mod tests {
                 ],
                 harnesses: vec!["codex".into(), "claude".into()],
                 advertise_addr: Some("http://100.78.1.3:4180".into()),
+                sandbox: false,
+                sandbox_root: None,
                 telemetry: NodePlacementTelemetry::default(),
             });
         }
@@ -1553,6 +1584,110 @@ mod tests {
                 assert_eq!(node.label, "archlinux");
             }
             other => panic!("expected load-balanced codex on archlinux, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_nodes_are_excluded_from_auto_placement_but_honor_explicit_targeting() {
+        let mut nodes = sample_nodes(false);
+        // Make regular nodes heavily loaded and lower disk, while sandbox has huge free disk,
+        // 0 active builders, and exclusive GPU/CUDA capabilities.
+        nodes[0].telemetry.disk_available_mib = Some(10_240);
+        nodes[0].telemetry.active_builders = 2;
+        nodes[1].telemetry.disk_available_mib = Some(20_480);
+        nodes[1].telemetry.active_builders = 1;
+        nodes.push(ClusterNodeSummary {
+            node_id: "node-sandbox".into(),
+            label: "lab-sandbox".into(),
+            role: "sandbox".into(),
+            online: true,
+            is_local: false,
+            os: "linux".into(),
+            environment: "linux".into(),
+            arch: "x86_64".into(),
+            capabilities: vec![
+                "linux".into(),
+                "rust".into(),
+                "gpu".into(),
+                "cuda".into(),
+                "sandbox".into(),
+            ],
+            harnesses: vec!["codex".into(), "claude".into(), "pi".into()],
+            advertise_addr: Some("http://100.78.1.99:4180".into()),
+            sandbox: true,
+            sandbox_root: Some("/srv/anvil-sandbox".into()),
+            telemetry: NodePlacementTelemetry {
+                disk_available_mib: Some(2_000 * 1024),
+                disk_total_mib: Some(2_048 * 1024),
+                disk_available_tenths_pct: Some(976),
+                active_builders: 0,
+                ..NodePlacementTelemetry::default()
+            },
+        });
+
+        // Compact summary clearly flags sandbox isolation.
+        assert!(nodes[2].render_compact().contains("SANDBOX (explicit-only)"));
+
+        // 1. Default auto-placement must NEVER pick lab-sandbox despite huge free disk & 0 load.
+        let default_pick = resolve_node_placement_detailed(
+            &nodes,
+            None,
+            "Build a new Rust CLI tool",
+            Some("cli-tool"),
+            &[],
+        );
+        match &default_pick.decision {
+            NodePlacementDecision::AutoDefault { node } => {
+                assert_ne!(node.node_id, "node-sandbox");
+            }
+            other => panic!("expected AutoDefault on a non-sandbox node, got {other:?}"),
+        }
+        let sbx_candidate = default_pick
+            .candidates
+            .iter()
+            .find(|c| c.node.node_id == "node-sandbox")
+            .expect("sandbox candidate recorded");
+        assert!(!sbx_candidate.eligible);
+        assert!(
+            sbx_candidate
+                .rejection_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("Sandbox"),
+            "expected sandbox rejection reason, got {:?}",
+            sbx_candidate.rejection_reason
+        );
+
+        // 2. Even if ONLY the sandbox has GPU/CUDA capability, automatic capability routing must
+        //    NOT silently spill a GPU workload onto an isolated sandbox!
+        let gpu_pick = resolve_node_placement_detailed(
+            &nodes,
+            None,
+            "Run CUDA GPU training benchmark on NVIDIA tensor cores",
+            Some("gpu-bench"),
+            &[],
+        );
+        match &gpu_pick.decision {
+            NodePlacementDecision::UnsatisfiedRequirement { .. } => {}
+            other => panic!(
+                "expected UnsatisfiedRequirement rather than auto-placing onto sandbox, got {other:?}"
+            ),
+        }
+
+        // 3. Explicit targeting by label or node_id succeeds immediately.
+        let explicit = resolve_node_placement_detailed(
+            &nodes,
+            Some("lab-sandbox"),
+            "Run isolated chaos test in sandbox",
+            Some("chaos-lab"),
+            &[],
+        );
+        match explicit.decision {
+            NodePlacementDecision::Explicit { node, .. } => {
+                assert_eq!(node.node_id, "node-sandbox");
+                assert!(node.is_sandbox());
+            }
+            other => panic!("expected Explicit placement on lab-sandbox, got {other:?}"),
         }
     }
 }

@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use anvil_projects::{ClusterNodeSummary, WorkerId};
 use anvil_protocol::{
     ClusterHealthState, ClusterStatus, EventCursor, FailoverPolicy, MeshLocalEndpoint,
-    MeshProviderKind, NodeId, NodeIdentity, NodePlatform, NodeRole, PeerHeartbeatRequest,
-    PeerHeartbeatResponse, PeerInfo, PeerVoteRequest, PeerVoteResponse, ReconciliationSummaryDto,
-    WorkspaceHostStatus,
+    MeshProviderKind, NodeId, NodeIdentity, NodePlatform, NodeRole, PeerAnnounceRequest,
+    PeerAnnounceResponse, PeerHeartbeatRequest, PeerHeartbeatResponse, PeerInfo, PeerVoteRequest,
+    PeerVoteResponse, ReconciliationSummaryDto, WorkspaceHostStatus,
 };
 use chrono::{DateTime, Utc};
 
@@ -70,7 +70,8 @@ impl LeadershipController {
         store: Arc<DaemonStore>,
     ) -> Self {
         let (persisted_term, persisted_vote) = store.load_election_state().unwrap_or((0, None));
-        let single_node = configured_peer_addrs.is_empty();
+        let is_sandbox = self_platform.is_sandbox();
+        let single_node = configured_peer_addrs.is_empty() && !is_sandbox;
         let initial_term = persisted_term.max(1);
         let role = if single_node {
             let _ = store.save_election_state(initial_term, Some(&self_node.node_id));
@@ -160,13 +161,26 @@ impl LeadershipController {
     }
 
     pub fn is_leader(&self) -> bool {
-        self.state.read().expect("leadership lock").role.is_leader()
+        let guard = self.state.read().expect("leadership lock");
+        !guard.self_platform.is_sandbox() && guard.role.is_leader()
     }
 
-    /// True if this node is a 3+ node cluster or explicitly configured for `FailoverPolicy::Quorum`,
+    /// True when this daemon runs in isolated Sandbox Node mode (non-voting observer,
+    /// explicit-only placement, never eligible for leadership).
+    pub fn is_sandbox(&self) -> bool {
+        self.state
+            .read()
+            .expect("leadership lock")
+            .self_platform
+            .is_sandbox()
+    }
+
+    /// True if this node is a 3+ voting-node cluster or explicitly configured for `FailoverPolicy::Quorum`,
     /// meaning strict continuing majority quorum is mandatory to elect or remain a writable leader (`ANV-07`).
+    /// Non-voting Sandbox nodes are excluded from voting quorum counts so adding/rebooting a sandbox
+    /// never disrupts Main cluster availability or leadership.
     pub fn requires_quorum(&self) -> bool {
-        let total = self.total_known_nodes();
+        let total = self.total_voting_nodes();
         if total <= 1 {
             return false;
         }
@@ -178,7 +192,7 @@ impl LeadershipController {
 
     /// Minimum voting nodes (including self) required for valid leadership authority.
     pub fn quorum_size(&self) -> usize {
-        let total = self.total_known_nodes();
+        let total = self.total_voting_nodes();
         if total <= 1 {
             1
         } else if self.requires_quorum() {
@@ -188,14 +202,20 @@ impl LeadershipController {
         }
     }
 
-    /// Count of voting nodes currently considered online (self + online peers).
+    /// Count of voting nodes currently considered online (excluding non-voting Sandbox nodes).
     pub fn reachable_voting_nodes(&self) -> usize {
         let guard = self.state.read().expect("leadership lock");
-        1 + guard
-            .peers_by_id
-            .values()
-            .filter(|p| p.online && p.node_id != self.self_node.node_id)
-            .count()
+        let self_vote = usize::from(!guard.self_platform.is_sandbox());
+        self_vote
+            + guard
+                .peers_by_id
+                .values()
+                .filter(|p| {
+                    p.online
+                        && p.node_id != self.self_node.node_id
+                        && !p.platform.is_sandbox()
+                })
+                .count()
     }
 
     /// True ONLY when this node is Leader AND holds valid continuing quorum authority (and has no
@@ -270,7 +290,7 @@ impl LeadershipController {
         if !self.requires_quorum() {
             return false;
         }
-        let total = self.total_known_nodes();
+        let total = self.total_voting_nodes();
         let quorum = self.quorum_size();
         let mut guard = self.state.write().expect("leadership lock");
         if !guard.role.is_leader() {
@@ -282,11 +302,15 @@ impl LeadershipController {
         if !expired {
             return false;
         }
-        let reachable = 1
+        let reachable = usize::from(!guard.self_platform.is_sandbox())
             + guard
                 .peers_by_id
                 .values()
-                .filter(|p| p.online && p.node_id != self.self_node.node_id)
+                .filter(|p| {
+                    p.online
+                        && p.node_id != self.self_node.node_id
+                        && !p.platform.is_sandbox()
+                })
                 .count();
         guard.role = NodeRole::Electing { term: guard.term };
         guard.lease_valid_until = None;
@@ -307,7 +331,7 @@ impl LeadershipController {
         acks_including_self: usize,
         lease_duration: Duration,
     ) -> (bool, bool) {
-        let total = self.total_known_nodes();
+        let total = self.total_voting_nodes();
         let quorum = self.quorum_size();
         let requires_quorum = self.requires_quorum();
         let lease_dur = lease_duration.max(Duration::from_millis(400));
@@ -487,6 +511,8 @@ impl LeadershipController {
             capabilities: guard.self_platform.capabilities.clone(),
             harnesses: guard.self_harnesses.clone(),
             advertise_addr: self.self_advertise_addr.clone(),
+            sandbox: guard.self_platform.is_sandbox(),
+            sandbox_root: guard.self_platform.sandbox_root.clone(),
             telemetry: anvil_projects::NodePlacementTelemetry {
                 physical_host_id: guard.self_platform.physical_host_id.clone(),
                 ready_harnesses: guard.self_platform.ready_harnesses.clone(),
@@ -516,6 +542,8 @@ impl LeadershipController {
                 capabilities: p.platform.capabilities.clone(),
                 harnesses: p.harnesses.clone(),
                 advertise_addr: (!p.advertise_addr.is_empty()).then(|| p.advertise_addr.clone()),
+                sandbox: p.platform.is_sandbox(),
+                sandbox_root: p.platform.sandbox_root.clone(),
                 telemetry: anvil_projects::NodePlacementTelemetry {
                     physical_host_id: p.platform.physical_host_id.clone(),
                     ready_harnesses: p.platform.ready_harnesses.clone(),
@@ -532,10 +560,30 @@ impl LeadershipController {
         1 + peer_count
     }
 
+    /// Total voting nodes participating in Raft elections & quorum (excludes non-voting Sandbox nodes).
+    pub fn total_voting_nodes(&self) -> usize {
+        let guard = self.state.read().expect("leadership lock");
+        let self_vote = usize::from(!guard.self_platform.is_sandbox());
+        let known_voting_peers = guard
+            .peers_by_id
+            .values()
+            .filter(|p| p.node_id != self.self_node.node_id && !p.platform.is_sandbox())
+            .count();
+        let uncontacted_configured_peers = guard
+            .configured_peer_addrs
+            .iter()
+            .filter(|addr| {
+                let norm = normalize_addr(addr);
+                !guard.peers_by_addr.contains_key(&norm)
+            })
+            .count();
+        self_vote + known_voting_peers + uncontacted_configured_peers
+    }
+
     pub fn effective_failover_policy(&self) -> FailoverPolicy {
         match self.failover_policy {
             FailoverPolicy::Auto => {
-                if self.total_known_nodes() <= 2 {
+                if self.total_voting_nodes() <= 2 {
                     FailoverPolicy::Availability
                 } else {
                     FailoverPolicy::Quorum
@@ -546,9 +594,10 @@ impl LeadershipController {
     }
 
     /// True if enough time elapsed without hearing from the current leader to start an election.
+    /// Non-voting Sandbox nodes NEVER start elections.
     pub fn election_timeout_elapsed(&self, timeout: Duration) -> bool {
         let guard = self.state.read().expect("leadership lock");
-        if guard.role.is_leader() {
+        if guard.self_platform.is_sandbox() || guard.role.is_leader() {
             return false;
         }
         guard.last_leader_contact.elapsed() >= timeout
@@ -604,10 +653,13 @@ impl LeadershipController {
         lease_duration: Duration,
     ) -> Option<u64> {
         let policy = self.effective_failover_policy();
-        let total_nodes = self.total_known_nodes();
+        let total_nodes = self.total_voting_nodes();
         let requires_quorum = self.requires_quorum();
         let quorum = self.quorum_size();
         let mut guard = self.state.write().expect("leadership lock");
+        if guard.self_platform.is_sandbox() {
+            return None;
+        }
 
         if highest_seen_term > guard.term {
             guard.term = highest_seen_term;
@@ -681,6 +733,29 @@ impl LeadershipController {
     ) -> (PeerVoteResponse, bool) {
         let mut guard = self.state.write().expect("leadership lock");
         let was_leader = guard.role.is_leader();
+
+        // Non-voting Sandbox nodes NEVER grant election votes or disturb voting quorum.
+        if guard.self_platform.is_sandbox() {
+            let (cur_id, cur_addr) = match &guard.role {
+                NodeRole::Follower {
+                    leader_id,
+                    leader_addr,
+                    ..
+                } => (Some(leader_id.clone()), leader_addr.clone()),
+                _ => (None, None),
+            };
+            return (
+                PeerVoteResponse {
+                    term: guard.term,
+                    vote_granted: false,
+                    voter_id: self.self_node.node_id.clone(),
+                    voter_label: self.self_node.label.clone(),
+                    current_leader_id: cur_id,
+                    current_leader_addr: cur_addr,
+                },
+                false,
+            );
+        }
 
         if req.term < guard.term {
             let (cur_id, cur_addr) = match &guard.role {
@@ -803,10 +878,11 @@ impl LeadershipController {
             && req.term >= guard.term
             && my_applied_cursor.seq > req.head_cursor.seq;
 
-        let accepted = req.term >= guard.term && !stale_two_node_takeover;
+        let accepted = guard.self_platform.is_sandbox()
+            || (req.term >= guard.term && !stale_two_node_takeover);
         let mut role_changed = false;
 
-        if stale_two_node_takeover {
+        if stale_two_node_takeover && !guard.self_platform.is_sandbox() {
             let new_term = req.term.saturating_add(1);
             guard.term = new_term;
             guard.voted_for = Some(self.self_node.node_id.clone());
@@ -825,7 +901,7 @@ impl LeadershipController {
                 NodeRole::Electing { .. } => None,
             };
             let prev_term = guard.term;
-            if req.term > guard.term {
+            if req.term != guard.term && (req.term > guard.term || guard.self_platform.is_sandbox()) {
                 guard.term = req.term;
                 guard.voted_for = None;
                 let _ = self.store.save_election_state(guard.term, None);
@@ -973,7 +1049,7 @@ impl LeadershipController {
         let addr = normalize_addr(peer_addr);
         let mut stepped_down = false;
 
-        if ack.term > guard.term {
+        if ack.term > guard.term && !ack.follower_platform.is_sandbox() {
             let stale_two_node_peer = !requires_quorum
                 && guard.role.is_leader()
                 && my_head_seq > ack.last_applied_cursor.seq;
@@ -1013,7 +1089,9 @@ impl LeadershipController {
             node_id: ack.follower_id.clone(),
             label: ack.follower_label,
             advertise_addr: addr,
-            role: if ack.accepted {
+            role: if ack.follower_platform.is_sandbox() {
+                "sandbox".to_string()
+            } else if ack.accepted {
                 "follower".to_string()
             } else {
                 "peer".to_string()
@@ -1031,6 +1109,79 @@ impl LeadershipController {
             .insert(ack.follower_id.clone(), info.clone());
         let changed = if !was_online { Some(info) } else { None };
         (changed, stepped_down)
+    }
+
+    /// Register a non-disruptive peer announcement (e.g. a non-voting Sandbox node joining an
+    /// active cluster) without touching election term, leadership role, or voting quorum.
+    pub fn record_peer_announce(&self, req: PeerAnnounceRequest) -> (PeerAnnounceResponse, PeerInfo) {
+        let mut guard = self.state.write().expect("leadership lock");
+        let addr = normalize_addr(&req.advertise_addr);
+        if !addr.is_empty()
+            && self
+                .self_advertise_addr
+                .as_deref()
+                .map(normalize_addr)
+                .as_deref()
+                != Some(addr.as_str())
+        {
+            if !guard
+                .configured_peer_addrs
+                .iter()
+                .any(|a| normalize_addr(a) == addr)
+            {
+                guard.configured_peer_addrs.push(addr.clone());
+            }
+            guard.peers_by_addr.insert(addr.clone(), req.node_id.clone());
+        }
+        guard.online_nodes.insert(req.node_id.clone());
+        let role_str = if req.platform.is_sandbox() {
+            "sandbox".to_string()
+        } else {
+            "follower".to_string()
+        };
+        let info = PeerInfo {
+            node_id: req.node_id.clone(),
+            label: req.label,
+            advertise_addr: addr,
+            role: role_str,
+            term: guard.term,
+            online: true,
+            last_seen_at: Utc::now(),
+            last_applied_seq: 0,
+            harnesses: req.harnesses,
+            mesh_provider: req.mesh_provider,
+            platform: req.platform,
+        };
+        guard.peers_by_id.insert(req.node_id, info.clone());
+
+        let (leader_id, leader_label, leader_addr) = match &guard.role {
+            NodeRole::Leader { .. } => (
+                Some(self.self_node.node_id.clone()),
+                Some(self.self_node.label.clone()),
+                self.self_advertise_addr.clone(),
+            ),
+            NodeRole::Follower {
+                leader_id,
+                leader_label,
+                leader_addr,
+                ..
+            } => (
+                Some(leader_id.clone()),
+                Some(leader_label.clone()),
+                leader_addr.clone(),
+            ),
+            NodeRole::Electing { .. } => (None, None, None),
+        };
+        let resp = PeerAnnounceResponse {
+            accepted: true,
+            term: guard.term,
+            responder_id: self.self_node.node_id.clone(),
+            responder_label: self.self_node.label.clone(),
+            leader_id,
+            leader_label,
+            leader_addr,
+        };
+        (resp, info)
     }
 
     /// Mark a peer address unreachable/offline. Returns `Some(PeerInfo)` if it transitioned from online -> offline.
@@ -1130,7 +1281,7 @@ impl LeadershipController {
         head_cursor: EventCursor,
         mesh: MeshLocalEndpoint,
     ) -> ClusterStatus {
-        let total_voting_nodes = self.total_known_nodes();
+        let total_voting_nodes = self.total_voting_nodes();
         let quorum_size = self.quorum_size();
         let requires_quorum = self.requires_quorum();
         let writable = self.is_writable_leader();
@@ -1138,10 +1289,14 @@ impl LeadershipController {
         let guard = self.state.read().expect("leadership lock");
         let mut peers: Vec<PeerInfo> = guard.peers_by_id.values().cloned().collect();
         peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-        let reachable_voting_nodes = 1
+        let reachable_voting_nodes = usize::from(!guard.self_platform.is_sandbox())
             + peers
                 .iter()
-                .filter(|p| p.online && p.node_id != self.self_node.node_id)
+                .filter(|p| {
+                    p.online
+                        && p.node_id != self.self_node.node_id
+                        && !p.platform.is_sandbox()
+                })
                 .count();
         let has_quorum = if !requires_quorum {
             true
@@ -1208,4 +1363,150 @@ fn deterministic_priority(node_id: &NodeId) -> u32 {
         hash = hash.wrapping_mul(16777619);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_identity(id: &str, label: &str) -> NodeIdentity {
+        NodeIdentity {
+            node_id: NodeId::new(id),
+            label: label.to_string(),
+            created_at: Utc::now(),
+        }
+    }
+
+    fn test_mesh() -> MeshLocalEndpoint {
+        MeshLocalEndpoint {
+            provider: MeshProviderKind::Static,
+            online: true,
+            ip: Some("127.0.0.1".into()),
+            dns_name: None,
+            interface: None,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn sandbox_observer_never_votes_leads_or_changes_cluster_quorum() {
+        let store_a = Arc::new(DaemonStore::open_in_memory().expect("leader store"));
+        let store_sbx = Arc::new(DaemonStore::open_in_memory().expect("sandbox store"));
+
+        // 1. Two-node voting cluster (Leader + 1 voting peer): stays in 2-node availability mode.
+        let leader = LeadershipController::new(
+            test_identity("node-a", "ubuntu-wsl"),
+            Some("http://127.0.0.1:4180".into()),
+            FailoverPolicy::Auto,
+            vec!["http://127.0.0.1:4181".into()],
+            vec!["codex".into()],
+            NodePlatform::default(),
+            store_a,
+        );
+        // Simulate Leader winning term 1 with 1 voting peer (2 votes total: self + peer).
+        let vote_req = leader.begin_election(EventCursor::new(0, 0));
+        let term = vote_req.term;
+        assert_eq!(leader.total_voting_nodes(), 2);
+        assert!(!leader.requires_quorum());
+        assert_eq!(leader.quorum_size(), 1);
+        assert_eq!(leader.complete_election(term, 2, 1, term), Some(term));
+        assert!(leader.is_leader());
+
+        // 2. Sandbox node announces itself via PeerAnnounceRequest.
+        let mut sbx_plat = NodePlatform::default();
+        sbx_plat.os = "linux".into();
+        sbx_plat.environment = "linux".into();
+        sbx_plat.arch = "x86_64".into();
+        sbx_plat.sandbox = true;
+        sbx_plat.sandbox_root = Some("/srv/anvil-sandbox".into());
+        sbx_plat.capabilities = vec!["linux".into(), "sandbox".into()];
+
+        let (resp, info) = leader.record_peer_announce(PeerAnnounceRequest {
+            node_id: NodeId::new("node-sbx"),
+            label: "lab-sandbox".into(),
+            advertise_addr: "http://127.0.0.1:4199".into(),
+            harnesses: vec!["codex".into()],
+            mesh_provider: None,
+            platform: sbx_plat.clone(),
+        });
+        assert!(resp.accepted);
+        assert_eq!(resp.term, term);
+        assert_eq!(info.role, "sandbox");
+        assert!(info.platform.is_sandbox());
+
+        // Leader term, role, and 2-node voting quorum MUST be completely undisturbed!
+        assert!(leader.is_leader());
+        assert_eq!(leader.role().term(), term);
+        assert_eq!(leader.total_voting_nodes(), 2);
+        assert!(!leader.requires_quorum());
+        assert_eq!(leader.quorum_size(), 1);
+
+        let summaries = leader.cluster_node_summaries();
+        let sbx_summary = summaries
+            .iter()
+            .find(|n| n.node_id == "node-sbx")
+            .expect("sandbox node in cluster summaries");
+        assert!(sbx_summary.is_sandbox());
+        assert_eq!(sbx_summary.role, "sandbox");
+        assert_eq!(
+            sbx_summary.sandbox_root.as_deref(),
+            Some("/srv/anvil-sandbox")
+        );
+
+        let status = leader.cluster_status(EventCursor::new(0, 0), test_mesh());
+        assert_eq!(status.total_voting_nodes, 2);
+        assert_eq!(status.quorum_size, 1);
+
+        // 3. Sandbox controller itself NEVER becomes Leader, NEVER times out into election,
+        //    and ALWAYS denies election votes while accepting Leader heartbeats.
+        let sbx = LeadershipController::new(
+            test_identity("node-sbx", "lab-sandbox"),
+            Some("http://127.0.0.1:4199".into()),
+            FailoverPolicy::Auto,
+            vec!["http://127.0.0.1:4180".into()],
+            vec!["codex".into()],
+            sbx_plat,
+            store_sbx,
+        );
+        assert!(sbx.is_sandbox());
+        assert!(!sbx.is_leader());
+        assert!(!sbx.election_timeout_elapsed(Duration::ZERO));
+        assert_eq!(sbx.complete_election(1, 5, 5, 1), None);
+
+        let vote = sbx.handle_vote_request(
+            PeerVoteRequest {
+                term: 5,
+                candidate_id: NodeId::new("node-a"),
+                candidate_label: "ubuntu-wsl".into(),
+                candidate_addr: "http://127.0.0.1:4180".into(),
+                last_cursor: EventCursor::new(0, 0),
+                priority: 0,
+            },
+            EventCursor::new(0, 0),
+        );
+        assert!(!vote.vote_granted);
+
+        let (hb, _) = sbx.handle_heartbeat(
+            PeerHeartbeatRequest {
+                term: 5,
+                leader_id: NodeId::new("node-a"),
+                leader_label: "ubuntu-wsl".into(),
+                leader_addr: "http://127.0.0.1:4180".into(),
+                head_cursor: EventCursor::new(0, 0),
+                known_peers: Vec::new(),
+                leader_harnesses: vec!["codex".into()],
+                mesh_provider: None,
+                leader_platform: NodePlatform::default(),
+                state_epoch: 0,
+                quorum_size: 1,
+                lease_duration_ms: 4000,
+            },
+            EventCursor::new(0, 0),
+            None,
+        );
+        assert!(hb.accepted);
+        assert!(hb.follower_platform.is_sandbox());
+        assert_eq!(sbx.leader_addr().as_deref(), Some("http://127.0.0.1:4180"));
+        assert!(!sbx.is_leader());
+    }
 }

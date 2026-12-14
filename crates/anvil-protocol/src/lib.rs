@@ -55,7 +55,8 @@ pub use ops::{
 };
 pub use peer::{
     ClusterResourcesSnapshot, DiskSpaceStats, NodeActiveBuilderDto, NodeResourceSnapshot,
-    OperationalProjectDigest, OperationalStateSummaryDto, PeerChatActivity, PeerEventsResponse,
+    OperationalProjectDigest, OperationalStateSummaryDto, PeerAnnounceRequest,
+    PeerAnnounceResponse, PeerChatActivity, PeerEventsResponse,
     PeerFileVisualDiff, PeerForwardRequest, PeerForwardResponse, PeerFsApplyRequest,
     PeerFsApplyResponse, PeerFsDiffRequest, PeerFsDiffResponse, PeerFsExportRequest,
     PeerFsExportResponse, PeerFsTreeEntry, PeerFsTreeRequest, PeerFsTreeResponse,

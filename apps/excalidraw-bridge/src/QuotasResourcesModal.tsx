@@ -346,14 +346,27 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                     <div style={{ fontWeight: 700, fontSize: 13, color: "#0f172a" }}>
                       {n.node_label}
                       <span
+                        title={
+                          n.role.toLowerCase() === "sandbox"
+                            ? "Isolated Sandbox Node — explicit targeting only (excluded from automatic placement & cluster voting)"
+                            : undefined
+                        }
                         style={{
                           marginLeft: 6,
                           fontSize: 10,
                           fontWeight: 600,
                           padding: "1px 6px",
                           borderRadius: 999,
-                          background: n.online ? "#dcfce7" : "#fee2e2",
-                          color: n.online ? "#166534" : "#991b1b",
+                          background: !n.online
+                            ? "#fee2e2"
+                            : n.role.toLowerCase() === "sandbox"
+                              ? "#ede9fe"
+                              : "#dcfce7",
+                          color: !n.online
+                            ? "#991b1b"
+                            : n.role.toLowerCase() === "sandbox"
+                              ? "#5b21b6"
+                              : "#166534",
                         }}
                       >
                         {n.online ? n.role.toUpperCase() : "OFFLINE"}

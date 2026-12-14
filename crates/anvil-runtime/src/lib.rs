@@ -49,8 +49,8 @@ pub use mesh::{
 };
 pub use notifications::dispatch_notification_hooks;
 pub use ops_code::{
-    OpsAuthDenied, OpsCodeAuthorizer, OpsCodePolicy, OpsCodeRunner, is_sensitive_env_key,
-    preview_code_snippet, probe_available_interpreters, resolve_interpreter,
+    OpsAuthDenied, OpsCodeAuthorizer, OpsCodePolicy, OpsCodeRunner, enforce_sandbox_path,
+    is_sensitive_env_key, preview_code_snippet, probe_available_interpreters, resolve_interpreter,
 };
 pub use profiles::{
     ProfileCatalogStore, StoredRuntimeSnapshot, build_empty_snapshot,

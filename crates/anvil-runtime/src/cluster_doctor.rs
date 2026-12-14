@@ -134,7 +134,12 @@ impl AnvilRuntime {
         epoch: u64,
     ) -> DoctorCheckDto {
         let ops = self.peer_ops();
-        let observations = join_all(cluster.peers.iter().filter(|peer| peer.online).map(|peer| {
+        let observations = join_all(
+            cluster
+                .peers
+                .iter()
+                .filter(|peer| peer.online && !peer.platform.is_sandbox())
+                .map(|peer| {
             let ops = ops.as_deref();
             async move {
                 let Some(ops) = ops else { return (peer, None) };
@@ -216,7 +221,11 @@ impl AnvilRuntime {
     /// execution leases, and workspace replicas) between the leader and every online peer,
     /// detecting persistent divergence even when event replication lag is zero.
     async fn doctor_operational_state_consistency(&self, cluster: &ClusterStatus) -> DoctorCheckDto {
-        let online_peers: Vec<_> = cluster.peers.iter().filter(|p| p.online).collect();
+        let online_peers: Vec<_> = cluster
+            .peers
+            .iter()
+            .filter(|p| p.online && !p.platform.is_sandbox())
+            .collect();
         if online_peers.is_empty() {
             return check(
                 "operational_state_consistency",
@@ -675,7 +684,13 @@ fn leadership_check(cluster: &ClusterStatus) -> DoctorCheckDto {
         cluster.peers.len()
     )];
     for peer in &cluster.peers {
-        if peer.online {
+        if peer.platform.is_sandbox() {
+            if peer.online {
+                details.push(format!("{} (sandbox, online)", peer.label));
+            } else {
+                details.push(format!("{} (sandbox, offline)", peer.label));
+            }
+        } else if peer.online {
             let lag = cluster
                 .head_cursor
                 .seq

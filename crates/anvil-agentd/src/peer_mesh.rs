@@ -13,11 +13,11 @@ use std::time::Duration;
 use anvil_projects::{HarnessKind, ProjectId, WorkerId};
 use anvil_protocol::{
     ClientRequest, ClientRequestFrame, DaemonEvent, DaemonHealthDto, DaemonWireFrame, NodeId,
-    NodePlatform, OpsCodeExecRequest, OpsCodeNodeResult, PeerBrowserRpcRequest,
-    PeerBrowserRpcResponse, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,
-    PeerFsApplyRequest, PeerFsApplyResponse, PeerFsDiffRequest, PeerFsDiffResponse,
-    PeerFsExportRequest, PeerFsExportResponse, PeerFsTreeRequest, PeerFsTreeResponse,
-    PeerHeartbeatResponse, PeerOpsWsServerFrame, PeerRepoBundleApplyRequest,
+    NodePlatform, OpsCodeExecRequest, OpsCodeNodeResult, PeerAnnounceRequest, PeerAnnounceResponse,
+    PeerBrowserRpcRequest, PeerBrowserRpcResponse, PeerEventsResponse, PeerForwardRequest,
+    PeerForwardResponse, PeerFsApplyRequest, PeerFsApplyResponse, PeerFsDiffRequest,
+    PeerFsDiffResponse, PeerFsExportRequest, PeerFsExportResponse, PeerFsTreeRequest,
+    PeerFsTreeResponse, PeerHeartbeatResponse, PeerOpsWsServerFrame, PeerRepoBundleApplyRequest,
     PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest, PeerRepoBundleExportResponse,
     PeerRepoStateRequest, PeerRepoStateResponse, PeerRuntimeSnapshot, PeerTelemetryRequest,
     PeerTelemetryResponse, PeerVoteResponse, WireError, WireErrorCode,
@@ -271,7 +271,9 @@ impl PeerMeshManager {
                 .await
             {
                 Ok(forwarded) => {
-                    if !matches!(frame.request, ClientRequest::GetClusterDoctor) {
+                    if !matches!(frame.request, ClientRequest::GetClusterDoctor)
+                        && !self.runtime.leadership().is_sandbox()
+                    {
                         let _ = self.replicate_once_from_leader(leader_addr).await;
                     }
                     return forwarded;
@@ -406,7 +408,20 @@ impl PeerMeshManager {
                         continue;
                     }
 
-                    if mgr.runtime.leadership().is_leader() {
+                    if mgr.runtime.leadership().is_sandbox() {
+                        // Non-voting Sandbox nodes NEVER run leader elections or disturb Main's
+                        // term/quorum. Instead, announce cleanly to configured peers whenever no
+                        // live leader heartbeat has arrived recently so the Leader registers this
+                        // node as an explicit-only remote worker.
+                        let announce_interval =
+                            (mgr.heartbeat_interval * 2).max(Duration::from_millis(500));
+                        let needs_announce = mgr.runtime.leadership().leader_addr().is_none()
+                            || last_hb_sent.elapsed() >= (mgr.election_timeout * 2).max(Duration::from_secs(6));
+                        if needs_announce && last_hb_sent.elapsed() >= announce_interval {
+                            last_hb_sent = std::time::Instant::now();
+                            mgr.announce_sandbox_to_peers(&peers).await;
+                        }
+                    } else if mgr.runtime.leadership().is_leader() {
                         // ANV-07: Immediately fence writes and step down if continuing quorum lease expired.
                         if mgr.runtime.leadership().enforce_leader_lease() {
                             mgr.runtime.suspend_conflicting_execution().await;
@@ -442,7 +457,11 @@ impl PeerMeshManager {
                 let mut interval = tokio::time::interval(mgr.replication_interval);
                 loop {
                     interval.tick().await;
-                    if mgr.runtime.leadership().is_leader() {
+                    // Sandbox nodes are isolated non-voting workers: never replicate Main's
+                    // production SQLite state, chat history, or KB onto the sandbox host.
+                    if mgr.runtime.leadership().is_leader()
+                        || mgr.runtime.leadership().is_sandbox()
+                    {
                         continue;
                     }
                     if let Some(leader_addr) = mgr.runtime.leadership().leader_addr() {
@@ -489,6 +508,45 @@ impl PeerMeshManager {
             self.runtime
                 .leadership()
                 .merge_discovered_peer_addrs(live_anvil_peers);
+        }
+    }
+
+    async fn announce_sandbox_to_peers(&self, peers: &[String]) {
+        let leadership = self.runtime.leadership();
+        let req_body = PeerAnnounceRequest {
+            node_id: self.runtime.identity().node_id.clone(),
+            label: self.runtime.identity().label.clone(),
+            advertise_addr: leadership
+                .self_advertise_addr()
+                .unwrap_or_default()
+                .to_string(),
+            harnesses: leadership.self_harnesses(),
+            mesh_provider: Some(self.runtime.mesh().provider_kind()),
+            platform: leadership.self_platform(),
+        };
+        let mut discovered_leaders = Vec::new();
+        for addr in peers {
+            let url = format!("{}/v1/peer/announce", addr.trim_end_matches('/'));
+            let mut req = self
+                .http
+                .post(&url)
+                .timeout(Duration::from_secs(3))
+                .json(&req_body);
+            if let Some(ref t) = self.cluster_token {
+                req = req.header(CLUSTER_TOKEN_HEADER, t);
+            }
+            if let Ok(resp) = req.send().await
+                && resp.status().is_success()
+                && let Ok(parsed) = resp.json::<PeerAnnounceResponse>().await
+                && let Some(leader_addr) = parsed
+                    .leader_addr
+                    .filter(|s| !s.trim().is_empty())
+            {
+                discovered_leaders.push(leader_addr);
+            }
+        }
+        if !discovered_leaders.is_empty() {
+            leadership.merge_discovered_peer_addrs(discovered_leaders);
         }
     }
 
@@ -540,7 +598,10 @@ impl PeerMeshManager {
             match res {
                 Some(ack) => {
                     self.missed_heartbeats.lock().await.remove(&addr);
-                    if ack.accepted && ack.term == current_term {
+                    if ack.accepted
+                        && ack.term == current_term
+                        && !ack.follower_platform.is_sandbox()
+                    {
                         acks_in_term += 1;
                     }
                     let peer_id_str = ack.follower_id.to_string();
@@ -705,12 +766,18 @@ impl PeerMeshManager {
             peer_node_id.to_string()
         };
         let (os, environment, arch, capabilities) = match platform {
-            Some(p) => (
-                p.os.clone(),
-                p.environment.clone(),
-                p.arch.clone(),
-                p.capabilities.clone(),
-            ),
+            Some(p) => {
+                let mut caps = p.capabilities.clone();
+                if p.is_sandbox() && !caps.iter().any(|c| c.eq_ignore_ascii_case("sandbox")) {
+                    caps.push("sandbox".to_string());
+                }
+                (
+                    p.os.clone(),
+                    p.environment.clone(),
+                    p.arch.clone(),
+                    caps,
+                )
+            }
             None => (String::new(), String::new(), String::new(), Vec::new()),
         };
         workers

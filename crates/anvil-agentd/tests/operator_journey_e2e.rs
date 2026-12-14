@@ -484,6 +484,8 @@ async fn aa018_complete_operator_journey_chat_placement_studio_controls_and_fail
             capabilities: vec!["cargo".into(), "rustc".into(), "python".into()],
             harnesses: vec!["codex".into()],
             advertise_addr: Some(addr_u.clone()),
+            sandbox: false,
+            sandbox_root: None,
             telemetry: NodePlacementTelemetry {
                 disk_available_mib: Some(5_800), // ~5.7 GiB
                 disk_total_mib: Some(1_048_576),
@@ -504,6 +506,8 @@ async fn aa018_complete_operator_journey_chat_placement_studio_controls_and_fail
             capabilities: vec!["cargo".into(), "rustc".into()],
             harnesses: vec!["codex".into()],
             advertise_addr: Some(addr_a.clone()),
+            sandbox: false,
+            sandbox_root: None,
             telemetry: NodePlacementTelemetry {
                 disk_available_mib: Some(950 * 1024), // ~950 GiB
                 disk_total_mib: Some(1_048_576),

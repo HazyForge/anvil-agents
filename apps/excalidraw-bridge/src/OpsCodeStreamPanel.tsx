@@ -348,7 +348,7 @@ export function OpsCodeTabView({
           <label className="ops-field">
             <span>Target Node</span>
             <select value={targetNode} onChange={(e) => setTargetNode(e.target.value)}>
-              <option value="all">all online nodes</option>
+              <option value="all">all online nodes (excl. sandboxes)</option>
               <option value="local">local (leader)</option>
               {nodes.map((n) => (
                 <option key={n.label} value={n.label}>

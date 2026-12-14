@@ -36,6 +36,11 @@ pub struct OpsCodePolicy {
     pub max_stream_bytes: usize,
     pub max_concurrent: usize,
     pub require_cluster_token_for_remote: bool,
+    /// When `Some(root)`, this node operates in isolated Sandbox Node mode: all ops working
+    /// directories are jailed inside `root` (defaulting `cwd` to `root`) and, when Linux `bwrap`
+    /// user namespaces are available, execution runs with host OS mounted read-only and only
+    /// `root` + ephemeral `/tmp` writable.
+    pub sandbox_root: Option<PathBuf>,
 }
 
 impl Default for OpsCodePolicy {
@@ -49,8 +54,119 @@ impl Default for OpsCodePolicy {
             max_stream_bytes: DEFAULT_MAX_STREAM_BYTES,
             max_concurrent: DEFAULT_MAX_CONCURRENT,
             require_cluster_token_for_remote: false,
+            sandbox_root: None,
         }
     }
+}
+
+/// Canonical host-path jail for Sandbox Nodes: expands `~`, resolves relative paths inside
+/// `sandbox_root`, canonicalizes the deepest existing ancestor to defeat symlink and `..`
+/// escapes, and verifies the resulting path stays strictly inside `sandbox_root`.
+pub fn enforce_sandbox_path(sandbox_root: &Path, raw: &str) -> std::result::Result<PathBuf, String> {
+    std::fs::create_dir_all(sandbox_root).map_err(|e| {
+        format!(
+            "failed to prepare sandbox root '{}': {e}",
+            sandbox_root.display()
+        )
+    })?;
+    let canon_root = std::fs::canonicalize(sandbox_root).map_err(|e| {
+        format!(
+            "failed to canonicalize sandbox root '{}': {e}",
+            sandbox_root.display()
+        )
+    })?;
+
+    let trimmed = raw.trim();
+    let expanded = if trimmed.is_empty() || trimmed == "." {
+        canon_root.clone()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join(rest)
+        } else {
+            PathBuf::from(trimmed)
+        }
+    } else if trimmed == "~" {
+        std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| canon_root.clone())
+    } else {
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            p
+        } else {
+            canon_root.join(p)
+        }
+    };
+
+    // Normalize lexical `.` / `..` components first.
+    let mut lexical = PathBuf::new();
+    for comp in expanded.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+
+    // Walk up to the deepest existing ancestor and canonicalize it to defeat symlink escapes.
+    let mut existing = lexical.as_path();
+    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail_parts.push(name.to_os_string());
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+            _ => break,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+
+    if !resolved.starts_with(&canon_root) {
+        return Err(format!(
+            "sandbox path boundary violation: '{}' escapes sandbox root '{}'",
+            raw.trim(),
+            canon_root.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Probe once whether Linux Bubblewrap (`bwrap`) can create a read-only rootfs mount namespace
+/// on this host (disabled when `ANVIL_SANDBOX_DISABLE_BWRAP=1` or non-Linux).
+#[cfg(target_os = "linux")]
+fn probe_bwrap_available() -> Option<String> {
+    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if std::env::var("ANVIL_SANDBOX_DISABLE_BWRAP")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            {
+                return None;
+            }
+            let bwrap = find_in_path("bwrap")?;
+            let ok = std::process::Command::new(&bwrap)
+                .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            ok.then_some(bwrap)
+        })
+        .clone()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_bwrap_available() -> Option<String> {
+    None
 }
 
 /// Structured denial returned by [`OpsCodeAuthorizer::authorize`].
@@ -296,7 +412,7 @@ impl OpsCodeRunner {
             .unwrap_or(policy.default_timeout_secs)
             .clamp(1, policy.max_timeout_secs.max(1));
 
-        let cwd = match resolve_cwd(request.cwd.as_deref()) {
+        let cwd = match resolve_cwd(request.cwd.as_deref(), policy.sandbox_root.as_deref()) {
             Ok(p) => p,
             Err(err) => {
                 let res = self.error_result(&exec_id, request.language, started, err);
@@ -366,7 +482,12 @@ impl OpsCodeRunner {
         };
 
         // Materialize script into an ephemeral 0600 file removed automatically on drop.
-        let temp_script = match TempScriptFile::create(&exec_id, request.language, &request.code) {
+        let temp_script = match TempScriptFile::create(
+            &exec_id,
+            request.language,
+            &request.code,
+            policy.sandbox_root.as_deref(),
+        ) {
             Ok(f) => f,
             Err(err) => {
                 drop(permit);
@@ -380,12 +501,34 @@ impl OpsCodeRunner {
             }
         };
 
-        let mut cmd = Command::new(&program);
-        cmd.args(&prefix_args)
-            .arg(temp_script.path())
-            .args(&request.args)
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
+        let mut cmd = if let (Some(sb_root), Some(bwrap_bin)) =
+            (policy.sandbox_root.as_deref(), probe_bwrap_available())
+        {
+            let canon_root = std::fs::canonicalize(sb_root).unwrap_or_else(|_| sb_root.to_path_buf());
+            let mut c = Command::new(&bwrap_bin);
+            // Mount `--tmpfs /tmp` BEFORE `--bind <canon_root>` so even `/tmp/...` sandbox roots
+            // remain visible and writable inside the bubblewrap namespace.
+            c.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
+                .arg("--bind")
+                .arg(&canon_root)
+                .arg(&canon_root)
+                .arg("--chdir")
+                .arg(&cwd)
+                .arg("--")
+                .arg(&program)
+                .args(&prefix_args)
+                .arg(temp_script.path())
+                .args(&request.args);
+            c
+        } else {
+            let mut c = Command::new(&program);
+            c.args(&prefix_args)
+                .arg(temp_script.path())
+                .args(&request.args)
+                .current_dir(&cwd);
+            c
+        };
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -394,6 +537,11 @@ impl OpsCodeRunner {
             cmd.process_group(0);
         }
         apply_scrubbed_env(&mut cmd, &self.node_id, &self.node_label, &exec_id);
+        if let Some(ref sb_root) = policy.sandbox_root {
+            let canon_root = std::fs::canonicalize(sb_root).unwrap_or_else(|_| sb_root.clone());
+            cmd.env("ANVIL_SANDBOX", "1");
+            cmd.env("ANVIL_SANDBOX_ROOT", canon_root);
+        }
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -710,7 +858,30 @@ fn clip_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..idx]
 }
 
-fn resolve_cwd(raw: Option<&str>) -> std::result::Result<PathBuf, String> {
+fn resolve_cwd(
+    raw: Option<&str>,
+    sandbox_root: Option<&Path>,
+) -> std::result::Result<PathBuf, String> {
+    if let Some(sb_root) = sandbox_root {
+        let jailed = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(path_str) => enforce_sandbox_path(sb_root, path_str)?,
+            None => enforce_sandbox_path(sb_root, ".")?,
+        };
+        if !jailed.exists() {
+            return Err(format!(
+                "sandbox working directory '{}' does not exist",
+                jailed.display()
+            ));
+        }
+        if !jailed.is_dir() {
+            return Err(format!(
+                "sandbox working directory '{}' is not a directory",
+                jailed.display()
+            ));
+        }
+        return Ok(jailed);
+    }
+
     let candidate = match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(path_str) => {
             if let Some(rest) = path_str.strip_prefix("~/") {
@@ -858,8 +1029,16 @@ struct TempScriptFile {
 }
 
 impl TempScriptFile {
-    fn create(exec_id: &str, lang: OpsCodeLanguage, code: &str) -> std::result::Result<Self, String> {
-        let dir = std::env::temp_dir().join("anvil-ops-scripts");
+    fn create(
+        exec_id: &str,
+        lang: OpsCodeLanguage,
+        code: &str,
+        sandbox_root: Option<&Path>,
+    ) -> std::result::Result<Self, String> {
+        let dir = match sandbox_root {
+            Some(root) => root.join(".anvil-ops-scripts"),
+            None => std::env::temp_dir().join("anvil-ops-scripts"),
+        };
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("failed to create ops script temp dir: {e}"))?;
         let safe_id: String = exec_id
@@ -1105,5 +1284,106 @@ mod tests {
             "remote peer clone of batch cancel receiver must also observe cancel=true"
         );
         runner.unregister_cancel_handle(batch_id);
+    }
+
+    #[tokio::test]
+    async fn sandbox_root_jails_paths_blocks_traversal_and_symlinks_and_confines_exec() {
+        let base = std::env::temp_dir().join(format!(
+            "anvil-sandbox-ops-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let root = base.join("sandbox-root");
+        let outside = base.join("outside-secret");
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "do-not-read").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("escape-link")).unwrap();
+
+        // 1. Paths inside sandbox_root (relative and absolute) are permitted.
+        let rel = enforce_sandbox_path(&root, "app/new-sub").expect("relative path allowed");
+        assert!(rel.starts_with(std::fs::canonicalize(&root).unwrap()));
+        let abs = enforce_sandbox_path(&root, &root.join("app").to_string_lossy())
+            .expect("absolute path inside root allowed");
+        assert!(abs.starts_with(std::fs::canonicalize(&root).unwrap()));
+
+        // 2. Host paths, parent traversal, and symlink escapes are rejected.
+        let etc_err = enforce_sandbox_path(&root, "/etc/passwd").unwrap_err();
+        assert!(etc_err.contains("sandbox path boundary violation"), "got {etc_err}");
+        let trav_err = enforce_sandbox_path(&root, "../../outside-secret").unwrap_err();
+        assert!(trav_err.contains("sandbox path boundary violation"), "got {trav_err}");
+        #[cfg(unix)]
+        {
+            let sym_err =
+                enforce_sandbox_path(&root, &root.join("escape-link/secret.txt").to_string_lossy())
+                    .unwrap_err();
+            assert!(sym_err.contains("sandbox path boundary violation"), "got {sym_err}");
+        }
+
+        // 3. OpsCodeRunner with sandbox_root defaults cwd to sandbox_root and exports ANVIL_SANDBOX.
+        let runner = OpsCodeRunner::new(
+            NodeId::new("node-sbx"),
+            "lab-sandbox".into(),
+            OpsCodePolicy {
+                sandbox_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let ok_res = runner
+            .execute_local_streaming(
+                OpsCodeExecRequest {
+                    exec_id: "ops-sbx-ok".into(),
+                    language: OpsCodeLanguage::Sh,
+                    code: "printf '%s|%s|%s' \"$ANVIL_SANDBOX\" \"$ANVIL_SANDBOX_ROOT\" \"$(pwd)\""
+                        .into(),
+                    args: vec![],
+                    cwd: None,
+                    timeout_secs: Some(10),
+                    target_node: None,
+                    principal: OpsCallerPrincipal::default(),
+                },
+                false,
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert!(ok_res.ok, "sandboxed ops exec failed: {:?}", ok_res.error);
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        let expected_prefix = format!("1|{}|{}", canon_root.display(), canon_root.display());
+        assert_eq!(ok_res.stdout.trim(), expected_prefix);
+
+        // 4. Escaping cwd outside sandbox_root is rejected immediately.
+        let bad_res = runner
+            .execute_local_streaming(
+                OpsCodeExecRequest {
+                    exec_id: "ops-sbx-bad".into(),
+                    language: OpsCodeLanguage::Sh,
+                    code: "pwd".into(),
+                    args: vec![],
+                    cwd: Some("/etc".into()),
+                    timeout_secs: Some(5),
+                    target_node: None,
+                    principal: OpsCallerPrincipal::default(),
+                },
+                false,
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert!(!bad_res.ok);
+        assert!(
+            bad_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("sandbox path boundary violation"),
+            "expected sandbox path boundary violation error, got {:?}",
+            bad_res.error
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

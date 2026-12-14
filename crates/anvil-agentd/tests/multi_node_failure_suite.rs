@@ -971,6 +971,8 @@ async fn aa017_05_low_disk_space_and_unavailable_toolchains() {
             capabilities: vec!["cargo".into(), "rustc".into()],
             harnesses: vec!["codex".into()],
             advertise_addr: None,
+            sandbox: false,
+            sandbox_root: None,
             telemetry: NodePlacementTelemetry {
                 disk_available_mib: Some(512), // 0.5 GiB critically low!
                 disk_total_mib: Some(1_048_576),
@@ -991,6 +993,8 @@ async fn aa017_05_low_disk_space_and_unavailable_toolchains() {
             capabilities: vec!["cargo".into(), "rustc".into()],
             harnesses: vec!["codex".into()],
             advertise_addr: None,
+            sandbox: false,
+            sandbox_root: None,
             telemetry: NodePlacementTelemetry {
                 disk_available_mib: Some(950 * 1024), // 950 GiB
                 disk_total_mib: Some(1_048_576),

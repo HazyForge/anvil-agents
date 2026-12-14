@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 
 use anvil_protocol::{
     ActiveSessionDto, AuthScope, BrowserHandoffInput, ClientRequest, ClientRequestFrame,
-    ClientResponsePayload, ClientSurface, DaemonWireFrame, PeerBrowserRpcRequest,
-    PeerEventsResponse, PeerForwardRequest, PeerForwardResponse, PeerFsApplyRequest,
-    PeerFsApplyResponse, PeerFsDiffRequest, PeerFsDiffResponse, PeerFsExportRequest,
-    PeerFsExportResponse, PeerFsTreeRequest, PeerFsTreeResponse, PeerHeartbeatRequest,
-    PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest,
-    PeerRepoBundleExportResponse, PeerRepoStateRequest, PeerRepoStateResponse,
-    PeerTelemetryRequest, PeerVoteRequest, QuestionAnswerDto, SubscriptionTopic, WireError,
-    WireErrorCode,
+    ClientResponsePayload, ClientSurface, DaemonWireFrame, PeerAnnounceRequest,
+    PeerBrowserRpcRequest, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,
+    PeerFsApplyRequest, PeerFsApplyResponse, PeerFsDiffRequest, PeerFsDiffResponse,
+    PeerFsExportRequest, PeerFsExportResponse, PeerFsTreeRequest, PeerFsTreeResponse,
+    PeerHeartbeatRequest, PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse,
+    PeerRepoBundleExportRequest, PeerRepoBundleExportResponse, PeerRepoStateRequest,
+    PeerRepoStateResponse, PeerTelemetryRequest, PeerVoteRequest, QuestionAnswerDto,
+    SubscriptionTopic, WireError, WireErrorCode,
 };
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -198,6 +198,7 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/ws", get(ws_upgrade))
         // Symmetric Peer Mesh RPC endpoints
         .route("/v1/peer/vote", post(peer_vote))
+        .route("/v1/peer/announce", post(peer_announce))
         .route("/v1/peer/heartbeat", post(peer_heartbeat))
         .route("/v1/peer/events", get(peer_events))
         .route("/v1/peer/snapshot", get(peer_snapshot))
@@ -1538,6 +1539,50 @@ async fn peer_vote(
     )
 }
 
+async fn peer_announce(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerAnnounceRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let peer_id = req.node_id.to_string();
+    let peer_label = req.label.clone();
+    let peer_addr = req.advertise_addr.clone();
+    let peer_harnesses = req.harnesses.clone();
+    let peer_platform = req.platform.clone();
+    let (resp, info) = state
+        .mesh
+        .runtime()
+        .leadership()
+        .record_peer_announce(req);
+    if !peer_addr.trim().is_empty() {
+        let effective_addr = state
+            .mesh
+            .resolve_effective_peer_addr(&peer_id, &peer_addr)
+            .await;
+        state
+            .mesh
+            .ensure_remote_peer_workers_registered(
+                &peer_id,
+                &peer_label,
+                &effective_addr,
+                &peer_harnesses,
+                Some(&peer_platform),
+            )
+            .await;
+    }
+    let _ = state
+        .mesh
+        .runtime()
+        .emit_event(anvil_protocol::DaemonEvent::PeerStatusChanged { peer: info });
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
+    )
+}
+
 async fn peer_heartbeat(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
@@ -1961,19 +2006,25 @@ fn resolve_peer_repo_path(
     state: &HttpState,
     project_id: &str,
     requested: Option<&str>,
-) -> String {
+) -> std::result::Result<String, String> {
     let pid = anvil_projects::ProjectId::new(project_id);
-    if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+    let candidate = if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(slug) = raw.strip_prefix(anvil_workers::REMOTE_SCRATCH_PREFIX) {
-            return state
+            state
                 .mesh
                 .runtime()
                 .workers()
-                .scratch_workspace_path(&anvil_projects::ProjectId::new(slug.trim()));
+                .scratch_workspace_path(&anvil_projects::ProjectId::new(slug.trim()))
+        } else {
+            raw.to_string()
         }
-        return raw.to_string();
-    }
-    state.mesh.runtime().workers().scratch_workspace_path(&pid)
+    } else {
+        state.mesh.runtime().workers().scratch_workspace_path(&pid)
+    };
+    state
+        .mesh
+        .runtime()
+        .enforce_sandbox_path_if_enabled(&candidate)
 }
 
 async fn peer_repo_state(
@@ -1984,7 +2035,10 @@ async fn peer_repo_state(
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
-    let resolved = resolve_peer_repo_path(&state, &req.project_id, req.path.as_deref());
+    let resolved = match resolve_peer_repo_path(&state, &req.project_id, req.path.as_deref()) {
+        Ok(p) => p,
+        Err(err) => return (StatusCode::FORBIDDEN, Json(json!({ "error": err }))),
+    };
     match anvil_workers::inspect_local_repo_state(&resolved).await {
         Ok(st) => {
             let body = PeerRepoStateResponse {
@@ -2023,7 +2077,15 @@ async fn peer_repo_export(
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
-    let resolved = resolve_peer_repo_path(&state, &req.project_id, req.path.as_deref());
+    let resolved = match resolve_peer_repo_path(&state, &req.project_id, req.path.as_deref()) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
     let src_node = if req.source_node_id.trim().is_empty() {
         state.mesh.runtime().identity().node_id.to_string()
     } else {
@@ -2100,7 +2162,15 @@ async fn peer_workspace_checkpoint(
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "ok": false, "error": "unauthorized peer" })));
     }
-    let resolved = resolve_peer_repo_path(&state, &req.project_id, Some(req.path.as_str()));
+    let resolved = match resolve_peer_repo_path(&state, &req.project_id, Some(req.path.as_str())) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
     match anvil_workers::capture_local_workspace_checkpoint(&resolved, &req.checkpoint_id).await {
         Ok(snap) => {
             let body = anvil_protocol::PeerWorkspaceCheckpointResponse {
@@ -2147,7 +2217,15 @@ async fn peer_workspace_fingerprint(
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "ok": false, "error": "unauthorized peer" })));
     }
-    let resolved = resolve_peer_repo_path(&state, &req.project_id, Some(req.path.as_str()));
+    let resolved = match resolve_peer_repo_path(&state, &req.project_id, Some(req.path.as_str())) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
     match anvil_workers::compute_workspace_fingerprint_detailed(&resolved).await {
         Ok((exists, is_git_repo, git_head, dirty_files, fingerprint)) => {
             let body = anvil_protocol::PeerWorkspaceFingerprintResponse {
@@ -2195,7 +2273,15 @@ async fn peer_repo_apply(
     if let Err((code, msg)) = authorize_leader_fencing(&state, &headers) {
         return (code, Json(json!({ "ok": false, "error": msg })));
     }
-    let resolved = resolve_peer_repo_path(&state, &req.project_id, req.target_path.as_deref());
+    let resolved = match resolve_peer_repo_path(&state, &req.project_id, req.target_path.as_deref()) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
     let bundle_bytes = match anvil_workers::decode_bundle_base64(&req.bundle_base64) {
         Ok(b) => b,
         Err(err) => {
@@ -2302,8 +2388,17 @@ async fn peer_fs_export(
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
+    let safe_path = match state.mesh.runtime().enforce_sandbox_path_if_enabled(&req.path) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
     match anvil_workers::export_local_path_archive(
-        &req.path,
+        &safe_path,
         req.exclude_build_artifacts,
         anvil_workers::DEFAULT_MAX_PATH_ARCHIVE_BYTES,
     )
@@ -2360,6 +2455,19 @@ async fn peer_fs_apply(
     if let Err((code, msg)) = authorize_leader_fencing(&state, &headers) {
         return (code, Json(json!({ "ok": false, "error": msg })));
     }
+    let safe_target_path = match state
+        .mesh
+        .runtime()
+        .enforce_sandbox_path_if_enabled(&req.target_path)
+    {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
     let archive_bytes = match anvil_workers::decode_bundle_base64(&req.archive_base64) {
         Ok(b) => b,
         Err(err) => {
@@ -2398,7 +2506,7 @@ async fn peer_fs_apply(
             );
         }
     }
-    match anvil_workers::apply_local_path_archive(&req.target_path, &req.entry_kind, &archive_bytes)
+    match anvil_workers::apply_local_path_archive(&safe_target_path, &req.entry_kind, &archive_bytes)
         .await
     {
         Ok(applied) => {
@@ -2435,10 +2543,34 @@ async fn peer_fs_apply(
 async fn peer_fs_tree(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
-    Json(req): Json<PeerFsTreeRequest>,
+    Json(mut req): Json<PeerFsTreeRequest>,
 ) -> impl IntoResponse {
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    match state
+        .mesh
+        .runtime()
+        .enforce_sandbox_path_if_enabled(&req.path)
+    {
+        Ok(p) => req.path = p,
+        Err(err) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    }
+    if let Some(wt) = req.worktree_path.as_deref() {
+        match state.mesh.runtime().enforce_sandbox_path_if_enabled(wt) {
+            Ok(p) => req.worktree_path = Some(p),
+            Err(err) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": err })),
+                );
+            }
+        }
     }
     let body = match tokio::task::spawn_blocking(move || anvil_workers::inspect_local_fs_tree(&req)).await {
         Ok(resp) => resp,
@@ -2461,10 +2593,34 @@ async fn peer_fs_tree(
 async fn peer_fs_diff(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
-    Json(req): Json<PeerFsDiffRequest>,
+    Json(mut req): Json<PeerFsDiffRequest>,
 ) -> impl IntoResponse {
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    match state
+        .mesh
+        .runtime()
+        .enforce_sandbox_path_if_enabled(&req.workspace_path)
+    {
+        Ok(p) => req.workspace_path = p,
+        Err(err) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    }
+    if let Some(wt) = req.worktree_path.as_deref() {
+        match state.mesh.runtime().enforce_sandbox_path_if_enabled(wt) {
+            Ok(p) => req.worktree_path = Some(p),
+            Err(err) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": err })),
+                );
+            }
+        }
     }
     let body = match tokio::task::spawn_blocking(move || anvil_workers::inspect_local_fs_diff(&req)).await {
         Ok(resp) => resp,

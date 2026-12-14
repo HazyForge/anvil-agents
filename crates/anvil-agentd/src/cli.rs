@@ -201,6 +201,10 @@ COMMON DAEMON RUN/START OPTIONS:
   --node-label NAME         Human-readable host label (default: hostname)
   --peer URL                Repeatable peer daemon URL (can combine with NetBird/Tailscale discovery)
   --capability TAG          Repeatable extra capability tag advertised by this node (e.g. ios, gpu)
+  --sandbox                 Run as an isolated Sandbox Node (non-voting observer, explicit-only placement,
+                            never joins Raft quorum or steals leadership; or ANVIL_SANDBOX=1)
+  --sandbox-root PATH       Host root directory confining workspaces, path syncs, and ops commands on
+                            a Sandbox Node (implies --sandbox; default <data-dir>/sandbox-root)
   --failover POLICY         Leader failover policy: auto | availability | quorum (default: auto)
   --cluster-token SECRET    Shared cluster secret for /v1/peer/* RPCs (or ANVIL_CLUSTER_TOKEN)
   --admin-token SECRET      Operator bearer token for remote admin RPCs (or ANVIL_ADMIN_TOKEN)
@@ -289,6 +293,15 @@ fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
                 i += 1;
                 let v = args.get(i).ok_or("--capability requires a value")?;
                 cfg.extra_capabilities.push(v.clone());
+            }
+            "--sandbox" => {
+                cfg.sandbox = true;
+            }
+            "--sandbox-root" => {
+                i += 1;
+                let v = args.get(i).ok_or("--sandbox-root requires a value")?;
+                cfg.sandbox = true;
+                cfg.sandbox_root = Some(PathBuf::from(v));
             }
             "--failover" => {
                 i += 1;

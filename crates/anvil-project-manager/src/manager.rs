@@ -9493,12 +9493,22 @@ pub fn render_scoped_cluster_context(
             } else {
                 node.capabilities.join(",")
             };
+            let role_label = if node.is_sandbox() {
+                "sandbox · EXPLICIT-ONLY (do NOT auto-place regular workloads here)".to_string()
+            } else {
+                node.role.clone()
+            };
+            let sb_root_part = node
+                .sandbox_root
+                .as_deref()
+                .map(|r| format!(", sandbox_root=`{r}`"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "  - `{}` (id=`{}`, {}, role={}, active_builders={}, {}, caps=[{}])\n",
+                "  - `{}` (id=`{}`, {}, role={}, active_builders={}, {}{sb_root_part}, caps=[{}])\n",
                 node.label,
                 node.node_id,
                 state,
-                node.role,
+                role_label,
                 node.telemetry.active_builders,
                 disk,
                 caps

@@ -740,6 +740,8 @@ async fn system_ops_clause_routes_to_system_ops_gate_with_hydrated_cluster_nodes
                     arch: "x86_64".into(),
                     capabilities: vec!["linux".into(), "wsl".into(), "rust".into()],
                     harnesses: vec!["codex".into(), "pi".into()],
+                    sandbox: false,
+                    sandbox_root: None,
                     telemetry: Default::default(),
                 },
                 ClusterNodeSummary {
@@ -754,6 +756,8 @@ async fn system_ops_clause_routes_to_system_ops_gate_with_hydrated_cluster_nodes
                     arch: "x86_64".into(),
                     capabilities: vec!["linux".into(), "archlinux".into(), "rust".into()],
                     harnesses: vec!["codex".into()],
+                    sandbox: false,
+                    sandbox_root: None,
                     telemetry: Default::default(),
                 },
                 ClusterNodeSummary {
@@ -768,6 +772,8 @@ async fn system_ops_clause_routes_to_system_ops_gate_with_hydrated_cluster_nodes
                     arch: "aarch64".into(),
                     capabilities: vec!["macos".into(), "xcode".into(), "ios".into()],
                     harnesses: vec!["claude".into(), "codex".into()],
+                    sandbox: false,
+                    sandbox_root: None,
                     telemetry: Default::default(),
                 },
             ]
@@ -935,6 +941,8 @@ async fn new_project_explicit_node_initializes_scratch_and_auto_stays_cluster_un
                     capabilities: vec!["linux".into(), "wsl".into()],
                     harnesses: vec!["codex".into()],
                     advertise_addr: Some("http://10.0.0.83:4180".into()),
+                    sandbox: false,
+                    sandbox_root: None,
                     telemetry: Default::default(),
                 },
                 ClusterNodeSummary {
@@ -949,6 +957,8 @@ async fn new_project_explicit_node_initializes_scratch_and_auto_stays_cluster_un
                     capabilities: vec!["archlinux".into(), "linux".into()],
                     harnesses: vec!["codex".into()],
                     advertise_addr: Some("http://10.0.0.83:4181".into()),
+                    sandbox: false,
+                    sandbox_root: None,
                     telemetry: Default::default(),
                 },
             ]

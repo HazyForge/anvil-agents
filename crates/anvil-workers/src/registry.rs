@@ -69,6 +69,11 @@ impl WorkerHostEntry {
                 .map(|h| h.as_str().to_string())
                 .collect(),
             advertise_addr: None,
+            sandbox: self
+                .capabilities
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("sandbox")),
+            sandbox_root: None,
             telemetry: anvil_projects::NodePlacementTelemetry::default(),
         }
     }

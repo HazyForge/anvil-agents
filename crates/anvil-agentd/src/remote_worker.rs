@@ -211,7 +211,11 @@ pub async fn execute_peer_worker_rpc(
             }
         }
         PeerWorkerRpcRequest::VerifyWorkspace { harness, path } => {
-            match workers.verify_workspace(&local_wid, harness, &path).await {
+            let safe_path = match runtime.enforce_sandbox_path_if_enabled(&path) {
+                Ok(p) => p,
+                Err(e) => return PeerWorkerRpcResponse::err(e),
+            };
+            match workers.verify_workspace(&local_wid, harness, &safe_path).await {
                 Ok(res) => PeerWorkerRpcResponse::ok_val(res),
                 Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
             }
@@ -221,11 +225,15 @@ pub async fn execute_peer_worker_rpc(
             path,
             baseline_commit,
         } => {
+            let safe_path = match runtime.enforce_sandbox_path_if_enabled(&path) {
+                Ok(p) => p,
+                Err(e) => return PeerWorkerRpcResponse::err(e),
+            };
             match workers
                 .inspect_workspace_diff_with_baseline(
                     &local_wid,
                     harness,
-                    &path,
+                    &safe_path,
                     baseline_commit.as_deref(),
                 )
                 .await
@@ -236,12 +244,16 @@ pub async fn execute_peer_worker_rpc(
         }
         PeerWorkerRpcRequest::InitGitWorkspace { harness, path } => {
             let trimmed = path.trim();
-            let resolved_path = if trimmed.is_empty() {
+            let candidate_path = if trimmed.is_empty() {
                 workers.scratch_workspace_path(&ProjectId::new("scratch"))
             } else if let Some(slug) = trimmed.strip_prefix(REMOTE_SCRATCH_PREFIX) {
                 workers.scratch_workspace_path(&ProjectId::new(slug.trim()))
             } else {
                 trimmed.to_string()
+            };
+            let resolved_path = match runtime.enforce_sandbox_path_if_enabled(&candidate_path) {
+                Ok(p) => p,
+                Err(e) => return PeerWorkerRpcResponse::err(e),
             };
             match workers
                 .init_git_workspace(&local_wid, harness, &resolved_path)
@@ -286,6 +298,10 @@ pub async fn execute_peer_worker_rpc(
             model,
             question,
         } => {
+            binding.path = match runtime.enforce_sandbox_path_if_enabled(&binding.path) {
+                Ok(p) => p,
+                Err(e) => return PeerWorkerRpcResponse::err(e),
+            };
             binding.worker_id = local_wid;
             match workers
                 .consult_side_thread(&binding, harness, &model, &question)
@@ -300,6 +316,10 @@ pub async fn execute_peer_worker_rpc(
             mut binding,
             spec,
         } => {
+            binding.path = match runtime.enforce_sandbox_path_if_enabled(&binding.path) {
+                Ok(p) => p,
+                Err(e) => return PeerWorkerRpcResponse::err(e),
+            };
             binding.worker_id = local_wid;
             match workers
                 .run_ephemeral_specialist(&binding, harness, &spec)
@@ -315,6 +335,10 @@ pub async fn execute_peer_worker_rpc(
             mut binding,
             max_sessions,
         } => {
+            binding.path = match runtime.enforce_sandbox_path_if_enabled(&binding.path) {
+                Ok(p) => p,
+                Err(e) => return PeerWorkerRpcResponse::err(e),
+            };
             binding.worker_id = local_wid;
             match workers
                 .discover_external_sessions(&project_id, &binding, harness, max_sessions)
@@ -336,6 +360,10 @@ pub async fn execute_peer_worker_rpc(
             model,
             launch_scope,
         } => {
+            binding.path = match runtime.enforce_sandbox_path_if_enabled(&binding.path) {
+                Ok(p) => p,
+                Err(e) => return PeerWorkerRpcResponse::err(e),
+            };
             binding.worker_id = local_wid.clone();
             if let Some(scope) = launch_scope
                 && let Err(e) = workers

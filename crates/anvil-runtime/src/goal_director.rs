@@ -49,7 +49,7 @@ Core Principles:
      * `google-ai-ultra-external` (Google AI Ultra External Harnesses — separate monthly allowance, zero impact on Antigravity limits!) -> `required_harness="pi"`, `required_model="google-ai-ultra/gemini-4-hydrogen"` or `"google-ai-ultra/gemini-3.5-flash-lite"` or `"google-ai-ultra/gemini-4-neon"`
      * `openai-codex` -> `required_harness="codex"` (or `pi` with `openai-codex/...`)
      * `anthropic-claude` -> `required_harness="claude"` (`claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5`)
-   - Respect cluster idle state & node health: prefer **idle** projects with bound workspaces (`active_work_title == null` and not paused) unless `config.allow_busy_projects == true`. Skip if a node is under sustained heavy CPU/RAM load.
+   - Respect cluster idle state & node health: prefer **idle** projects with bound workspaces (`active_work_title == null` and not paused) unless `config.allow_busy_projects == true`. Skip if a node is under sustained heavy CPU/RAM load. NEVER stage autonomous wildcard work onto projects hosted on an isolated **Sandbox Node** (`sandbox_host == true`) — Sandbox Nodes are strictly explicit-only.
    - SOFT PROJECT PRIORITY SHARES (NEVER A HARD LIMIT):
      * Inspect `project_allocations` (`effective_target_percent`, `actual_goal_share_percent`, `deficit_percent`, `hours_since_last_goal_dispatch`, `priority_rank`).
      * Treat percentages as **soft steering weights**, NOT hard caps or blocks! Prefer eligible idle projects with the highest positive `deficit_percent` / lowest `priority_rank` (`1` = highest next priority).
@@ -254,12 +254,22 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                         let projects = rt.list_project_overviews().await.unwrap_or_default();
                         let allocations = rt.project_quota_allocations(7).await;
                         let resources = rt.inspect_node_resources(None).await;
+                        let cluster_nodes = rt.cluster_node_summaries().await;
                         let (cluster_idle, idle_secs, active_builders) =
                             rt.cluster_idle_snapshot().await;
                         let global_ctx = rt.registry().global_context().await.ok();
+                        let is_sandbox_host = |host: Option<&anvil_protocol::NodeId>| -> bool {
+                            let Some(h) = host else { return false };
+                            cluster_nodes.iter().any(|n| {
+                                n.is_sandbox()
+                                    && (n.node_id.eq_ignore_ascii_case(h.as_str())
+                                        || n.label.eq_ignore_ascii_case(h.as_str()))
+                            })
+                        };
                         let recent_by_proj: Vec<Value> = projects
                             .iter()
                             .map(|p| {
+                                let sandbox_host = is_sandbox_host(p.workspace_host.as_ref());
                                 let alloc = allocations
                                     .iter()
                                     .find(|a| a.project_id.eq_ignore_ascii_case(&p.project_id));
@@ -284,9 +294,11 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                                     "name": p.name,
                                     "summary": p.summary,
                                     "has_workspace": p.workspace_path.is_some(),
+                                    "workspace_host": p.workspace_host,
                                     "workspace_path": p.workspace_path,
+                                    "sandbox_host": sandbox_host,
                                     "builder_paused": p.builder_paused,
-                                    "idle": p.active_work_title.is_none() && p.queued_count == 0 && !p.builder_paused,
+                                    "idle": !sandbox_host && p.active_work_title.is_none() && p.queued_count == 0 && !p.builder_paused,
                                     "active_work_title": p.active_work_title,
                                     "queued_count": p.queued_count,
                                     "preferred_harness": p.preferred_harness,

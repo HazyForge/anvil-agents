@@ -127,6 +127,8 @@ pub fn probe_local_platform(extra_capabilities: &[String]) -> NodePlatform {
         physical_host_label,
         toolchains,
         ready_harnesses,
+        sandbox: false,
+        sandbox_root: None,
     }
 }
 
@@ -725,6 +727,8 @@ mod tests {
             physical_host_label: None,
             toolchains: Vec::new(),
             ready_harnesses: Vec::new(),
+            sandbox: false,
+            sandbox_root: None,
         };
         let updated = apply_capability_updates(
             base,

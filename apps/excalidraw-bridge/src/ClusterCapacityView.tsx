@@ -160,7 +160,28 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                   >
                     <div className="wb-iv-head">
                       <div>
-                        <h4>{m.node_label}</h4>
+                        <h4>
+                          {m.node_label}
+                          {m.role.toLowerCase() === "sandbox" && (
+                            <span
+                              title="Isolated Sandbox Node — explicit targeting only (excluded from automatic placement & cluster voting)"
+                              style={{
+                                marginLeft: 6,
+                                fontSize: 10,
+                                fontWeight: 700,
+                                letterSpacing: "0.04em",
+                                padding: "1px 6px",
+                                borderRadius: 999,
+                                background: "rgba(139, 92, 246, 0.16)",
+                                color: "#a78bfa",
+                                border: "1px solid rgba(167, 139, 250, 0.45)",
+                                verticalAlign: "middle",
+                              }}
+                            >
+                              SANDBOX
+                            </span>
+                          )}
+                        </h4>
                         <div className="wb-meta-xs">
                           {m.os} ({m.arch}) · {m.environment} · role: {m.role}
                           {m.shared_hardware_peers && m.shared_hardware_peers.length > 0 && (

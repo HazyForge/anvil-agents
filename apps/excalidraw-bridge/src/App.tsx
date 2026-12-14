@@ -2374,7 +2374,21 @@ export default function App() {
   ]);
 
   const availableChatNodes = useMemo(() => {
-    const shortBadge = (plat?: { os?: string; environment?: string; capabilities?: string[] }) => {
+    const isSandboxPlat = (
+      plat?: { sandbox?: boolean; capabilities?: string[] },
+      role?: string,
+    ) =>
+      Boolean(
+        plat?.sandbox ||
+          (role ?? "").toLowerCase() === "sandbox" ||
+          (plat?.capabilities ?? []).some((c) => c.toLowerCase() === "sandbox"),
+      );
+    const shortBadge = (plat?: {
+      os?: string;
+      environment?: string;
+      capabilities?: string[];
+      sandbox?: boolean;
+    }) => {
       if (!plat) return "";
       const env = (plat.environment ?? "").toLowerCase();
       const os = (plat.os ?? "").toLowerCase();
@@ -2387,6 +2401,7 @@ export default function App() {
             : env === "archlinux" || env === "arch"
               ? "arch"
               : env || os || "";
+      if (plat.sandbox || caps.includes("sandbox")) return base ? `${base}·sandbox` : "sandbox";
       if (caps.includes("ios") || caps.includes("xcode")) return base ? `${base}·ios` : "ios";
       if (caps.includes("gpu") || caps.includes("cuda")) return base ? `${base}·gpu` : "gpu";
       return base;
@@ -2398,40 +2413,51 @@ export default function App() {
       role: string;
       online: boolean;
       isSelf: boolean;
+      sandbox: boolean;
+      sandboxRoot: string | null;
       badge: string;
       capabilities: string[];
     }> = [];
 
     if (daemonCluster) {
       const selfPlat = daemonCluster.self_platform ?? daemonHealth?.platform;
+      const selfSandbox = isSandboxPlat(selfPlat, daemonCluster.role.role);
       nodes.push({
         nodeId: daemonCluster.self_node.node_id,
         label: daemonCluster.self_node.label || daemonCluster.self_node.node_id,
-        role: daemonCluster.role.role,
+        role: selfSandbox ? "sandbox" : daemonCluster.role.role,
         online: true,
         isSelf: true,
+        sandbox: selfSandbox,
+        sandboxRoot: selfPlat?.sandbox_root ?? null,
         badge: shortBadge(selfPlat),
         capabilities: selfPlat?.capabilities ?? [],
       });
       for (const p of daemonCluster.peers ?? []) {
         if (p.node_id === daemonCluster.self_node.node_id) continue;
+        const peerSandbox = isSandboxPlat(p.platform, p.role);
         nodes.push({
           nodeId: p.node_id,
           label: p.label || p.node_id,
-          role: p.role || "peer",
+          role: peerSandbox ? "sandbox" : p.role || "peer",
           online: Boolean(p.online),
           isSelf: false,
+          sandbox: peerSandbox,
+          sandboxRoot: p.platform?.sandbox_root ?? null,
           badge: shortBadge(p.platform),
           capabilities: p.platform?.capabilities ?? [],
         });
       }
     } else if (daemonHealth) {
+      const selfSandbox = isSandboxPlat(daemonHealth.platform, daemonHealth.role.role);
       nodes.push({
         nodeId: daemonHealth.node.node_id,
         label: daemonHealth.node.label || daemonHealth.node.node_id,
-        role: daemonHealth.role.role,
+        role: selfSandbox ? "sandbox" : daemonHealth.role.role,
         online: true,
         isSelf: true,
+        sandbox: selfSandbox,
+        sandboxRoot: daemonHealth.platform?.sandbox_root ?? null,
         badge: shortBadge(daemonHealth.platform),
         capabilities: daemonHealth.platform?.capabilities ?? [],
       });
@@ -7625,13 +7651,30 @@ export default function App() {
                           onClick={() =>
                             setSelectedTargetWorker((curr) => (curr === n.label ? null : n.label))
                           }
-                          title={`${n.label} (${n.role} · ${n.online ? "online" : "offline"}${n.capabilities.length ? ` · caps: ${n.capabilities.join(", ")}` : ""})`}
+                          title={`${n.label} (${n.role} · ${n.online ? "online" : "offline"}${n.sandbox ? ` · isolated sandbox, explicit-only${n.sandboxRoot ? `, root: ${n.sandboxRoot}` : ""}` : ""}${n.capabilities.length ? ` · caps: ${n.capabilities.join(", ")}` : ""})`}
                         >
                           <span className={`chat-node-dot ${n.online ? "online" : ""}`} />
                           <span>
                             {n.label}
                             {n.badge ? ` · ${n.badge}` : ""}
                           </span>
+                          {n.sandbox && (
+                            <span
+                              style={{
+                                marginLeft: 4,
+                                fontSize: 9,
+                                fontWeight: 700,
+                                letterSpacing: "0.04em",
+                                padding: "1px 5px",
+                                borderRadius: 999,
+                                background: "rgba(139, 92, 246, 0.18)",
+                                color: "#c4b5fd",
+                                border: "1px solid rgba(167, 139, 250, 0.45)",
+                              }}
+                            >
+                              SANDBOX
+                            </span>
+                          )}
                         </button>
                       ))}
                     </div>

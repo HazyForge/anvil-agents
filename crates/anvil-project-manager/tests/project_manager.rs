@@ -3254,6 +3254,8 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
             capabilities: vec!["linux".into(), "wsl".into(), "rust".into()],
             harnesses: vec!["codex".into()],
             advertise_addr: None,
+            sandbox: false,
+            sandbox_root: None,
             telemetry: Default::default(),
         },
         ClusterNodeSummary {
@@ -3268,6 +3270,8 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
             capabilities: vec!["macos".into(), "xcode".into(), "ios".into(), "swift".into()],
             harnesses: vec!["codex".into()],
             advertise_addr: None,
+            sandbox: false,
+            sandbox_root: None,
             telemetry: Default::default(),
         },
     ];

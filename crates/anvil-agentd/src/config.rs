@@ -74,6 +74,8 @@ pub struct DaemonConfig {
     pub outbound_batch_config: OutboundBatchConfig,
     pub checkpoint_interval_secs: u64,
     pub ops_code_policy: OpsCodePolicy,
+    pub sandbox: bool,
+    pub sandbox_root: Option<PathBuf>,
     pub enable_live_llm: bool,
 }
 
@@ -122,6 +124,14 @@ impl Default for DaemonConfig {
             },
             checkpoint_interval_secs: 90,
             ops_code_policy: default_ops_code_policy_from_env(),
+            sandbox: std::env::var("ANVIL_SANDBOX")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
+            sandbox_root: std::env::var("ANVIL_SANDBOX_ROOT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
             enable_live_llm: true,
         }
     }
@@ -176,6 +186,8 @@ impl DaemonConfig {
             static_peers: self.peers.clone(),
             extra_capabilities: self.extra_capabilities.clone(),
             ops_code_policy: self.ops_code_policy.clone(),
+            sandbox: self.sandbox || self.sandbox_root.is_some(),
+            sandbox_root: self.sandbox_root.clone(),
             enable_live_llm: self.enable_live_llm,
         }
     }

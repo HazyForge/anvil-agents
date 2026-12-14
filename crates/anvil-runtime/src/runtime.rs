@@ -134,6 +134,12 @@ pub struct AnvilRuntimeConfig {
     pub extra_capabilities: Vec<String>,
     /// Node-local security & resource policy for `run_ops_code` streaming execution.
     pub ops_code_policy: OpsCodePolicy,
+    /// When `true`, launches this daemon as an isolated Sandbox Node (non-voting cluster observer,
+    /// explicit-only workload placement, jailed strictly inside `sandbox_root`).
+    pub sandbox: bool,
+    /// Optional host root directory confining workspaces, path syncs, and ops commands when
+    /// `sandbox == true` (defaults to `<data_dir>/sandbox-root`).
+    pub sandbox_root: Option<PathBuf>,
     /// When `false`, skips auto-probing OpenAI/Codex credentials (useful for deterministic unit tests).
     pub enable_live_llm: bool,
 }
@@ -164,6 +170,8 @@ impl Default for AnvilRuntimeConfig {
             static_peers: Vec::new(),
             extra_capabilities: Vec::new(),
             ops_code_policy: OpsCodePolicy::default(),
+            sandbox: false,
+            sandbox_root: None,
             enable_live_llm: true,
         }
     }
@@ -230,6 +238,8 @@ pub struct AnvilRuntime {
     default_peer_port: u16,
     enable_live_llm: bool,
     extra_capabilities: Vec<String>,
+    sandbox: bool,
+    sandbox_root: Option<PathBuf>,
     outbound_batch_config: OutboundBatchConfig,
     ai_components: ResolvedAiComponents,
     daemon_store: Arc<DaemonStore>,
@@ -305,6 +315,25 @@ impl AnvilRuntime {
             None => Arc::new(InMemoryKnowledgeBase::new()),
         };
 
+        // Resolve isolated Sandbox Node confinement root when `--sandbox` is enabled.
+        let sandbox_enabled = config.sandbox || config.sandbox_root.is_some();
+        let resolved_sandbox_root: Option<PathBuf> = if sandbox_enabled {
+            let raw_root = config.sandbox_root.clone().unwrap_or_else(|| {
+                config
+                    .data_dir
+                    .as_ref()
+                    .map(|d| d.join("sandbox-root"))
+                    .unwrap_or_else(|| {
+                        std::env::temp_dir().join(format!("anvil-sandbox-{}", identity.node_id))
+                    })
+            });
+            let _ = std::fs::create_dir_all(&raw_root);
+            let canon = std::fs::canonicalize(&raw_root).unwrap_or(raw_root);
+            Some(canon)
+        } else {
+            None
+        };
+
         // Auto-probe local host OS/environment/capabilities off the Tokio executor thread and merge persisted overrides.
         let extra_caps = config.extra_capabilities.clone();
         let mut self_platform = tokio::task::spawn_blocking(move || probe_local_platform(&extra_caps))
@@ -316,9 +345,24 @@ impl AnvilRuntime {
             self_platform =
                 apply_capability_updates(self_platform, &persisted_add, &persisted_remove);
         }
+        if sandbox_enabled {
+            self_platform.sandbox = true;
+            self_platform.sandbox_root = resolved_sandbox_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string());
+            if !self_platform
+                .capabilities
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("sandbox"))
+            {
+                self_platform.capabilities.push("sandbox".to_string());
+            }
+        }
 
-        let worker_runtime_dir = config.data_dir.clone().unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("anvil-agentd-{}", identity.node_id))
+        let worker_runtime_dir = resolved_sandbox_root.clone().unwrap_or_else(|| {
+            config.data_dir.clone().unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("anvil-agentd-{}", identity.node_id))
+            })
         });
         let workers = WorkerRegistry::with_local_defaults_for_node(
             worker_runtime_dir,
@@ -458,10 +502,14 @@ impl AnvilRuntime {
             checkpoint_interval_secs: config.checkpoint_interval_secs,
         };
 
+        let mut ops_policy = config.ops_code_policy;
+        if ops_policy.sandbox_root.is_none() {
+            ops_policy.sandbox_root = resolved_sandbox_root.clone();
+        }
         let ops_runner = OpsCodeRunner::new(
             identity.node_id.clone(),
             identity.label.clone(),
-            config.ops_code_policy,
+            ops_policy,
         );
         if let Some(auth) = overrides.ops_authorizer {
             ops_runner.attach_authorizer(auth);
@@ -498,6 +546,8 @@ impl AnvilRuntime {
             default_peer_port: config.default_peer_port,
             enable_live_llm: config.enable_live_llm,
             extra_capabilities: config.extra_capabilities,
+            sandbox: sandbox_enabled,
+            sandbox_root: resolved_sandbox_root,
             outbound_batch_config: config.outbound_batch_config,
             ai_components: ai_components.clone(),
             daemon_store,
@@ -2171,6 +2221,23 @@ impl AnvilRuntime {
         &self.ops_runner
     }
 
+    pub fn is_sandbox(&self) -> bool {
+        self.sandbox
+    }
+
+    pub fn sandbox_root(&self) -> Option<&std::path::Path> {
+        self.sandbox_root.as_deref()
+    }
+
+    /// Enforce this node's Sandbox Root confinement boundary whenever running in Sandbox mode.
+    /// On regular (non-sandbox) nodes, returns `raw` unchanged.
+    pub fn enforce_sandbox_path_if_enabled(&self, raw: &str) -> std::result::Result<String, String> {
+        let Some(root) = self.sandbox_root.as_deref() else {
+            return Ok(raw.to_string());
+        };
+        crate::ops_code::enforce_sandbox_path(root, raw).map(|p| p.to_string_lossy().to_string())
+    }
+
     pub fn browser(&self) -> &BrowserRuntimeManager {
         &self.browser
     }
@@ -3660,6 +3727,28 @@ impl AnvilRuntime {
             .await
             .map_err(|e| RuntimeError::Storage(e.to_string()))?
             .ok_or_else(|| RuntimeError::NotFound(format!("project `{pid}` not found")))?;
+
+        // Never auto-dispatch wildcard Global Goals onto a project whose workspace lives on an
+        // isolated Sandbox Node unless the goal explicitly names that project_id.
+        if let Some(ws) = proj.properties.git_repo.as_acquired() {
+            let nodes = self.cluster_node_summaries().await;
+            if let Some(sandbox_node) = nodes.iter().find(|n| {
+                n.is_sandbox()
+                    && (n.node_id.eq_ignore_ascii_case(ws.worker_id.as_str())
+                        || n.label.eq_ignore_ascii_case(ws.worker_id.as_str()))
+            }) {
+                let explicitly_named = goal
+                    .target_projects
+                    .iter()
+                    .any(|tp| tp.trim().eq_ignore_ascii_case(proj.id.as_str()));
+                if !explicitly_named {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "project `{}` is hosted on isolated Sandbox Node `{}` — excluded from wildcard Global Goal dispatches (explicitly list `{}` in goal.target_projects to target it)",
+                        proj.id, sandbox_node.label, proj.id
+                    )));
+                }
+            }
+        }
 
         let cfg = self.goal_director_config();
         // ANV-06: Deduplicate pending/active dispatches for the same (goal, project) and honor concurrency cap.
@@ -5550,7 +5639,7 @@ impl AnvilRuntime {
             Some(sel) if sel.eq_ignore_ascii_case("all") || sel == "*" => {
                 targets.push(ResolvedTarget::Local);
                 for peer in &cluster.peers {
-                    if peer.online {
+                    if peer.online && !peer.platform.is_sandbox() {
                         targets.push(ResolvedTarget::Peer {
                             node_id: peer.node_id.clone(),
                             label: peer.label.clone(),
@@ -6049,6 +6138,20 @@ impl AnvilRuntime {
             load_meta_string_list(&self.daemon_store, "node:capabilities_remove");
         if !persisted_add.is_empty() || !persisted_remove.is_empty() {
             probed = apply_capability_updates(probed, &persisted_add, &persisted_remove);
+        }
+        if self.sandbox {
+            probed.sandbox = true;
+            probed.sandbox_root = self
+                .sandbox_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string());
+            if !probed
+                .capabilities
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("sandbox"))
+            {
+                probed.capabilities.push("sandbox".to_string());
+            }
         }
         self.leadership.set_self_platform(probed.clone());
         self.workers()

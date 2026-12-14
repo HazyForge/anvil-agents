@@ -1386,6 +1386,10 @@ async fn run_specialist_via_worker_harness(
     if chosen_binding.is_none() {
         for host in workers.list_worker_hosts().await {
             if host.online
+                && !host
+                    .capabilities
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case("sandbox"))
                 && host.harnesses.contains(&exec_harness)
                 && workers.has_adapter(&host.worker_id, exec_harness).await
             {
