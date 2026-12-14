@@ -445,7 +445,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
         }
     }
 
-    fn build_tools(&self) -> Vec<Arc<dyn Tool>> {
+    fn build_tools(&self, default_project_id: Option<String>) -> Vec<Arc<dyn Tool>> {
         let rt = self.runtime.clone();
         let t_inspect_nodes = {
             let rt = rt.clone();
@@ -1294,6 +1294,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
         let t_run_browser_cua = {
             let rt = rt.clone();
             let model = self.active_model();
+            let default_project_id = default_project_id.clone();
             Arc::new(FnTool::new(
                 ToolSpec::new(
                     SystemOpsTool::RunBrowserCua.name(),
@@ -1334,6 +1335,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                 move |args, _ctx| {
                     let rt = rt.clone();
                     let model = model.clone();
+                    let default_project_id = default_project_id.clone();
                     async move {
                         let goal = args
                             .get("goal")
@@ -1385,6 +1387,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             model,
                             rt,
                             target_node.as_deref(),
+                            default_project_id.as_deref(),
                             backend,
                             &goal,
                             start_url.as_deref(),
@@ -1405,6 +1408,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
 
         let t_browser_handoff = {
             let rt = rt.clone();
+            let default_project_id = default_project_id.clone();
             Arc::new(FnTool::new(
                 ToolSpec::new(
                     SystemOpsTool::BrowserHandoff.name(),
@@ -1424,6 +1428,10 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             "target_node": {
                                 "type": ["string", "null"],
                                 "description": "Target node for 'open' (omit or 'local' for Leader, or peer label like 'archlinux')."
+                            },
+                            "project_id": {
+                                "type": ["string", "null"],
+                                "description": "Optional project slug that triggered this handoff (auto-filled when delegated from a Project Manager)."
                             },
                             "backend": {
                                 "type": ["string", "null"],
@@ -1469,6 +1477,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                 ),
                 move |args, _ctx| {
                     let rt = rt.clone();
+                    let default_project_id = default_project_id.clone();
                     async move {
                         let action = args
                             .get("action")
@@ -1483,6 +1492,12 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                     .and_then(Value::as_str)
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty());
+                                let project_id = args
+                                    .get("project_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .or(default_project_id.as_deref());
                                 let backend = args
                                     .get("backend")
                                     .and_then(Value::as_str)
@@ -1520,6 +1535,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                 match rt
                                     .open_browser_handoff(
                                         target_node,
+                                        project_id,
                                         backend,
                                         title,
                                         reason,
@@ -2627,6 +2643,7 @@ pub(crate) async fn run_hybrid_browser_cua<M: Model + Clone + 'static>(
     model: M,
     rt: AnvilRuntime,
     target_node: Option<&str>,
+    project_id: Option<&str>,
     requested_backend: BrowserBackendKind,
     goal: &str,
     start_url: Option<&str>,
@@ -2860,6 +2877,7 @@ pub(crate) async fn run_hybrid_browser_cua<M: Model + Clone + 'static>(
     {
         let rt_h = rt.clone();
         let node_id_h = resolved_node_id.clone();
+        let project_id_h = project_id.map(ToString::to_string);
         let profile_h = profile.to_string();
         let handoff_slot = Arc::clone(&handoff_opened);
         let t_handoff = Arc::new(FnTool::new(
@@ -2882,6 +2900,7 @@ pub(crate) async fn run_hybrid_browser_cua<M: Model + Clone + 'static>(
             move |args, _ctx| {
                 let rt_h = rt_h.clone();
                 let node_id_h = node_id_h.clone();
+                let project_id_h = project_id_h.clone();
                 let profile_h = profile_h.clone();
                 let handoff_slot = Arc::clone(&handoff_slot);
                 async move {
@@ -2911,6 +2930,7 @@ pub(crate) async fn run_hybrid_browser_cua<M: Model + Clone + 'static>(
                     match rt_h
                         .open_browser_handoff(
                             Some(node_id_h.as_str()),
+                            project_id_h.as_deref(),
                             active_backend,
                             title,
                             reason,
@@ -3273,7 +3293,7 @@ impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
             .hook(hook)
             .max_turns(SYSTEM_OPS_MAX_TURNS)
             .tool_timeout(Some(Duration::from_secs(300)));
-        for tool in self.build_tools() {
+        for tool in self.build_tools(req.project_id.clone()) {
             builder = builder.tool_arc(tool);
         }
         let harness = builder

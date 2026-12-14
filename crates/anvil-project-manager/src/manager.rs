@@ -4434,9 +4434,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .unwrap_or(kind == "question" || !structured_questions.is_empty());
                         let source = format!("project:{pid}");
                         let mut facts = match kind {
-                            "blocker" => OutboundFacts::default()
-                                .with_blocker(content.clone())
-                                .with_question("How would you like to proceed?"),
+                            "blocker" => {
+                                let mut f = OutboundFacts::default().with_blocker(content.clone());
+                                if let Some(first_q) = structured_questions.first() {
+                                    f = f.with_question(first_q.question.clone());
+                                }
+                                f
+                            }
                             "question" => OutboundFacts::default().with_question(content.clone()),
                             "result" => OutboundFacts::default()
                                 .with_fact(content.clone())
@@ -5742,7 +5746,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                               Call `consult_system_ops(topic=\"builder_recovery\", target_node=<worker_id>, delivery_mode=\"async_packet\", directive=...)` IMMEDIATELY with **full diagnostic context** (exact `target_node`, workspace path, failing harness `{checkpoint_harness}`, model, verbatim error message, and whether `required_harness` is locked).\n\
                               Do NOT bounce a raw error to the user before System Ops investigates and prepares the fix/sign-in flow!\n\
                             - **Only if System Ops ALREADY returned a `MANUAL_BLOCKER:` for this exact error (or it is purely a user-intent ambiguity):**\n\
-                              Do NOT re-delegate in a loop — call `publish_update(kind=\"blocker\", requires_reply=true)` preserving any exact device code, clickable verification/OAuth URL, and Live Browser Handoff instructions verbatim.\n\n\
+                              Do NOT re-delegate in a loop — call `publish_update(kind=\"blocker\", requires_reply=false)` when System Ops already opened an active Live Browser Handoff (`brw-handoff-...`) so the user doesn't get a duplicate reply banner (otherwise `requires_reply=true`), preserving any exact device code, clickable verification/OAuth URL, and Live Browser Handoff instructions verbatim.\n\n\
                          {specialist_section}\
                          ## Builder Runtime Error Details\n{delta_body}\n",
                     )
@@ -6141,7 +6145,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          1. Live stack, workspace bindings, leases, and builder state are already embedded above (skip redundant `inspect_working_thread` unless deeper raw logs are needed).\n\
                          2. CRITICAL: NEVER call `leave_undisturbed` if no builder is actually `busy` and queued/pending work still needs to run!\n\
                          3. If System Ops confirmed the target environment/node is now `READY:` (with a live-verified harness), IMMEDIATELY proceed with your queued/pending work (`init_git_workspace` / `bind_workspace` / `feed_builder` targeting the prepared node) WITHOUT asking the user! If System Ops noted a live-verified harness while the default harness is unauthenticated, explicitly pass that harness to `feed_builder` (unless a conflicting hard `required_harness` is set).\n\
-                         4. If System Ops reported `MANUAL_BLOCKER:` (or failed before the target environment was ready and no builder is running), escalate concisely to the user via `publish_update(kind=\"blocker\", requires_reply=true)` — **MUST preserve verbatim any exact device code, clickable verification/OAuth URL, detached login status, and Live Browser Handoff session/instructions**.\n\
+                         4. If System Ops reported `MANUAL_BLOCKER:` (or failed before the target environment was ready and no builder is running), escalate concisely to the user via `publish_update(kind=\"blocker\", ...)` — set `requires_reply=false` when System Ops already opened an active Live Browser Handoff (`brw-handoff-...`) so the handoff banner is the single action surface (otherwise `requires_reply=true`), and **MUST preserve verbatim any exact device code, clickable verification/OAuth URL, detached login status, and Live Browser Handoff session/instructions**.\n\
                          5. Do NOT re-delegate the exact same ops request back to `consult_system_ops` unless a genuinely new distinct host/auth issue emerged.\n",
                         signal.trigger_reason,
                         signal.source_id,

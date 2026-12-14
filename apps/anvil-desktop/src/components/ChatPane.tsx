@@ -10,6 +10,10 @@ import { ChatMarkdown } from "./ChatMarkdown";
 import { OpsInlineCard } from "./OpsInlineCard";
 import { QuestionPromptCard } from "./QuestionPromptCard";
 import { QueueReceiptCard } from "./QueueReceiptCard";
+import {
+  formatPendingReplySummary,
+  isPendingReplyCoveredByHandoff,
+} from "../utils/pendingReply";
 
 interface ChatPaneProps {
   snapshot: DesktopSnapshot;
@@ -83,6 +87,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [sending, setSending] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [expandedPendingIds, setExpandedPendingIds] = useState<Record<string, boolean>>({});
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const prevMsgCountRef = useRef(0);
@@ -132,10 +139,38 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       snapshot.pending_replies.filter(
         (p) =>
           p.destination === snapshot.active_destination &&
-          !(p.question_prompt && inlineOpenPromptIds.has(p.question_prompt.prompt_id))
+          !(p.question_prompt && inlineOpenPromptIds.has(p.question_prompt.prompt_id)) &&
+          !isPendingReplyCoveredByHandoff(p, waitingHandoffs)
       ),
-    [snapshot.pending_replies, snapshot.active_destination, inlineOpenPromptIds]
+    [snapshot.pending_replies, snapshot.active_destination, inlineOpenPromptIds, waitingHandoffs]
   );
+
+  const loadedMessageIds = useMemo(
+    () => new Set((snapshot.messages ?? []).map((m) => m.id)),
+    [snapshot.messages]
+  );
+
+  const jumpToMessage = (messageId: string) => {
+    const target = document.getElementById(`chat-msg-${messageId}`);
+    if (!target) return;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightedMsgId(messageId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedMsgId((cur) => (cur === messageId ? null : cur));
+      highlightTimerRef.current = null;
+    }, 2400);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
 
   const liveOpsRuns = useMemo(
     () =>
@@ -375,6 +410,16 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   <div className="handoff-banner-title-row">
                     <span className="needs-you-dot" />
                     <span className="handoff-banner-title">{h.title}</span>
+                    {h.project_id && (
+                      <button
+                        type="button"
+                        className="mono-chip handoff-project-chip"
+                        onClick={() => onSelectProject(h.project_id!)}
+                        title={`Inspect project ${h.project_id}`}
+                      >
+                        {h.project_id}
+                      </button>
+                    )}
                     <span className="mono-chip">{h.node_label}</span>
                   </div>
                   <div className="handoff-banner-reason">{h.reason}</div>
@@ -444,7 +489,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 return (
                   <article
                     key={msg.id}
-                    className={`msg-row ${isUser ? "is-user" : "is-assistant"} delivery-${msg.delivery_state}`}
+                    id={`chat-msg-${msg.id}`}
+                    className={`msg-row ${isUser ? "is-user" : "is-assistant"} delivery-${msg.delivery_state}${
+                      highlightedMsgId === msg.id ? " is-highlighted" : ""
+                    }`}
                   >
                     {isUser ? (
                       <div className="user-bubble-wrap">
@@ -635,38 +683,78 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         <div className="chat-column">
           {pendingForActiveChat.length > 0 && (
             <div className="pending-strip-stack">
-              {pendingForActiveChat.map((item) => (
-                <div key={item.message_id} className="pending-banner">
-                  <div className="pending-banner-copy">
-                    <span className="pending-label">
-                      {item.title || "Pending Reply"}:
-                    </span>{" "}
-                    <span className="pending-question">
-                      {item.question || item.content}
-                    </span>
+              {pendingForActiveChat.map((item) => {
+                const summary = formatPendingReplySummary(item);
+                const isExpanded = Boolean(expandedPendingIds[item.message_id]);
+                const inLoadedTimeline = loadedMessageIds.has(item.message_id);
+                const hasRichDetails =
+                  Boolean(item.content?.trim()) &&
+                  item.content.trim() !== summary.trim();
+                return (
+                  <div key={item.message_id} className="pending-banner">
+                    <div className="pending-banner-main">
+                      <div className="pending-banner-copy">
+                        <span className="pending-label">
+                          {item.title ||
+                            (item.project_id ? `Project Floor (${item.project_id})` : "Pending Reply")}
+                          :
+                        </span>{" "}
+                        <span className="pending-question">{summary}</span>
+                      </div>
+                      <div className="pending-banner-actions">
+                        {(item.choices ?? []).slice(0, 4).map((choice, idx) => (
+                          <button
+                            key={choice}
+                            type="button"
+                            className={idx === 0 ? "btn-amber-sm" : "btn-ghost-sm"}
+                            onClick={() => void onReplyPending(item, choice)}
+                          >
+                            {choice}
+                          </button>
+                        ))}
+                        {inLoadedTimeline && (
+                          <button
+                            type="button"
+                            className="btn-ghost-sm"
+                            onClick={() => jumpToMessage(item.message_id)}
+                            title="Scroll to the source message in chat"
+                          >
+                            View message
+                          </button>
+                        )}
+                        {hasRichDetails && (
+                          <button
+                            type="button"
+                            className="btn-ghost-sm"
+                            onClick={() =>
+                              setExpandedPendingIds((prev) => ({
+                                ...prev,
+                                [item.message_id]: !prev[item.message_id],
+                              }))
+                            }
+                            title={isExpanded ? "Hide full details" : "Show full blocker/prompt details"}
+                          >
+                            {isExpanded ? "Hide details" : "Details"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn-ghost-sm"
+                          onClick={() => void onResolvePending(item.message_id)}
+                          title="Dismiss this pending prompt"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                    {isExpanded && item.content && (
+                      <div className="pending-banner-details">
+                        <ChatMarkdown content={item.content} />
+                      </div>
+                    )}
                   </div>
-                  <div className="pending-banner-actions">
-                    {(item.choices ?? []).slice(0, 4).map((choice, idx) => (
-                      <button
-                        key={choice}
-                        type="button"
-                        className={idx === 0 ? "btn-amber-sm" : "btn-ghost-sm"}
-                        onClick={() => void onReplyPending(item, choice)}
-                      >
-                        {choice}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      className="btn-ghost-sm"
-                      onClick={() => void onResolvePending(item.message_id)}
-                      title="Dismiss this pending prompt"
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 

@@ -726,6 +726,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             let model = active_model.clone();
             let default_node = default_node.clone();
             let default_profile = browser_profile.clone();
+            let default_project = target_project.clone();
             Arc::new(FnTool::new(
                 ToolSpec::new(
                     HumanTrierTool::RunDesktopCua.name(),
@@ -748,6 +749,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     let model = model.clone();
                     let default_node = default_node.clone();
                     let default_profile = default_profile.clone();
+                    let default_project = default_project.clone();
                     async move {
                         let goal = args["goal"].as_str().unwrap_or("").trim().to_string();
                         if goal.is_empty() {
@@ -774,6 +776,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                             model,
                             rt,
                             node_sel.as_deref(),
+                            default_project.as_ref().map(|p| p.as_str()),
                             backend,
                             &goal,
                             start_url.as_deref(),
@@ -944,6 +947,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             let rt = rt.clone();
             let default_node = default_node.clone();
             let default_profile = browser_profile;
+            let default_project = target_project.clone();
             Arc::new(FnTool::new(
                 ToolSpec::new(
                     HumanTrierTool::RequestHumanHandoff.name(),
@@ -966,6 +970,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     let rt = rt.clone();
                     let default_node = default_node.clone();
                     let default_profile = default_profile.clone();
+                    let default_project = default_project.clone();
                     async move {
                         let title = args["title"]
                             .as_str()
@@ -994,6 +999,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                         match rt
                             .open_browser_handoff(
                                 node_sel.as_deref(),
+                                default_project.as_ref().map(|p| p.as_str()),
                                 BrowserBackendKind::Auto,
                                 title,
                                 reason,

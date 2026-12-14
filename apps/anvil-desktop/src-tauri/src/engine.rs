@@ -1029,55 +1029,90 @@ impl DesktopEngine {
 
     pub async fn capture_handoff_frame(
         &self,
+        app: &AppHandle,
         session_id: String,
     ) -> Result<BrowserHandoffFrameDto, String> {
         let conn = self.active_connection()?;
-        transport::capture_handoff_frame(
+        match transport::capture_handoff_frame(
             &self.http,
             &conn.base_url,
             conn.bearer_token.as_deref(),
-            session_id,
+            session_id.clone(),
         )
         .await
-        .map_err(|e| e.to_string())
+        {
+            Ok(frame) => Ok(frame),
+            Err(err) => {
+                let msg = err.to_string();
+                if is_unknown_handoff_error(&msg)
+                    && self.store.lock().unwrap().remove_browser_handoff(&session_id)
+                {
+                    self.emit_and_sync_tray(app);
+                }
+                Err(msg)
+            }
+        }
     }
 
     pub async fn dispatch_handoff_input(
         &self,
+        app: &AppHandle,
         session_id: String,
         input: BrowserHandoffInput,
     ) -> Result<BrowserHandoffFrameDto, String> {
         let conn = self.active_connection()?;
-        transport::dispatch_handoff_input(
+        match transport::dispatch_handoff_input(
             &self.http,
             &conn.base_url,
             conn.bearer_token.as_deref(),
-            session_id,
+            session_id.clone(),
             input,
         )
         .await
-        .map_err(|e| e.to_string())
+        {
+            Ok(frame) => Ok(frame),
+            Err(err) => {
+                let msg = err.to_string();
+                if is_unknown_handoff_error(&msg)
+                    && self.store.lock().unwrap().remove_browser_handoff(&session_id)
+                {
+                    self.emit_and_sync_tray(app);
+                }
+                Err(msg)
+            }
+        }
     }
 
     pub async fn relay_handoff_oauth(
         &self,
+        app: &AppHandle,
         session_id: String,
         callback_url: String,
     ) -> Result<(), String> {
         let conn = self.active_connection()?;
-        transport::call_rpc(
+        match transport::call_rpc(
             &self.http,
             &conn.base_url,
             conn.bearer_token.as_deref(),
             ClientRequest::RelayBrowserOAuthCallback {
-                session_id,
+                session_id: session_id.clone(),
                 callback_url,
             },
             None,
         )
         .await
-        .map_err(|e| e.to_string())?;
-        Ok(())
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let msg = err.to_string();
+                if is_unknown_handoff_error(&msg)
+                    && self.store.lock().unwrap().remove_browser_handoff(&session_id)
+                {
+                    self.emit_and_sync_tray(app);
+                }
+                Err(msg)
+            }
+        }
     }
 
     pub async fn complete_handoff(
@@ -1087,17 +1122,33 @@ impl DesktopEngine {
         note: Option<String>,
     ) -> Result<DesktopSnapshot, String> {
         let conn = self.active_connection()?;
-        if let Ok(ClientResponsePayload::BrowserHandoff(session)) = transport::call_rpc(
+        match transport::call_rpc(
             &self.http,
             &conn.base_url,
             conn.bearer_token.as_deref(),
-            ClientRequest::CompleteBrowserHandoff { session_id, note },
+            ClientRequest::CompleteBrowserHandoff {
+                session_id: session_id.clone(),
+                note,
+            },
             None,
         )
         .await
         {
-            self.store.lock().unwrap().upsert_browser_handoff(session);
-            self.emit_and_sync_tray(app);
+            Ok(ClientResponsePayload::BrowserHandoff(session)) => {
+                self.store.lock().unwrap().upsert_browser_handoff(session);
+                self.emit_and_sync_tray(app);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let msg = err.to_string();
+                if is_unknown_handoff_error(&msg) {
+                    if self.store.lock().unwrap().remove_browser_handoff(&session_id) {
+                        self.emit_and_sync_tray(app);
+                    }
+                } else {
+                    return Err(msg);
+                }
+            }
         }
         Ok(self.snapshot())
     }
@@ -1108,17 +1159,32 @@ impl DesktopEngine {
         session_id: String,
     ) -> Result<DesktopSnapshot, String> {
         let conn = self.active_connection()?;
-        if let Ok(ClientResponsePayload::BrowserHandoff(session)) = transport::call_rpc(
+        match transport::call_rpc(
             &self.http,
             &conn.base_url,
             conn.bearer_token.as_deref(),
-            ClientRequest::CloseBrowserHandoff { session_id },
+            ClientRequest::CloseBrowserHandoff {
+                session_id: session_id.clone(),
+            },
             None,
         )
         .await
         {
-            self.store.lock().unwrap().upsert_browser_handoff(session);
-            self.emit_and_sync_tray(app);
+            Ok(ClientResponsePayload::BrowserHandoff(session)) => {
+                self.store.lock().unwrap().upsert_browser_handoff(session);
+                self.emit_and_sync_tray(app);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let msg = err.to_string();
+                if is_unknown_handoff_error(&msg) {
+                    if self.store.lock().unwrap().remove_browser_handoff(&session_id) {
+                        self.emit_and_sync_tray(app);
+                    }
+                } else {
+                    return Err(msg);
+                }
+            }
         }
         Ok(self.snapshot())
     }
@@ -1421,6 +1487,19 @@ pub fn spawn_daemon_loop(app: AppHandle, engine: Arc<DesktopEngine>) {
                                     DaemonWireFrame::ReplayComplete { head_cursor, complete, .. } => {
                                         if complete {
                                             engine.store.lock().unwrap().mark_replay_complete(head_cursor);
+                                            if let Ok(fresh_handoffs) = transport::fetch_browser_handoffs(
+                                                &engine.http,
+                                                &conn.base_url,
+                                                conn.bearer_token.as_deref(),
+                                            )
+                                            .await
+                                            {
+                                                engine
+                                                    .store
+                                                    .lock()
+                                                    .unwrap()
+                                                    .set_browser_handoffs(fresh_handoffs);
+                                            }
                                         }
                                         engine.emit_and_sync_tray(&app);
                                     }
@@ -1463,4 +1542,9 @@ pub fn spawn_daemon_loop(app: AppHandle, engine: Arc<DesktopEngine>) {
             backoff_secs = (backoff_secs * 2).min(12);
         }
     });
+}
+
+fn is_unknown_handoff_error(err: &str) -> bool {
+    err.to_ascii_lowercase()
+        .contains("unknown browser handoff session")
 }

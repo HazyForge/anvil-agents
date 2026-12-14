@@ -1,5 +1,9 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import type { BrowserHandoffSessionDto, DesktopSnapshot, PendingReplyItem } from "../types";
+import {
+  formatPendingReplySummary,
+  isPendingReplyCoveredByHandoff,
+} from "../utils/pendingReply";
 import { XIcon } from "./AnvilIcon";
 import { OpsInlineCard } from "./OpsInlineCard";
 
@@ -52,6 +56,19 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
   const [steerDrafts, setSteerDrafts] = useState<Record<string, string>>({});
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  const waitingHandoffs = useMemo(
+    () => snapshot.browser_handoffs.filter((h) => h.status === "waiting_for_user"),
+    [snapshot.browser_handoffs]
+  );
+
+  const visiblePendingReplies = useMemo(
+    () =>
+      snapshot.pending_replies.filter(
+        (item) => !isPendingReplyCoveredByHandoff(item, waitingHandoffs)
+      ),
+    [snapshot.pending_replies, waitingHandoffs]
+  );
 
   if (!open) return null;
 
@@ -469,7 +486,10 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
                   >
                     <div className="inbox-card-head">
                       <span className="inbox-card-title">{h.title}</span>
-                      <span className="mono-chip">{h.node_label}</span>
+                      <span className="inbox-card-badges">
+                        {h.project_id && <span className="mono-chip">{h.project_id}</span>}
+                        <span className="mono-chip">{h.node_label}</span>
+                      </span>
                     </div>
                     <p className="inbox-card-body">{h.reason}</p>
                     <div className="inbox-card-actions">
@@ -507,12 +527,12 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
             )}
 
             <div className="drawer-subhead">
-              Pending Replies ({snapshot.pending_replies.length})
+              Pending Replies ({visiblePendingReplies.length})
             </div>
-            {snapshot.pending_replies.length === 0 ? (
+            {visiblePendingReplies.length === 0 ? (
               <div className="drawer-empty">All clear — nothing awaiting your reply.</div>
             ) : (
-              snapshot.pending_replies.map((item) => (
+              visiblePendingReplies.map((item) => (
                 <div key={item.message_id} className="inbox-card tone-amber">
                   <div className="inbox-card-head">
                     <span className="inbox-card-title">
@@ -526,7 +546,7 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
                       Open chat
                     </button>
                   </div>
-                  <p className="inbox-card-body">{item.question || item.content}</p>
+                  <p className="inbox-card-body">{formatPendingReplySummary(item, 280)}</p>
                   <div className="inbox-card-actions">
                     {(item.choices ?? []).map((c, idx) => (
                       <button

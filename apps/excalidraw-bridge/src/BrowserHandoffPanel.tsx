@@ -40,6 +40,9 @@ export function BrowserHandoffChatBanner({
           <div className="brw-handoff-banner-head">
             <span className="brw-handoff-dot waiting" />
             <span className="brw-handoff-title">{s.title}</span>
+            {s.project_id && (
+              <span className="brw-handoff-badge project">{s.project_id}</span>
+            )}
             <span className="brw-handoff-badge node">{s.node_label}</span>
             <span className="brw-handoff-badge backend">{s.backend}</span>
           </div>
@@ -127,6 +130,9 @@ export function BrowserHandoffOpsList({
               <div className="brw-handoff-banner-head">
                 <span className={`brw-handoff-dot ${s.status}`} />
                 <span className="brw-handoff-title">{s.title}</span>
+                {s.project_id && (
+                  <span className="brw-handoff-badge project">{s.project_id}</span>
+                )}
                 <span className="brw-handoff-badge node">{s.node_label}</span>
                 <span className="brw-handoff-badge backend">{s.backend}</span>
                 <span className={`brw-handoff-badge status-${s.status}`}>{s.status}</span>

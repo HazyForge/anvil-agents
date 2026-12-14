@@ -2818,6 +2818,11 @@ fn build_verified_fallback_text(
             .filter(|s| !s.is_empty())
         {
             detail_parts.push(q);
+        } else if item.kind == OutboundKind::Blocker
+            && item.requires_reply
+            && !detail_parts.iter().any(|part| contains_actionable_ask(part))
+        {
+            detail_parts.push("How would you like to proceed?".to_string());
         }
         if !item.facts.choices.is_empty() {
             let clean_choices: Vec<String> = item

@@ -354,28 +354,33 @@ pub async fn discover_mesh_peers(
 
 #[tauri::command]
 pub async fn capture_handoff_frame(
+    app: AppHandle,
     engine: State<'_, Arc<DesktopEngine>>,
     session_id: String,
 ) -> Result<BrowserHandoffFrameDto, String> {
-    engine.capture_handoff_frame(session_id).await
+    engine.capture_handoff_frame(&app, session_id).await
 }
 
 #[tauri::command]
 pub async fn dispatch_handoff_input(
+    app: AppHandle,
     engine: State<'_, Arc<DesktopEngine>>,
     session_id: String,
     input: BrowserHandoffInput,
 ) -> Result<BrowserHandoffFrameDto, String> {
-    engine.dispatch_handoff_input(session_id, input).await
+    engine.dispatch_handoff_input(&app, session_id, input).await
 }
 
 #[tauri::command]
 pub async fn relay_handoff_oauth(
+    app: AppHandle,
     engine: State<'_, Arc<DesktopEngine>>,
     session_id: String,
     callback_url: String,
 ) -> Result<(), String> {
-    engine.relay_handoff_oauth(session_id, callback_url).await
+    engine
+        .relay_handoff_oauth(&app, session_id, callback_url)
+        .await
 }
 
 #[tauri::command]

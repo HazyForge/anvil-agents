@@ -865,6 +865,7 @@ async fn system_ops_gate_diagnoses_connects_archlinux_and_checks_ios_mac_capabil
             SystemOpsRequest {
                 call_id: "sysops-e2e-1".into(),
                 burst_id: anvil_messages::BurstId::generate(),
+                project_id: None,
                 topic: "cluster_nodes".into(),
                 directive: format!(
                     "Diagnose and connect archlinux at {addr_arch}, then check whether we can build iOS apps."
@@ -1495,6 +1496,7 @@ async fn ops_code_streams_across_leader_and_peer_with_follower_relay_and_authori
             SystemOpsRequest {
                 call_id: "ops-code-e2e-1".into(),
                 burst_id: anvil_messages::BurstId::generate(),
+                project_id: None,
                 topic: "host_ops".into(),
                 directive: "Run a python check across all nodes".into(),
                 global_context: gctx,
@@ -2193,6 +2195,7 @@ async fn system_ops_peer_browser_rpc_live_handoff_and_oauth_callback_relay_acros
         .runtime
         .open_browser_handoff(
             Some("archlinux"),
+            None,
             BrowserBackendKind::BrowserOsNeo,
             "Sign in to OpenAI Codex on archlinux",
             "Complete browser OAuth login and relay callback to archlinux",

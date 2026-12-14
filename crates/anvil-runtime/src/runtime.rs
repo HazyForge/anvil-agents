@@ -4764,6 +4764,7 @@ impl AnvilRuntime {
             let ops_req = SystemOpsRequest {
                 call_id: call_id.clone(),
                 burst_id: burst_id.clone(),
+                project_id: None,
                 topic: ops_topic,
                 directive,
                 history_tail,
@@ -5098,6 +5099,7 @@ impl AnvilRuntime {
     pub async fn open_browser_handoff(
         &self,
         target_node: Option<&str>,
+        project_id: Option<&str>,
         backend: BrowserBackendKind,
         title: &str,
         reason: &str,
@@ -5108,6 +5110,10 @@ impl AnvilRuntime {
     ) -> std::result::Result<BrowserHandoffSessionDto, String> {
         let (node_id, node_label, _is_local) = self.resolve_browser_target_node(target_node).await?;
         let slug = sanitize_profile_slug(profile);
+        let normalized_project_id = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*" && *s != "system_ops")
+            .map(ToString::to_string);
         let launch_url = target_url.or(oauth_url);
 
         // Deduplicate concurrent active handoffs for the same (node, profile, title) so repeated
@@ -5121,6 +5127,9 @@ impl AnvilRuntime {
         });
         if let Some(mut existing) = existing_active {
             existing.reason = reason.trim().to_string();
+            if existing.project_id.is_none() && normalized_project_id.is_some() {
+                existing.project_id = normalized_project_id;
+            }
             if let Some(url) = target_url {
                 existing.target_url = Some(url.to_string());
                 existing.current_url = Some(url.to_string());
@@ -5180,6 +5189,7 @@ impl AnvilRuntime {
             session_id: format!("brw-handoff-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
             node_id,
             node_label,
+            project_id: normalized_project_id,
             backend: resolved_backend,
             title: title.trim().to_string(),
             reason: reason.trim().to_string(),
@@ -5354,6 +5364,32 @@ impl AnvilRuntime {
         }
     }
 
+    fn resolve_pending_replies_for_handoff(&self, session: &BrowserHandoffSessionDto) {
+        let Ok(open_pending) = self.daemon_store.list_pending_replies(None) else {
+            return;
+        };
+        for pr in open_pending {
+            if pr.kind != "blocker" || !pr.choices.is_empty() || pr.question_prompt.is_some() {
+                continue;
+            }
+            let mentions_session = pr.content.contains(&session.session_id);
+            let same_project = matches!(
+                (session.project_id.as_deref(), pr.project_id.as_deref()),
+                (Some(sp), Some(pp)) if sp.eq_ignore_ascii_case(pp)
+            );
+            if (mentions_session || same_project)
+                && let Ok(Some(dest)) = self.daemon_store.resolve_pending_reply(&pr.message_id)
+            {
+                let resolved_by = self.head_cursor().seq + 1;
+                let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
+                    message_id: pr.message_id,
+                    destination: dest,
+                    resolved_by_seq: resolved_by,
+                });
+            }
+        }
+    }
+
     pub async fn complete_browser_handoff(
         &self,
         session_id: &str,
@@ -5371,6 +5407,7 @@ impl AnvilRuntime {
         let _ = self.emit_event(DaemonEvent::BrowserHandoffUpdated {
             session: session.clone(),
         });
+        self.resolve_pending_replies_for_handoff(&session);
         Ok(session)
     }
 
@@ -5389,6 +5426,7 @@ impl AnvilRuntime {
         let _ = self.emit_event(DaemonEvent::BrowserHandoffUpdated {
             session: session.clone(),
         });
+        self.resolve_pending_replies_for_handoff(&session);
         Ok(session)
     }
 
@@ -14197,8 +14235,34 @@ impl AnvilRuntime {
             tasks.push(tokio::spawn(async move {
                 while let Ok(ev) = out_rx.recv().await {
                     match ev {
-                        OutboundBusEvent::BatchDelivered(delivery) => {
+                        OutboundBusEvent::BatchDelivered(mut delivery) => {
                             let dest_key = delivery.destination.key();
+                            let active_handoffs = rt.list_browser_handoffs().await;
+                            let has_question_widget = delivery
+                                .widgets
+                                .iter()
+                                .any(|w| matches!(w, ChatWidget::QuestionPrompt(_)));
+                            if !has_question_widget && !active_handoffs.is_empty() {
+                                for item in &mut delivery.items {
+                                    if item.requires_reply
+                                        && blocker_covered_by_handoffs(
+                                            &active_handoffs,
+                                            item.project_id
+                                                .as_deref()
+                                                .or(delivery.project_id.as_deref()),
+                                            item.kind.as_str(),
+                                            &delivery.content,
+                                            Some(&item.content),
+                                            item.attached_widgets
+                                                .iter()
+                                                .any(|w| matches!(w, ChatWidget::QuestionPrompt(_))),
+                                            !item.facts.choices.is_empty(),
+                                        )
+                                    {
+                                        item.requires_reply = false;
+                                    }
+                                }
+                            }
                             let requires_reply = delivery.items.iter().any(|i| i.requires_reply);
                             let primary_kind = delivery
                                 .items
@@ -15953,6 +16017,7 @@ impl AnvilRuntime {
                 let req = SystemOpsRequest {
                     call_id: rid.clone(),
                     burst_id: burst_id.clone(),
+                    project_id: None,
                     topic: format!("scheduled_system_ops:{task_id}"),
                     directive,
                     history_tail,
@@ -16574,16 +16639,23 @@ fn map_outbound_delivery(
     let items = delivery
         .items
         .into_iter()
-        .map(|i| ChatDeliveryItemDto {
-            id: i.id,
-            source: i.source_component,
-            kind: i.kind.as_str().to_string(),
-            title: i.title,
-            project_id: i.project_id,
-            lane: i.lane,
-            requires_reply: i.requires_reply,
-            question: i.facts.question,
-            choices: i.facts.choices,
+        .map(|i| {
+            let is_blocker = i.kind == anvil_categorizer::OutboundKind::Blocker;
+            let question = i
+                .facts
+                .question
+                .filter(|q| !(is_blocker && is_generic_blocker_question(q)));
+            ChatDeliveryItemDto {
+                id: i.id,
+                source: i.source_component,
+                kind: i.kind.as_str().to_string(),
+                title: i.title,
+                project_id: i.project_id,
+                lane: i.lane,
+                requires_reply: i.requires_reply,
+                question,
+                choices: i.facts.choices,
+            }
         })
         .collect();
 
@@ -16605,6 +16677,51 @@ fn map_outbound_delivery(
         output_tokens: delivery.output_tokens,
         metadata_json,
     }
+}
+
+/// Detect generic boilerplate blocker prompts that carry no actual blocker details on their own.
+pub(crate) fn is_generic_blocker_question(q: &str) -> bool {
+    let normalized = q
+        .trim()
+        .trim_end_matches(['?', '.', '!'])
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "how would you like to proceed"
+            | "what would you like to do"
+            | "how should we proceed"
+            | "how should i proceed"
+            | "please confirm how to proceed"
+    )
+}
+
+/// Returns `true` when an unstructured `blocker` outbound item is already covered by an active
+/// `WaitingForUser` Live Browser Handoff (matching session ID or owning project), so emitting a
+/// second `pending_replies` banner at the bottom of chat would duplicate the top handoff banner.
+pub(crate) fn blocker_covered_by_handoffs(
+    handoffs: &[BrowserHandoffSessionDto],
+    project_id: Option<&str>,
+    kind: &str,
+    delivered_content: &str,
+    raw_item_content: Option<&str>,
+    has_question_widget: bool,
+    has_choices: bool,
+) -> bool {
+    if kind != "blocker" || has_question_widget || has_choices {
+        return false;
+    }
+    handoffs.iter().any(|h| {
+        if h.status != BrowserHandoffStatus::WaitingForUser {
+            return false;
+        }
+        let mentions_session = delivered_content.contains(&h.session_id)
+            || raw_item_content.is_some_and(|raw| raw.contains(&h.session_id));
+        let same_project = matches!(
+            (h.project_id.as_deref(), project_id),
+            (Some(hp), Some(pp)) if hp.eq_ignore_ascii_case(pp)
+        );
+        mentions_session || same_project
+    })
 }
 
 /// Truncate a summary string cleanly at a word boundary (up to `max_chars` Unicode scalar values),
@@ -17210,6 +17327,7 @@ impl RuntimeProjectSystemOpsBridge {
         let ops_req = SystemOpsRequest {
             call_id: call_id.clone(),
             burst_id: burst_id.clone(),
+            project_id: Some(req.project_id.to_string()),
             topic: req.topic.clone(),
             directive: full_directive,
             history_tail,
@@ -18317,6 +18435,88 @@ mod builder_error_tests {
             "codex-thr-1",
             "Your access token could not be refreshed because your refresh token was already used.",
             t0 + Duration::from_secs(16),
+        ));
+    }
+
+    #[test]
+    fn generic_blocker_question_and_handoff_coverage_rules() {
+        assert!(is_generic_blocker_question("How would you like to proceed?"));
+        assert!(is_generic_blocker_question("  how would you like to proceed "));
+        assert!(!is_generic_blocker_question(
+            "Should we switch archlinux to Codex instead of Claude Code?"
+        ));
+
+        let waiting = BrowserHandoffSessionDto {
+            session_id: "brw-handoff-abc123".into(),
+            node_id: NodeId::new("node-arch"),
+            node_label: "archlinux".into(),
+            project_id: Some("hazy-trade".into()),
+            backend: BrowserBackendKind::CuaDriver,
+            title: "Sign in to Claude Code on archlinux".into(),
+            reason: "Complete sign-in".into(),
+            target_url: None,
+            current_url: None,
+            page_title: None,
+            oauth_url: None,
+            callback_port: Some(44532),
+            profile: "default".into(),
+            cdp_port: Some(44198),
+            interactive_stream: true,
+            status: BrowserHandoffStatus::WaitingForUser,
+            completion_note: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        // Matching project_id or explicit session_id suppresses duplicate blocker pending reply.
+        assert!(blocker_covered_by_handoffs(
+            std::slice::from_ref(&waiting),
+            Some("hazy-trade"),
+            "blocker",
+            "Claude Code needs sign-in on archlinux",
+            None,
+            false,
+            false,
+        ));
+        assert!(blocker_covered_by_handoffs(
+            std::slice::from_ref(&waiting),
+            Some("other-proj"),
+            "blocker",
+            "Complete sign-in in handoff brw-handoff-abc123",
+            None,
+            false,
+            false,
+        ));
+        // Structured question cards / explicit choices / non-blockers are never suppressed.
+        assert!(!blocker_covered_by_handoffs(
+            std::slice::from_ref(&waiting),
+            Some("hazy-trade"),
+            "blocker",
+            "Choose fallback harness",
+            None,
+            false,
+            true,
+        ));
+        assert!(!blocker_covered_by_handoffs(
+            std::slice::from_ref(&waiting),
+            Some("hazy-trade"),
+            "question",
+            "Keep dark mode?",
+            None,
+            false,
+            false,
+        ));
+        // Completed handoff does NOT cover a new blocker.
+        let mut completed = waiting;
+        completed.status = BrowserHandoffStatus::Completed;
+        assert!(!blocker_covered_by_handoffs(
+            &[completed],
+            Some("hazy-trade"),
+            "blocker",
+            "Still failing",
+            None,
+            false,
+            false,
         ));
     }
 }

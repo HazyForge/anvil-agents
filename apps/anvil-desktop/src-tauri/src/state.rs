@@ -525,6 +525,10 @@ impl DesktopStateStore {
             .insert(session.session_id.clone(), session);
     }
 
+    pub fn remove_browser_handoff(&mut self, session_id: &str) -> bool {
+        self.browser_handoffs.remove(session_id).is_some()
+    }
+
     pub fn begin_optimistic_send(
         &mut self,
         destination: &str,
@@ -771,6 +775,9 @@ impl DesktopStateStore {
                     let kind = first_item
                         .map(|i| i.kind.clone())
                         .unwrap_or_else(|| lane.clone());
+                    let effective_question = question.filter(|q| {
+                        !(kind == "blocker" && is_generic_blocker_question(q))
+                    });
                     self.pending_replies.insert(
                         message_id.clone(),
                         PendingReplyItem {
@@ -781,7 +788,7 @@ impl DesktopStateStore {
                             kind,
                             title: title.clone(),
                             content: content.clone(),
-                            question: question.clone(),
+                            question: effective_question.clone(),
                             choices,
                             question_prompt,
                             created_at: env.timestamp,
@@ -798,7 +805,7 @@ impl DesktopStateStore {
                             })
                             .unwrap_or_else(|| "Anvil Agents needs your reply".to_string());
                         let notif_body = truncate_preview(
-                            question.as_deref().unwrap_or(content.as_str()),
+                            effective_question.as_deref().unwrap_or(content.as_str()),
                             160,
                         );
                         notifications.push(NotificationEvent::PendingReply {
@@ -1303,25 +1310,30 @@ impl DesktopStateStore {
                 }
             }
             DaemonEvent::BrowserHandoffUpdated { session } => {
-                let prev_waiting = self
-                    .browser_handoffs
-                    .get(&session.session_id)
-                    .is_some_and(|s| s.status == BrowserHandoffStatus::WaitingForUser);
-                let now_waiting = session.status == BrowserHandoffStatus::WaitingForUser;
-                let session_id = session.session_id.clone();
-                let title = session.title.clone();
-                let node_label = session.node_label.clone();
-                let reason = session.reason.clone();
-                self.browser_handoffs.insert(session_id.clone(), session);
-                if live && now_waiting && !prev_waiting {
-                    let key = format!("handoff:{session_id}");
-                    if self.notified_keys.insert(key) {
-                        notifications.push(NotificationEvent::BrowserHandoff {
-                            session_id,
-                            title,
-                            node_label,
-                            reason: truncate_preview(&reason, 160),
-                        });
+                // Live browser handoffs live strictly in daemon memory and do not survive
+                // daemon restarts. Ignore historical replay items and rely on authoritative
+                // `GET /v1/browser/handoffs` hydration & post-replay resync.
+                if live {
+                    let prev_waiting = self
+                        .browser_handoffs
+                        .get(&session.session_id)
+                        .is_some_and(|s| s.status == BrowserHandoffStatus::WaitingForUser);
+                    let now_waiting = session.status == BrowserHandoffStatus::WaitingForUser;
+                    let session_id = session.session_id.clone();
+                    let title = session.title.clone();
+                    let node_label = session.node_label.clone();
+                    let reason = session.reason.clone();
+                    self.browser_handoffs.insert(session_id.clone(), session);
+                    if now_waiting && !prev_waiting {
+                        let key = format!("handoff:{session_id}");
+                        if self.notified_keys.insert(key) {
+                            notifications.push(NotificationEvent::BrowserHandoff {
+                                session_id,
+                                title,
+                                node_label,
+                                reason: truncate_preview(&reason, 160),
+                            });
+                        }
                     }
                 }
             }
@@ -1334,6 +1346,7 @@ impl DesktopStateStore {
                 self.runs.clear();
                 self.pm_inboxes.clear();
                 self.ops_runs.clear();
+                self.browser_handoffs.clear();
                 self.unread_by_destination.clear();
                 self.notified_keys.clear();
             }
@@ -1401,6 +1414,7 @@ impl DesktopStateStore {
                 self.runs.clear();
                 self.pm_inboxes.clear();
                 self.ops_runs.clear();
+                self.browser_handoffs.clear();
                 self.unread_by_destination.clear();
                 self.notified_keys.clear();
                 if let Some(ref mut h) = self.health {
@@ -1464,11 +1478,16 @@ impl DesktopStateStore {
     }
 
     pub fn attention_summary(&self) -> AttentionSummary {
-        let pending_reply_count = self.pending_replies.len();
-        let waiting_handoff_count = self
+        let waiting_handoffs: Vec<&BrowserHandoffSessionDto> = self
             .browser_handoffs
             .values()
             .filter(|s| s.status == BrowserHandoffStatus::WaitingForUser)
+            .collect();
+        let waiting_handoff_count = waiting_handoffs.len();
+        let pending_reply_count = self
+            .pending_replies
+            .values()
+            .filter(|pr| !is_pending_covered_by_handoffs(pr, &waiting_handoffs))
             .count();
         let active_run_count = self.runs.values().filter(|r| r.is_active).count();
         let unread_chat_count: usize = self.unread_by_destination.values().sum();
@@ -1823,6 +1842,45 @@ pub fn is_project_host_online(status: &WorkspaceHostStatus) -> bool {
     matches!(status, WorkspaceHostStatus::Online { .. })
 }
 
+fn is_generic_blocker_question(q: &str) -> bool {
+    let normalized = q
+        .trim()
+        .trim_end_matches(['?', '.', '!'])
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "how would you like to proceed"
+            | "what would you like to do"
+            | "how should we proceed"
+            | "how should i proceed"
+            | "please confirm how to proceed"
+    )
+}
+
+fn is_pending_covered_by_handoffs(
+    pr: &PendingReplyItem,
+    waiting_handoffs: &[&BrowserHandoffSessionDto],
+) -> bool {
+    if pr.kind != "blocker"
+        || !pr.choices.is_empty()
+        || pr.question_prompt.is_some()
+        || waiting_handoffs.is_empty()
+    {
+        return false;
+    }
+    waiting_handoffs.iter().any(|h| {
+        if h.status != BrowserHandoffStatus::WaitingForUser {
+            return false;
+        }
+        let mentions_session = pr.content.contains(&h.session_id);
+        let same_project = matches!(
+            (h.project_id.as_deref(), pr.project_id.as_deref()),
+            (Some(hp), Some(pp)) if hp.eq_ignore_ascii_case(pp)
+        );
+        mentions_session || same_project
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1908,6 +1966,7 @@ mod tests {
                     session_id: "bh-1".into(),
                     node_id: NodeId::from("node-1".to_string()),
                     node_label: "ubuntu-wsl".into(),
+                    project_id: Some("hazy-trade".into()),
                     backend: BrowserBackendKind::ChromiumCdp,
                     status: BrowserHandoffStatus::WaitingForUser,
                     title: "GitHub Sign-In".into(),
@@ -2012,5 +2071,117 @@ mod tests {
         assert_eq!(snap.messages.len(), 1);
         assert_eq!(snap.messages[0].id, "msg-server-10");
         assert_eq!(snap.messages[0].delivery_state, DeliveryState::Sent);
+    }
+
+    #[test]
+    fn ignores_historical_browser_handoff_replay_and_strips_generic_blocker_question() {
+        let mut store = DesktopStateStore::new(DesktopConfig::default());
+        store.set_phase(ConnectionPhase::Connected, None);
+
+        // Historical BrowserHandoffUpdated received during replay (before mark_replay_complete)
+        // MUST NOT resurrect a stale in-memory session from an earlier daemon run.
+        let stale_handoff = BrowserHandoffSessionDto {
+            session_id: "brw-handoff-stale1".into(),
+            node_id: NodeId::from("node-arch".to_string()),
+            node_label: "archlinux".into(),
+            project_id: Some("hazy-trade".into()),
+            backend: BrowserBackendKind::CuaDriver,
+            status: BrowserHandoffStatus::WaitingForUser,
+            title: "Sign in to Claude Code on archlinux".into(),
+            reason: "Complete Claude Code sign-in for the daemon on archlinux.".into(),
+            target_url: None,
+            current_url: None,
+            page_title: None,
+            oauth_url: None,
+            callback_port: Some(44532),
+            profile: "default".into(),
+            cdp_port: Some(44198),
+            interactive_stream: true,
+            completion_note: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let replay_notifs = store.apply_envelope(make_env(
+            1,
+            DaemonEvent::BrowserHandoffUpdated {
+                session: stale_handoff.clone(),
+            },
+        ));
+        assert!(replay_notifs.is_empty());
+        assert!(
+            store.snapshot().browser_handoffs.is_empty(),
+            "historical replay must not resurrect ephemeral browser handoffs"
+        );
+
+        // Now complete replay and deliver a live blocker with generic placeholder question.
+        store.mark_replay_complete(EventCursor::new(1, 1));
+        let blocker_notifs = store.apply_envelope(make_env(
+            2,
+            DaemonEvent::OutboundDelivered {
+                delivery_id: "d-blk".into(),
+                message_id: "m-blk".into(),
+                history_seq: 2,
+                destination: "local_chat".into(),
+                project_id: Some("hazy-trade".into()),
+                lane: "project".into(),
+                content: "**hazy-trade** (blocker): Blocked: Claude Code returned Not logged in on archlinux (brw-handoff-live1).".into(),
+                widgets: vec![],
+                items: vec![anvil_protocol::ChatDeliveryItemDto {
+                    id: "item-1".into(),
+                    source: "project:hazy-trade".into(),
+                    kind: "blocker".into(),
+                    title: Some("Project Floor (hazy-trade)".into()),
+                    project_id: Some("hazy-trade".into()),
+                    lane: "project".into(),
+                    requires_reply: true,
+                    question: Some("How would you like to proceed?".into()),
+                    choices: vec![],
+                }],
+                requires_reply: true,
+                composed: false,
+                fallback_used: true,
+                model: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                metadata_json: None,
+            },
+        ));
+        assert_eq!(blocker_notifs.len(), 1);
+        match &blocker_notifs[0] {
+            NotificationEvent::PendingReply { body, .. } => {
+                assert!(
+                    body.contains("Claude Code returned Not logged in"),
+                    "notification body should show actual blocker details, got: {body}"
+                );
+            }
+            other => panic!("expected PendingReply notification, got {other:?}"),
+        }
+        assert_eq!(
+            store.snapshot().pending_replies[0].question,
+            None,
+            "generic blocker placeholder question should be stripped"
+        );
+        assert_eq!(store.attention_summary().total_attention_count, 1);
+
+        // Opening a live browser handoff for the same session/project must not double-count attention.
+        let mut live_handoff = stale_handoff;
+        live_handoff.session_id = "brw-handoff-live1".into();
+        let live_notifs = store.apply_envelope(make_env(
+            3,
+            DaemonEvent::BrowserHandoffUpdated {
+                session: live_handoff,
+            },
+        ));
+        assert_eq!(live_notifs.len(), 1);
+        assert_eq!(store.snapshot().browser_handoffs.len(), 1);
+        assert_eq!(
+            store.attention_summary().total_attention_count,
+            1,
+            "blocker pending reply covered by active waiting handoff must not double-count"
+        );
+
+        // Evicting expired session removes it cleanly.
+        assert!(store.remove_browser_handoff("brw-handoff-live1"));
+        assert!(store.snapshot().browser_handoffs.is_empty());
     }
 }

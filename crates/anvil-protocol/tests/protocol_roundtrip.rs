@@ -221,6 +221,7 @@ fn browser_cua_handoff_and_peer_rpc_roundtrip() {
         session_id: "brw-handoff-test1".into(),
         node_id: NodeId::new("node-arch"),
         node_label: "archlinux".into(),
+        project_id: Some("hazy-trade".into()),
         backend: BrowserBackendKind::CuaDriver,
         title: "Sign in to OpenAI Codex".into(),
         reason: "Complete OAuth consent in browser".into(),

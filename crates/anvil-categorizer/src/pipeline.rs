@@ -1070,6 +1070,7 @@ impl BurstPipeline {
                         let req = SystemOpsRequest {
                             call_id: call_id.clone(),
                             burst_id: burst_id.clone(),
+                            project_id: None,
                             topic: topic.clone(),
                             directive: directive.clone(),
                             history_tail: history_tail.to_vec(),

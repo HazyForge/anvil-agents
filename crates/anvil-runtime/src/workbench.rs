@@ -3082,7 +3082,12 @@ impl AnvilRuntime {
                     .unwrap_or_else(|| format!("Reply requested ({})", pr.kind)),
                 summary: pr
                     .question
-                    .clone()
+                    .as_deref()
+                    .filter(|q| {
+                        !(pr.kind == "blocker"
+                            && crate::runtime::is_generic_blocker_question(q))
+                    })
+                    .map(ToString::to_string)
                     .unwrap_or_else(|| truncate_preview(&pr.content, 160)),
                 detail: Some(pr.content.clone()),
                 project_id: pr.project_id.clone(),
@@ -3130,9 +3135,13 @@ impl AnvilRuntime {
                         h.node_label,
                         h.current_url.as_deref().unwrap_or("(none)")
                     )),
-                    project_id: None,
+                    project_id: h.project_id.clone(),
                     work_item_id: None,
-                    iso_node_id: Some("lane_ops".to_string()),
+                    iso_node_id: h
+                        .project_id
+                        .as_ref()
+                        .and_then(|p| project_iso_map.get(p).cloned())
+                        .or_else(|| Some("lane_ops".to_string())),
                     created_at: h.created_at,
                     metadata: json!({ "session_id": h.session_id, "node_label": h.node_label }),
                     actions: vec![

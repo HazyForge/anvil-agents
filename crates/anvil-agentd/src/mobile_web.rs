@@ -1505,8 +1505,35 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         }
       }
     }
+    const waitingHandoffs = Array.from(state.handoffs.values()).filter(
+      (s) => s && s.status === "waiting_for_user"
+    );
+    const isGenericBlockerQuestion = (q) => {
+      const norm = String(q || "").trim().replace(/[?.!]+$/, "").toLowerCase();
+      return (
+        norm === "how would you like to proceed" ||
+        norm === "what would you like to do" ||
+        norm === "how should we proceed" ||
+        norm === "how should i proceed" ||
+        norm === "please confirm how to proceed"
+      );
+    };
+    const isCoveredByHandoff = (p) => {
+      if (p.kind !== "blocker" || p.question_prompt || (Array.isArray(p.choices) && p.choices.length > 0)) {
+        return false;
+      }
+      const body = String(p.content || "");
+      return waitingHandoffs.some(
+        (h) =>
+          (h.session_id && body.includes(h.session_id)) ||
+          (h.project_id && p.project_id && String(h.project_id).toLowerCase() === String(p.project_id).toLowerCase())
+      );
+    };
     const open = state.pendingReplies.filter(
-      (p) => !p.resolved && !(p.question_prompt && inlineOpenIds.has(p.question_prompt.prompt_id))
+      (p) =>
+        !p.resolved &&
+        !(p.question_prompt && inlineOpenIds.has(p.question_prompt.prompt_id)) &&
+        !isCoveredByHandoff(p)
     );
     bar.classList.toggle("show", open.length > 0);
     for (const p of open) {
@@ -1519,7 +1546,9 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
 
       const q = document.createElement("div");
       q.className = "pending-q";
-      q.textContent = p.question || p.content;
+      const useContent =
+        !p.question || (p.kind === "blocker" && isGenericBlockerQuestion(p.question));
+      q.textContent = useContent ? (p.content || p.question || "") : p.question;
       card.appendChild(q);
 
       if (Array.isArray(p.choices) && p.choices.length > 0) {
@@ -1567,7 +1596,10 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     for (const s of waiting) {
       const card = document.createElement("div");
       card.className = "handoff-card";
-      card.innerHTML = `<div class="handoff-row"><strong>${escapeHtml(s.title)}</strong><span class="handoff-pill">${escapeHtml(s.node_label)}</span><span class="handoff-pill">${escapeHtml(s.backend)}</span></div><div style="font-size:12px;color:var(--muted);">${escapeHtml(s.reason)}</div>`;
+      const projectPill = s.project_id
+        ? `<span class="handoff-pill">${escapeHtml(s.project_id)}</span>`
+        : "";
+      card.innerHTML = `<div class="handoff-row"><strong>${escapeHtml(s.title)}</strong>${projectPill}<span class="handoff-pill">${escapeHtml(s.node_label)}</span><span class="handoff-pill">${escapeHtml(s.backend)}</span></div><div style="font-size:12px;color:var(--muted);">${escapeHtml(s.reason)}</div>`;
       const row = document.createElement("div");
       row.className = "handoff-row";
       const openBtn = document.createElement("button");
@@ -1594,6 +1626,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       card.appendChild(row);
       bar.appendChild(card);
     }
+    renderPendingReplies();
   }
 
   async function apiPostJson(path, body) {

@@ -18,6 +18,8 @@ use crate::types::CategorizerEvent;
 pub struct SystemOpsRequest {
     pub call_id: String,
     pub burst_id: BurstId,
+    /// Optional project that originated this ops delegation (e.g. `"hazy-trade"`).
+    pub project_id: Option<String>,
     /// Short normalized topic label (e.g. `"node_connect"`, `"cluster_debug"`, `"runtime_config"`, `"capabilities"`).
     pub topic: String,
     /// Full self-contained user directive/question for the System Ops agent.

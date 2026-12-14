@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { desktopApi } from "../ipc";
 import type { BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto } from "../types";
+import { isUnknownHandoffError } from "../utils/pendingReply";
 import { RefreshIcon, XIcon } from "./AnvilIcon";
 
 interface BrowserHandoffModalProps {
@@ -19,11 +20,23 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
   const [frame, setFrame] = useState<BrowserHandoffFrameDto | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [expired, setExpired] = useState(false);
   const [navUrl, setNavUrl] = useState("");
   const [typeInput, setTypeInput] = useState("");
   const [oauthCallback, setOauthCallback] = useState("");
   const [oauthStatus, setOauthStatus] = useState<string | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+
+  const handleHandoffError = useCallback((e: unknown) => {
+    if (isUnknownHandoffError(e)) {
+      setExpired(true);
+      setError(
+        "This browser handoff session expired (for example after a daemon restart). Close this window and ask the agent to open a fresh sign-in handoff if still needed."
+      );
+    } else {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
 
   const capture = useCallback(async () => {
     if (!session || !session.interactive_stream) return;
@@ -35,30 +48,38 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
       if (next.current_url) setNavUrl(next.current_url);
       if (next.error) setError(next.error);
     } catch (e) {
-      setError(String(e));
+      handleHandoffError(e);
     } finally {
       setLoading(false);
     }
-  }, [session]);
+  }, [session, handleHandoffError]);
 
   useEffect(() => {
     if (!session) {
       setFrame(null);
+      setExpired(false);
+      setError(null);
       return;
     }
+    setExpired(false);
+    setError(null);
+    setOauthStatus(null);
     setNavUrl(session.current_url || session.target_url || "");
-    if (session.interactive_stream) {
+  }, [session?.session_id]);
+
+  useEffect(() => {
+    if (!session || !session.interactive_stream || expired) return;
+    void capture();
+    const timer = window.setInterval(() => {
       void capture();
-      const timer = window.setInterval(() => {
-        void capture();
-      }, 2500);
-      return () => window.clearInterval(timer);
-    }
-  }, [session, capture]);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [session, expired, capture]);
 
   if (!session) return null;
 
   const sendInput = async (input: BrowserHandoffInput) => {
+    if (expired) return;
     setError(null);
     try {
       const next = await desktopApi.dispatchHandoffInput(session.session_id, input);
@@ -66,13 +87,13 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
       if (next.current_url) setNavUrl(next.current_url);
       if (next.error) setError(next.error);
     } catch (e) {
-      setError(String(e));
+      handleHandoffError(e);
     }
   };
 
   const handleImageClick = (e: React.MouseEvent<HTMLImageElement>) => {
     const img = imgRef.current;
-    if (!img || !frame) return;
+    if (!img || !frame || expired) return;
     const rect = img.getBoundingClientRect();
     const x = ((e.clientX - rect.left) / rect.width) * frame.width;
     const y = ((e.clientY - rect.top) / rect.height) * frame.height;
@@ -80,7 +101,7 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
   };
 
   const handleRelayOauth = async () => {
-    if (!oauthCallback.trim()) return;
+    if (!oauthCallback.trim() || expired) return;
     setError(null);
     setOauthStatus(null);
     try {
@@ -88,7 +109,7 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
       setOauthCallback("");
       setOauthStatus("OAuth callback relayed to target node.");
     } catch (e) {
-      setError(String(e));
+      handleHandoffError(e);
     }
   };
 
@@ -105,25 +126,30 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
             <div className="modal-title-row">
               <span className="needs-you-dot" />
               <h2 className="modal-title">{session.title}</h2>
+              {session.project_id && (
+                <span className="mono-chip">{session.project_id}</span>
+              )}
               <span className="mono-chip">{session.node_label}</span>
               <span className="mono-chip">{session.backend}</span>
             </div>
             <p className="modal-subtitle">{session.reason}</p>
           </div>
           <div className="modal-head-actions">
+            {!expired && (
+              <button
+                type="button"
+                className="btn-primary-sm"
+                onClick={() => void onComplete(session.session_id).then(onClose)}
+              >
+                Done — Resume Agent
+              </button>
+            )}
             <button
               type="button"
-              className="btn-primary-sm"
-              onClick={() => void onComplete(session.session_id).then(onClose)}
-            >
-              Done — Resume Agent
-            </button>
-            <button
-              type="button"
-              className="btn-ghost-sm"
+              className={expired ? "btn-primary-sm" : "btn-ghost-sm"}
               onClick={() => void onDismissSession(session.session_id).then(onClose)}
             >
-              Close Session
+              {expired ? "Dismiss Expired Session" : "Close Session"}
             </button>
             <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
               <XIcon size={16} />
@@ -135,7 +161,7 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
         {oauthStatus && <div className="modal-alert ok">{oauthStatus}</div>}
 
         <div className="modal-body handoff-modal-body">
-          {session.interactive_stream && (
+          {!expired && session.interactive_stream && (
             <>
               <div className="handoff-toolbar">
                 <button
@@ -240,7 +266,7 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
             </>
           )}
 
-          {(session.oauth_url || session.callback_port != null) && (
+          {!expired && (session.oauth_url || session.callback_port != null) && (
             <div className="oauth-relay-card">
               <div className="section-label">OAuth Callback Relay</div>
               {session.oauth_url && (

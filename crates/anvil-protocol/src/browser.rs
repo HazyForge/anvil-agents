@@ -178,6 +178,9 @@ pub struct BrowserHandoffSessionDto {
     pub session_id: String,
     pub node_id: NodeId,
     pub node_label: String,
+    /// Optional project that triggered this browser handoff (e.g. `"hazy-trade"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub backend: BrowserBackendKind,
     pub title: String,
     pub reason: String,

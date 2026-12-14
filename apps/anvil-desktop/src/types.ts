@@ -268,6 +268,7 @@ export interface BrowserHandoffSessionDto {
   session_id: string;
   node_id: string;
   node_label: string;
+  project_id?: string | null;
   backend: string;
   status: BrowserHandoffStatus;
   title: string;

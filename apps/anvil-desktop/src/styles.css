@@ -738,6 +738,15 @@ button {
   font-size: 13px;
 }
 
+.handoff-project-chip {
+  cursor: pointer;
+}
+
+.handoff-project-chip:hover {
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+
 .handoff-banner-reason {
   font-size: 12px;
   color: var(--text-secondary);
@@ -823,6 +832,14 @@ button {
   display: flex;
   flex-direction: column;
   gap: 22px;
+}
+
+.msg-row.is-highlighted {
+  border-radius: 12px;
+  outline: 1px solid var(--amber-border);
+  background: var(--amber-bg);
+  padding: 8px 10px;
+  transition: background 0.35s ease, outline-color 0.35s ease;
 }
 
 .msg-row.is-user {
@@ -1131,6 +1148,12 @@ button {
   background: var(--amber-bg);
   border: 1px solid var(--amber-border);
   display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pending-banner-main {
+  display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -1141,7 +1164,22 @@ button {
   flex: 1;
   min-width: 200px;
   font-size: 13px;
+  line-height: 1.45;
   color: var(--text-primary);
+}
+
+.pending-banner-details {
+  padding-top: 8px;
+  border-top: 1px solid rgba(251, 191, 36, 0.2);
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.inbox-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .pending-label {
