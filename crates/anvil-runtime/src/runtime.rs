@@ -11684,6 +11684,260 @@ impl AnvilRuntime {
             let _ = self
                 .registry()
                 .kb()
+                .write_doc(&pid, &doc.slug, &doc.title, &doc.content)
+                .await;
+        }
+        for env in self.daemon_store.insert_replicated_events_batch(&snapshot.events)? {
+            let _ = self.events_tx.send(env);
+        }
+        for pending in snapshot.pending_replies {
+            let _ = self.daemon_store.upsert_pending_reply(&pending);
+        }
+        for raw_qp in snapshot.question_prompts_json {
+            if let Ok(row) = serde_json::from_value::<StoredQuestionPromptRow>(raw_qp) {
+                let _ = self
+                    .daemon_store
+                    .upsert_question_prompt(&row.prompt, row.message_id.as_deref());
+            }
+        }
+        let idem_rows: Vec<StoredIdempotencyRow> = snapshot
+            .idempotency_keys_json
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<StoredIdempotencyRow>(v).ok())
+            .collect();
+        let _ = self.daemon_store.restore_idempotency_keys(&idem_rows);
+        for raw_goal in snapshot.global_goals_json {
+            if let Ok(goal) = serde_json::from_value::<GlobalGoalDto>(raw_goal) {
+                let _ = self.daemon_store.upsert_global_goal(goal);
+            }
+        }
+        for raw_dispatch in snapshot.goal_dispatches_json {
+            if let Ok(dispatch) = serde_json::from_value::<GoalDispatchDto>(raw_dispatch) {
+                let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
+            }
+        }
+        for raw_cp in snapshot.execution_checkpoints_json {
+            if let Ok(cp) = serde_json::from_value::<anvil_protocol::ExecutionCheckpointDto>(raw_cp) {
+                let _ = self.daemon_store.upsert_execution_checkpoint(&cp);
+            }
+        }
+        for raw_sp in snapshot.execution_spans_json {
+            if let Ok(sp) = serde_json::from_value::<anvil_protocol::ExecutionSpanDto>(raw_sp) {
+                let _ = self.daemon_store.upsert_execution_span(&sp);
+            }
+        }
+        for raw_iv in snapshot.interventions_json {
+            if let Ok(iv) = serde_json::from_value::<anvil_protocol::InterventionRecordDto>(raw_iv) {
+                let _ = self.daemon_store.upsert_intervention(&iv);
+            }
+        }
+        for raw_pd in snapshot.placement_decisions_json {
+            if let Ok(pd) = serde_json::from_value::<anvil_protocol::PlacementDecisionRecordDto>(raw_pd) {
+                let _ = self.daemon_store.insert_placement_decision(&pd);
+            }
+        }
+        for notif in snapshot.completion_notifications_json {
+            if let (Some(pid), Some(wid)) = (
+                notif.get("project_id").and_then(|v| v.as_str()),
+                notif.get("work_item_id").and_then(|v| v.as_str()),
+            ) {
+                let mid = notif.get("message_id").and_then(|v| v.as_str());
+                let ts = notif
+                    .get("delivered_at")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now);
+                let _ = self
+                    .daemon_store
+                    .record_completion_notification(pid, wid, mid, ts);
+            }
+        }
+        // ANV-28: Authoritatively reconcile open workspace sync conflicts on additive snapshot hydration
+        // so conflicts resolved on the leader are removed from the follower too!
+        let effective_conflicts = if snapshot.workspace_sync_conflicts.is_empty() {
+            self.daemon_store
+                .rebuild_open_workspace_sync_conflicts_from_events()
+                .unwrap_or_default()
+        } else {
+            snapshot.workspace_sync_conflicts
+        };
+        let _ = self
+            .daemon_store
+            .replace_workspace_sync_conflicts(&effective_conflicts);
+        if let Ok(mut map) = self.workspace_sync_conflicts.write() {
+            map.clear();
+            for conflict in effective_conflicts {
+                map.insert(conflict.conflict_id.clone(), conflict);
+            }
+        }
+        if let Some(gd_cfg) = snapshot.goal_director_config {
+            *self
+                .goal_director_config
+                .write()
+                .expect("goal_director_config lock") = gd_cfg.clamped();
+        }
+        if !snapshot.building_models.is_empty() {
+            let restored = self.apply_building_models_state(snapshot.building_models);
+            let _ = self.emit_event(DaemonEvent::BuildingModelsUpdated { models: restored });
+        }
+
+        self.refresh_workspace_host_statuses().await;
+        Ok(())
+    }
+
+    /// Apply one replicated `(term, seq)` event from the Leader onto a Follower peer's local stores.
+    /// Returns `Ok(true)` if newly applied.
+    pub async fn apply_replicated_event(&self, envelope: DaemonEventEnvelope) -> Result<bool> {
+        let inserted = self.daemon_store.insert_replicated_event(&envelope)?;
+        if !inserted {
+            return Ok(false);
+        }
+
+        match &envelope.event {
+            DaemonEvent::UserMessageAccepted {
+                message_id,
+                sender,
+                destination,
+                content,
+                ..
+            } => {
+                let mid = anvil_messages::MessageId::new(message_id.clone());
+                if self.history().get(&mid).await.ok().flatten().is_none() {
+                    let s = match sender.as_str() {
+                        "assistant" => Sender::Assistant,
+                        "system" => Sender::System,
+                        _ => Sender::User,
+                    };
+                    let inbound = InboundMessage::new(s, content.clone())
+                        .with_id(mid)
+                        .with_timestamp(envelope.timestamp)
+                        .with_metadata("destination", json!(destination))
+                        .with_metadata("origin_node", json!(envelope.origin_node.as_str()));
+                    let _ = self.history().append(inbound).await;
+                }
+            }
+            DaemonEvent::OutboundDelivered {
+                message_id,
+                destination,
+                content,
+                metadata_json,
+                ..
+            } => {
+                let mid = anvil_messages::MessageId::new(message_id.clone());
+                if self.history().get(&mid).await.ok().flatten().is_none() {
+                    let mut inbound = InboundMessage::new(Sender::Assistant, content.clone())
+                        .with_id(mid)
+                        .with_timestamp(envelope.timestamp)
+                        .with_metadata("destination", json!(destination));
+                    if let Some(serde_json::Value::Object(map)) = metadata_json {
+                        for (k, v) in map {
+                            inbound = inbound.with_metadata(k.clone(), v.clone());
+                        }
+                        if let Some(ledger) = map.get("receipt_ledger").and_then(|v| v.as_array()) {
+                            for entry in ledger {
+                                if entry.get("status").and_then(|s| s.as_str()) == Some("completed")
+                                    && let Some(pid) =
+                                        entry.get("project_id").and_then(|s| s.as_str())
+                                    && let Some(wids) =
+                                        entry.get("work_ids").and_then(|w| w.as_array())
+                                {
+                                    for wid in wids.iter().filter_map(|w| w.as_str()) {
+                                        let _ = self.daemon_store.record_completion_notification(
+                                            pid,
+                                            wid,
+                                            Some(message_id.as_str()),
+                                            envelope.timestamp,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = self.history().append(inbound).await;
+                }
+            }
+            DaemonEvent::ProjectUpserted {
+                project_id,
+                name,
+                summary,
+                aliases,
+                workspace_host,
+                workspace_path,
+                preferred_harness,
+                preferred_model,
+                builder_paused,
+                stack_revision,
+                properties_json,
+                ..
+            } => {
+                let pid = ProjectId::new(project_id.clone());
+                let mut proj = self
+                    .registry()
+                    .store()
+                    .get_project(&pid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| Project::new(pid.clone(), name.clone()));
+                let prev_replicas = proj.properties.workspace_replicas.clone();
+                let prev_max_gen = prev_replicas
+                    .iter()
+                    .map(|r| r.sync_generation)
+                    .max()
+                    .unwrap_or(0);
+                let prev_binding = proj.properties.git_repo.clone();
+                proj.name = name.clone();
+                proj.summary = summary.clone();
+                proj.aliases = aliases.clone();
+                if *stack_revision >= proj.stack_revision {
+                    proj.stack_revision = *stack_revision;
+                }
+                if let Some(raw_props) = properties_json
+                    && let Ok(mut incoming_props) =
+                        serde_json::from_value::<anvil_projects::ProjectProperties>(
+                            raw_props.clone(),
+                        )
+                {
+                    let incoming_max_gen = incoming_props
+                        .workspace_replicas
+                        .iter()
+                        .map(|r| r.sync_generation)
+                        .max()
+                        .unwrap_or(0);
+                    // Guard against an async out-of-order ProjectUpserted regressing fresher
+                    // WorkspaceReplicated replica metadata or primary promotion (AA-005).
+                    if prev_max_gen > incoming_max_gen {
+                        for prev_rep in prev_replicas {
+                            let incoming_gen = incoming_props
+                                .replica_for_worker(prev_rep.worker_id.as_str())
+                                .map(|r| r.sync_generation)
+                                .unwrap_or(0);
+                            if prev_rep.sync_generation > incoming_gen {
+                                incoming_props.upsert_replica(prev_rep);
+                            }
+                        }
+                        if prev_binding.is_acquired() && incoming_props.git_repo.is_acquired() {
+                            incoming_props.git_repo = prev_binding;
+                        }
+                    }
+                    proj.properties = incoming_props;
+                } else {
+                    proj.properties.builder_paused = *builder_paused;
+                    if let Some(h) = HarnessKind::parse_loose(preferred_harness) {
+                        proj.properties.preferred_harness = h;
+                    }
+                    if !preferred_model.is_empty() {
+                        proj.properties.preferred_model = preferred_model.clone();
+                    }
+                    if let (Some(host), Some(path)) = (workspace_host, workspace_path) {
+                        let new_wid = WorkerId::new(host.as_str());
+                        let mut binding = WorkspaceBinding::on_worker(new_wid.clone(), path.clone());
+                        if let Some(prev) = proj.properties.git_repo.as_acquired()
+                            && prev.worker_id == new_wid
+                            && prev.path == *path
+                        {
+                            binding.verified_git = prev.verified_git;
                             binding.default_branch = prev.default_branch.clone();
                             binding.git_remote = prev.git_remote.clone();
                         }
