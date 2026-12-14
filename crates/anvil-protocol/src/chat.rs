@@ -200,6 +200,40 @@ pub struct QuestionPromptDto {
     pub resolved_at: Option<DateTime<Utc>>,
 }
 
+/// One media/file item rendered inside an interactive [`ArtifactGalleryDto`] in Chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactGalleryItemDto {
+    pub artifact_id: String,
+    pub project_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    pub artifact_kind: String,
+    pub mime_type: String,
+    pub url: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub retention: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Interactive media gallery widget carried on outbound deliveries so Chat/mobile/TUI clients can
+/// play recordings, inspect screenshots, download deliverables, or Save/Pin against auto-purge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactGalleryDto {
+    pub project_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub artifacts: Vec<ArtifactGalleryItemDto>,
+}
+
 /// Structured chat widget carried on outbound deliveries for mobile/TUI/desktop rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "widget", rename_all = "snake_case")]
@@ -207,6 +241,7 @@ pub enum ChatWidgetDto {
     QueueReceipt(ChatReceiptDto),
     GoalDispatchNotice(GoalDispatchNoticeDto),
     QuestionPrompt(QuestionPromptDto),
+    ArtifactGallery(ArtifactGalleryDto),
 }
 
 /// Compact metadata describing one upstream agent item folded into an outbound delivery.

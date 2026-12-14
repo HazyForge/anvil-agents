@@ -738,6 +738,20 @@ async fn cmd_send(args: Vec<String>) -> Result<(), String> {
                                             );
                                         }
                                     }
+                                    anvil_protocol::ChatWidgetDto::ArtifactGallery(g) => {
+                                        println!(
+                                            "  [artifacts: {} | {} item(s)] {}",
+                                            g.project_id,
+                                            g.artifacts.len(),
+                                            g.title
+                                        );
+                                        for a in &g.artifacts {
+                                            println!(
+                                                "     • {} [{} · {}] -> {}",
+                                                a.title, a.artifact_kind, a.retention, a.url
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             if requires_reply {
@@ -809,6 +823,20 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
                         let opts: Vec<&str> =
                             q.options.iter().map(|o| o.label.as_str()).collect();
                         println!("       ? {} [{}]", q.question, opts.join(" | "));
+                    }
+                }
+                anvil_protocol::ChatWidgetDto::ArtifactGallery(g) => {
+                    println!(
+                        "   └─ [Artifacts: {} · {} item(s)] {}",
+                        g.project_id,
+                        g.artifacts.len(),
+                        g.title
+                    );
+                    for a in &g.artifacts {
+                        println!(
+                            "       • {} [{} · {}] -> {}",
+                            a.title, a.artifact_kind, a.retention, a.url
+                        );
                     }
                 }
             }
@@ -948,6 +976,20 @@ async fn cmd_chat(args: Vec<String>) -> Result<(), String> {
                                                     "       ? {} [{}]",
                                                     q.question,
                                                     opts.join(" | ")
+                                                );
+                                            }
+                                        }
+                                        anvil_protocol::ChatWidgetDto::ArtifactGallery(g) => {
+                                            println!(
+                                                "   └─ [Artifacts: {} · {} item(s)] {}",
+                                                g.project_id,
+                                                g.artifacts.len(),
+                                                g.title
+                                            );
+                                            for a in &g.artifacts {
+                                                println!(
+                                                    "       • {} [{} · {}] -> {}",
+                                                    a.title, a.artifact_kind, a.retention, a.url
                                                 );
                                             }
                                         }

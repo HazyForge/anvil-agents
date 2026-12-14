@@ -1118,10 +1118,69 @@ export interface QuestionPromptWidget {
   resolved_at?: string | null;
 }
 
+export type ArtifactMediaKind = "image" | "video" | "audio" | "document" | "other";
+export type ArtifactRetentionName = "ephemeral" | "retained" | "pinned";
+
+export interface ArtifactGalleryItemWidget {
+  artifact_id: string;
+  project_id: string;
+  title: string;
+  caption?: string | null;
+  artifact_kind: ArtifactMediaKind;
+  mime_type: string;
+  url: string;
+  size_bytes: number;
+  source_kind: string;
+  retention: ArtifactRetentionName;
+  expires_at?: string | null;
+  duration_ms?: number | null;
+}
+
+export interface ArtifactGalleryWidget {
+  kind: "artifact_gallery";
+  project_id: string;
+  title: string;
+  summary?: string | null;
+  artifacts: ArtifactGalleryItemWidget[];
+}
+
+export interface ProjectArtifactRecord {
+  id: string;
+  project_id: string;
+  title: string;
+  caption?: string | null;
+  kind: ArtifactMediaKind;
+  mime_type: string;
+  storage_rel_path: string;
+  size_bytes: number;
+  sha256: string;
+  duration_ms?: number | null;
+  source_kind: string;
+  source_id?: string | null;
+  work_item_id?: string | null;
+  requested_by_user: boolean;
+  retention:
+    | { policy: "ephemeral"; ttl_secs: number }
+    | { policy: "retained"; ttl_secs: number }
+    | { policy: "pinned" };
+  expires_at?: string | null;
+  purged_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArtifactPurgeSummary {
+  purged_expired: number;
+  purged_over_quota: number;
+  bytes_reclaimed: number;
+  pinned_preserved: number;
+}
+
 export type ChatWidget =
   | ProjectQueueReceiptWidget
   | GoalDispatchNoticeWidget
-  | QuestionPromptWidget;
+  | QuestionPromptWidget
+  | ArtifactGalleryWidget;
 
 export interface OutboundDeliveryTelemetry {
   queue_wait_ms: number;

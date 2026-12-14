@@ -1538,6 +1538,19 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .clone();
+                            let session_artifacts = finalize_trier_session_artifacts(
+                                &rt,
+                                &pid,
+                                &packet_id,
+                                &verdict,
+                                &shots_snap,
+                                &linked_work_ids,
+                            )
+                            .await;
+                            let mut body = body;
+                            if !session_artifacts.is_empty() {
+                                body.push_str(&format_trier_artifacts_markdown(&session_artifacts));
+                            }
                             let completed_ids = record_trier_outcome_on_linked_work_items_with_artifacts(
                                 &rt,
                                 &pid,
@@ -1569,9 +1582,10 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                 .is_ok();
                             sent_flag.store(true, Ordering::SeqCst);
                             Ok(ToolOutput::text(format!(
-                                "Deployed Human Trier Feedback Packet `{packet_id}` (verdict={verdict}, observations={}, steps={}) to `{pid}` Project Manager Docking Pad (delivered={delivered}).",
+                                "Deployed Human Trier Feedback Packet `{packet_id}` (verdict={verdict}, observations={}, steps={}, artifacts={}) to `{pid}` Project Manager Docking Pad (delivered={delivered}).",
                                 obs_snap.len(),
-                                steps_snap.len()
+                                steps_snap.len(),
+                                session_artifacts.len()
                             )))
                         } else {
                             sent_flag.store(true, Ordering::SeqCst);
@@ -2031,7 +2045,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                     truncate_chars(trimmed, 800)
                 }
             };
-            let body = render_feedback_packet_markdown(
+            let mut body = render_feedback_packet_markdown(
                 &auto_id,
                 &verdict,
                 &fallback_summary,
@@ -2045,6 +2059,18 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
+            let session_artifacts = finalize_trier_session_artifacts(
+                &self.runtime,
+                pid,
+                &auto_id,
+                &verdict,
+                &shots_snap,
+                &req.work_ids,
+            )
+            .await;
+            if !session_artifacts.is_empty() {
+                body.push_str(&format_trier_artifacts_markdown(&session_artifacts));
+            }
             let completed_ids = record_trier_outcome_on_linked_work_items_with_artifacts(
                 &self.runtime,
                 pid,
@@ -2074,28 +2100,38 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             packet_id = Some(auto_id);
             packet_deployed = true;
         } else if !packet_deployed
-            && !req.work_ids.is_empty()
             && let Some(ref pid) = target_project
         {
-            // Sync mode (`auto_deploy_feedback_packet = false`): record ANV-23 QA observation
-            // evidence and ONLY close QA-only or already-delivered items (`ANV-31`).
+            // Sync mode (`auto_deploy_feedback_packet = false`): persist session media artifacts
+            // and (if work_ids linked) record ANV-23 QA observation evidence (`ANV-31`).
             let sync_pkt_id = format!("trier-sync-{}", &Uuid::new_v4().simple().to_string()[..8]);
             let shots_snap = captured_screenshots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let _ = record_trier_outcome_on_linked_work_items_with_artifacts(
+            let _ = finalize_trier_session_artifacts(
                 &self.runtime,
                 pid,
-                &req.work_ids,
                 &sync_pkt_id,
                 &verdict,
-                out.final_message.content.trim(),
-                &obs_snap,
-                &steps_snap,
                 &shots_snap,
+                &req.work_ids,
             )
             .await;
+            if !req.work_ids.is_empty() {
+                let _ = record_trier_outcome_on_linked_work_items_with_artifacts(
+                    &self.runtime,
+                    pid,
+                    &req.work_ids,
+                    &sync_pkt_id,
+                    &verdict,
+                    out.final_message.content.trim(),
+                    &obs_snap,
+                    &steps_snap,
+                    &shots_snap,
+                )
+                .await;
+            }
         }
 
         if verdict.trim().is_empty() {
@@ -2636,6 +2672,145 @@ pub async fn record_trier_outcome_on_linked_work_items_with_artifacts(
         }
     }
     completed_ids
+}
+
+/// Persist captured screenshots + stitched H.264 MP4 walkthrough video for a Human Trier review
+/// into the project's dedicated artifact storage (`Ephemeral` 48h TTL by default so routine QA
+/// recordings auto-purge unless saved/pinned by the operator in Chat).
+async fn finalize_trier_session_artifacts(
+    runtime: &AnvilRuntime,
+    project_id: &ProjectId,
+    packet_id: &str,
+    verdict: &str,
+    screenshots: &[String],
+    work_ids: &[String],
+) -> Vec<anvil_projects::ProjectArtifact> {
+    let valid_paths: Vec<PathBuf> = screenshots
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
+    if valid_paths.is_empty() {
+        return Vec::new();
+    }
+
+    let mut stored = Vec::new();
+    let work_id = work_ids.first().cloned();
+    let store = runtime.artifact_store();
+    let registry = runtime.registry();
+
+    // 1. Stitch >= 2 captured frames into an interactive H.264 MP4 walkthrough video via ffmpeg.
+    if valid_paths.len() >= 2
+        && let Some((mp4_bytes, duration_ms)) =
+            crate::artifacts::stitch_screenshots_to_mp4(&valid_paths).await
+    {
+        let title = format!("Human Trier Walkthrough ({verdict})");
+        let caption = format!(
+            "{} captured browser frames stitched into walkthrough video for packet `{packet_id}`.",
+            valid_paths.len()
+        );
+        if let Ok(art) = store
+            .ingest_bytes(
+                &registry,
+                &mp4_bytes,
+                "mp4",
+                Some("video/mp4"),
+                crate::artifacts::NewArtifactInput {
+                    project_id: project_id.clone(),
+                    title,
+                    caption: Some(caption),
+                    source_kind: anvil_projects::ArtifactSourceKind::HumanTrier,
+                    source_id: Some(packet_id.to_string()),
+                    work_item_id: work_id.clone(),
+                    requested_by_user: false,
+                    retention_override: None,
+                    duration_ms: Some(duration_ms),
+                },
+            )
+            .await
+        {
+            stored.push(art);
+        }
+    }
+
+    // 2. Also ingest up to 6 evenly-spaced key screenshots (always including first & last) so
+    //    the operator can inspect crisp full-resolution frames in the Chat Lightbox.
+    let selected_indices: Vec<usize> = if valid_paths.len() <= 6 {
+        (0..valid_paths.len()).collect()
+    } else {
+        let mut idxs = Vec::with_capacity(6);
+        let last = valid_paths.len() - 1;
+        for step in 0..6 {
+            let idx = (step * last) / 5;
+            if !idxs.contains(&idx) {
+                idxs.push(idx);
+            }
+        }
+        idxs
+    };
+    for (slot, idx) in selected_indices.into_iter().enumerate() {
+        let path = &valid_paths[idx];
+        let label = if slot == 0 {
+            format!("Screenshot #{} (Start)", idx + 1)
+        } else if idx == valid_paths.len() - 1 {
+            format!("Screenshot #{} (Final)", idx + 1)
+        } else {
+            format!("Screenshot #{}", idx + 1)
+        };
+        if let Ok(art) = store
+            .ingest_file(
+                &registry,
+                path,
+                crate::artifacts::NewArtifactInput {
+                    project_id: project_id.clone(),
+                    title: label,
+                    caption: Some(format!("Human Trier session `{packet_id}` ({verdict})")),
+                    source_kind: anvil_projects::ArtifactSourceKind::HumanTrier,
+                    source_id: Some(packet_id.to_string()),
+                    work_item_id: work_id.clone(),
+                    requested_by_user: false,
+                    retention_override: None,
+                    duration_ms: None,
+                },
+            )
+            .await
+        {
+            stored.push(art);
+        }
+    }
+
+    stored
+}
+
+fn format_trier_artifacts_markdown(artifacts: &[anvil_projects::ProjectArtifact]) -> String {
+    if artifacts.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n#### Recorded Session Artifacts (Auto-Purges in 48h unless Saved/Pinned)\n\
+         The following recordings and key screenshots were saved to this project's dedicated artifact store.\n\
+         Call `share_artifact(action=\"publish\", artifact_ids=[...], title=..., summary=...)` to send them directly to the operator in Chat as an interactive media gallery:\n",
+    );
+    let ids: Vec<String> = artifacts.iter().map(|a| format!("\"{}\"", a.id)).collect();
+    for art in artifacts {
+        let dur = art
+            .duration_ms
+            .map(|ms| format!(", {:.1}s", ms as f64 / 1000.0))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- `{}` — **{}** (`{}`, {} bytes{dur}, retention=`{}`)\n",
+            art.id,
+            art.title,
+            art.kind.as_str(),
+            art.size_bytes,
+            art.retention.policy_name(),
+        ));
+    }
+    out.push_str(&format!(
+        "- Quick share hint: `share_artifact(action=\"publish\", artifact_ids=[{}])`\n",
+        ids.join(", ")
+    ));
+    out
 }
 
 /// Format a deterministic, context-rich Feedback Packet Markdown document capturing everything the

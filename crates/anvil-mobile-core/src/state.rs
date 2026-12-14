@@ -957,6 +957,27 @@ fn split_widgets(widgets: &[ChatWidgetDto]) -> (Vec<MobileQueueReceipt>, Vec<Mob
                 items: Vec::new(),
             }),
             ChatWidgetDto::QuestionPrompt(p) => prompts.push(map_question_prompt(p)),
+            ChatWidgetDto::ArtifactGallery(g) => receipts.push(MobileQueueReceipt {
+                receipt_key: format!("artifacts:{}:{}", g.project_id, g.title),
+                supersedes_key: None,
+                project_id: g.project_id.clone(),
+                project_name: format!("Artifacts · {}", g.project_id),
+                goal: g.title.clone(),
+                understood: g
+                    .summary
+                    .clone()
+                    .unwrap_or_else(|| format!("{} media artifact(s) shared", g.artifacts.len())),
+                status: "completed".to_string(),
+                next_step: Some(
+                    g.artifacts
+                        .iter()
+                        .map(|a| format!("{} ({})", a.title, a.artifact_kind))
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                ),
+                stack_revision: 0,
+                items: Vec::new(),
+            }),
         }
     }
     (receipts, prompts)

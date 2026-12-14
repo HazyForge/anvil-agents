@@ -433,6 +433,39 @@ pub struct QuestionPromptViz {
     pub resolved_at: Option<String>,
 }
 
+/// One media/file item rendered inside an interactive [`ArtifactGalleryViz`] in Studio Chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactGalleryItemViz {
+    pub artifact_id: String,
+    pub project_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    pub artifact_kind: String,
+    pub mime_type: String,
+    pub url: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub retention: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Interactive media gallery widget carried on `VizEvent::OutboundDelivered`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactGalleryViz {
+    pub project_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub artifacts: Vec<ArtifactGalleryItemViz>,
+}
+
 /// Strictly typed Chat widget union carried on `VizEvent::OutboundDelivered`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -440,6 +473,7 @@ pub enum ChatWidgetViz {
     ProjectQueueReceipt(ProjectQueueReceiptViz),
     GoalDispatchNotice(GoalDispatchNoticeViz),
     QuestionPrompt(QuestionPromptViz),
+    ArtifactGallery(ArtifactGalleryViz),
 }
 
 /// Non-blocking latency & fidelity telemetry carried on `VizEvent::OutboundDelivered`.

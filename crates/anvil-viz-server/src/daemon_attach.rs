@@ -11,9 +11,10 @@ use std::time::Duration;
 use anvil_agentd::DaemonClient;
 use anvil_categorizer::{CategorizerEvent, OutboundBusEvent};
 use anvil_iso::{
-    BurstFlushReason, ChatWidgetViz, GoalDispatchNoticeViz, OutboundItemViz, PmInboxItemViz,
-    ProjectQueueReceiptViz, QuestionAnswerViz, QuestionOptionViz, QuestionPromptViz,
-    QueueReceiptItemViz, StructuredQuestionViz, VizEvent,
+    ArtifactGalleryItemViz, ArtifactGalleryViz, BurstFlushReason, ChatWidgetViz,
+    GoalDispatchNoticeViz, OutboundItemViz, PmInboxItemViz, ProjectQueueReceiptViz,
+    QuestionAnswerViz, QuestionOptionViz, QuestionPromptViz, QueueReceiptItemViz,
+    StructuredQuestionViz, VizEvent,
 };
 use anvil_projects::GlobalProjectContext;
 use anvil_protocol::{
@@ -289,6 +290,31 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                     }
                     ChatWidgetDto::QuestionPrompt(p) => {
                         ChatWidgetViz::QuestionPrompt(question_prompt_dto_to_viz(p))
+                    }
+                    ChatWidgetDto::ArtifactGallery(g) => {
+                        ChatWidgetViz::ArtifactGallery(ArtifactGalleryViz {
+                            project_id: g.project_id.clone(),
+                            title: g.title.clone(),
+                            summary: g.summary.clone(),
+                            artifacts: g
+                                .artifacts
+                                .iter()
+                                .map(|a| ArtifactGalleryItemViz {
+                                    artifact_id: a.artifact_id.clone(),
+                                    project_id: a.project_id.clone(),
+                                    title: a.title.clone(),
+                                    caption: a.caption.clone(),
+                                    artifact_kind: a.artifact_kind.clone(),
+                                    mime_type: a.mime_type.clone(),
+                                    url: a.url.clone(),
+                                    size_bytes: a.size_bytes,
+                                    source_kind: a.source_kind.clone(),
+                                    retention: a.retention.clone(),
+                                    expires_at: a.expires_at.clone(),
+                                    duration_ms: a.duration_ms,
+                                })
+                                .collect(),
+                        })
                     }
                 })
                 .collect();

@@ -513,6 +513,45 @@ pub struct QuestionPromptWidget {
     pub resolved_at: Option<DateTime<Utc>>,
 }
 
+/// One media/file item rendered inside an interactive [`ArtifactGalleryWidget`] in Chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactGalleryItemWidget {
+    pub artifact_id: String,
+    pub project_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    /// `"image"`, `"video"`, `"audio"`, `"document"`, or `"other"`.
+    pub artifact_kind: String,
+    pub mime_type: String,
+    /// Relative HTTP streaming URL (e.g. `"/api/artifacts/world-economy/art-abc123/content"`).
+    pub url: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    /// `"human_trier"`, `"project_manager"`, `"builder"`, `"specialist"`, or `"operator"`.
+    #[serde(default)]
+    pub source_kind: String,
+    /// `"ephemeral"`, `"retained"`, or `"pinned"`.
+    #[serde(default)]
+    pub retention: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Interactive media gallery card embedded inline inside a Chat message so operators can watch
+/// videos, inspect images in a lightbox, download, or click "Save / Pin" to protect an artifact
+/// from automatic retention purging.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactGalleryWidget {
+    pub project_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub artifacts: Vec<ArtifactGalleryItemWidget>,
+}
+
 /// Strictly typed outbound Chat widget union (pure inert data—zero executable UI).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -520,6 +559,7 @@ pub enum ChatWidget {
     ProjectQueueReceipt(ProjectQueueReceiptWidget),
     GoalDispatchNotice(GoalDispatchNoticeWidget),
     QuestionPrompt(QuestionPromptWidget),
+    ArtifactGallery(ArtifactGalleryWidget),
 }
 
 /// Server-only dedup & goal-memory record persisted in `StoredMessage.metadata["receipt_ledger"]`.
@@ -1976,12 +2016,29 @@ fn build_outbound_composer_prompt(ctx: &OutboundComposeContext) -> String {
                 prompt.push_str(&format!("   choices: {}\n", item.facts.choices.join(" | ")));
             }
             for w in &item.attached_widgets {
-                if let ChatWidget::QuestionPrompt(qp) = w {
-                    prompt.push_str(&format!(
-                        "   attached_question_card: \"{}\" ({} question(s) rendered interactively below)\n",
-                        qp.title,
-                        qp.questions.len()
-                    ));
+                match w {
+                    ChatWidget::QuestionPrompt(qp) => {
+                        prompt.push_str(&format!(
+                            "   attached_question_card: \"{}\" ({} question(s) rendered interactively below)\n",
+                            qp.title,
+                            qp.questions.len()
+                        ));
+                    }
+                    ChatWidget::ArtifactGallery(gallery) => {
+                        let kinds = gallery
+                            .artifacts
+                            .iter()
+                            .map(|a| format!("{}:{}", a.artifact_kind, a.title))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        prompt.push_str(&format!(
+                            "   attached_artifact_gallery: \"{}\" ({} media artifact(s) rendered interactively below with inline video/image preview and Save/Pin controls: [{}])\n",
+                            gallery.title,
+                            gallery.artifacts.len(),
+                            kinds
+                        ));
+                    }
+                    _ => {}
                 }
             }
         } else if !item.content.trim().is_empty() {

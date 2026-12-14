@@ -38,22 +38,25 @@ use anvil_messages::{
     IngressEvent, MessageIngress, Sender, SqliteHistoryStore, StoredMessage,
 };
 use anvil_project_manager::{
-    HarnessProjectOrganizer, ProjectBuilderQuestionAction, ProjectBuilderQuestionPort,
-    ProjectHumanTrierPort, ProjectSystemOpsPort, ProjectSystemOpsReport, ProjectSystemOpsRequest,
+    HarnessProjectOrganizer, ProjectArtifactIngestRequest, ProjectArtifactPort,
+    ProjectBuilderQuestionAction, ProjectBuilderQuestionPort, ProjectHumanTrierPort,
+    ProjectSystemOpsPort, ProjectSystemOpsReport, ProjectSystemOpsRequest,
     compose_project_contexts_with_model, sync_all_projects_stack_contracts,
 };
 use anvil_projects::{
-    AgentProfile, AgentTrigger, BUILTIN_MASTER_PAIR_PRESETS, ClusterNodeSummary, ComposableContext,
-    ContextPolicy, GLOBAL_AGENT_SCOPE, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
+    AgentProfile, AgentTrigger, ArtifactPurgeSummary, ArtifactRetentionPolicy, ArtifactSourceKind,
+    BUILTIN_MASTER_PAIR_PRESETS, ClusterNodeSummary, ComposableContext, ContextPolicy,
+    GLOBAL_AGENT_SCOPE, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
     InMemoryProjectStore, KnowledgeBase, LeaseAccess, LeaseState, LocalGitLogReader, MarkdownKb,
-    MasterHarnessSpec, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId,
-    ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore,
+    MasterHarnessSpec, NewHarnessEvent, NewWorkItem, Project, ProjectArtifact, ProjectEvent,
+    ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore,
     ProviderBackoffState, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind, ScheduleTarget, ScheduledTask,
     SqliteProjectStore, StackLease, ThreadStatus, TrackedThread, WorkItem, WorkItemId,
     WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica, sanitize_profile_id,
 };
 use anvil_protocol::{
-    ActiveSessionDto, AuthScope, BrowserBackendKind, BrowserHandoffFrameDto, BrowserHandoffInput,
+    ActiveSessionDto, ArtifactGalleryDto, ArtifactGalleryItemDto, AuthScope, BrowserBackendKind,
+    BrowserHandoffFrameDto, BrowserHandoffInput,
     BrowserHandoffSessionDto, BrowserHandoffStatus, BrowserStackInstallBatchResult,
     BrowserStackInstallRequest, BrowserStackNodeResult, BurstConfigSnapshot, ChatActivityState,
     ChatArchiveSearchHitDto, ChatDeliveryItemDto, ChatReceiptDto,
@@ -251,6 +254,7 @@ pub struct AnvilRuntime {
     peer_ops: Arc<std::sync::RwLock<Option<Arc<dyn PeerOpsPort>>>>,
     ops_runner: OpsCodeRunner,
     browser: BrowserRuntimeManager,
+    artifact_store: crate::artifacts::ProjectArtifactStore,
     events_tx: broadcast::Sender<DaemonEventEnvelope>,
     llm_status: LlmProviderStatus,
     building_models_fallback: Arc<std::sync::RwLock<BTreeMap<String, String>>>,
@@ -523,6 +527,15 @@ impl AnvilRuntime {
             identity.label.clone(),
             browser_data_dir,
         );
+        let artifact_root = config
+            .data_dir
+            .as_ref()
+            .map(|d| d.join("artifacts"))
+            .unwrap_or_else(|| std::env::temp_dir().join("anvil-agentd").join("artifacts"));
+        let artifact_store = crate::artifacts::ProjectArtifactStore::new(
+            artifact_root,
+            anvil_projects::ProjectArtifactRetentionConfig::default(),
+        );
 
         let persisted_sync_conflicts: HashMap<String, WorkspaceSyncConflictDto> = {
             let mut list = daemon_store
@@ -559,6 +572,7 @@ impl AnvilRuntime {
             peer_ops: Arc::new(std::sync::RwLock::new(None)),
             ops_runner,
             browser,
+            artifact_store,
             events_tx,
             llm_status,
             building_models_fallback,
@@ -639,6 +653,10 @@ impl AnvilRuntime {
 
     pub fn workers(&self) -> WorkerRegistry {
         self.core.read().expect("runtime core lock").workers.clone()
+    }
+
+    pub fn artifact_store(&self) -> &crate::artifacts::ProjectArtifactStore {
+        &self.artifact_store
     }
 
     pub fn building_models_snapshot(&self) -> BTreeMap<String, String> {
@@ -10178,6 +10196,189 @@ impl AnvilRuntime {
                     )
                 }
             }
+            ClientRequest::ListProjectArtifacts {
+                project_id,
+                include_purged,
+                limit,
+            } => {
+                let lim = limit.unwrap_or(100).clamp(1, 500);
+                let pid_filter = project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ProjectId::new);
+                match self
+                    .registry()
+                    .list_artifacts(pid_filter.as_ref(), include_purged, lim)
+                    .await
+                {
+                    Ok(artifacts) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "artifacts": artifacts,
+                            "storage_root": self.artifact_store.root_dir().display().to_string(),
+                        })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::GetProjectArtifact {
+                project_id,
+                artifact_id,
+            } => {
+                let pid = ProjectId::new(project_id);
+                match self.registry().get_artifact(&pid, &artifact_id).await {
+                    Ok(Some(artifact)) => {
+                        let resolved = self
+                            .artifact_store
+                            .resolve_artifact_path(&artifact.storage_rel_path)
+                            .ok();
+                        let exists = artifact.purged_at.is_none()
+                            && resolved.as_ref().is_some_and(|p| p.is_file());
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({
+                                "artifact": artifact,
+                                "file_path": resolved.map(|p| p.display().to_string()),
+                                "exists": exists,
+                            })),
+                        )
+                    }
+                    Ok(None) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("artifact `{artifact_id}` not found on `{pid}`"),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::RegisterProjectArtifact {
+                project_id,
+                source_path,
+                title,
+                caption,
+                source_kind,
+                source_id,
+                work_item_id,
+                requested_by_user,
+                retention,
+                ttl_secs,
+            } => {
+                let pid = ProjectId::new(project_id);
+                let parsed_source = source_kind
+                    .as_deref()
+                    .map(ArtifactSourceKind::parse_loose)
+                    .unwrap_or(ArtifactSourceKind::Operator);
+                let parsed_retention = retention
+                    .as_deref()
+                    .and_then(|r| ArtifactRetentionPolicy::parse(r, ttl_secs).ok());
+                match self
+                    .artifact_store
+                    .ingest_file(
+                        &self.registry(),
+                        std::path::Path::new(&source_path),
+                        crate::artifacts::NewArtifactInput {
+                            project_id: pid,
+                            title,
+                            caption,
+                            source_kind: parsed_source,
+                            source_id,
+                            work_item_id,
+                            requested_by_user,
+                            retention_override: parsed_retention,
+                            duration_ms: None,
+                        },
+                    )
+                    .await
+                {
+                    Ok(artifact) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({ "artifact": artifact })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err),
+                    ),
+                }
+            }
+            ClientRequest::SetArtifactRetention {
+                project_id,
+                artifact_id,
+                retention,
+                ttl_secs,
+            } => {
+                let policy = match ArtifactRetentionPolicy::parse(&retention, ttl_secs) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(WireErrorCode::InvalidRequest, err),
+                        );
+                    }
+                };
+                let pid = ProjectId::new(project_id);
+                match self
+                    .artifact_store
+                    .set_retention(&self.registry(), &pid, &artifact_id, policy)
+                    .await
+                {
+                    Ok(artifact) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({ "artifact": artifact })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err),
+                    ),
+                }
+            }
+            ClientRequest::DeleteProjectArtifact {
+                project_id,
+                artifact_id,
+            } => {
+                let pid = ProjectId::new(project_id);
+                match self
+                    .artifact_store
+                    .delete_artifact(&self.registry(), &pid, &artifact_id)
+                    .await
+                {
+                    Ok(deleted) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "deleted": deleted,
+                            "project_id": pid.to_string(),
+                            "artifact_id": artifact_id,
+                        })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err),
+                    ),
+                }
+            }
+            ClientRequest::PurgeExpiredArtifacts { project_id } => {
+                let pid = project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ProjectId::new);
+                let summary = self
+                    .artifact_store
+                    .purge_expired_and_over_quota(&self.registry(), pid.as_ref())
+                    .await;
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(json!({ "summary": summary })),
+                )
+            }
             ClientRequest::FireProjectSignal {
                 project_id,
                 source_kind,
@@ -12750,6 +12951,35 @@ impl AnvilRuntime {
             let rt_warm = self.clone();
             tasks.push(tokio::spawn(async move {
                 let _ = rt_warm.inspect_node_resources(None).await;
+            }));
+        }
+        // Native Project Artifact Retention Sweeper: periodically purges expired ephemeral/retained
+        // media captures and enforces per-project unpinned storage caps while never touching pinned items.
+        {
+            let rt_purge = self.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // Run first pass after 60s so startup stays crisp.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                loop {
+                    if rt_purge.leadership.is_writable_leader() {
+                        let summary = rt_purge
+                            .artifact_store()
+                            .purge_expired_and_over_quota(&rt_purge.registry(), None)
+                            .await;
+                        if summary.purged_expired > 0 || summary.purged_over_quota > 0 {
+                            tracing::info!(
+                                expired = summary.purged_expired,
+                                quota = summary.purged_over_quota,
+                                bytes_reclaimed = summary.bytes_reclaimed,
+                                pinned_preserved = summary.pinned_preserved,
+                                "artifact retention sweeper purged expired/over-quota items"
+                            );
+                        }
+                    }
+                    interval.tick().await;
+                }
             }));
         }
         let (floor_events_tx, mut floor_events_rx) = broadcast::channel::<CategorizerEvent>(256);
@@ -16778,6 +17008,7 @@ fn build_pipeline_on_existing_bus(
         .map(|trier| runtime.project_human_trier_bridge(Arc::clone(trier)));
     let pm_builder_q_bridge: Arc<dyn ProjectBuilderQuestionPort> =
         runtime.project_builder_question_bridge();
+    let pm_artifact_bridge: Arc<dyn ProjectArtifactPort> = runtime.project_artifact_bridge();
 
     let final_organizer: Option<Arc<dyn ProjectStackOrganizer>> =
         ai.organizer.clone().or_else(|| {
@@ -16790,6 +17021,7 @@ fn build_pipeline_on_existing_bus(
                             .with_workers(workers)
                             .with_history(Arc::clone(&history))
                             .with_builder_questions(Arc::clone(&pm_builder_q_bridge))
+                            .with_artifacts(Arc::clone(&pm_artifact_bridge))
                             .with_browser_mcp(Arc::new(
                                 crate::browser::RuntimeSpecialistBrowserMcpPort,
                             ))
@@ -17069,6 +17301,29 @@ fn map_outbound_delivery(
             ChatWidget::QuestionPrompt(qp) => {
                 ChatWidgetDto::QuestionPrompt(question_prompt_widget_to_dto(qp))
             }
+            ChatWidget::ArtifactGallery(g) => ChatWidgetDto::ArtifactGallery(ArtifactGalleryDto {
+                project_id: g.project_id,
+                title: g.title,
+                summary: g.summary,
+                artifacts: g
+                    .artifacts
+                    .into_iter()
+                    .map(|a| ArtifactGalleryItemDto {
+                        artifact_id: a.artifact_id,
+                        project_id: a.project_id,
+                        title: a.title,
+                        caption: a.caption,
+                        artifact_kind: a.artifact_kind,
+                        mime_type: a.mime_type,
+                        url: a.url,
+                        size_bytes: a.size_bytes,
+                        source_kind: a.source_kind,
+                        retention: a.retention,
+                        expires_at: a.expires_at,
+                        duration_ms: a.duration_ms,
+                    })
+                    .collect(),
+            }),
         })
         .collect();
     let requires_reply = delivery.items.iter().any(|i| i.requires_reply);
@@ -17224,6 +17479,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::ListHarnesses
         | ClientRequest::GetBuildingModels
         | ClientRequest::ListAgentProfiles { .. }
+        | ClientRequest::ListProjectArtifacts { .. }
+        | ClientRequest::GetProjectArtifact { .. }
         | ClientRequest::ListScheduledTasks { .. }
         | ClientRequest::ListComposableContexts
         | ClientRequest::PreviewComposedContexts { .. }
@@ -17287,7 +17544,11 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::UpdateWorkScope { .. }
         | ClientRequest::CaptureExecutionCheckpoint { .. }
         | ClientRequest::ResumeFromCheckpoint { .. }
-        | ClientRequest::ExecuteIntervention { .. } => AuthScope::Execute,
+        | ClientRequest::ExecuteIntervention { .. }
+        | ClientRequest::RegisterProjectArtifact { .. }
+        | ClientRequest::SetArtifactRetention { .. }
+        | ClientRequest::DeleteProjectArtifact { .. }
+        | ClientRequest::PurgeExpiredArtifacts { .. } => AuthScope::Execute,
 
         // Privileged administrative operations
         ClientRequest::ConnectPeer { .. }
@@ -17399,6 +17660,10 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::UpsertAgentProfile { .. }
             | ClientRequest::DeleteAgentProfile { .. }
             | ClientRequest::InvokeAgentProfile { .. }
+            | ClientRequest::RegisterProjectArtifact { .. }
+            | ClientRequest::SetArtifactRetention { .. }
+            | ClientRequest::DeleteProjectArtifact { .. }
+            | ClientRequest::PurgeExpiredArtifacts { .. }
             | ClientRequest::FireProjectSignal { .. }
             | ClientRequest::ListScheduledTasks { .. }
             | ClientRequest::UpsertScheduledTask { .. }
@@ -17935,7 +18200,78 @@ impl ProjectBuilderQuestionPort for RuntimeBuilderQuestionBridge {
     }
 }
 
+struct RuntimeProjectArtifactBridge {
+    runtime: AnvilRuntime,
+}
+
+#[async_trait]
+impl ProjectArtifactPort for RuntimeProjectArtifactBridge {
+    async fn ingest_file_artifact(
+        &self,
+        req: ProjectArtifactIngestRequest,
+    ) -> std::result::Result<ProjectArtifact, String> {
+        self.runtime
+            .artifact_store()
+            .ingest_file(
+                &self.runtime.registry(),
+                &req.source_path,
+                crate::artifacts::NewArtifactInput {
+                    project_id: req.project_id,
+                    title: req.title,
+                    caption: req.caption,
+                    source_kind: req.source_kind,
+                    source_id: req.source_id,
+                    work_item_id: req.work_item_id,
+                    requested_by_user: req.requested_by_user,
+                    retention_override: req.retention_override,
+                    duration_ms: None,
+                },
+            )
+            .await
+    }
+
+    async fn set_artifact_retention(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+        policy: ArtifactRetentionPolicy,
+    ) -> std::result::Result<ProjectArtifact, String> {
+        self.runtime
+            .artifact_store()
+            .set_retention(&self.runtime.registry(), project_id, artifact_id, policy)
+            .await
+    }
+
+    async fn delete_artifact(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+    ) -> std::result::Result<bool, String> {
+        self.runtime
+            .artifact_store()
+            .delete_artifact(&self.runtime.registry(), project_id, artifact_id)
+            .await
+    }
+
+    async fn purge_expired_artifacts(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> std::result::Result<ArtifactPurgeSummary, String> {
+        Ok(self
+            .runtime
+            .artifact_store()
+            .purge_expired_and_over_quota(&self.runtime.registry(), project_id)
+            .await)
+    }
+}
+
 impl AnvilRuntime {
+    pub fn project_artifact_bridge(&self) -> Arc<dyn ProjectArtifactPort> {
+        Arc::new(RuntimeProjectArtifactBridge {
+            runtime: self.clone(),
+        })
+    }
+
     pub fn project_builder_question_bridge(&self) -> Arc<dyn ProjectBuilderQuestionPort> {
         Arc::new(RuntimeBuilderQuestionBridge {
             runtime: self.clone(),

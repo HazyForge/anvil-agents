@@ -11,11 +11,11 @@ use crate::ports::ProjectStore;
 use crate::store::memory::build_stack;
 use crate::types::{
     AgentProfile, ContextPolicy, GLOBAL_AGENT_SCOPE, GlobalProjectContext, HarnessEventRecord,
-    HarnessKind, LeaseAccess, LeaseState, NewHarnessEvent, NewWorkItem, Project, ProjectId,
-    ProjectProperties, ProjectSnapshot, ProjectStack, PropertyState, ScheduledTask, StackLease,
-    ThreadOwnership, ThreadStatus, TrackedThread, WorkDeliveryKind, WorkItem, WorkItemId,
-    WorkItemStatus, WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, WorkerId,
-    WorkspaceBinding, infer_work_delivery_kind,
+    HarnessKind, LeaseAccess, LeaseState, NewHarnessEvent, NewWorkItem, Project, ProjectArtifact,
+    ProjectId, ProjectProperties, ProjectSnapshot, ProjectStack, PropertyState, ScheduledTask,
+    StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkDeliveryKind, WorkItem,
+    WorkItemId, WorkItemStatus, WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence,
+    WorkerId, WorkspaceBinding, infer_work_delivery_kind,
 };
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -196,6 +196,18 @@ CREATE TABLE IF NOT EXISTS project_watermarks (
     last_drained_work_id TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS project_artifacts (
+    project_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    artifact_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, artifact_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_artifacts_created
+    ON project_artifacts (project_id, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_work_items_stack
     ON work_items (project_id, status, priority DESC, seq ASC);
@@ -1916,6 +1928,127 @@ impl ProjectStore for SqliteProjectStore {
                 nodes: Vec::new(),
                 quota_summary: None,
             })
+        })
+        .await
+    }
+
+    async fn upsert_artifact(&self, artifact: &ProjectArtifact) -> Result<()> {
+        let artifact = artifact.clone();
+        self.with_conn(move |conn| {
+            let json = serde_json::to_string(&artifact)?;
+            conn.execute(
+                r#"
+                INSERT INTO project_artifacts (project_id, artifact_id, artifact_json, created_at, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(project_id, artifact_id) DO UPDATE SET
+                    artifact_json = excluded.artifact_json,
+                    updated_at = excluded.updated_at
+                "#,
+                params![
+                    artifact.project_id.as_str(),
+                    artifact.id.as_str(),
+                    json,
+                    format_ts(&artifact.created_at),
+                    format_ts(&artifact.updated_at),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_artifact(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+    ) -> Result<Option<ProjectArtifact>> {
+        let pid = project_id.as_str().to_string();
+        let aid = artifact_id.to_string();
+        self.with_conn(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT artifact_json FROM project_artifacts WHERE project_id = ?1 AND artifact_id = ?2",
+                    params![pid, aid],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            match raw {
+                Some(s) => Ok(Some(serde_json::from_str::<ProjectArtifact>(&s)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn list_artifacts(
+        &self,
+        project_id: Option<&ProjectId>,
+        include_purged: bool,
+        limit: usize,
+    ) -> Result<Vec<ProjectArtifact>> {
+        let pid_opt = project_id.map(|p| p.as_str().to_string());
+        self.with_conn(move |conn| {
+            let mut rows_out: Vec<ProjectArtifact> = Vec::new();
+            if let Some(pid) = pid_opt {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT artifact_json FROM project_artifacts WHERE project_id = ?1 ORDER BY created_at DESC, artifact_id ASC",
+                    )
+                    .map_err(sqlite_err)?;
+                let iter = stmt
+                    .query_map(params![pid], |row| row.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                for item in iter {
+                    let raw = item.map_err(sqlite_err)?;
+                    if let Ok(art) = serde_json::from_str::<ProjectArtifact>(&raw)
+                        && (include_purged || !art.is_purged())
+                    {
+                        rows_out.push(art);
+                    }
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT artifact_json FROM project_artifacts ORDER BY created_at DESC, artifact_id ASC",
+                    )
+                    .map_err(sqlite_err)?;
+                let iter = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                for item in iter {
+                    let raw = item.map_err(sqlite_err)?;
+                    if let Ok(art) = serde_json::from_str::<ProjectArtifact>(&raw)
+                        && (include_purged || !art.is_purged())
+                    {
+                        rows_out.push(art);
+                    }
+                }
+            }
+            if limit > 0 && rows_out.len() > limit {
+                rows_out.truncate(limit);
+            }
+            Ok(rows_out)
+        })
+        .await
+    }
+
+    async fn delete_artifact(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+    ) -> Result<bool> {
+        let pid = project_id.as_str().to_string();
+        let aid = artifact_id.to_string();
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "DELETE FROM project_artifacts WHERE project_id = ?1 AND artifact_id = ?2",
+                    params![pid, aid],
+                )
+                .map_err(sqlite_err)?;
+            Ok(changed > 0)
         })
         .await
     }

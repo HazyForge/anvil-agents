@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anvil_categorizer::{OutboundDestination, OutboundFacts, OutboundItem, OutboundKind};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -161,6 +161,12 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::ACCEPT,
+            header::RANGE,
+        ])
+        .expose_headers([
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::CONTENT_LENGTH,
         ]);
 
     let router = Router::new()
@@ -263,6 +269,14 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/projects/agents/upsert", post(upsert_project_agent))
         .route("/api/projects/agents/delete", post(delete_project_agent))
         .route("/api/projects/agents/run", post(invoke_project_agent))
+        .route("/api/artifacts", get(list_project_artifacts_api))
+        .route(
+            "/api/artifacts/{project_id}/{artifact_id}/content",
+            get(stream_project_artifact_content_api),
+        )
+        .route("/api/artifacts/retention", post(set_artifact_retention_api))
+        .route("/api/artifacts/delete", post(delete_project_artifact_api))
+        .route("/api/artifacts/purge", post(purge_expired_artifacts_api))
         .route("/api/process-contexts", get(list_process_contexts))
         .route("/api/process-contexts/upsert", post(upsert_composable_context))
         .route("/api/process-contexts/delete", post(delete_composable_context))
@@ -3253,6 +3267,11 @@ async fn get_evidence_artifact_api(
         "webp" => "image/webp",
         "gif" => "image/gif",
         "svg" => "image/svg+xml",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
         "pdf" => "application/pdf",
         "json" => "application/json",
         "md" | "txt" | "log" | "diff" => "text/plain; charset=utf-8",
@@ -3270,6 +3289,367 @@ async fn get_evidence_artifact_api(
         bytes,
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ListArtifactsQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    include_purged: bool,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_project_artifacts_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<ListArtifactsQuery>,
+) -> impl IntoResponse {
+    match bridge
+        .list_project_artifacts(q.project_id, q.include_purged, q.limit)
+        .await
+    {
+        Ok(data) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "artifacts": data.get("artifacts").cloned().unwrap_or_else(|| json!([])),
+                "storage_root": data.get("storage_root").cloned(),
+            })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtifactContentQuery {
+    #[serde(default)]
+    download: Option<String>,
+}
+
+/// Parse an HTTP `Range: bytes=START-END` header into inclusive `(start, end)` bounds.
+fn parse_http_byte_range(raw: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_str, end_str) = first.split_once('-')?;
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start: u64 = start_str.trim().parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_str.trim().is_empty() {
+        total_len - 1
+    } else {
+        end_str.trim().parse::<u64>().ok()?.min(total_len - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+async fn stream_project_artifact_content_api(
+    State(bridge): State<LiveBridge>,
+    Path((project_id, artifact_id)): Path<(String, String)>,
+    Query(q): Query<ArtifactContentQuery>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let meta = match bridge
+        .get_project_artifact(project_id.clone(), artifact_id.clone())
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            let status = if err.to_ascii_lowercase().contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            return (status, Json(json!({ "ok": false, "error": err }))).into_response();
+        }
+    };
+
+    let artifact = &meta["artifact"];
+    let purged = artifact["purged_at"].as_str().is_some();
+    let exists = meta["exists"].as_bool().unwrap_or(false);
+    let Some(raw_path) = meta["file_path"].as_str().filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::GONE,
+            Json(json!({
+                "ok": false,
+                "purged": true,
+                "error": "artifact was purged per retention policy"
+            })),
+        )
+            .into_response();
+    };
+    if purged || !exists {
+        return (
+            StatusCode::GONE,
+            Json(json!({
+                "ok": false,
+                "purged": true,
+                "error": "artifact expired and was purged per retention policy"
+            })),
+        )
+            .into_response();
+    }
+
+    let Ok(canonical) = std::fs::canonicalize(raw_path) else {
+        return (
+            StatusCode::GONE,
+            Json(json!({
+                "ok": false,
+                "purged": true,
+                "error": "artifact file is no longer on disk (purged)"
+            })),
+        )
+            .into_response();
+    };
+    if !canonical.is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "artifact path is not a file" })),
+        )
+            .into_response();
+    }
+
+    // Security jail: only serve files inside Anvil's dedicated artifact storage roots.
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(data_dir) = std::env::var("ANVIL_DATA_DIR")
+        && !data_dir.trim().is_empty()
+    {
+        allowed_roots.push(PathBuf::from(data_dir).join("artifacts"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = PathBuf::from(home);
+        allowed_roots.push(h.join(".local/share/anvil-agentd/artifacts"));
+    }
+    allowed_roots.push(std::env::temp_dir().join("anvil-agentd/artifacts"));
+    allowed_roots.push(std::env::temp_dir());
+    let allowed = allowed_roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(|cr| canonical.starts_with(&cr))
+            .unwrap_or(false)
+    });
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "artifact path outside allowed artifact storage root" })),
+        )
+            .into_response();
+    }
+
+    let mime_str = artifact["mime_type"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let content_type_val = HeaderValue::from_str(&mime_str)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+
+    let Ok(file_meta) = std::fs::metadata(&canonical) else {
+        return (
+            StatusCode::GONE,
+            Json(json!({ "ok": false, "purged": true, "error": "artifact file unreadable" })),
+        )
+            .into_response();
+    };
+    let total_len = file_meta.len();
+
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let download_name = q
+        .download
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .then(|| {
+            let safe_title: String = artifact["title"]
+                .as_str()
+                .unwrap_or(&artifact_id)
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .take(48)
+                .collect();
+            let ext = canonical
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("bin");
+            let trimmed = safe_title.trim_matches('-');
+            if trimmed.is_empty() {
+                format!("{artifact_id}.{ext}")
+            } else if trimmed.ends_with(&format!(".{ext}")) {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}.{ext}")
+            }
+        });
+
+    if let Some(raw_range) = range_header {
+        let Some((start, end)) = parse_http_byte_range(&raw_range, total_len) else {
+            let mut resp_headers = HeaderMap::new();
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                resp_headers.insert(header::CONTENT_RANGE, v);
+            }
+            return (StatusCode::RANGE_NOT_SATISFIABLE, resp_headers).into_response();
+        };
+        let chunk_len = (end - start) + 1;
+        // Cap single range chunk read to 16 MiB so video players stream smoothly in chunks.
+        let capped_len = chunk_len.min(16 * 1024 * 1024);
+        let actual_end = start + capped_len - 1;
+        let path_for_read = canonical.clone();
+        let bytes_res = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = std::fs::File::open(&path_for_read)?;
+            f.seek(SeekFrom::Start(start))?;
+            let mut buf = vec![0u8; capped_len as usize];
+            f.read_exact(&mut buf)?;
+            Ok(buf)
+        })
+        .await;
+        let Ok(Ok(buf)) = bytes_res else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "failed to stream artifact range" })),
+            )
+                .into_response();
+        };
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(header::CONTENT_TYPE, content_type_val);
+        resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{actual_end}/{total_len}")) {
+            resp_headers.insert(header::CONTENT_RANGE, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&buf.len().to_string()) {
+            resp_headers.insert(header::CONTENT_LENGTH, v);
+        }
+        resp_headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=60"),
+        );
+        return (StatusCode::PARTIAL_CONTENT, resp_headers, buf).into_response();
+    }
+
+    let Ok(bytes) = tokio::fs::read(&canonical).await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": "failed to read artifact file" })),
+        )
+            .into_response();
+    };
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, content_type_val);
+    resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(v) = HeaderValue::from_str(&bytes.len().to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, v);
+    }
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=60"),
+    );
+    if let Some(fname) = download_name
+        && let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{fname}\""))
+    {
+        resp_headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    (StatusCode::OK, resp_headers, bytes).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SetArtifactRetentionBody {
+    project_id: String,
+    artifact_id: String,
+    retention: String,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+async fn set_artifact_retention_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<SetArtifactRetentionBody>,
+) -> impl IntoResponse {
+    match bridge
+        .set_artifact_retention(body.project_id, body.artifact_id, body.retention, body.ttl_secs)
+        .await
+    {
+        Ok(data) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "artifact": data.get("artifact").cloned() })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteArtifactBody {
+    project_id: String,
+    artifact_id: String,
+}
+
+async fn delete_project_artifact_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<DeleteArtifactBody>,
+) -> impl IntoResponse {
+    match bridge
+        .delete_project_artifact(body.project_id, body.artifact_id)
+        .await
+    {
+        Ok(data) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "deleted": data["deleted"].as_bool().unwrap_or(false) })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PurgeArtifactsBody {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+async fn purge_expired_artifacts_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<PurgeArtifactsBody>,
+) -> impl IntoResponse {
+    match bridge.purge_expired_artifacts(body.project_id).await {
+        Ok(data) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "summary": data.get("summary").cloned() })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
 }
 
 async fn record_work_evidence_api(

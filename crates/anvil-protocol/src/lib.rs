@@ -28,10 +28,11 @@ pub use browser::{
     PeerBrowserRpcResponse, RemoteMcpToolSpec,
 };
 pub use chat::{
-    ChatActivityState, ChatArchiveSearchHitDto, ChatDeliveryItemDto, ChatProcessingStage,
-    ChatReceiptDto, ChatReceiptItemDto, ChatStackSummaryDto, ChatTimelineEntry, ChatTimelinePage,
-    ChatWidgetDto, PendingReplyItem, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto,
-    QuestionPromptSource, QuestionPromptStatus, StructuredQuestionDto,
+    ArtifactGalleryDto, ArtifactGalleryItemDto, ChatActivityState, ChatArchiveSearchHitDto,
+    ChatDeliveryItemDto, ChatProcessingStage, ChatReceiptDto, ChatReceiptItemDto,
+    ChatStackSummaryDto, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, PendingReplyItem,
+    QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto, QuestionPromptSource,
+    QuestionPromptStatus, StructuredQuestionDto,
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 pub use doctor::{ClusterDoctorReport, DoctorCheckDto, DoctorOverallStatus, DoctorSeverity};

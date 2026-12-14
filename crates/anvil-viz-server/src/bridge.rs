@@ -15,10 +15,10 @@ use anvil_categorizer::{
     normalize_building_model_slot,
 };
 use anvil_iso::{
-    BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz, FsTreeEntryViz, GoalDispatchNoticeViz,
-    OutboundDeliveryTelemetryViz, OutboundItemViz, PmInboxItemViz, ProjectQueueReceiptViz,
-    QuestionAnswerViz, QuestionOptionViz, QuestionPromptViz, QueueReceiptItemViz,
-    StructuredQuestionViz, VizEvent, WorktreeViz,
+    ArtifactGalleryItemViz, ArtifactGalleryViz, BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz,
+    FsTreeEntryViz, GoalDispatchNoticeViz, OutboundDeliveryTelemetryViz, OutboundItemViz,
+    PmInboxItemViz, ProjectQueueReceiptViz, QuestionAnswerViz, QuestionOptionViz,
+    QuestionPromptViz, QueueReceiptItemViz, StructuredQuestionViz, VizEvent, WorktreeViz,
 };
 use anvil_messages::{
     BurstConfig, FlushReason, HistoryStore, InMemoryHistoryStore, InboundMessage, IngressEvent,
@@ -7074,6 +7074,124 @@ impl LiveBridge {
         parse_daemon_response_json(frame, "InvokeAgentProfile")
     }
 
+    /// List persisted native project artifacts (images, videos, audio, documents) with retention metadata.
+    pub async fn list_project_artifacts(
+        &self,
+        project_id: Option<String>,
+        include_purged: bool,
+        limit: Option<usize>,
+    ) -> Result<serde_json::Value, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let frame = cli
+                .call(
+                    anvil_protocol::ClientRequest::ListProjectArtifacts {
+                        project_id,
+                        include_purged,
+                        limit,
+                    },
+                    None,
+                )
+                .await?;
+            return parse_daemon_response_json(frame, "ListProjectArtifacts");
+        }
+        let reg = self.registry().await;
+        let lim = limit.unwrap_or(100).clamp(1, 500);
+        let pid_filter = project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ProjectId::new);
+        let list = reg
+            .list_artifacts(pid_filter.as_ref(), include_purged, lim)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({ "artifacts": list }))
+    }
+
+    /// Fetch metadata and resolved file path for one project artifact.
+    pub async fn get_project_artifact(
+        &self,
+        project_id: String,
+        artifact_id: String,
+    ) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("daemon client not attached".into());
+        };
+        let frame = cli
+            .call(
+                anvil_protocol::ClientRequest::GetProjectArtifact {
+                    project_id,
+                    artifact_id,
+                },
+                None,
+            )
+            .await?;
+        parse_daemon_response_json(frame, "GetProjectArtifact")
+    }
+
+    /// Update retention policy (`"pinned"`, `"retained"`, `"ephemeral"`) on a project artifact.
+    pub async fn set_artifact_retention(
+        &self,
+        project_id: String,
+        artifact_id: String,
+        retention: String,
+        ttl_secs: Option<u64>,
+    ) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("daemon client not attached".into());
+        };
+        let frame = cli
+            .call(
+                anvil_protocol::ClientRequest::SetArtifactRetention {
+                    project_id,
+                    artifact_id,
+                    retention,
+                    ttl_secs,
+                },
+                None,
+            )
+            .await?;
+        parse_daemon_response_json(frame, "SetArtifactRetention")
+    }
+
+    /// Permanently delete a project artifact.
+    pub async fn delete_project_artifact(
+        &self,
+        project_id: String,
+        artifact_id: String,
+    ) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("daemon client not attached".into());
+        };
+        let frame = cli
+            .call(
+                anvil_protocol::ClientRequest::DeleteProjectArtifact {
+                    project_id,
+                    artifact_id,
+                },
+                None,
+            )
+            .await?;
+        parse_daemon_response_json(frame, "DeleteProjectArtifact")
+    }
+
+    /// Trigger the expired / over-quota artifact retention sweeper now.
+    pub async fn purge_expired_artifacts(
+        &self,
+        project_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("daemon client not attached".into());
+        };
+        let frame = cli
+            .call(
+                anvil_protocol::ClientRequest::PurgeExpiredArtifacts { project_id },
+                None,
+            )
+            .await?;
+        parse_daemon_response_json(frame, "PurgeExpiredArtifacts")
+    }
+
     /// Return all persisted per-building LLM model overrides plus the control-plane default model.
     pub async fn get_building_models(&self) -> Result<(BTreeMap<String, String>, String), String> {
         if let Some(ref cli) = self.daemon_client {
@@ -11034,6 +11152,31 @@ pub(crate) fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
                             resolved_by: p.resolved_by,
                             created_at: p.created_at.to_rfc3339(),
                             resolved_at: p.resolved_at.map(|t| t.to_rfc3339()),
+                        })
+                    }
+                    ChatWidget::ArtifactGallery(g) => {
+                        ChatWidgetViz::ArtifactGallery(ArtifactGalleryViz {
+                            project_id: g.project_id,
+                            title: g.title,
+                            summary: g.summary,
+                            artifacts: g
+                                .artifacts
+                                .into_iter()
+                                .map(|a| ArtifactGalleryItemViz {
+                                    artifact_id: a.artifact_id,
+                                    project_id: a.project_id,
+                                    title: a.title,
+                                    caption: a.caption,
+                                    artifact_kind: a.artifact_kind,
+                                    mime_type: a.mime_type,
+                                    url: a.url,
+                                    size_bytes: a.size_bytes,
+                                    source_kind: a.source_kind,
+                                    retention: a.retention,
+                                    expires_at: a.expires_at,
+                                    duration_ms: a.duration_ms,
+                                })
+                                .collect(),
                         })
                     }
                 })

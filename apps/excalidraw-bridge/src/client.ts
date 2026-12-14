@@ -47,6 +47,9 @@ import type {
   ProjectMetaSnapshot,
   ProjectPropertiesSnapshot,
   QuestionAnswer,
+  ArtifactPurgeSummary,
+  ArtifactRetentionName,
+  ProjectArtifactRecord,
   QuestionPromptWidget,
   ReconciliationStrategy,
   RecordedSimulation,
@@ -851,6 +854,41 @@ export const bridgeApi = {
     ),
   evidenceArtifactUrl: (artifactPath: string) =>
     `/api/evidence/artifact?path=${encodeURIComponent(artifactPath)}`,
+  artifactContentUrl: (projectId: string, artifactId: string, download = false) =>
+    `/api/artifacts/${encodeURIComponent(projectId)}/${encodeURIComponent(artifactId)}/content${
+      download ? "?download=1" : ""
+    }`,
+  listArtifacts: (projectId?: string, includePurged = false, limit = 100) => {
+    const params = new URLSearchParams();
+    if (projectId) params.set("project_id", projectId);
+    if (includePurged) params.set("include_purged", "true");
+    if (limit) params.set("limit", String(limit));
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return getJson<{ ok: boolean; artifacts: ProjectArtifactRecord[]; storage_root?: string }>(
+      `/api/artifacts${qs}`
+    );
+  },
+  setArtifactRetention: (
+    projectId: string,
+    artifactId: string,
+    retention: ArtifactRetentionName,
+    ttlSecs?: number
+  ) =>
+    postJson<{ ok: boolean; artifact: ProjectArtifactRecord }>("/api/artifacts/retention", {
+      project_id: projectId,
+      artifact_id: artifactId,
+      retention,
+      ...(ttlSecs !== undefined ? { ttl_secs: ttlSecs } : {}),
+    }),
+  deleteArtifact: (projectId: string, artifactId: string) =>
+    postJson<{ ok: boolean; deleted: boolean }>("/api/artifacts/delete", {
+      project_id: projectId,
+      artifact_id: artifactId,
+    }),
+  purgeArtifacts: (projectId?: string) =>
+    postJson<{ ok: boolean; summary: ArtifactPurgeSummary }>("/api/artifacts/purge", {
+      ...(projectId ? { project_id: projectId } : {}),
+    }),
   listAllWorkItems: (projectId?: string) => {
     const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
     return getJson<{ ok: boolean; items: WorkItemSummaryRow[] }>(`/api/work-items${qs}`);

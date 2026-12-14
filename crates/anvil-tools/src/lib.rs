@@ -606,6 +606,17 @@ pub enum ProjectManagerTool {
         desc = "Create, update, list, pause, resume, or delete a reusable read-only Specialist Agent profile on the Shared Agent Hall on ANY harness (`claude`, `agy`, `pi`, `codex`, `master`, or `native`) and ANY model, with opt-in public web & browser tools (`web_search`/`web_fetch`/`browseros`), repo inspection tools, process contexts (`project-stacks`/`schedule-self-tune`), and triggers (`on_stack_drained`). Pair with `schedule_task(target_kind='run_agent')` for continuous background research or monitoring across all quota pools."
     )]
     ManageAgentProfile,
+    #[tool(
+        name = "share_artifact",
+        label = "art",
+        group = Control,
+        target = OutboundBus,
+        row = 5,
+        col = 3,
+        mutates_stack = false,
+        desc = "Manage and share project media artifacts (images, videos, walkthrough recordings, documents) stored in the project's dedicated artifact storage: `publish` an interactive media gallery card directly into Chat (either existing stored `artifact_ids` or newly created local file paths), `list` stored artifacts with retention/expiry status, `pin`/`unpin` when the user asks to save an artifact permanently, or `purge` expired unpinned artifacts."
+    )]
+    ShareArtifact,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -1218,7 +1229,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 33);
+        assert_eq!(ProjectManagerTool::ALL.len(), 34);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {

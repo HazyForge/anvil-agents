@@ -36,10 +36,11 @@ pub use belt_router::{
     ObstacleRect, RoutedBelt,
 };
 pub use events::{
-    BurstFlushReason, ChatWidgetViz, FileDiffPreviewViz, FsTreeEntryViz, GoalDispatchNoticeViz,
-    OutboundDeliveryTelemetryViz, OutboundItemViz, PairedHarnessViz, PmInboxItemViz,
-    ProjectQueueReceiptViz, QuestionAnswerViz, QuestionOptionViz, QuestionPromptViz,
-    QueueReceiptItemViz, StructuredQuestionViz, VizEvent, VizEventKind, WorktreeViz,
+    ArtifactGalleryItemViz, ArtifactGalleryViz, BurstFlushReason, ChatWidgetViz,
+    FileDiffPreviewViz, FsTreeEntryViz, GoalDispatchNoticeViz, OutboundDeliveryTelemetryViz,
+    OutboundItemViz, PairedHarnessViz, PmInboxItemViz, ProjectQueueReceiptViz, QuestionAnswerViz,
+    QuestionOptionViz, QuestionPromptViz, QueueReceiptItemViz, StructuredQuestionViz, VizEvent,
+    VizEventKind, WorktreeViz,
 };
 pub use floor_layout::{
     AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, CONTEXT_SLAB_GAP, CONTEXT_SLAB_W, CONTEXTS_HUB_D,

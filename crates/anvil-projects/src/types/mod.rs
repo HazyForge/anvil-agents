@@ -1,4 +1,5 @@
 pub mod agent_profile;
+pub mod artifact;
 pub mod context;
 pub mod event;
 pub mod id;
@@ -13,6 +14,12 @@ pub use agent_profile::{
     ProjectSignalPacket, ProjectSignalSourceKind, ProposedWorkItem, SYSTEM_OPS_SCHEDULE_SCOPE,
     ScheduleKind, ScheduleTarget, ScheduledTask, SpecialistAgentReport, SpecialistCommandOutcome,
     default_specialist_model_for_harness, infer_specialist_harness_from_model, sanitize_profile_id,
+};
+pub use artifact::{
+    ArtifactKind, ArtifactPurgeSummary, ArtifactRetentionPolicy, ArtifactSourceKind,
+    DEFAULT_EPHEMERAL_ARTIFACT_TTL_SECS, DEFAULT_MAX_ARTIFACT_BYTES_PER_PROJECT,
+    DEFAULT_MAX_UNPINNED_ARTIFACTS_PER_PROJECT, DEFAULT_RETAINED_ARTIFACT_TTL_SECS,
+    ProjectArtifact, ProjectArtifactRetentionConfig, infer_artifact_mime,
 };
 pub use context::{
     ClusterNodeSummary, DetailedNodePlacement, GlobalProjectContext, NodePlacementDecision,

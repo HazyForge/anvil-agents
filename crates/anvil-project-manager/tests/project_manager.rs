@@ -4353,8 +4353,8 @@ async fn cn8_and_anv31_pm_tool_scoping_tdd_filter_rw_suppression_incremental_del
         .iter()
         .filter(|&&t| PmToolScope::StackDispatch.includes(t))
         .count();
-    assert_eq!(full_count, 33);
-    assert!(checkpoint_count <= 21, "Checkpoint scope should cut unused tools, got {checkpoint_count}");
+    assert_eq!(full_count, 34);
+    assert!(checkpoint_count <= 22, "Checkpoint scope should cut unused tools, got {checkpoint_count}");
     assert!(stack_count <= 19, "StackDispatch scope should cut unused tools, got {stack_count}");
 
     // 2. Cross-Node #8: Routine mid-turn TDD compiler/test errors must NOT wake PM mid-turn,
@@ -5513,4 +5513,267 @@ async fn pm_protects_operator_profiles_stamps_pm_origin_and_routes_human_trier_p
         dispatches[0].model_override.as_deref(),
         Some("claude-haiku-5-5")
     );
+}
+
+#[tokio::test]
+async fn pm_share_artifact_publishes_interactive_gallery_pins_and_purges() {
+    use anvil_categorizer::{ChatWidget, OutboundItem, OutboundPublisher};
+    use anvil_project_manager::{ProjectArtifactIngestRequest, ProjectArtifactPort};
+    use anvil_projects::{
+        ArtifactKind, ArtifactPurgeSummary, ArtifactRetentionPolicy, ArtifactSourceKind,
+        ProjectArtifact,
+    };
+
+    struct CaptureOutbound(std::sync::Mutex<Vec<OutboundItem>>);
+    #[async_trait::async_trait]
+    impl OutboundPublisher for CaptureOutbound {
+        async fn publish(&self, item: OutboundItem) -> anvil_categorizer::Result<String> {
+            self.0.lock().unwrap().push(item);
+            Ok("out-art-1".to_string())
+        }
+    }
+
+    struct StubArtifactPort {
+        registry: ProjectRegistry,
+        ingested: std::sync::Mutex<Vec<ProjectArtifactIngestRequest>>,
+        purge_calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl ProjectArtifactPort for StubArtifactPort {
+        async fn ingest_file_artifact(
+            &self,
+            req: ProjectArtifactIngestRequest,
+        ) -> std::result::Result<ProjectArtifact, String> {
+            self.ingested.lock().unwrap().push(req.clone());
+            let now = chrono::Utc::now();
+            let policy = req.retention_override.unwrap_or(if req.requested_by_user {
+                ArtifactRetentionPolicy::Retained {
+                    ttl_secs: anvil_projects::DEFAULT_RETAINED_ARTIFACT_TTL_SECS,
+                }
+            } else {
+                ArtifactRetentionPolicy::default()
+            });
+            let art = ProjectArtifact {
+                id: "art-ingested01".to_string(),
+                project_id: req.project_id,
+                title: req.title,
+                caption: req.caption,
+                kind: ArtifactKind::Image,
+                mime_type: "image/png".to_string(),
+                storage_rel_path: "world-economy/art-ingested01.png".to_string(),
+                size_bytes: 4096,
+                sha256: Some("abc123".to_string()),
+                width: None,
+                height: None,
+                duration_ms: None,
+                source_kind: req.source_kind,
+                source_id: req.source_id,
+                work_item_id: req.work_item_id,
+                requested_by_user: req.requested_by_user,
+                retention: policy,
+                expires_at: policy.compute_expires_at(now),
+                purged_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            self.registry
+                .upsert_artifact(art.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(art)
+        }
+
+        async fn set_artifact_retention(
+            &self,
+            project_id: &ProjectId,
+            artifact_id: &str,
+            policy: ArtifactRetentionPolicy,
+        ) -> std::result::Result<ProjectArtifact, String> {
+            let mut art = self
+                .registry
+                .get_artifact(project_id, artifact_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "not found".to_string())?;
+            let now = chrono::Utc::now();
+            art.retention = policy;
+            art.expires_at = policy.compute_expires_at(now);
+            art.updated_at = now;
+            self.registry
+                .upsert_artifact(art)
+                .await
+                .map_err(|e| e.to_string())
+        }
+
+        async fn delete_artifact(
+            &self,
+            project_id: &ProjectId,
+            artifact_id: &str,
+        ) -> std::result::Result<bool, String> {
+            self.registry
+                .delete_artifact(project_id, artifact_id)
+                .await
+                .map_err(|e| e.to_string())
+        }
+
+        async fn purge_expired_artifacts(
+            &self,
+            _project_id: Option<&ProjectId>,
+        ) -> std::result::Result<ArtifactPurgeSummary, String> {
+            self.purge_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ArtifactPurgeSummary {
+                purged_expired: 2,
+                purged_over_quota: 0,
+                bytes_reclaimed: 99_000,
+                pinned_preserved: 1,
+            })
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(anvil_projects::NoopGitLogReader),
+    );
+    let pid = ProjectId::new("world-economy");
+    registry
+        .register_project(Project::new(pid.clone(), "World Economy"))
+        .await
+        .unwrap();
+
+    // Seed a Human Trier MP4 recording already persisted in project_artifacts.
+    let now = chrono::Utc::now();
+    let ephem = ArtifactRetentionPolicy::default();
+    let trier_video = ProjectArtifact {
+        id: "art-triervid01".to_string(),
+        project_id: pid.clone(),
+        title: "Human Trier Walkthrough (needs_fixes)".to_string(),
+        caption: Some("6 captured browser frames stitched into walkthrough video".to_string()),
+        kind: ArtifactKind::Video,
+        mime_type: "video/mp4".to_string(),
+        storage_rel_path: "world-economy/art-triervid01.mp4".to_string(),
+        size_bytes: 512_000,
+        sha256: Some("deadbeef".to_string()),
+        width: None,
+        height: None,
+        duration_ms: Some(9000),
+        source_kind: ArtifactSourceKind::HumanTrier,
+        source_id: Some("trier-pkt-123".to_string()),
+        work_item_id: None,
+        requested_by_user: false,
+        retention: ephem,
+        expires_at: ephem.compute_expires_at(now),
+        purged_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    registry.upsert_artifact(trier_video).await.unwrap();
+
+    let outbound = Arc::new(CaptureOutbound(std::sync::Mutex::new(Vec::new())));
+    let port = Arc::new(StubArtifactPort {
+        registry: registry.clone(),
+        ingested: std::sync::Mutex::new(Vec::new()),
+        purge_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let mock = MockModel::new()
+        .with_tool_call(
+            "tc-share-1",
+            "share_artifact",
+            json!({
+                "action": "publish",
+                "artifact_ids": ["art-triervid01"],
+                "files": [
+                    {
+                        "path": "/tmp/globe-snapshot.png",
+                        "title": "Requested Globe Snapshot",
+                        "requested_by_user": true
+                    }
+                ],
+                "title": "Human Trier Review & Requested Globe Snapshot",
+                "summary": "Walkthrough video auto-purges in 48h unless Saved/Pinned; snapshot retained 30d."
+            }),
+        )
+        .with_tool_call(
+            "tc-pin-1",
+            "share_artifact",
+            json!({
+                "action": "pin",
+                "artifact_id": "art-triervid01"
+            }),
+        )
+        .with_tool_call(
+            "tc-purge-1",
+            "share_artifact",
+            json!({
+                "action": "purge"
+            }),
+        )
+        .with_text(
+            "Shared the walkthrough recording + globe snapshot in Chat, pinned the video, and ran purge.",
+        );
+
+    let organizer = HarnessProjectOrganizer::new(mock)
+        .with_outbound(Arc::clone(&outbound) as Arc<dyn OutboundPublisher>)
+        .with_artifacts(Arc::clone(&port) as Arc<dyn ProjectArtifactPort>);
+
+    let (ev_tx, _) = broadcast::channel(64);
+    let out = organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "pm-art-1".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::Steer,
+                title: "Share Trier video and requested snapshot".into(),
+                directive: "Send me the Human Trier recording and a snapshot, and save the video.".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: Vec::new(),
+                history_tail: Vec::new(),
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("organize succeeded");
+
+    assert!(
+        out.published_to_outbound,
+        "share_artifact(publish) must mark published_to_outbound=true"
+    );
+
+    let sent = outbound.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].batchable, "artifact galleries should deliver immediately");
+    assert_eq!(sent[0].attached_widgets.len(), 1);
+    match &sent[0].attached_widgets[0] {
+        ChatWidget::ArtifactGallery(g) => {
+            assert_eq!(g.project_id, "world-economy");
+            assert_eq!(g.artifacts.len(), 2);
+            assert_eq!(g.artifacts[0].artifact_id, "art-triervid01");
+            assert_eq!(g.artifacts[0].artifact_kind, "video");
+            assert_eq!(g.artifacts[0].duration_ms, Some(9000));
+            assert_eq!(g.artifacts[0].retention, "ephemeral");
+            assert_eq!(g.artifacts[1].artifact_id, "art-ingested01");
+            assert_eq!(g.artifacts[1].artifact_kind, "image");
+            assert_eq!(g.artifacts[1].retention, "retained");
+        }
+        other => panic!("expected ChatWidget::ArtifactGallery, got {other:?}"),
+    }
+
+    // Verify `pin` mutated retention to Pinned with expires_at = None!
+    let pinned = registry
+        .get_artifact(&pid, "art-triervid01")
+        .await
+        .unwrap()
+        .expect("video artifact exists");
+    assert_eq!(pinned.retention, ArtifactRetentionPolicy::Pinned);
+    assert!(pinned.expires_at.is_none());
+
+    // Verify `purge` invoked the storage sweeper!
+    assert_eq!(port.purge_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

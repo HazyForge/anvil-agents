@@ -5,6 +5,7 @@
 //! device pairing/auth, notification hooks, pluggable `MeshNetworkAdapter`, and symmetric
 //! peer `LeadershipController`) with zero HTTP/UI/simulation coupling.
 
+pub mod artifacts;
 pub mod browser;
 pub mod capabilities;
 pub mod error;
@@ -22,6 +23,7 @@ pub mod runtime;
 pub mod system_ops;
 pub mod telemetry;
 
+pub use artifacts::{NewArtifactInput, ProjectArtifactStore, stitch_screenshots_to_mp4};
 pub use browser::{
     BrowserOsSessionHook, BrowserRuntimeManager, ParsedInstallSummary,
     build_browser_stack_install_script, connect_local_browseros_neo, parse_install_summary_json,

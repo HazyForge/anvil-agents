@@ -1,5 +1,10 @@
 import React, { useEffect, useState } from "react";
+import { bridgeApi } from "./client";
 import type {
+  ArtifactGalleryItemWidget,
+  ArtifactGalleryWidget,
+  ArtifactMediaKind,
+  ArtifactRetentionName,
   ChatWidget,
   GoalDispatchNoticeWidget,
   GoalDispatchStatus,
@@ -13,6 +18,20 @@ import type {
   QueueReceiptStatus,
   StructuredQuestion,
 } from "./types";
+
+const ALLOWED_ARTIFACT_KINDS: ReadonlySet<ArtifactMediaKind> = new Set([
+  "image",
+  "video",
+  "audio",
+  "document",
+  "other",
+]);
+
+const ALLOWED_RETENTIONS: ReadonlySet<ArtifactRetentionName> = new Set([
+  "ephemeral",
+  "retained",
+  "pinned",
+]);
 
 const ALLOWED_QUESTION_STATUSES: ReadonlySet<QuestionPromptStatus> = new Set([
   "pending",
@@ -48,6 +67,68 @@ export function parseChatWidgets(raw: unknown): ChatWidget[] {
     if (obj.kind === "question_prompt") {
       const parsed = parseQuestionPromptObject(obj);
       if (parsed) valid.push(parsed);
+      continue;
+    }
+    if (obj.kind === "artifact_gallery") {
+      if (!isNonEmptyString(obj.project_id) || !isNonEmptyString(obj.title)) {
+        continue;
+      }
+      const rawArtifacts = Array.isArray(obj.artifacts) ? obj.artifacts : [];
+      const parsedArtifacts: ArtifactGalleryItemWidget[] = [];
+      for (const rawArt of rawArtifacts) {
+        if (!rawArt || typeof rawArt !== "object") continue;
+        const a = rawArt as Record<string, unknown>;
+        if (
+          !isNonEmptyString(a.artifact_id) ||
+          !isNonEmptyString(a.project_id) ||
+          !isNonEmptyString(a.title) ||
+          !isNonEmptyString(a.url)
+        ) {
+          continue;
+        }
+        const rawKind = isNonEmptyString(a.artifact_kind) ? a.artifact_kind.trim() : "other";
+        const artifact_kind: ArtifactMediaKind = ALLOWED_ARTIFACT_KINDS.has(
+          rawKind as ArtifactMediaKind
+        )
+          ? (rawKind as ArtifactMediaKind)
+          : "other";
+        const rawRet = isNonEmptyString(a.retention) ? a.retention.trim() : "ephemeral";
+        const retention: ArtifactRetentionName = ALLOWED_RETENTIONS.has(
+          rawRet as ArtifactRetentionName
+        )
+          ? (rawRet as ArtifactRetentionName)
+          : "ephemeral";
+        parsedArtifacts.push({
+          artifact_id: a.artifact_id.trim(),
+          project_id: a.project_id.trim(),
+          title: a.title.trim(),
+          caption: isNonEmptyString(a.caption) ? a.caption.trim() : null,
+          artifact_kind,
+          mime_type: isNonEmptyString(a.mime_type)
+            ? a.mime_type.trim()
+            : "application/octet-stream",
+          url: a.url.trim(),
+          size_bytes:
+            typeof a.size_bytes === "number" && Number.isFinite(a.size_bytes) && a.size_bytes >= 0
+              ? a.size_bytes
+              : 0,
+          source_kind: isNonEmptyString(a.source_kind) ? a.source_kind.trim() : "project_manager",
+          retention,
+          expires_at: isNonEmptyString(a.expires_at) ? a.expires_at.trim() : null,
+          duration_ms:
+            typeof a.duration_ms === "number" && Number.isFinite(a.duration_ms) && a.duration_ms > 0
+              ? a.duration_ms
+              : null,
+        });
+      }
+      if (parsedArtifacts.length === 0) continue;
+      valid.push({
+        kind: "artifact_gallery",
+        project_id: obj.project_id.trim(),
+        title: obj.title.trim(),
+        summary: isNonEmptyString(obj.summary) ? obj.summary.trim() : null,
+        artifacts: parsedArtifacts,
+      });
       continue;
     }
     if (obj.kind === "goal_dispatch_notice") {
@@ -987,6 +1068,488 @@ const QuestionPromptCard: React.FC<QuestionPromptCardProps> = React.memo(
 
 QuestionPromptCard.displayName = "QuestionPromptCard";
 
+function formatArtifactBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatArtifactDuration(durationMs?: number | null): string | null {
+  if (!durationMs || !Number.isFinite(durationMs) || durationMs <= 0) return null;
+  const totalSec = Math.round(durationMs / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return mins > 0 ? `${mins}:${String(secs).padStart(2, "0")}` : `${secs}s`;
+}
+
+function formatRetentionPill(
+  retention: ArtifactRetentionName,
+  expiresAt?: string | null
+): { label: string; className: string } {
+  if (retention === "pinned") {
+    return { label: "Saved · Pinned", className: "ret-pinned" };
+  }
+  let suffix = retention === "retained" ? "30d" : "48h";
+  if (expiresAt) {
+    const msLeft = Date.parse(expiresAt) - Date.now();
+    if (Number.isFinite(msLeft)) {
+      if (msLeft <= 0) {
+        return { label: "Expiring soon", className: "ret-ephemeral" };
+      }
+      const hours = Math.ceil(msLeft / (3600 * 1000));
+      suffix = hours >= 48 ? `${Math.ceil(hours / 24)}d` : `${hours}h`;
+    }
+  }
+  if (retention === "retained") {
+    return { label: `Retained (${suffix})`, className: "ret-retained" };
+  }
+  return { label: `Auto-purges in ${suffix}`, className: "ret-ephemeral" };
+}
+
+function formatArtifactSource(source: string): string {
+  switch (source) {
+    case "human_trier":
+      return "Human Trier";
+    case "project_manager":
+      return "Project Manager";
+    case "builder":
+      return "Builder";
+    case "specialist":
+      return "Specialist";
+    case "operator":
+      return "Operator";
+    default:
+      return source || "Anvil";
+  }
+}
+
+interface ArtifactItemLocalState {
+  retention: ArtifactRetentionName;
+  expires_at?: string | null;
+  purged?: boolean;
+  deleted?: boolean;
+  busy?: boolean;
+  error?: string | null;
+}
+
+const ArtifactGalleryCard: React.FC<{ gallery: ArtifactGalleryWidget }> = React.memo(
+  ({ gallery }) => {
+    const [itemStates, setItemStates] = useState<Record<string, ArtifactItemLocalState>>(() => {
+      const init: Record<string, ArtifactItemLocalState> = {};
+      for (const a of gallery.artifacts) {
+        init[a.artifact_id] = {
+          retention: a.retention,
+          expires_at: a.expires_at ?? null,
+        };
+      }
+      return init;
+    });
+    const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+
+    // Reconcile live retention / purged state on mount so page reloads reflect pins & purges.
+    useEffect(() => {
+      let cancelled = false;
+      void bridgeApi
+        .listArtifacts(gallery.project_id, true, 200)
+        .then((res) => {
+          if (cancelled || !Array.isArray(res.artifacts)) return;
+          const byId = new Map(res.artifacts.map((a) => [a.id, a]));
+          setItemStates((prev) => {
+            const next = { ...prev };
+            for (const item of gallery.artifacts) {
+              const live = byId.get(item.artifact_id);
+              const cur = prev[item.artifact_id] ?? {
+                retention: item.retention,
+                expires_at: item.expires_at ?? null,
+              };
+              if (!live) {
+                next[item.artifact_id] = { ...cur, deleted: true };
+              } else {
+                next[item.artifact_id] = {
+                  ...cur,
+                  retention: live.retention?.policy ?? cur.retention,
+                  expires_at: live.expires_at ?? null,
+                  purged: Boolean(live.purged_at),
+                };
+              }
+            }
+            return next;
+          });
+        })
+        .catch(() => {
+          // Offline / recording playback mode — keep embedded widget snapshot cleanly.
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [gallery.project_id, gallery.artifacts]);
+
+    const imageArtifacts = gallery.artifacts.filter(
+      (a) =>
+        a.artifact_kind === "image" &&
+        !itemStates[a.artifact_id]?.purged &&
+        !itemStates[a.artifact_id]?.deleted
+    );
+    const nonImageArtifacts = gallery.artifacts.filter((a) => a.artifact_kind !== "image");
+
+    useEffect(() => {
+      if (lightboxIdx === null) return;
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") setLightboxIdx(null);
+        else if (e.key === "ArrowRight" && imageArtifacts.length > 1) {
+          setLightboxIdx((prev) => (prev === null ? null : (prev + 1) % imageArtifacts.length));
+        } else if (e.key === "ArrowLeft" && imageArtifacts.length > 1) {
+          setLightboxIdx((prev) =>
+            prev === null ? null : (prev - 1 + imageArtifacts.length) % imageArtifacts.length
+          );
+        }
+      };
+      window.addEventListener("keydown", onKey);
+      return () => window.removeEventListener("keydown", onKey);
+    }, [lightboxIdx, imageArtifacts.length]);
+
+    const togglePin = async (item: ArtifactGalleryItemWidget) => {
+      const cur = itemStates[item.artifact_id] ?? {
+        retention: item.retention,
+        expires_at: item.expires_at,
+      };
+      if (cur.busy || cur.purged || cur.deleted) return;
+      const nextPolicy: ArtifactRetentionName =
+        cur.retention === "pinned" ? "ephemeral" : "pinned";
+      setItemStates((prev) => ({
+        ...prev,
+        [item.artifact_id]: { ...cur, busy: true, error: null },
+      }));
+      try {
+        const res = await bridgeApi.setArtifactRetention(
+          item.project_id,
+          item.artifact_id,
+          nextPolicy
+        );
+        const updatedPolicy: ArtifactRetentionName =
+          res.artifact?.retention?.policy ?? nextPolicy;
+        setItemStates((prev) => ({
+          ...prev,
+          [item.artifact_id]: {
+            ...cur,
+            retention: updatedPolicy,
+            expires_at: res.artifact?.expires_at ?? null,
+            busy: false,
+            error: null,
+          },
+        }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isPurged = msg.toLowerCase().includes("purged");
+        setItemStates((prev) => ({
+          ...prev,
+          [item.artifact_id]: {
+            ...cur,
+            busy: false,
+            purged: isPurged ? true : cur.purged,
+            error: isPurged ? null : msg,
+          },
+        }));
+      }
+    };
+
+    const removeArtifact = async (item: ArtifactGalleryItemWidget) => {
+      const cur = itemStates[item.artifact_id] ?? {
+        retention: item.retention,
+        expires_at: item.expires_at,
+      };
+      if (cur.busy || cur.deleted) return;
+      setItemStates((prev) => ({
+        ...prev,
+        [item.artifact_id]: { ...cur, busy: true, error: null },
+      }));
+      try {
+        await bridgeApi.deleteArtifact(item.project_id, item.artifact_id);
+        setItemStates((prev) => ({
+          ...prev,
+          [item.artifact_id]: { ...cur, deleted: true, busy: false, error: null },
+        }));
+      } catch (err) {
+        setItemStates((prev) => ({
+          ...prev,
+          [item.artifact_id]: {
+            ...cur,
+            busy: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        }));
+      }
+    };
+
+    const markPurged = (artifactId: string) => {
+      setItemStates((prev) => {
+        const cur = prev[artifactId];
+        if (!cur || cur.purged || cur.deleted) return prev;
+        return { ...prev, [artifactId]: { ...cur, purged: true } };
+      });
+    };
+
+    const renderMetaBar = (item: ArtifactGalleryItemWidget) => {
+      const st = itemStates[item.artifact_id] ?? {
+        retention: item.retention,
+        expires_at: item.expires_at,
+      };
+      const pill = formatRetentionPill(st.retention, st.expires_at);
+      const sizeStr = formatArtifactBytes(item.size_bytes);
+      const durStr = formatArtifactDuration(item.duration_ms);
+      const downloadUrl = bridgeApi.artifactContentUrl(item.project_id, item.artifact_id, true);
+
+      return (
+        <div className="artifact-item-footer">
+          <div className="artifact-item-meta">
+            <span className="artifact-item-title">{item.title}</span>
+            <span className="artifact-item-sub">
+              {formatArtifactSource(item.source_kind)}
+              {durStr ? ` · ${durStr}` : ""}
+              {sizeStr ? ` · ${sizeStr}` : ""}
+            </span>
+            {item.caption && <div className="artifact-item-caption">{item.caption}</div>}
+          </div>
+          <div className="artifact-item-actions">
+            {st.deleted ? (
+              <span className="artifact-ret-pill ret-purged">Deleted</span>
+            ) : st.purged ? (
+              <span className="artifact-ret-pill ret-purged">Expired &amp; purged</span>
+            ) : (
+              <>
+                <span className={`artifact-ret-pill ${pill.className}`}>{pill.label}</span>
+                <button
+                  type="button"
+                  className={`artifact-act-btn ${st.retention === "pinned" ? "is-pinned" : ""}`}
+                  disabled={st.busy}
+                  onClick={() => void togglePin(item)}
+                  title={
+                    st.retention === "pinned"
+                      ? "Unpin (return to 48h auto-purge)"
+                      : "Save / Pin forever (exempt from auto-purge)"
+                  }
+                >
+                  {st.busy ? "…" : st.retention === "pinned" ? "★ Saved" : "☆ Save"}
+                </button>
+                <a
+                  className="artifact-act-btn"
+                  href={downloadUrl}
+                  download
+                  title="Download artifact"
+                >
+                  ↓
+                </a>
+                <button
+                  type="button"
+                  className="artifact-act-btn is-danger"
+                  disabled={st.busy}
+                  onClick={() => void removeArtifact(item)}
+                  title="Delete artifact permanently"
+                >
+                  ✕
+                </button>
+              </>
+            )}
+          </div>
+          {st.error && <div className="artifact-item-err">{st.error}</div>}
+        </div>
+      );
+    };
+
+    const activeLightbox =
+      lightboxIdx !== null && lightboxIdx >= 0 && lightboxIdx < imageArtifacts.length
+        ? imageArtifacts[lightboxIdx]
+        : null;
+
+    return (
+      <div className="artifact-gallery-card">
+        <div className="artifact-gallery-head">
+          <div className="artifact-gallery-title-wrap">
+            <span className="artifact-gallery-dot" />
+            <span className="artifact-gallery-project">{gallery.project_id}</span>
+            <span className="artifact-gallery-title">{gallery.title}</span>
+          </div>
+          <span className="artifact-gallery-count">
+            {gallery.artifacts.length} artifact{gallery.artifacts.length === 1 ? "" : "s"}
+          </span>
+        </div>
+        {gallery.summary && <div className="artifact-gallery-summary">{gallery.summary}</div>}
+
+        {/* Videos, Audio & Documents (full-width cards) */}
+        {nonImageArtifacts.map((item) => {
+          const st = itemStates[item.artifact_id];
+          const dead = Boolean(st?.purged || st?.deleted);
+          return (
+            <div key={item.artifact_id} className="artifact-media-block">
+              {dead ? (
+                <div className="artifact-purged-placeholder">
+                  {st?.deleted
+                    ? "Deleted by operator."
+                    : "Recording expired and was automatically purged per retention policy."}
+                </div>
+              ) : item.artifact_kind === "video" ? (
+                <video
+                  className="artifact-video-player"
+                  controls
+                  playsInline
+                  preload="metadata"
+                  src={item.url}
+                  onError={() => markPurged(item.artifact_id)}
+                />
+              ) : item.artifact_kind === "audio" ? (
+                <audio
+                  className="artifact-audio-player"
+                  controls
+                  preload="metadata"
+                  src={item.url}
+                  onError={() => markPurged(item.artifact_id)}
+                />
+              ) : (
+                <div className="artifact-doc-preview">
+                  <a href={item.url} target="_blank" rel="noreferrer">
+                    Open {item.title} ({item.mime_type}) ↗
+                  </a>
+                </div>
+              )}
+              {renderMetaBar(item)}
+            </div>
+          );
+        })}
+
+        {/* Image Thumbnail Grid + Lightbox */}
+        {gallery.artifacts.some((a) => a.artifact_kind === "image") && (
+          <div
+            className={`artifact-image-grid ${
+              gallery.artifacts.filter((a) => a.artifact_kind === "image").length === 1
+                ? "single"
+                : ""
+            }`}
+          >
+            {gallery.artifacts
+              .filter((a) => a.artifact_kind === "image")
+              .map((item) => {
+                const st = itemStates[item.artifact_id];
+                const dead = Boolean(st?.purged || st?.deleted);
+                const liveIdx = imageArtifacts.findIndex(
+                  (img) => img.artifact_id === item.artifact_id
+                );
+                return (
+                  <div key={item.artifact_id} className="artifact-image-tile">
+                    {dead ? (
+                      <div className="artifact-purged-placeholder compact">
+                        {st?.deleted ? "Deleted" : "Expired & purged"}
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="artifact-thumb-btn"
+                        onClick={() => {
+                          if (liveIdx >= 0) setLightboxIdx(liveIdx);
+                        }}
+                        title="Click to inspect full size"
+                      >
+                        <img
+                          className="artifact-thumb-img"
+                          src={item.url}
+                          alt={item.title}
+                          loading="lazy"
+                          onError={() => markPurged(item.artifact_id)}
+                        />
+                      </button>
+                    )}
+                    {renderMetaBar(item)}
+                  </div>
+                );
+              })}
+          </div>
+        )}
+
+        {/* Fullscreen Image Lightbox */}
+        {activeLightbox && (
+          <div
+            className="artifact-lightbox-backdrop"
+            role="dialog"
+            aria-modal="true"
+            onClick={() => setLightboxIdx(null)}
+          >
+            <div className="artifact-lightbox-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="artifact-lightbox-bar">
+                <div className="artifact-lightbox-heading">
+                  <strong>{activeLightbox.title}</strong>
+                  {imageArtifacts.length > 1 && lightboxIdx !== null && (
+                    <span>
+                      ({lightboxIdx + 1} / {imageArtifacts.length})
+                    </span>
+                  )}
+                </div>
+                <div className="artifact-lightbox-controls">
+                  {imageArtifacts.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        className="artifact-act-btn"
+                        onClick={() =>
+                          setLightboxIdx((prev) =>
+                            prev === null
+                              ? 0
+                              : (prev - 1 + imageArtifacts.length) % imageArtifacts.length
+                          )
+                        }
+                      >
+                        ← Prev
+                      </button>
+                      <button
+                        type="button"
+                        className="artifact-act-btn"
+                        onClick={() =>
+                          setLightboxIdx((prev) =>
+                            prev === null ? 0 : (prev + 1) % imageArtifacts.length
+                          )
+                        }
+                      >
+                        Next →
+                      </button>
+                    </>
+                  )}
+                  <a
+                    className="artifact-act-btn"
+                    href={bridgeApi.artifactContentUrl(
+                      activeLightbox.project_id,
+                      activeLightbox.artifact_id,
+                      true
+                    )}
+                    download
+                  >
+                    ↓ Download
+                  </a>
+                  <button
+                    type="button"
+                    className="artifact-act-btn"
+                    onClick={() => setLightboxIdx(null)}
+                  >
+                    ✕ Close
+                  </button>
+                </div>
+              </div>
+              <img
+                className="artifact-lightbox-img"
+                src={activeLightbox.url}
+                alt={activeLightbox.title}
+              />
+              {activeLightbox.caption && (
+                <div className="artifact-lightbox-caption">{activeLightbox.caption}</div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+);
+
+ArtifactGalleryCard.displayName = "ArtifactGalleryCard";
+
 interface ChatWidgetListProps {
   widgets: ChatWidget[];
   liveGoalDispatchStatuses?: Record<string, GoalDispatchStatus>;
@@ -1040,6 +1603,13 @@ export const ChatWidgetList: React.FC<ChatWidgetListProps> = React.memo(
                   livePrompt={liveQuestionPrompts?.[w.prompt_id]}
                   onAnswer={onAnswerQuestion}
                   onDismiss={onDismissQuestion}
+                />
+              );
+            case "artifact_gallery":
+              return (
+                <ArtifactGalleryCard
+                  key={`art:${w.project_id}:${w.title}:${w.artifacts[0]?.artifact_id ?? ""}`}
+                  gallery={w}
                 />
               );
           }

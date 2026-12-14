@@ -39,7 +39,8 @@ pub use model_factory::{
     normalize_building_model_slot, project_manager_slot,
 };
 pub use outbound::{
-    ChatWidget, ComposedOutboundOutput, GoalDispatchNoticeWidget, HarnessOutboundComposer,
+    ArtifactGalleryItemWidget, ArtifactGalleryWidget, ChatWidget, ComposedOutboundOutput,
+    GoalDispatchNoticeWidget, HarnessOutboundComposer,
     OutboundBatchConfig, OutboundBusEvent, OutboundChatBus, OutboundComposeContext,
     OutboundComposer, OutboundDelivery, OutboundDeliveryMode, OutboundDeliveryTelemetry,
     OutboundDestination, OutboundFacts, OutboundItem, OutboundKind, OutboundPublisher,

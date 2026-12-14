@@ -781,6 +781,45 @@ impl ProjectRegistry {
             .await
     }
 
+    /// Persist or update a first-class [`ProjectArtifact`].
+    pub async fn upsert_artifact(
+        &self,
+        artifact: crate::types::ProjectArtifact,
+    ) -> Result<crate::types::ProjectArtifact> {
+        self.store.upsert_artifact(&artifact).await?;
+        Ok(artifact)
+    }
+
+    /// Fetch a single [`ProjectArtifact`] by `(project_id, artifact_id)`.
+    pub async fn get_artifact(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+    ) -> Result<Option<crate::types::ProjectArtifact>> {
+        self.store.get_artifact(project_id, artifact_id).await
+    }
+
+    /// List [`ProjectArtifact`]s (newest first) for one project or all projects (`None`).
+    pub async fn list_artifacts(
+        &self,
+        project_id: Option<&ProjectId>,
+        include_purged: bool,
+        limit: usize,
+    ) -> Result<Vec<crate::types::ProjectArtifact>> {
+        self.store
+            .list_artifacts(project_id, include_purged, limit)
+            .await
+    }
+
+    /// Delete one [`ProjectArtifact`] metadata row.
+    pub async fn delete_artifact(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+    ) -> Result<bool> {
+        self.store.delete_artifact(project_id, artifact_id).await
+    }
+
     /// Durably append one verbatim record emitted by a builder harness (`pi`, `codex`, `claude`, `opencode`).
     pub async fn append_harness_event(
         &self,

@@ -12,8 +12,8 @@ use crate::error::{ProjectError, Result};
 use crate::ports::ProjectStore;
 use crate::types::{
     AgentProfile, GLOBAL_AGENT_SCOPE, GlobalProjectContext, HarnessEventRecord, NewHarnessEvent,
-    NewWorkItem, Project, ProjectId, ProjectProperties, ProjectSnapshot, ProjectStack,
-    ScheduledTask, StackLease, ThreadOwnership, TrackedThread, WorkItem, WorkItemId,
+    NewWorkItem, Project, ProjectArtifact, ProjectId, ProjectProperties, ProjectSnapshot,
+    ProjectStack, ScheduledTask, StackLease, ThreadOwnership, TrackedThread, WorkItem, WorkItemId,
     WorkItemStatus,
 };
 
@@ -30,6 +30,7 @@ struct Inner {
     stack_drain_watermarks: HashMap<ProjectId, String>,
     harness_events: HashMap<ProjectId, Vec<HarnessEventRecord>>,
     harness_event_seq: HashMap<ProjectId, u64>,
+    artifacts: HashMap<ProjectId, Vec<ProjectArtifact>>,
 }
 
 /// Thread-safe in-memory [`ProjectStore`] adapter (zero DB dependencies).
@@ -750,6 +751,71 @@ impl ProjectStore for InMemoryProjectStore {
             nodes: Vec::new(),
             quota_summary: None,
         })
+    }
+
+    async fn upsert_artifact(&self, artifact: &ProjectArtifact) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        let list = guard
+            .artifacts
+            .entry(artifact.project_id.clone())
+            .or_default();
+        if let Some(existing) = list.iter_mut().find(|a| a.id == artifact.id) {
+            *existing = artifact.clone();
+        } else {
+            list.push(artifact.clone());
+        }
+        Ok(())
+    }
+
+    async fn get_artifact(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+    ) -> Result<Option<ProjectArtifact>> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .artifacts
+            .get(project_id)
+            .and_then(|list| list.iter().find(|a| a.id == artifact_id).cloned()))
+    }
+
+    async fn list_artifacts(
+        &self,
+        project_id: Option<&ProjectId>,
+        include_purged: bool,
+        limit: usize,
+    ) -> Result<Vec<ProjectArtifact>> {
+        let guard = self.inner.read().await;
+        let mut out: Vec<ProjectArtifact> = match project_id {
+            Some(pid) => guard.artifacts.get(pid).cloned().unwrap_or_default(),
+            None => guard
+                .artifacts
+                .values()
+                .flat_map(|v| v.iter().cloned())
+                .collect(),
+        };
+        if !include_purged {
+            out.retain(|a| !a.is_purged());
+        }
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+        if limit > 0 && out.len() > limit {
+            out.truncate(limit);
+        }
+        Ok(out)
+    }
+
+    async fn delete_artifact(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+    ) -> Result<bool> {
+        let mut guard = self.inner.write().await;
+        let Some(list) = guard.artifacts.get_mut(project_id) else {
+            return Ok(false);
+        };
+        let before = list.len();
+        list.retain(|a| a.id != artifact_id);
+        Ok(list.len() < before)
     }
 }
 

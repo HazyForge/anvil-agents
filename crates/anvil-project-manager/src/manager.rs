@@ -4,22 +4,23 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use anvil_categorizer::{
-    AgentWakeRequest, BuildingModelRegistry, CategorizerEvent, ChatWidget, DynamicModel,
-    OutboundDestination, OutboundFacts, OutboundItem, OutboundPublisher, PmInboxItemSummary,
-    ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
-    QuestionOptionWidget, QuestionPromptWidget, ReceiptActionKind, Result, StackReceiptHint,
-    StructuredQuestionWidget, parse_structured_questions_from_json, project_manager_slot,
+    AgentWakeRequest, ArtifactGalleryItemWidget, ArtifactGalleryWidget, BuildingModelRegistry,
+    CategorizerEvent, ChatWidget, DynamicModel, OutboundDestination, OutboundFacts, OutboundItem,
+    OutboundPublisher, PmInboxItemSummary, ProjectFloorTrigger, ProjectOrganizeRequest,
+    ProjectOrganizerOutput, ProjectStackOrganizer, QuestionOptionWidget, QuestionPromptWidget,
+    ReceiptActionKind, Result, StackReceiptHint, StructuredQuestionWidget,
+    parse_structured_questions_from_json, project_manager_slot,
 };
 use anvil_messages::{BurstId, DEFAULT_CHAT_DESTINATION, HistoryStore};
 use anvil_projects::{
-    AgentKind, AgentOrigin, AgentProfile, AgentTrigger, ContextPolicy, DEFAULT_MASTER_PAIR_SPEC,
+    AgentKind, AgentOrigin, AgentProfile, AgentTrigger, ArtifactPurgeSummary,
+    ArtifactRetentionPolicy, ArtifactSourceKind, ContextPolicy, DEFAULT_MASTER_PAIR_SPEC,
     GLOBAL_AGENT_SCOPE, HUMAN_TRIER_AGENT_NAME, HarnessKind, LOCAL_WORKER_ID, LeaseAccess,
-    LeaseState,
-    MasterHarnessSpec, NewWorkItem, NodePlacementDecision, ProjectId, ProjectRegistry,
-    ProjectSignalPacket, ProjectSignalSourceKind, PropertyState, ScheduleTarget, ScheduledTask,
-    StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId, WorkItemStatus, WorkerId,
-    WorkspaceBinding, WorkspaceReplica, is_human_trier_agent, resolve_node_placement,
-    resolve_node_placement_detailed,
+    LeaseState, MasterHarnessSpec, NewWorkItem, NodePlacementDecision, ProjectArtifact, ProjectId,
+    ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind, PropertyState, ScheduleTarget,
+    ScheduledTask, StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId,
+    WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica, is_human_trier_agent,
+    resolve_node_placement, resolve_node_placement_detailed,
 };
 use anvil_tools::{CompositionRole, ProjectManagerTool};
 use anvil_workers::{
@@ -175,6 +176,49 @@ pub trait ProjectBuilderQuestionPort: Send + Sync {
     ) -> std::result::Result<String, String>;
 }
 
+/// Request from a Project Manager to ingest a local media/document file into this project's
+/// dedicated per-project artifact storage (`<data_dir>/artifacts/<project_id>/`).
+#[derive(Debug, Clone)]
+pub struct ProjectArtifactIngestRequest {
+    pub project_id: ProjectId,
+    pub source_path: std::path::PathBuf,
+    pub title: String,
+    pub caption: Option<String>,
+    pub source_kind: ArtifactSourceKind,
+    pub source_id: Option<String>,
+    pub work_item_id: Option<String>,
+    pub requested_by_user: bool,
+    pub retention_override: Option<ArtifactRetentionPolicy>,
+}
+
+/// Pluggable bridge connecting a Project Manager (`anvil-project-manager`) to `AnvilRuntime`'s
+/// dedicated per-project artifact storage & retention/purge engine (`ProjectArtifactStore`).
+#[async_trait]
+pub trait ProjectArtifactPort: Send + Sync {
+    async fn ingest_file_artifact(
+        &self,
+        req: ProjectArtifactIngestRequest,
+    ) -> std::result::Result<ProjectArtifact, String>;
+
+    async fn set_artifact_retention(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+        policy: ArtifactRetentionPolicy,
+    ) -> std::result::Result<ProjectArtifact, String>;
+
+    async fn delete_artifact(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+    ) -> std::result::Result<bool, String>;
+
+    async fn purge_expired_artifacts(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> std::result::Result<ArtifactPurgeSummary, String>;
+}
+
 pub(crate) const ALL_LOCAL_HARNESSES: [HarnessKind; 5] = [
     HarnessKind::Codex,
     HarnessKind::Claude,
@@ -225,9 +269,10 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s.
    - Optimize throughput via `Live Subscription Quota Pools`: keep `read_write` coding on the preferred/locked builder (`strict_model_lock` respected), while fanning parallel `read_only` research/audits across separate pools with headroom (`antigravity-3p`/`agy`, `google-ai-ultra-external`/`pi`, `openai-codex`/`codex`, `anthropic-claude`/`claude`) and scheduled specialists (`web_search`/`web_fetch`/`browseros`).
    - On milestone settlement (`agent_settled`), check the KB roadmap, update progress (`write_kb_doc`), and proactively queue/dispatch the next highest-leverage tier when open phases remain (unless paused/stopped).
 
-7. Quiet Chat & Truthful Completion Discipline:
+7. Quiet Chat, Native Project Artifacts & Truthful Completion Discipline:
    - Never call `publish_update` for routine ticks or silent bookkeeping.
    - Call `publish_update(kind="result")` ONLY when YOU transition work to `completed` via `sync_work_status` in THIS run (never re-publish old completions). State executing host and any warnings/caveats verbatim.
+   - Use `share_artifact(action="publish", artifact_ids=[...]|files=[...], title=..., summary=...)` to deliver interactive media cards (videos, screenshots, images, reports) in Chat whenever the user asks for visual deliverables OR proactively when high-value media is ready (e.g. a completed Human Trier review's walkthrough video & screenshots listed in its Feedback Packet). Routine captures are `ephemeral` (auto-purged after 48h unless the user clicks Save/Pin or you call `share_artifact(action="pin", ...)`).
 
 Rules: Always call at least one tool reflecting your decision, then reply in 1-2 crisp sentences stating the exact action taken."#;
 
@@ -312,6 +357,7 @@ impl PmToolScope {
                     | ProjectManagerTool::AbortBuilder
                     | ProjectManagerTool::ConsultSideThread
                     | ProjectManagerTool::NegotiateWithBuilder
+                    | ProjectManagerTool::ShareArtifact
             ),
         }
     }
@@ -390,6 +436,17 @@ impl Hook for ProjectAgentVizHook {
             match ProjectManagerTool::from_name(&call.name) {
                 Some(ProjectManagerTool::PublishUpdate) => {
                     self.published_to_outbound.store(true, Ordering::SeqCst);
+                }
+                Some(ProjectManagerTool::ShareArtifact) => {
+                    if call
+                        .arguments
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("publish")
+                        .eq_ignore_ascii_case("publish")
+                    {
+                        self.published_to_outbound.store(true, Ordering::SeqCst);
+                    }
                 }
                 Some(
                     tool @ (ProjectManagerTool::FeedBuilder
@@ -519,6 +576,7 @@ pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
     system_ops: Option<Arc<dyn ProjectSystemOpsPort>>,
     human_trier: Option<Arc<dyn ProjectHumanTrierPort>>,
     builder_questions: Option<Arc<dyn ProjectBuilderQuestionPort>>,
+    artifacts: Option<Arc<dyn ProjectArtifactPort>>,
     browser_mcp: Option<Arc<dyn SpecialistBrowserMcpPort>>,
     history: Option<Arc<dyn HistoryStore>>,
     last_chat_destination: Mutex<HashMap<ProjectId, String>>,
@@ -538,6 +596,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             system_ops: None,
             human_trier: None,
             builder_questions: None,
+            artifacts: None,
             browser_mcp: None,
             history: None,
             last_chat_destination: Mutex::new(HashMap::new()),
@@ -703,6 +762,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         builder_questions: Arc<dyn ProjectBuilderQuestionPort>,
     ) -> Self {
         self.builder_questions = Some(builder_questions);
+        self
+    }
+
+    pub fn with_artifacts(mut self, artifacts: Arc<dyn ProjectArtifactPort>) -> Self {
+        self.artifacts = Some(artifacts);
         self
     }
 
@@ -5081,6 +5145,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
 
         // --- 4. Outbound Chat Bus Tool (when OutboundPublisher is wired) ---
         if let Some(outbound) = self.outbound.clone() {
+            let outbound_pub = Arc::clone(&outbound);
             let pid = project_id.clone();
             let bid = burst_id.to_string();
             let src_msg_ids = source_message_ids.clone();
@@ -5139,7 +5204,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     }),
                 ),
                 move |args: Value, _ctx: RunContext| {
-                    let outbound = Arc::clone(&outbound);
+                    let outbound = Arc::clone(&outbound_pub);
                     let pid = pid.clone();
                     let bid = bid.clone();
                     let src_msg_ids = src_msg_ids.clone();
@@ -5296,6 +5361,458 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     }
                 },
             );
+
+            if tool_scope.includes(ProjectManagerTool::ShareArtifact) {
+                let outbound = Arc::clone(&outbound);
+                let reg = registry.clone();
+                let artifacts_port = self.artifacts.clone();
+                let pid = project_id.clone();
+                let bid = burst_id.to_string();
+                let src_msg_ids = source_message_ids.clone();
+                let pub_dest = OutboundDestination::from_key(&active_chat_dest);
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::ShareArtifact,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": ["publish", "list", "pin", "unpin", "retain", "delete", "purge"],
+                                    "description": "publish: ingest optional files and/or share registered artifact_ids as an interactive media gallery in Chat; list: inspect stored project artifacts; pin/unpin/retain: adjust retention policy; delete: remove one artifact; purge: run expired/quota cleanup now."
+                                },
+                                "artifact_ids": {
+                                    "type": ["array", "null"],
+                                    "items": { "type": "string" },
+                                    "description": "Existing project artifact IDs (e.g. from a Human Trier Feedback Packet or previous `list`) to publish in the interactive gallery."
+                                },
+                                "files": {
+                                    "type": ["array", "null"],
+                                    "description": "Optional local files (images, videos, audio, documents) to ingest into this project's dedicated artifact storage and share.",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "path": { "type": "string", "description": "Absolute path or path relative to the project workspace." },
+                                            "title": { "type": ["string", "null"], "description": "Display title shown on the media card." },
+                                            "caption": { "type": ["string", "null"], "description": "Optional short caption describing what this artifact shows." },
+                                            "requested_by_user": { "type": ["boolean", "null"], "description": "True if directly requested by the user (Retained 30d by default); false for routine/proactive captures (Ephemeral 48h)." },
+                                            "retention": { "type": ["string", "null"], "enum": ["ephemeral", "retained", "pinned", null] }
+                                        },
+                                        "required": ["path"],
+                                        "additionalProperties": false
+                                    }
+                                },
+                                "title": { "type": ["string", "null"], "description": "Gallery card heading shown in Chat (e.g. 'Human Trier Walkthrough — world-economy')." },
+                                "summary": { "type": ["string", "null"], "description": "Concise context note explaining what the shared artifacts show and whether they auto-purge unless saved/pinned." },
+                                "artifact_id": { "type": ["string", "null"], "description": "Single artifact ID for `pin`, `unpin`, `retain`, or `delete`." },
+                                "ttl_secs": { "type": ["integer", "null"], "description": "Optional TTL in seconds for `retain` (default 30d) or `unpin` (default 48h)." },
+                                "include_purged": { "type": ["boolean", "null"], "description": "For `list`, whether to include already-purged tombstones." }
+                            },
+                            "required": ["action"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let outbound = Arc::clone(&outbound);
+                        let reg = reg.clone();
+                        let artifacts_port = artifacts_port.clone();
+                        let pid = pid.clone();
+                        let bid = bid.clone();
+                        let src_msg_ids = src_msg_ids.clone();
+                        let pub_dest = pub_dest.clone();
+                        async move {
+                            let action = args["action"]
+                                .as_str()
+                                .unwrap_or("publish")
+                                .trim()
+                                .to_ascii_lowercase();
+                            match action.as_str() {
+                                "list" => {
+                                    let include_purged =
+                                        args["include_purged"].as_bool().unwrap_or(false);
+                                    match reg.list_artifacts(Some(&pid), include_purged, 40).await {
+                                        Ok(items) => {
+                                            let summary: Vec<Value> = items
+                                                .into_iter()
+                                                .map(|a| {
+                                                    json!({
+                                                        "id": a.id,
+                                                        "title": a.title,
+                                                        "kind": a.kind.as_str(),
+                                                        "mime_type": a.mime_type,
+                                                        "size_bytes": a.size_bytes,
+                                                        "source_kind": a.source_kind.as_str(),
+                                                        "retention": a.retention.policy_name(),
+                                                        "expires_at": a.expires_at.map(|t| t.to_rfc3339()),
+                                                        "purged": a.purged_at.is_some(),
+                                                        "url": a.content_url(),
+                                                    })
+                                                })
+                                                .collect();
+                                            Ok(ToolOutput::text(
+                                                serde_json::to_string_pretty(&summary)
+                                                    .unwrap_or_else(|_| "[]".to_string()),
+                                            ))
+                                        }
+                                        Err(e) => Ok(ToolOutput::error(format!(
+                                            "share_artifact(list) failed: {e}"
+                                        ))),
+                                    }
+                                }
+                                "pin" | "unpin" | "retain" => {
+                                    let Some(artifact_id) = args["artifact_id"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    else {
+                                        return Ok(ToolOutput::error(format!(
+                                            "share_artifact({action}) requires `artifact_id`"
+                                        )));
+                                    };
+                                    let ttl = args["ttl_secs"].as_u64();
+                                    let policy = match action.as_str() {
+                                        "pin" => ArtifactRetentionPolicy::Pinned,
+                                        "retain" => ArtifactRetentionPolicy::Retained {
+                                            ttl_secs: ttl.unwrap_or(
+                                                anvil_projects::DEFAULT_RETAINED_ARTIFACT_TTL_SECS,
+                                            ),
+                                        },
+                                        _ => ArtifactRetentionPolicy::Ephemeral {
+                                            ttl_secs: ttl.unwrap_or(
+                                                anvil_projects::DEFAULT_EPHEMERAL_ARTIFACT_TTL_SECS,
+                                            ),
+                                        },
+                                    };
+                                    if let Some(port) = artifacts_port.as_ref() {
+                                        match port.set_artifact_retention(&pid, artifact_id, policy).await {
+                                            Ok(updated) => Ok(ToolOutput::text(format!(
+                                                "Updated artifact `{}` (`{}`) retention to `{}` (expires_at={}).",
+                                                updated.id,
+                                                updated.title,
+                                                updated.retention.policy_name(),
+                                                updated
+                                                    .expires_at
+                                                    .map(|t| t.to_rfc3339())
+                                                    .unwrap_or_else(|| "never (pinned)".to_string())
+                                            ))),
+                                            Err(e) => Ok(ToolOutput::error(format!(
+                                                "share_artifact({action}) failed: {e}"
+                                            ))),
+                                        }
+                                    } else {
+                                        let Ok(Some(mut artifact)) =
+                                            reg.get_artifact(&pid, artifact_id).await
+                                        else {
+                                            return Ok(ToolOutput::error(format!(
+                                                "artifact `{artifact_id}` not found on project `{pid}`"
+                                            )));
+                                        };
+                                        let now = chrono::Utc::now();
+                                        artifact.retention = policy;
+                                        artifact.expires_at = policy.compute_expires_at(now);
+                                        artifact.updated_at = now;
+                                        match reg.upsert_artifact(artifact).await {
+                                            Ok(saved) => Ok(ToolOutput::text(format!(
+                                                "Updated artifact `{}` retention to `{}`.",
+                                                saved.id,
+                                                saved.retention.policy_name()
+                                            ))),
+                                            Err(e) => Ok(ToolOutput::error(format!(
+                                                "share_artifact({action}) failed: {e}"
+                                            ))),
+                                        }
+                                    }
+                                }
+                                "delete" => {
+                                    let Some(artifact_id) = args["artifact_id"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    else {
+                                        return Ok(ToolOutput::error(
+                                            "share_artifact(delete) requires `artifact_id`",
+                                        ));
+                                    };
+                                    if let Some(port) = artifacts_port.as_ref() {
+                                        match port.delete_artifact(&pid, artifact_id).await {
+                                            Ok(true) => Ok(ToolOutput::text(format!(
+                                                "Deleted artifact `{artifact_id}` from project `{pid}`."
+                                            ))),
+                                            Ok(false) => Ok(ToolOutput::error(format!(
+                                                "artifact `{artifact_id}` not found on project `{pid}`"
+                                            ))),
+                                            Err(e) => Ok(ToolOutput::error(format!(
+                                                "share_artifact(delete) failed: {e}"
+                                            ))),
+                                        }
+                                    } else {
+                                        match reg.delete_artifact(&pid, artifact_id).await {
+                                            Ok(true) => Ok(ToolOutput::text(format!(
+                                                "Deleted artifact `{artifact_id}` from project `{pid}`."
+                                            ))),
+                                            Ok(false) => Ok(ToolOutput::error(format!(
+                                                "artifact `{artifact_id}` not found on project `{pid}`"
+                                            ))),
+                                            Err(e) => Ok(ToolOutput::error(format!(
+                                                "share_artifact(delete) failed: {e}"
+                                            ))),
+                                        }
+                                    }
+                                }
+                                "purge" => {
+                                    let Some(port) = artifacts_port.as_ref() else {
+                                        return Ok(ToolOutput::error(
+                                            "artifact storage backend is not wired on this organizer",
+                                        ));
+                                    };
+                                    match port.purge_expired_artifacts(Some(&pid)).await {
+                                        Ok(summary) => Ok(ToolOutput::text(format!(
+                                            "Purged {} expired + {} over-quota artifact(s) on `{pid}` (freed {} bytes; {} pinned protected).",
+                                            summary.purged_expired,
+                                            summary.purged_over_quota,
+                                            summary.bytes_reclaimed,
+                                            summary.pinned_preserved
+                                        ))),
+                                        Err(e) => Ok(ToolOutput::error(format!(
+                                            "share_artifact(purge) failed: {e}"
+                                        ))),
+                                    }
+                                }
+                                "publish" => {
+                                    let mut resolved: Vec<ProjectArtifact> = Vec::new();
+                                    let mut warnings: Vec<String> = Vec::new();
+
+                                    if let Some(ids) = args["artifact_ids"].as_array() {
+                                        for id_val in ids {
+                                            let Some(id_str) =
+                                                id_val.as_str().map(str::trim).filter(|s| !s.is_empty())
+                                            else {
+                                                continue;
+                                            };
+                                            match reg.get_artifact(&pid, id_str).await {
+                                                Ok(Some(art)) if art.purged_at.is_none() => {
+                                                    if !resolved.iter().any(|r| r.id == art.id) {
+                                                        resolved.push(art);
+                                                    }
+                                                }
+                                                Ok(Some(_)) => {
+                                                    warnings.push(format!(
+                                                        "artifact `{id_str}` was already purged per retention policy"
+                                                    ));
+                                                }
+                                                Ok(None) => {
+                                                    warnings.push(format!(
+                                                        "artifact `{id_str}` not found on project `{pid}`"
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    warnings.push(format!(
+                                                        "lookup for `{id_str}` failed: {e}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(files) = args["files"].as_array()
+                                        && !files.is_empty()
+                                    {
+                                        let Some(port) = artifacts_port.as_ref() else {
+                                            return Ok(ToolOutput::error(
+                                                "share_artifact(files) requires the runtime artifact storage backend",
+                                            ));
+                                        };
+                                        let ws_root: Option<std::path::PathBuf> = reg
+                                            .get_project(&pid)
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                            .and_then(|p| {
+                                                p.properties
+                                                    .git_repo
+                                                    .as_acquired()
+                                                    .map(|w| std::path::PathBuf::from(&w.path))
+                                            });
+                                        for file_val in files {
+                                            let Some(raw_path) = file_val["path"]
+                                                .as_str()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                            else {
+                                                continue;
+                                            };
+                                            let path_buf = std::path::PathBuf::from(raw_path);
+                                            let full_path = if path_buf.is_absolute() {
+                                                path_buf
+                                            } else if let Some(ref root) = ws_root {
+                                                root.join(&path_buf)
+                                            } else {
+                                                path_buf
+                                            };
+                                            let title = file_val["title"]
+                                                .as_str()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                                .unwrap_or_else(|| {
+                                                    full_path
+                                                        .file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or("Artifact")
+                                                        .to_string()
+                                                });
+                                            let caption = file_val["caption"]
+                                                .as_str()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string);
+                                            let requested_by_user = file_val["requested_by_user"]
+                                                .as_bool()
+                                                .unwrap_or(is_user_directive);
+                                            let retention_override = file_val["retention"]
+                                                .as_str()
+                                                .and_then(|r| {
+                                                    ArtifactRetentionPolicy::parse(r, None).ok()
+                                                });
+                                            match port
+                                                .ingest_file_artifact(ProjectArtifactIngestRequest {
+                                                    project_id: pid.clone(),
+                                                    source_path: full_path,
+                                                    title,
+                                                    caption,
+                                                    source_kind: ArtifactSourceKind::ProjectManager,
+                                                    source_id: Some(format!("pm:{pid}")),
+                                                    work_item_id: None,
+                                                    requested_by_user,
+                                                    retention_override,
+                                                })
+                                                .await
+                                            {
+                                                Ok(art) => resolved.push(art),
+                                                Err(e) => warnings.push(format!(
+                                                    "failed to ingest `{raw_path}`: {e}"
+                                                )),
+                                            }
+                                        }
+                                    }
+
+                                    if resolved.is_empty() {
+                                        let detail = if warnings.is_empty() {
+                                            "pass non-empty `artifact_ids` or `files`".to_string()
+                                        } else {
+                                            warnings.join("; ")
+                                        };
+                                        return Ok(ToolOutput::error(format!(
+                                            "share_artifact(publish) had no live artifacts to share: {detail}"
+                                        )));
+                                    }
+
+                                    let gallery_title = args["title"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format!("Project Artifacts ({pid})"));
+                                    let summary_text = args["summary"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                    let any_ephemeral = resolved.iter().any(|a| {
+                                        matches!(
+                                            a.retention,
+                                            ArtifactRetentionPolicy::Ephemeral { .. }
+                                        )
+                                    });
+                                    let body_note = summary_text.clone().unwrap_or_else(|| {
+                                        if any_ephemeral {
+                                            format!(
+                                                "Shared {} artifact(s) for `{pid}` (auto-purges after retention window unless Saved/Pinned on the card).",
+                                                resolved.len()
+                                            )
+                                        } else {
+                                            format!(
+                                                "Shared {} artifact(s) for `{pid}`.",
+                                                resolved.len()
+                                            )
+                                        }
+                                    });
+
+                                    let widget_items: Vec<ArtifactGalleryItemWidget> = resolved
+                                        .iter()
+                                        .map(|a| ArtifactGalleryItemWidget {
+                                            artifact_id: a.id.clone(),
+                                            project_id: a.project_id.to_string(),
+                                            title: a.title.clone(),
+                                            caption: a.caption.clone(),
+                                            artifact_kind: a.kind.as_str().to_string(),
+                                            mime_type: a.mime_type.clone(),
+                                            url: a.content_url(),
+                                            size_bytes: a.size_bytes,
+                                            source_kind: a.source_kind.as_str().to_string(),
+                                            retention: a.retention.policy_name().to_string(),
+                                            expires_at: a.expires_at.map(|t| t.to_rfc3339()),
+                                            duration_ms: a.duration_ms,
+                                        })
+                                        .collect();
+                                    let gallery = ArtifactGalleryWidget {
+                                        project_id: pid.to_string(),
+                                        title: gallery_title.clone(),
+                                        summary: summary_text,
+                                        artifacts: widget_items,
+                                    };
+                                    let mut facts = OutboundFacts::default()
+                                        .with_subject(gallery_title.clone())
+                                        .with_fact(body_note.clone());
+                                    if any_ephemeral {
+                                        facts = facts.with_fact(
+                                            "Ephemeral captures automatically purge unless saved/pinned in the interactive card below.",
+                                        );
+                                    }
+                                    let item = OutboundItem::progress_report(
+                                        format!("project:{pid}"),
+                                        body_note,
+                                    )
+                                    .with_lane("project")
+                                    .with_destination(pub_dest)
+                                    .with_project(pid.to_string())
+                                    .with_burst(bid)
+                                    .with_source_message_ids(src_msg_ids)
+                                    .with_batchable(false)
+                                    .with_facts(facts)
+                                    .with_title(gallery_title)
+                                    .with_widget(ChatWidget::ArtifactGallery(gallery));
+
+                                    match outbound.publish(item).await {
+                                        Ok(msg_id) => {
+                                            let ids_joined = resolved
+                                                .iter()
+                                                .map(|a| a.id.as_str())
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            let warn_suffix = if warnings.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" Warnings: {}", warnings.join("; "))
+                                            };
+                                            Ok(ToolOutput::text(format!(
+                                                "Shared {} artifact(s) [{ids_joined}] in an interactive Chat gallery ({msg_id}).{warn_suffix}",
+                                                resolved.len()
+                                            )))
+                                        }
+                                        Err(e) => Ok(ToolOutput::error(format!(
+                                            "share_artifact(publish) failed: {e}"
+                                        ))),
+                                    }
+                                }
+                                other => Ok(ToolOutput::error(format!(
+                                    "unknown share_artifact action '{other}' (expected publish|list|pin|unpin|retain|delete|purge)"
+                                ))),
+                            }
+                        }
+                    },
+                );
+            }
         }
 
         if tool_scope == PmToolScope::Full && self.workers.is_some() && self.outbound.is_some() {

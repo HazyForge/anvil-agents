@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use crate::error::Result;
 use crate::types::{
     AgentProfile, GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord, KbDoc,
-    NewHarnessEvent, NewWorkItem, Project, ProjectId, ProjectProperties, ProjectSnapshot,
-    ProjectStack, ScheduledTask, StackLease, TrackedThread, WorkItem, WorkItemId,
+    NewHarnessEvent, NewWorkItem, Project, ProjectArtifact, ProjectId, ProjectProperties,
+    ProjectSnapshot, ProjectStack, ScheduledTask, StackLease, TrackedThread, WorkItem, WorkItemId,
 };
 
 /// Swappable database adapter for projects and per-project job stacks.
@@ -206,6 +206,39 @@ pub trait ProjectStore: Send + Sync {
 
     /// Assemble the global [`GlobalProjectContext`] across all tracked projects (most recently active first).
     async fn global_context(&self, recent_terminal_limit: usize) -> Result<GlobalProjectContext>;
+
+    /// Persist or update a first-class [`ProjectArtifact`] (image, video, audio, document).
+    async fn upsert_artifact(&self, _artifact: &ProjectArtifact) -> Result<()> {
+        Ok(())
+    }
+
+    /// Fetch a single [`ProjectArtifact`] by `(project_id, artifact_id)`.
+    async fn get_artifact(
+        &self,
+        _project_id: &ProjectId,
+        _artifact_id: &str,
+    ) -> Result<Option<ProjectArtifact>> {
+        Ok(None)
+    }
+
+    /// List [`ProjectArtifact`]s (newest first) for one project or across all projects (`None`).
+    async fn list_artifacts(
+        &self,
+        _project_id: Option<&ProjectId>,
+        _include_purged: bool,
+        _limit: usize,
+    ) -> Result<Vec<ProjectArtifact>> {
+        Ok(Vec::new())
+    }
+
+    /// Permanently remove a [`ProjectArtifact`] metadata row (returns `true` if one existed).
+    async fn delete_artifact(
+        &self,
+        _project_id: &ProjectId,
+        _artifact_id: &str,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Swappable adapter for per-project knowledge base documents (local `.md` files first).

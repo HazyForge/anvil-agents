@@ -738,6 +738,59 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_node: Option<String>,
     },
+    /// List first-class project media artifacts (images, videos, audio, documents) for one
+    /// project or across all projects (`project_id = None`).
+    ListProjectArtifacts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default)]
+        include_purged: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// Fetch metadata and canonical host path for a single project artifact.
+    GetProjectArtifact {
+        project_id: String,
+        artifact_id: String,
+    },
+    /// Ingest a local file into a project's dedicated artifact storage with retention metadata.
+    RegisterProjectArtifact {
+        project_id: String,
+        source_path: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_id: Option<String>,
+        #[serde(default)]
+        requested_by_user: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retention: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
+    /// Update an artifact's retention policy (`"pinned"`, `"retained"`, `"ephemeral"`).
+    SetArtifactRetention {
+        project_id: String,
+        artifact_id: String,
+        retention: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
+    /// Permanently delete a project artifact file and metadata row.
+    DeleteProjectArtifact {
+        project_id: String,
+        artifact_id: String,
+    },
+    /// Immediately run the retention & quota purge sweeper for one project or all projects.
+    PurgeExpiredArtifacts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
     FireProjectSignal {
         project_id: String,
         /// `"listener"`, `"timer"`, `"scheduler"`, or `"agent"`.
