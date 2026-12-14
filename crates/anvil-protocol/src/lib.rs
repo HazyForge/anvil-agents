@@ -70,6 +70,7 @@ pub use peer::{
     ReplicatedKbDoc, SharedHostPoolDto, SubscriptionQuotaDto, SubscriptionQuotasSnapshot,
     TelemetryThresholdBreach, TelemetryWatchConfig, WorkspaceDirtyFile, WorkspaceSyncConflictDto,
     WorkspaceSyncConflictFileDto, WorkspaceSyncResolution, compute_disk_space_stats,
+    is_short_burst_quota_window_id, is_short_burst_quota_window_kind, is_weekly_quota_window_kind,
 };
 pub use profiles::{
     BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, ProfileCatalogDto,

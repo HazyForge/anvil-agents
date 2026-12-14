@@ -2017,6 +2017,98 @@ async fn daily_quota_usage_rollup_tracks_burn_deltas_resets_and_model_tokens() {
 }
 
 #[tokio::test]
+async fn five_hour_windows_are_omitted_from_pace_insights_when_healthy_and_flagged_only_when_low() {
+    use anvil_protocol::{QuotaWindowDto, SubscriptionQuotaDto, SubscriptionQuotasSnapshot};
+    use anvil_runtime::DaemonStore;
+    use std::collections::BTreeMap;
+
+    let store = DaemonStore::open_in_memory().expect("in-memory daemon store");
+    let mk_snap = |weekly_rem: f64, five_h_rem: f64| SubscriptionQuotasSnapshot {
+        fetched_at: chrono::Utc::now().to_rfc3339(),
+        cached: false,
+        subscriptions: vec![SubscriptionQuotaDto {
+            provider: "google-ai-ultra".into(),
+            display_name: "Antigravity · Gemini Models".into(),
+            harnesses: vec!["agy".into()],
+            plan: Some("Google AI Ultra".into()),
+            account: None,
+            source_node: "ubuntu-wsl".into(),
+            status: "ok".into(),
+            windows: vec![
+                QuotaWindowDto {
+                    id: "gemini-weekly".into(),
+                    label: "Gemini Models (Weekly)".into(),
+                    window: "weekly".into(),
+                    remaining_percent: weekly_rem,
+                    used_percent: 100.0 - weekly_rem,
+                    metered: true,
+                    resets_at: Some((chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339()),
+                    reset_after_secs: Some(172_800),
+                    limit_dollars: None,
+                    used_dollars: None,
+                    remaining_dollars: None,
+                    note: None,
+                },
+                QuotaWindowDto {
+                    id: "gemini-5h".into(),
+                    label: "Gemini Models (5h)".into(),
+                    window: "5h".into(),
+                    remaining_percent: five_h_rem,
+                    used_percent: 100.0 - five_h_rem,
+                    metered: true,
+                    resets_at: Some((chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339()),
+                    reset_after_secs: Some(10_800),
+                    limit_dollars: None,
+                    used_dollars: None,
+                    remaining_dollars: None,
+                    note: None,
+                },
+            ],
+            credits_balance: None,
+            model_availability: BTreeMap::new(),
+            pool_note: None,
+            error: None,
+            fetched_at: chrono::Utc::now().to_rfc3339(),
+        }],
+    };
+
+    // 1. Healthy 5h (98%) + healthy weekly (92%):
+    //    Only weekly appears in pace_insights with projected_unspent_at_reset_percent; healthy 5h is omitted!
+    let snap_healthy = mk_snap(92.0, 98.0);
+    store.record_quota_snapshot(&snap_healthy, 30).unwrap();
+    let analytics_healthy = store
+        .build_daily_usage_analytics(&snap_healthy, 20.0, 7)
+        .expect("analytics healthy");
+    assert_eq!(analytics_healthy.pace_insights.len(), 1);
+    assert_eq!(analytics_healthy.pace_insights[0].window_id, "gemini-weekly");
+    assert!(analytics_healthy.pace_insights[0].projected_unspent_at_reset_percent.is_some());
+    assert!(analytics_healthy.pace_insights[0].above_reserve_floor);
+
+    // 2. Low 5h (12% < 20% reserve floor) + healthy weekly (92%):
+    //    Low 5h DOES appear as a guardrail with above_reserve_floor=false and projected_unspent=None!
+    let snap_low_5h = mk_snap(92.0, 12.0);
+    store.record_quota_snapshot(&snap_low_5h, 30).unwrap();
+    let analytics_low = store
+        .build_daily_usage_analytics(&snap_low_5h, 20.0, 7)
+        .expect("analytics low 5h");
+    assert_eq!(analytics_low.pace_insights.len(), 2);
+    let low_5h = analytics_low
+        .pace_insights
+        .iter()
+        .find(|p| p.window_id == "gemini-5h")
+        .expect("low 5h guardrail must appear");
+    assert!(!low_5h.above_reserve_floor);
+    assert_eq!(
+        low_5h.projected_unspent_at_reset_percent, None,
+        "5h window must NEVER have projected_unspent_at_reset_percent"
+    );
+    assert!(
+        !snap_low_5h.subscriptions[0].has_consumable_headroom(20.0),
+        "provider with low 5h guard must not be counted as having consumable headroom"
+    );
+}
+
+#[tokio::test]
 async fn global_goals_preflight_veto_and_execute_now_pin_required_harness() {
     use anvil_categorizer::{
         AgentWakeRequest, CategorizerEvent, ProjectFloorTrigger, ProjectOrganizeRequest,

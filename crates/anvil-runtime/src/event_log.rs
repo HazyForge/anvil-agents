@@ -2657,6 +2657,14 @@ impl DaemonStore {
                 continue;
             }
             for w in &sub.windows {
+                // Short-burst (5h) windows are strictly low-headroom switch-away guardrails —
+                // NEVER consumption targets. Omit healthy 5h windows from pace insights entirely,
+                // and surface a 5h window ONLY when it drops below the reserve floor so Goal
+                // Director and dashboards know to switch to another provider.
+                if w.metered && w.is_short_burst_window() && w.remaining_percent >= reserve_floor_percent {
+                    continue;
+                }
+
                 let (today_burn, avg_daily_burn, projected_unspent, above_reserve_floor) =
                     if !w.metered {
                         (0.0, 0.0, None, w.remaining_percent > 0.0)
@@ -2675,8 +2683,8 @@ impl DaemonStore {
                             .map(|d| d.estimated_used_delta_percent)
                             .unwrap_or(0.0);
                         let avg_daily_burn = if matching_7d.is_empty() {
-                            // Cold-start estimate from the current window's used_percent when no multi-day history exists yet.
-                            if w.window == "weekly" || w.window == "7d" {
+                            // Cold-start estimate from the current weekly window's used_percent when no multi-day history exists yet.
+                            if w.is_weekly_reset_window() {
                                 if let Some(secs) = w.reset_after_secs {
                                     let elapsed_days = ((7.0 * 86_400.0 - secs as f64).max(3600.0))
                                         / 86_400.0;
@@ -2695,17 +2703,25 @@ impl DaemonStore {
                             ((sum / matching_7d.len() as f64) * 10.0).round() / 10.0
                         };
 
-                        let projected_unspent = w.reset_after_secs.map(|secs| {
-                            let days_left = secs as f64 / 86_400.0;
-                            let expected_more_burn = avg_daily_burn * days_left;
-                            (((w.remaining_percent - expected_more_burn).max(0.0)) * 10.0).round()
-                                / 10.0
-                        });
+                        // Only metered weekly resetting windows have "use-it-or-lose-it" unspent
+                        // quota projections before reset; 5h burst guards and non-weekly buckets
+                        // must NEVER project unused-at-reset burn urgency.
+                        let projected_unspent = if w.is_weekly_reset_window() {
+                            w.reset_after_secs.map(|secs| {
+                                let days_left = secs as f64 / 86_400.0;
+                                let expected_more_burn = avg_daily_burn * days_left;
+                                (((w.remaining_percent - expected_more_burn).max(0.0)) * 10.0)
+                                    .round()
+                                    / 10.0
+                            })
+                        } else {
+                            None
+                        };
                         (
                             (today_burn * 10.0).round() / 10.0,
                             avg_daily_burn,
                             projected_unspent,
-                            w.remaining_percent > reserve_floor_percent,
+                            w.remaining_percent >= reserve_floor_percent,
                         )
                     };
 

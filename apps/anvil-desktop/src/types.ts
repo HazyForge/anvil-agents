@@ -447,6 +447,7 @@ export interface QuotaWindowDto {
   window: string;
   remaining_percent: number;
   used_percent: number;
+  metered?: boolean;
   reset_after_secs?: number | null;
   resets_at?: string | null;
   note?: string | null;
@@ -620,6 +621,7 @@ export interface ProviderPaceInsightDto {
   window_kind: string;
   remaining_percent: number;
   used_percent: number;
+  metered?: boolean;
   resets_at?: string | null;
   reset_after_secs?: number | null;
   today_burn_percent: number;

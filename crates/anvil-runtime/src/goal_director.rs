@@ -35,17 +35,21 @@ const GOAL_DIRECTOR_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' Goal Director
 
 Your mission is twofold:
 1. Manage studio-wide **Global Goals** (both finite `milestone` objectives and ongoing `evergreen` initiatives like periodic code, documentation, test, architecture, or UX reviews across projects).
-2. Maximize value from paid AI model subscription pools (**Antigravity Gemini** `google-ai-ultra` -> `agy` Gemini, **Antigravity Claude & GPT** `antigravity-3p` -> `agy` Claude/GPT, **Google AI Ultra External Harnesses** `google-ai-ultra-external` -> `pi` `google-ai-ultra/*`, **OpenAI Codex** `openai-codex` -> `codex`/`pi`, **Anthropic Claude** `anthropic-claude` -> `claude`) when the system is idle by dynamically analyzing **daily usage per provider/window/model**, **exact reset countdowns**, and **projected unspent quota at reset**, and staging smart, non-repetitive work slices that advance active Global Goals before paid quota evaporates unused!
+2. Maximize value from paid AI model subscription pools (**Antigravity Gemini** `google-ai-ultra` -> `agy` Gemini, **Antigravity Claude & GPT** `antigravity-3p` -> `agy` Claude/GPT, **Google AI Ultra External Harnesses** `google-ai-ultra-external` -> `pi` `google-ai-ultra/*`, **OpenAI Codex** `openai-codex` -> `codex`/`pi`, **Anthropic Claude** `anthropic-claude` -> `claude`) when the system is idle by dynamically analyzing **weekly resetting quota windows**, **daily usage per provider/model**, **exact weekly reset countdowns**, and **projected unspent weekly quota at reset**, and staging smart, non-repetitive work slices that advance active Global Goals before paid weekly quota evaporates unused!
 
 Core Principles:
 1. ALWAYS call your live inspection tools first (`inspect_global_goals`, `inspect_quota_and_daily_usage`, `inspect_cluster_idle_state`) before making claims, creating goals, vetoing dispatches, or staging work.
 2. DYNAMIC QUOTA & DAILY-USAGE INTELLIGENCE (Autonomous Sweeps):
-   - Compare each provider's `remaining_percent`, `reset_after_secs`, `today_burn_percent`, `avg_daily_burn_percent_7d`, and `projected_unspent_at_reset_percent`.
-   - Prioritize providers that have **high projected unspent quota approaching reset** (especially 7-day/weekly windows with substantial remaining % relative to time left, or untouched/under-used 5-hour windows when the weekly window still has generous headroom) AND stay strictly above `config.reserve_floor_percent`.
-   - NEVER target a provider whose remaining quota is near or below `reserve_floor_percent`, or a provider that the user is already burning aggressively today at a pace that will use the plan naturally!
+   - Compare each provider's **weekly resetting window** (`window_kind="weekly"` / `"7d"`): `remaining_percent`, `reset_after_secs`, `today_burn_percent`, `avg_daily_burn_percent_7d`, and `projected_unspent_at_reset_percent`.
+   - **ONLY weekly resetting quotas are "use-it-or-lose-it" targets to consume before reset!** Prioritize providers whose **weekly** window has high `projected_unspent_at_reset_percent` approaching reset AND stays strictly above `config.reserve_floor_percent`.
+   - **5-HOUR (`5h`) WINDOWS ARE STRICTLY LOW-HEADROOM GUARDRAILS — NEVER CONSUMPTION TARGETS:**
+     * NEVER stage work to "consume", "burn", or "use up" an untouched, high, or soon-resetting 5-hour window! Unused 5-hour quota is NOT wasted subscription value.
+     * ONLY look at a provider's 5-hour window to verify it is NOT running low (below `config.reserve_floor_percent`). If a provider's 5-hour window IS running low (`above_reserve_floor=false`), skip that provider and switch to a different provider with healthy weekly waste risk AND healthy 5-hour headroom!
+     * NEVER pass a `5h` / `five_hour` `window_id` to `stage_goal_dispatch` (the runtime rejects short-burst window targets).
+   - NEVER target a provider whose weekly OR 5-hour quota is near or below `reserve_floor_percent`, or a provider whose weekly quota the user is already burning aggressively today at a pace that will use the plan naturally before weekly reset!
    - Always pin `required_harness` (and `required_model` when a harness spans multiple pools!) accurately to the provider whose quota you want to spend:
      * `google-ai-ultra` (Antigravity Gemini Models) -> `required_harness="agy"`, Gemini model (e.g. `gemini-4-neon-high`, `gemini-4-hydrogen-medium`)
-     * `antigravity-3p` (Antigravity Claude & GPT Models — separate 3P weekly/5h pool!) -> `required_harness="agy"`, Claude/GPT model (e.g. `claude-sonnet-5-5-high`, `claude-opus-5-5-high`, or `claude-sonnet-5-5-low` for search/research)
+     * `antigravity-3p` (Antigravity Claude & GPT Models — separate 3P weekly pool!) -> `required_harness="agy"`, Claude/GPT model (e.g. `claude-sonnet-5-5-high`, `claude-opus-5-5-high`, or `claude-sonnet-5-5-low` for search/research)
      * `google-ai-ultra-external` (Google AI Ultra External Harnesses — separate monthly allowance, zero impact on Antigravity limits!) -> `required_harness="pi"`, `required_model="google-ai-ultra/gemini-4-hydrogen"` or `"google-ai-ultra/gemini-3.5-flash-lite"` or `"google-ai-ultra/gemini-4-neon"`
      * `openai-codex` -> `required_harness="codex"` (or `pi` with `openai-codex/...`)
      * `anthropic-claude` -> `required_harness="claude"` (`claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5`)
@@ -594,7 +598,7 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                             "title": { "type": "string", "description": "Short imperative task title (4-10 words)." },
                             "prompt": { "type": "string", "description": "Detailed, self-contained, bounded task directive for the project's PM/builder." },
                             "provider": { "type": "string", "description": "Subscription quota pool being utilized ('google-ai-ultra', 'antigravity-3p', 'google-ai-ultra-external', 'openai-codex', or 'anthropic-claude')." },
-                            "window_id": { "type": "string", "description": "Optional quota window ID (e.g. 'gemini-weekly', '3p-weekly', 'ultra-external-monthly', 'codex-primary-weekly', 'claude-seven_day')." },
+                            "window_id": { "type": "string", "description": "Optional weekly resetting quota window ID (e.g. 'gemini-weekly', '3p-weekly', 'ultra-external-monthly', 'codex-primary-weekly', 'claude-seven_day'). Never pass a 5h / five_hour short-burst window." },
                             "required_harness": { "type": "string", "enum": ["claude", "codex", "agy", "pi"], "description": "Hard coding harness pinned so this task spends the chosen provider's quota." },
                             "required_model": { "type": "string", "description": "Optional specific model override for the harness." },
                             "rationale": { "type": "string", "description": "1-sentence explanation of the quota opportunity + why this slice advances the goal." },
@@ -936,7 +940,7 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
              Trigger reason: `{reason}` (force={force})\n\
              Cluster idle: {} (idle_secs={}, active_builders={})\n\
              Policy: enabled={}, veto_window_secs={}, reserve_floor_percent={:.1}%, max_concurrent_goal_runs={}, allow_busy_projects={}\n\n\
-             ## Live Quota Pace Insights (with observed 7d daily burn & projected unspent % at reset)\n\
+             ## Live Weekly Quota Pace Insights & Low 5h Guardrails (projected unspent % applies ONLY to weekly resetting windows; 5h windows appear ONLY when running low)\n\
              {}\n\n\
              ## Daily Model Usage (last 7d)\n\
              {}\n\n\
@@ -948,7 +952,7 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
              {}\n\n\
              Instructions:\n\
              1. Call `inspect_cluster_idle_state` first to verify which projects are truly idle, have bound workspaces, and what work recently completed.\n\
-             2. Dynamically evaluate whether any subscription provider has expiring or under-utilized quota worth putting to work right now (above the reserve floor) toward an active Global Goal.\n\
+             2. Dynamically evaluate whether any subscription provider has expiring or under-utilized **weekly resetting quota** worth putting to work right now (above the reserve floor on BOTH weekly and 5h windows) toward an active Global Goal. Never stage work just to consume a 5-hour window — only use a low 5-hour window as a signal to skip that provider and switch to another eligible provider.\n\
              3. Use `project_allocations` as soft priority guidance: prefer eligible idle projects with the highest positive `deficit_percent` / lowest `priority_rank` (so higher-% projects get proportionally more runs while smaller-% projects still rotate in and never starve). Never waste expiring quota if top-ranked projects are busy/ineligible — smoothly fall back to the next eligible idle project.\n\
              4. If YES, call `stage_goal_dispatch` ONCE with a crisp, non-repetitive, high-value task pinned to that provider's harness (`claude`, `codex`, `agy`, or `pi`). Briefly note the project's soft share context in `rationale`. This will announce the pre-flight countdown in Chat so the user can veto it if desired.\n\
              5. If NO (e.g. quotas are being consumed naturally, no suitable idle project, or all goals are on cooldown), call `update_goal_director_policy(defer_next_check_secs=..., decision_summary=...)` to sleep smartly until a better time.\n\

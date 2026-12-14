@@ -1,6 +1,69 @@
 import React, { useState } from "react";
-import type { ClusterResourcesSnapshot, SubscriptionQuotasSnapshot } from "../types";
+import type { ClusterResourcesSnapshot, QuotaWindowDto, SubscriptionQuotasSnapshot } from "../types";
 import { RefreshIcon, XIcon } from "./AnvilIcon";
+
+export function isShortBurstQuotaWindow(windowKind?: string | null, windowId?: string | null): boolean {
+  const kind = (windowKind ?? "").trim().toLowerCase();
+  if (kind === "5h" || kind === "five_hour" || kind === "5-hour" || kind === "5_hour") {
+    return true;
+  }
+  if (/^\d+h$/.test(kind)) {
+    const hours = Number.parseInt(kind.slice(0, -1), 10);
+    if (hours > 0 && hours < 24) return true;
+  }
+  if (/^\d+m$/.test(kind)) {
+    const mins = Number.parseInt(kind.slice(0, -1), 10);
+    if (mins > 0) return true;
+  }
+  const id = (windowId ?? "").trim().toLowerCase();
+  return (
+    id === "5h" ||
+    id === "five_hour" ||
+    id.endsWith("-5h") ||
+    id.endsWith("_5h") ||
+    id.includes("five_hour") ||
+    id.includes("5-hour") ||
+    id.includes("5_hour")
+  );
+}
+
+export function pickCompactQuotaWindow(
+  windows: QuotaWindowDto[],
+  lowGuardPct = 20
+): { window: QuotaWindowDto; isLowBurst: boolean } | null {
+  const metered = windows.filter((w) => w.metered !== false);
+  if (metered.length === 0) return null;
+  const pickMin = (list: QuotaWindowDto[]): QuotaWindowDto | null =>
+    list.length === 0
+      ? null
+      : list.reduce((min, w) => (w.remaining_percent < min.remaining_percent ? w : min), list[0]);
+
+  const weeklyMin = pickMin(
+    metered.filter((w) => {
+      const k = w.window.trim().toLowerCase();
+      return k === "weekly" || k === "7d";
+    })
+  );
+  const otherLongMin = pickMin(
+    metered.filter((w) => {
+      const k = w.window.trim().toLowerCase();
+      return !isShortBurstQuotaWindow(w.window, w.id) && k !== "weekly" && k !== "7d";
+    })
+  );
+  const primaryLong = weeklyMin ?? otherLongMin;
+  const lowBurstMin = pickMin(
+    metered.filter((w) => isShortBurstQuotaWindow(w.window, w.id) && w.remaining_percent < lowGuardPct)
+  );
+  if (primaryLong && lowBurstMin) {
+    return lowBurstMin.remaining_percent < primaryLong.remaining_percent
+      ? { window: lowBurstMin, isLowBurst: true }
+      : { window: primaryLong, isLowBurst: false };
+  }
+  if (lowBurstMin) return { window: lowBurstMin, isLowBurst: true };
+  if (primaryLong) return { window: primaryLong, isLowBurst: false };
+  const fallback = pickMin(metered);
+  return fallback ? { window: fallback, isLowBurst: false } : null;
+}
 
 interface QuotasModalProps {
   open: boolean;
@@ -113,24 +176,32 @@ export const QuotasModal: React.FC<QuotasModalProps> = ({
                     </div>
                     {sub.error && <div className="probe-line warn">{sub.error}</div>}
                     {(sub.windows ?? []).map((w) => {
+                      const isMetered = w.metered !== false;
+                      const isBurst = isMetered && isShortBurstQuotaWindow(w.window, w.id);
+                      const isLowBurst = isBurst && w.remaining_percent < 20;
                       const rem = Math.max(0, Math.min(100, w.remaining_percent));
                       return (
                         <div key={w.id} className="meter-row">
                           <div className="meter-labels">
-                            <span>{w.label}</span>
+                            <span>
+                              {w.label}
+                              {isBurst ? (isLowBurst ? " · 5h low (switch)" : " · burst guard") : ""}
+                            </span>
                             <span className="mono-val">
-                              {Math.round(rem)}% left
+                              {isMetered ? `${Math.round(rem)}% left` : "Active Pool"}
                               {formatReset(w.reset_after_secs, w.resets_at)
                                 ? ` · ${formatReset(w.reset_after_secs, w.resets_at)}`
                                 : ""}
                             </span>
                           </div>
-                          <div className="meter-track">
-                            <div
-                              className={`meter-fill tone-${barTone(rem)}`}
-                              style={{ width: `${rem}%` }}
-                            />
-                          </div>
+                          {isMetered && (
+                            <div className="meter-track">
+                              <div
+                                className={`meter-fill tone-${barTone(rem)}`}
+                                style={{ width: `${rem}%` }}
+                              />
+                            </div>
+                          )}
                         </div>
                       );
                     })}

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { bridgeApi } from "./client";
+import { isShortBurstQuotaWindow } from "./QuotasResourcesModal";
 import type {
   GlobalGoalDto,
   GlobalGoalKind,
@@ -1082,10 +1083,10 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
         );
       })()}
 
-      {/* Daily Quota Pace & Per-Model Usage */}
+      {/* Weekly Quota Pace & Per-Model Usage */}
       <div className="card">
         <div className="card-title">
-          <span>Daily Quota Burn &amp; Model Usage (7d)</span>
+          <span>Weekly Quota Pace &amp; Model Usage (7d)</span>
         </div>
         {pace.length === 0 ? (
           <div style={{ fontSize: 11, color: "#64748b" }}>
@@ -1093,11 +1094,14 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 8 }}>
-            {pace.map((p) => (
+            {pace.map((p) => {
+              const isLowBurst = p.metered !== false && isShortBurstQuotaWindow(p.window_kind, p.window_id);
+              return (
               <div
                 key={`${p.provider}:${p.window_id}`}
                 style={{
-                  border: "1px solid #e2e8f0",
+                  border: isLowBurst ? "1px solid #fecaca" : "1px solid #e2e8f0",
+                  background: isLowBurst ? "#fef2f2" : undefined,
                   borderRadius: 6,
                   padding: "6px 8px",
                   fontSize: 11,
@@ -1115,7 +1119,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                     {p.display_name} · {p.window_label}
                   </strong>
                   <span style={{ textAlign: "right", whiteSpace: "nowrap", flexShrink: 0 }}>
-                    <strong>
+                    <strong style={{ color: isLowBurst ? "#b91c1c" : undefined }}>
                       {p.metered === false ? "Active Pool" : `${Math.round(p.remaining_percent)}% left`}
                     </strong>
                     {typeof p.reset_after_secs === "number" && p.reset_after_secs > 0 && (
@@ -1125,9 +1129,11 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                     )}
                   </span>
                 </div>
-                <div style={{ color: "#475569", marginTop: 2 }}>
+                <div style={{ color: isLowBurst ? "#991b1b" : "#475569", marginTop: 2 }}>
                   {p.metered === false ? (
                     <>Separate monthly external-harness allowance (unmetered by API; tracked in token ledger)</>
+                  ) : isLowBurst ? (
+                    <>5h burst limit running low — switch to another provider until reset (not a consumption target)</>
                   ) : (
                     <>
                       Today: <strong>{p.today_burn_percent.toFixed(1)}%</strong> · 7d avg:{" "}
@@ -1152,7 +1158,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   )}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
 

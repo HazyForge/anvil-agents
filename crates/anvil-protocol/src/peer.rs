@@ -719,6 +719,54 @@ pub struct PeerFsDiffResponse {
     pub error: Option<String>,
 }
 
+/// Returns `true` if `window_kind` denotes a weekly resetting quota window (`"weekly"`, `"7d"`).
+///
+/// Weekly resetting windows represent long-horizon subscription capacity that expires unused at
+/// reset and are therefore the only metered windows evaluated for idle-time consumption pacing.
+pub fn is_weekly_quota_window_kind(window_kind: &str) -> bool {
+    let w = window_kind.trim().to_ascii_lowercase();
+    w == "weekly" || w == "7d"
+}
+
+/// Returns `true` if `window_kind` denotes a short rolling burst/session rate-limit window
+/// (such as `"5h"`, `"five_hour"`, or any sub-day `<1..23>h` / `<N>m` window).
+///
+/// Short burst windows are strictly low-headroom guardrails (switch to another provider when
+/// running low) and MUST NEVER be treated as quota to consume before reset.
+pub fn is_short_burst_quota_window_kind(window_kind: &str) -> bool {
+    let w = window_kind.trim().to_ascii_lowercase();
+    if matches!(w.as_str(), "5h" | "five_hour" | "5-hour" | "5_hour") {
+        return true;
+    }
+    if let Some(num) = w.strip_suffix('h')
+        && let Ok(hours) = num.parse::<u64>()
+        && hours > 0
+        && hours < 24
+    {
+        return true;
+    }
+    if let Some(num) = w.strip_suffix('m')
+        && let Ok(mins) = num.parse::<u64>()
+        && mins > 0
+    {
+        return true;
+    }
+    false
+}
+
+/// Defense-in-depth check identifying short-burst window IDs (e.g. `"gemini-5h"`, `"3p-5h"`,
+/// `"claude-five_hour"`, `"codex-primary-5h"`).
+pub fn is_short_burst_quota_window_id(window_id: &str) -> bool {
+    let id = window_id.trim().to_ascii_lowercase();
+    id == "5h"
+        || id == "five_hour"
+        || id.ends_with("-5h")
+        || id.ends_with("_5h")
+        || id.contains("five_hour")
+        || id.contains("5-hour")
+        || id.contains("5_hour")
+}
+
 /// One time-window quota bucket (e.g. 5-hour or 7-day rolling quota) for a subscription provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindowDto {
@@ -749,6 +797,18 @@ pub struct QuotaWindowDto {
     pub remaining_dollars: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+impl QuotaWindowDto {
+    /// Whether this bucket is a weekly resetting quota window (`"weekly"` / `"7d"`).
+    pub fn is_weekly_reset_window(&self) -> bool {
+        is_weekly_quota_window_kind(&self.window)
+    }
+
+    /// Whether this bucket is a short-horizon burst/session rate limit (e.g. `"5h"` / `"five_hour"`).
+    pub fn is_short_burst_window(&self) -> bool {
+        is_short_burst_quota_window_kind(&self.window) || is_short_burst_quota_window_id(&self.id)
+    }
 }
 
 /// Live read-only quota snapshot for one signed-in AI subscription pool (strictly secret-safe).
@@ -787,6 +847,84 @@ pub struct SubscriptionQuotaDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub fetched_at: String,
+}
+
+impl SubscriptionQuotaDto {
+    /// Select the primary metered window for compact summaries (pills, node badges, prompt summaries).
+    ///
+    /// Prefers weekly resetting windows and ignores healthy short-burst (`5h`) windows. A short-burst
+    /// window is surfaced ONLY when it is running low (`remaining_percent < low_guard_percent`) and
+    /// tighter than the weekly window (signaling that work should switch to another provider), or as a
+    /// last-resort fallback when the provider exposes no non-burst metered windows at all.
+    ///
+    /// Returns `(window, is_low_burst_guard)`.
+    pub fn compact_summary_window(
+        &self,
+        low_guard_percent: f64,
+    ) -> Option<(&QuotaWindowDto, bool)> {
+        let min_by_rem = |a: &&QuotaWindowDto, b: &&QuotaWindowDto| {
+            a.remaining_percent.total_cmp(&b.remaining_percent)
+        };
+        let weekly_min = self
+            .windows
+            .iter()
+            .filter(|w| w.metered && w.is_weekly_reset_window())
+            .min_by(min_by_rem);
+        let other_long_min = self
+            .windows
+            .iter()
+            .filter(|w| w.metered && !w.is_short_burst_window() && !w.is_weekly_reset_window())
+            .min_by(min_by_rem);
+        let primary_long = weekly_min.or(other_long_min);
+        let low_burst_min = self
+            .windows
+            .iter()
+            .filter(|w| {
+                w.metered && w.is_short_burst_window() && w.remaining_percent < low_guard_percent
+            })
+            .min_by(min_by_rem);
+
+        match (primary_long, low_burst_min) {
+            (Some(long_w), Some(burst_w)) => {
+                if burst_w.remaining_percent < long_w.remaining_percent {
+                    Some((burst_w, true))
+                } else {
+                    Some((long_w, false))
+                }
+            }
+            (Some(long_w), None) => Some((long_w, false)),
+            (None, Some(burst_w)) => Some((burst_w, true)),
+            (None, None) => self
+                .windows
+                .iter()
+                .filter(|w| w.metered)
+                .min_by(min_by_rem)
+                .map(|w| (w, false)),
+        }
+    }
+
+    /// Whether this subscription currently has consumable headroom for Goal Director dispatches.
+    ///
+    /// Requires `status == "ok"`, ALL metered windows (weekly AND 5h burst guards) at or above
+    /// `reserve_floor_percent`, and at least one consumable long-horizon pool (a metered weekly
+    /// resetting window at or above `reserve_floor_percent`, or an active unmetered external pool).
+    /// A healthy 5h window alone NEVER counts as consumable headroom.
+    pub fn has_consumable_headroom(&self, reserve_floor_percent: f64) -> bool {
+        if self.status != "ok" {
+            return false;
+        }
+        if self
+            .windows
+            .iter()
+            .any(|w| w.metered && w.remaining_percent < reserve_floor_percent)
+        {
+            return false;
+        }
+        self.windows.iter().any(|w| {
+            (w.metered && w.is_weekly_reset_window() && w.remaining_percent >= reserve_floor_percent)
+                || (!w.metered && w.remaining_percent > 0.0)
+        })
+    }
 }
 
 /// Cluster-wide read-only snapshot of all configured subscription quotas.
@@ -1338,4 +1476,125 @@ pub struct PeerForwardResponse {
     pub handled_by: NodeId,
     pub term: u64,
     pub response: DaemonWireFrame,
+}
+
+#[cfg(test)]
+mod quota_window_tests {
+    use super::*;
+
+    fn mk_win(id: &str, window: &str, rem: f64, metered: bool) -> QuotaWindowDto {
+        QuotaWindowDto {
+            id: id.into(),
+            label: id.into(),
+            window: window.into(),
+            remaining_percent: rem,
+            used_percent: 100.0 - rem,
+            metered,
+            resets_at: None,
+            reset_after_secs: None,
+            limit_dollars: None,
+            used_dollars: None,
+            remaining_dollars: None,
+            note: None,
+        }
+    }
+
+    fn mk_sub(windows: Vec<QuotaWindowDto>) -> SubscriptionQuotaDto {
+        SubscriptionQuotaDto {
+            provider: "anthropic-claude".into(),
+            display_name: "Anthropic Claude".into(),
+            harnesses: vec!["claude".into()],
+            plan: Some("max".into()),
+            account: None,
+            source_node: "ubuntu-wsl".into(),
+            status: "ok".into(),
+            windows,
+            credits_balance: None,
+            model_availability: BTreeMap::new(),
+            pool_note: None,
+            error: None,
+            fetched_at: "2026-12-14T22:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn classifies_weekly_vs_short_burst_windows() {
+        assert!(is_weekly_quota_window_kind("weekly"));
+        assert!(is_weekly_quota_window_kind("7d"));
+        assert!(!is_weekly_quota_window_kind("5h"));
+        assert!(!is_weekly_quota_window_kind("monthly"));
+
+        assert!(is_short_burst_quota_window_kind("5h"));
+        assert!(is_short_burst_quota_window_kind("five_hour"));
+        assert!(is_short_burst_quota_window_kind("3h"));
+        assert!(is_short_burst_quota_window_kind("30m"));
+        assert!(!is_short_burst_quota_window_kind("weekly"));
+        assert!(!is_short_burst_quota_window_kind("7d"));
+        assert!(!is_short_burst_quota_window_kind("monthly"));
+
+        assert!(is_short_burst_quota_window_id("gemini-5h"));
+        assert!(is_short_burst_quota_window_id("claude-five_hour"));
+        assert!(!is_short_burst_quota_window_id("claude-seven_day"));
+    }
+
+    #[test]
+    fn compact_summary_ignores_healthy_5h_and_surfaces_low_5h_guard() {
+        // Healthy 5h (62%) must NOT override healthy weekly (88%).
+        let sub_healthy = mk_sub(vec![
+            mk_win("claude-seven_day", "weekly", 88.0, true),
+            mk_win("claude-five_hour", "5h", 62.0, true),
+        ]);
+        let (w, is_low_burst) = sub_healthy.compact_summary_window(20.0).unwrap();
+        assert_eq!(w.id, "claude-seven_day");
+        assert!(!is_low_burst);
+
+        // Low 5h (12% < 20%) MUST surface as a low-burst guard so we switch providers.
+        let sub_low_5h = mk_sub(vec![
+            mk_win("claude-seven_day", "weekly", 88.0, true),
+            mk_win("claude-five_hour", "5h", 12.0, true),
+        ]);
+        let (w, is_low_burst) = sub_low_5h.compact_summary_window(20.0).unwrap();
+        assert_eq!(w.id, "claude-five_hour");
+        assert!(is_low_burst);
+
+        // Low weekly (10%) with healthy 5h (95%) surfaces weekly (10%).
+        let sub_low_weekly = mk_sub(vec![
+            mk_win("claude-seven_day", "weekly", 10.0, true),
+            mk_win("claude-five_hour", "5h", 95.0, true),
+        ]);
+        let (w, is_low_burst) = sub_low_weekly.compact_summary_window(20.0).unwrap();
+        assert_eq!(w.id, "claude-seven_day");
+        assert!(!is_low_burst);
+    }
+
+    #[test]
+    fn consumable_headroom_requires_weekly_or_unmetered_pool_and_healthy_5h_guard() {
+        let both_healthy = mk_sub(vec![
+            mk_win("claude-seven_day", "weekly", 85.0, true),
+            mk_win("claude-five_hour", "5h", 65.0, true),
+        ]);
+        assert!(both_healthy.has_consumable_headroom(20.0));
+
+        // Low 5h blocks dispatch even when weekly is high -> switch to another provider.
+        let low_5h = mk_sub(vec![
+            mk_win("claude-seven_day", "weekly", 85.0, true),
+            mk_win("claude-five_hour", "5h", 12.0, true),
+        ]);
+        assert!(!low_5h.has_consumable_headroom(20.0));
+
+        // Low weekly blocks dispatch even when 5h is 100%.
+        let low_weekly = mk_sub(vec![
+            mk_win("claude-seven_day", "weekly", 15.0, true),
+            mk_win("claude-five_hour", "5h", 100.0, true),
+        ]);
+        assert!(!low_weekly.has_consumable_headroom(20.0));
+
+        // Healthy 5h alone (no weekly window) is NEVER consumable headroom.
+        let five_hour_only = mk_sub(vec![mk_win("codex-5h", "5h", 100.0, true)]);
+        assert!(!five_hour_only.has_consumable_headroom(20.0));
+
+        // Unmetered separate monthly pool remains eligible.
+        let unmetered = mk_sub(vec![mk_win("ultra-external-monthly", "monthly", 100.0, false)]);
+        assert!(unmetered.has_consumable_headroom(20.0));
+    }
 }

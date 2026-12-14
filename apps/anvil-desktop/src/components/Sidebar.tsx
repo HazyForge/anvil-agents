@@ -10,6 +10,7 @@ import {
   SearchIcon,
   SettingsIcon,
 } from "./AnvilIcon";
+import { pickCompactQuotaWindow } from "./QuotasModal";
 
 interface SidebarProps {
   snapshot: DesktopSnapshot;
@@ -34,16 +35,26 @@ function formatCompactQuota(quotas?: SubscriptionQuotasSnapshot | null): string 
   for (const sub of subs) {
     const windows = sub.windows ?? [];
     if (sub.status !== "ok" || windows.length === 0) continue;
-    const minRem = windows.reduce((acc, w) => Math.min(acc, w.remaining_percent), 100);
     const short =
       sub.provider === "google-ai-ultra"
         ? "G"
-        : sub.provider === "openai-codex"
-          ? "O"
-          : sub.provider === "anthropic-claude"
-            ? "C"
-            : sub.provider.slice(0, 1).toUpperCase();
-    parts.push(`${short} ${Math.round(minRem)}%`);
+        : sub.provider === "antigravity-3p"
+          ? "3P"
+          : sub.provider === "google-ai-ultra-external"
+            ? "EXT"
+            : sub.provider === "openai-codex"
+              ? "O"
+              : sub.provider === "anthropic-claude"
+                ? "C"
+                : sub.provider.slice(0, 1).toUpperCase();
+    const picked = pickCompactQuotaWindow(windows, 20);
+    if (picked) {
+      parts.push(
+        `${short} ${Math.round(picked.window.remaining_percent)}%${picked.isLowBurst ? " (5h!)" : ""}`
+      );
+    } else {
+      parts.push(`${short} ✓`);
+    }
   }
   return parts.length > 0 ? `Quota · ${parts.join(" · ")}` : "Quotas & Nodes";
 }

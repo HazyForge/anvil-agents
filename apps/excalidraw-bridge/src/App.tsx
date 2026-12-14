@@ -9,7 +9,11 @@ import { AdoptRepoModal } from "./AdoptRepoModal";
 import { ProfilesModal } from "./ProfilesModal";
 import { DevicesSessionsModal } from "./DevicesSessionsModal";
 import { SyncConflictsModal } from "./SyncConflictsModal";
-import { QuotasResourcesModal, formatCompactQuotaPill } from "./QuotasResourcesModal";
+import {
+  QuotasResourcesModal,
+  formatCompactQuotaPill,
+  pickCompactQuotaWindow,
+} from "./QuotasResourcesModal";
 import {
   ClusterDoctorModal,
   CommandPalette,
@@ -2756,12 +2760,14 @@ export default function App() {
       if (qs.length === 0) return null;
       const parts = qs
         .map((q) => {
-          if (q.windows.length === 0) return null;
-          const lowest = Math.round(
-            q.windows.reduce((acc, w) => Math.min(acc, w.remaining_percent), 100)
-          );
+          if (q.status !== "ok" || q.windows.length === 0) return null;
           const short = q.display_name.split(" ")[0] || q.provider;
-          return `${short} ${lowest}%`;
+          const picked = pickCompactQuotaWindow(q.windows, 20);
+          if (!picked) {
+            return q.windows.some((w) => w.metered === false) ? `${short} active` : null;
+          }
+          const suffix = picked.isLowBurst ? " (5h!)" : "";
+          return `${short} ${Math.round(picked.window.remaining_percent)}%${suffix}`;
         })
         .filter((s): s is string => Boolean(s));
       return parts.length > 0 ? parts.slice(0, 3).join(" · ") : null;

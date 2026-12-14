@@ -3094,9 +3094,16 @@ impl AnvilRuntime {
     /// Project Managers and cluster agents can distribute read-only research and work across
     /// distinct pools (Antigravity Gemini, Antigravity Claude & GPT, Google AI Ultra External
     /// Harnesses, OpenAI Codex, Anthropic Claude) without extra network latency.
+    ///
+    /// Reports weekly / long-horizon resetting windows by default and surfaces short-burst (`5h`)
+    /// windows ONLY when they are running low (signaling agents to switch to another pool).
     pub async fn cached_quota_summary_line(&self) -> Option<String> {
         let guard = self.quota_cache.read().await;
         let (_, snap) = guard.as_ref()?;
+        let low_guard = self
+            .goal_director_config()
+            .reserve_floor_percent
+            .max(self.telemetry_watch_config().quota_remaining_warn_percent);
         let mut parts = Vec::new();
         for sub in &snap.subscriptions {
             if sub.status != "ok" {
@@ -3110,12 +3117,33 @@ impl AnvilRuntime {
                 "anthropic-claude" => "claude: claude-haiku-5-5 / sonnet / opus",
                 _ => sub.harnesses.first().map(String::as_str).unwrap_or("auto"),
             };
-            let metered_windows: Vec<String> = sub
+            let long_windows: Vec<String> = sub
                 .windows
                 .iter()
-                .filter(|w| w.metered)
+                .filter(|w| w.metered && !w.is_short_burst_window())
                 .map(|w| format!("{} {:.0}%", w.window, w.remaining_percent))
                 .collect();
+            let low_burst_windows: Vec<String> = sub
+                .windows
+                .iter()
+                .filter(|w| {
+                    w.metered && w.is_short_burst_window() && w.remaining_percent < low_guard
+                })
+                .map(|w| format!("{} {:.0}% LOW - switch pool", w.window, w.remaining_percent))
+                .collect();
+
+            let mut metered_windows = long_windows;
+            metered_windows.extend(low_burst_windows);
+            if metered_windows.is_empty() {
+                // Only fall back to non-low short-burst windows if the provider has zero long-horizon windows.
+                metered_windows = sub
+                    .windows
+                    .iter()
+                    .filter(|w| w.metered)
+                    .map(|w| format!("{} {:.0}%", w.window, w.remaining_percent))
+                    .collect();
+            }
+
             if !metered_windows.is_empty() {
                 parts.push(format!(
                     "{} [{}] ({})",
@@ -3799,16 +3827,40 @@ impl AnvilRuntime {
             .subscriptions
             .iter()
             .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&provider));
+        if let Some(ref wid) = window_id {
+            let explicit_burst = matching_sub
+                .and_then(|s| s.windows.iter().find(|w| w.id == *wid))
+                .map(|w| w.is_short_burst_window())
+                .unwrap_or_else(|| anvil_protocol::is_short_burst_quota_window_id(wid));
+            if explicit_burst {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "window `{wid}` on provider `{provider}` is a short-burst (5h) rate-limit guardrail, not a weekly resetting quota to consume — target a weekly window instead"
+                )));
+            }
+        }
         let matching_window = matching_sub.and_then(|s| {
             if let Some(ref wid) = window_id {
-                s.windows.iter().find(|w| w.id == *wid).or_else(|| s.windows.first())
+                s.windows.iter().find(|w| w.id == *wid).or_else(|| {
+                    s.windows
+                        .iter()
+                        .find(|w| w.is_weekly_reset_window())
+                        .or_else(|| s.windows.iter().find(|w| !w.is_short_burst_window()))
+                })
             } else {
                 s.windows
                     .iter()
-                    .find(|w| w.window == "weekly" || w.window == "7d")
-                    .or_else(|| s.windows.first())
+                    .find(|w| w.is_weekly_reset_window())
+                    .or_else(|| s.windows.iter().find(|w| !w.is_short_burst_window()))
             }
         });
+        if let Some(sub) = matching_sub
+            && !sub.windows.is_empty()
+            && matching_window.is_none()
+        {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "provider `{provider}` only reports short-burst (5h) rate-limit windows and has no weekly resetting quota to consume"
+            )));
+        }
         if let Some(sub) = matching_sub
             && let Some(depleted) = sub
                 .windows
@@ -3820,6 +3872,12 @@ impl AnvilRuntime {
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
         {
+            if depleted.is_short_burst_window() {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "provider `{provider}` short-window rate limit `{}` is running low at {:.1}% remaining (below reserve floor {:.1}%) — switch to another provider",
+                    depleted.id, depleted.remaining_percent, cfg.reserve_floor_percent
+                )));
+            }
             return Err(RuntimeError::InvalidArgument(format!(
                 "provider `{provider}` window `{}` is at {:.1}% remaining (below reserve floor {:.1}%)",
                 depleted.id, depleted.remaining_percent, cfg.reserve_floor_percent
@@ -4131,10 +4189,17 @@ impl AnvilRuntime {
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
             {
-                let skip_msg = format!(
-                    "Provider `{}` window `{}` dropped to {:.1}% remaining (below {:.1}% reserve floor)",
-                    latest.provider, depleted.id, depleted.remaining_percent, cfg.reserve_floor_percent
-                );
+                let skip_msg = if depleted.is_short_burst_window() {
+                    format!(
+                        "Provider `{}` short-window rate limit `{}` dropped to {:.1}% remaining (below {:.1}% reserve floor) — switch to another provider",
+                        latest.provider, depleted.id, depleted.remaining_percent, cfg.reserve_floor_percent
+                    )
+                } else {
+                    format!(
+                        "Provider `{}` window `{}` dropped to {:.1}% remaining (below {:.1}% reserve floor)",
+                        latest.provider, depleted.id, depleted.remaining_percent, cfg.reserve_floor_percent
+                    )
+                };
                 return self.mark_goal_dispatch_skipped(latest, skip_msg).await;
             }
         }
@@ -4602,11 +4667,14 @@ impl AnvilRuntime {
 
         // Refresh quotas so daily usage history & live reset countdowns are fresh.
         let quotas = self.inspect_subscription_quotas(true).await;
-        let analytics = self.daily_usage_analytics(7, Some(&quotas)).await;
-        let has_headroom = analytics
-            .pace_insights
+        // A provider has usable Goal Director headroom ONLY when ALL its metered windows (weekly
+        // AND 5h burst guards) remain at or above the reserve floor AND it has a consumable
+        // weekly resetting window or active unmetered external pool (a healthy 5h window alone
+        // never triggers consumption sweeps).
+        let has_headroom = quotas
+            .subscriptions
             .iter()
-            .any(|p| p.above_reserve_floor);
+            .any(|sub| sub.has_consumable_headroom(cfg.reserve_floor_percent));
         if !force && !has_headroom {
             let mut next_cfg = self.goal_director_config();
             next_cfg.last_evaluation_at = Some(Utc::now());
@@ -4614,13 +4682,13 @@ impl AnvilRuntime {
                 Utc::now() + chrono::Duration::seconds(next_cfg.evaluation_interval_secs as i64),
             );
             next_cfg.last_decision_summary = Some(format!(
-                "No subscription provider currently above {:.0}% reserve floor",
+                "No subscription provider currently has consumable weekly/pool headroom above {:.0}% reserve floor (with healthy 5h guard)",
                 cfg.reserve_floor_percent
             ));
             let _ = self.update_goal_director_config(next_cfg);
             return Ok(json!({
                 "ran": false,
-                "reason": "No provider window currently above reserve floor",
+                "reason": "No provider currently has consumable weekly/pool headroom above reserve floor",
             }));
         }
 
@@ -4804,15 +4872,35 @@ impl AnvilRuntime {
             }
         }
         if let Some(ref qs) = quotas {
+            let low_guard = self
+                .goal_director_config()
+                .reserve_floor_percent
+                .max(self.telemetry_watch_config().quota_remaining_warn_percent);
             for s in &qs.subscriptions {
                 if s.status != "ok" {
                     continue;
                 }
-                let wins: Vec<String> = s
+                let mut wins: Vec<String> = s
                     .windows
                     .iter()
-                    .map(|w| format!("{}={:.1}% left", w.label, w.remaining_percent))
+                    .filter(|w| !w.metered || !w.is_short_burst_window() || w.remaining_percent < low_guard)
+                    .map(|w| {
+                        if !w.metered {
+                            format!("{}=active pool", w.label)
+                        } else if w.is_short_burst_window() {
+                            format!("{}={:.1}% left (LOW 5h guard)", w.label, w.remaining_percent)
+                        } else {
+                            format!("{}={:.1}% left", w.label, w.remaining_percent)
+                        }
+                    })
                     .collect();
+                if wins.is_empty() {
+                    wins = s
+                        .windows
+                        .iter()
+                        .map(|w| format!("{}={:.1}% left", w.label, w.remaining_percent))
+                        .collect();
+                }
                 telemetry_lines.push(format!(
                     "- Subscription `{}` ({}): {}",
                     s.display_name,
@@ -19557,5 +19645,188 @@ mod builder_error_tests {
             false,
             false,
         ));
+    }
+
+    #[tokio::test]
+    async fn five_hour_quota_is_only_a_low_headroom_guard_in_summary_and_goal_dispatch() {
+        use anvil_protocol::{GlobalGoalKind, QuotaWindowDto, SubscriptionQuotaDto};
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-5h-guard-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-5h-test".into()),
+            node_label: Some("test-host".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let pid = ProjectId::new("anvil-agents");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "Anvil Agents"))
+            .await
+            .unwrap();
+        let goal = rt
+            .upsert_global_goal(GlobalGoalDto {
+                id: String::new(),
+                title: "Weekly quota review".into(),
+                description: "Review docs using expiring weekly quota".into(),
+                kind: GlobalGoalKind::Evergreen,
+                status: GlobalGoalStatus::Active,
+                priority: 10,
+                target_projects: vec!["*".into()],
+                excluded_projects: Vec::new(),
+                preferred_providers: Vec::new(),
+                preferred_harnesses: Vec::new(),
+                autonomy: GoalAutonomyMode::PreFlightVeto,
+                cooldown_secs: 600,
+                last_dispatched_at: None,
+                dispatch_count: 0,
+                completed_count: 0,
+                vetoed_count: 0,
+                progress_notes: Vec::new(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .expect("upsert goal");
+
+        let mk_snap = |weekly_rem: f64, five_h_rem: f64| SubscriptionQuotasSnapshot {
+            fetched_at: Utc::now().to_rfc3339(),
+            cached: false,
+            subscriptions: vec![SubscriptionQuotaDto {
+                provider: "anthropic-claude".into(),
+                display_name: "Anthropic Claude".into(),
+                harnesses: vec!["claude".into()],
+                plan: Some("max".into()),
+                account: None,
+                source_node: "test-host".into(),
+                status: "ok".into(),
+                windows: vec![
+                    QuotaWindowDto {
+                        id: "claude-five_hour".into(),
+                        label: "5-Hour Session Limit".into(),
+                        window: "5h".into(),
+                        remaining_percent: five_h_rem,
+                        used_percent: 100.0 - five_h_rem,
+                        metered: true,
+                        resets_at: Some((Utc::now() + chrono::Duration::hours(3)).to_rfc3339()),
+                        reset_after_secs: Some(10_800),
+                        limit_dollars: None,
+                        used_dollars: None,
+                        remaining_dollars: None,
+                        note: None,
+                    },
+                    QuotaWindowDto {
+                        id: "claude-seven_day".into(),
+                        label: "7-Day All Models".into(),
+                        window: "weekly".into(),
+                        remaining_percent: weekly_rem,
+                        used_percent: 100.0 - weekly_rem,
+                        metered: true,
+                        resets_at: Some((Utc::now() + chrono::Duration::days(2)).to_rfc3339()),
+                        reset_after_secs: Some(172_800),
+                        limit_dollars: None,
+                        used_dollars: None,
+                        remaining_dollars: None,
+                        note: None,
+                    },
+                ],
+                credits_balance: None,
+                model_availability: BTreeMap::new(),
+                pool_note: None,
+                error: None,
+                fetched_at: Utc::now().to_rfc3339(),
+            }],
+        };
+
+        // 1. Healthy weekly (85%) + healthy 5h (98%):
+        //    - cached_quota_summary_line omits healthy 5h (shows weekly only)
+        //    - stage_goal_dispatch REJECTS targeting `claude-five_hour` as consumption target
+        //    - stage_goal_dispatch ALLOWS targeting `claude-seven_day`
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), mk_snap(85.0, 98.0)));
+        let summary_healthy = rt.cached_quota_summary_line().await.unwrap();
+        assert!(summary_healthy.contains("weekly 85%"), "got: {summary_healthy}");
+        assert!(
+            !summary_healthy.contains("5h"),
+            "healthy 5h window should be omitted from summary: {summary_healthy}"
+        );
+
+        let err_5h_target = rt
+            .stage_goal_dispatch(
+                goal.id.clone(),
+                "anvil-agents".into(),
+                "Burn untouched 5h quota".into(),
+                "Try to consume 5h window".into(),
+                "anthropic-claude".into(),
+                Some("claude-five_hour".into()),
+                "claude".into(),
+                None,
+                "5h resets in 3h".into(),
+                Some(300),
+            )
+            .await
+            .expect_err("must reject targeting 5h window for consumption");
+        assert!(
+            err_5h_target.to_string().contains("short-burst (5h)"),
+            "unexpected error: {err_5h_target}"
+        );
+
+        // 2. Healthy weekly (85%) + LOW 5h (12% < 20% reserve floor):
+        //    - cached_quota_summary_line SURFACES `5h 12% LOW - switch pool`
+        //    - stage_goal_dispatch BLOCKS dispatching onto anthropic-claude so we switch providers
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), mk_snap(85.0, 12.0)));
+        let summary_low = rt.cached_quota_summary_line().await.unwrap();
+        assert!(summary_low.contains("weekly 85%"), "got: {summary_low}");
+        assert!(
+            summary_low.contains("5h 12% LOW"),
+            "low 5h window must surface as switch-pool guard: {summary_low}"
+        );
+
+        let err_low_5h = rt
+            .stage_goal_dispatch(
+                goal.id.clone(),
+                "anvil-agents".into(),
+                "Review docs".into(),
+                "Audit README".into(),
+                "anthropic-claude".into(),
+                Some("claude-seven_day".into()),
+                "claude".into(),
+                None,
+                "Weekly has 85% left".into(),
+                Some(300),
+            )
+            .await
+            .expect_err("must block dispatch when 5h window is below reserve floor");
+        assert!(
+            err_low_5h.to_string().contains("switch to another provider"),
+            "unexpected error: {err_low_5h}"
+        );
+
+        // 3. Healthy weekly (85%) + healthy 5h (65%): dispatch succeeds targeting weekly window!
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), mk_snap(85.0, 65.0)));
+        let ok_dispatch = rt
+            .stage_goal_dispatch(
+                goal.id.clone(),
+                "anvil-agents".into(),
+                "Review docs".into(),
+                "Audit README".into(),
+                "anthropic-claude".into(),
+                None,
+                "claude".into(),
+                None,
+                "Weekly has 85% left".into(),
+                Some(300),
+            )
+            .await
+            .expect("should allow dispatch when weekly & 5h are both healthy");
+        assert_eq!(ok_dispatch.window_id.as_deref(), Some("claude-seven_day"));
+        assert_eq!(ok_dispatch.remaining_percent_at_plan, Some(85.0));
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

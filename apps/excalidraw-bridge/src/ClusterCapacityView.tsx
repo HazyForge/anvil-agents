@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { isShortBurstQuotaWindow, pickCompactQuotaWindow } from "./QuotasResourcesModal";
 import type { ClusterCapacityReportDto, MachineCapacityDto } from "./types";
 
 interface ClusterCapacityViewProps {
@@ -379,26 +380,33 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                         </div>
                         <div className="wb-chip-wrap">
                           {m.provider_quotas.map((q) => {
-                            const lowest = q.windows.reduce(
-                              (acc, w) => Math.min(acc, w.remaining_percent),
-                              100
-                            );
+                            const picked = pickCompactQuotaWindow(q.windows, 20);
+                            const lowest = picked ? picked.window.remaining_percent : 100;
+                            const unmeteredOnly = !picked && q.windows.some((w) => w.metered === false);
                             return (
                               <span
                                 key={`${m.node_id}:${q.provider}`}
                                 className={
-                                  q.windows.length > 0 && lowest < 15
+                                  picked && lowest < 15
                                     ? "wb-pill-danger"
-                                    : q.windows.length > 0 && lowest < 35
+                                    : picked && lowest < 35
                                       ? "wb-pill-warn"
                                       : "wb-pill-ok"
                                 }
                                 title={q.windows
-                                  .map((w) => `${w.label}: ${Math.round(w.remaining_percent)}% left`)
+                                  .map((w) =>
+                                    w.metered === false
+                                      ? `${w.label}: Active pool`
+                                      : `${w.label}: ${Math.round(w.remaining_percent)}% left`
+                                  )
                                   .join(" · ")}
                               >
                                 {q.display_name}:{" "}
-                                {q.windows.length > 0 ? `${Math.round(lowest)}% left` : q.status}
+                                {picked
+                                  ? `${Math.round(lowest)}% left${picked.isLowBurst ? " (5h low)" : ""}`
+                                  : unmeteredOnly
+                                    ? "Active pool"
+                                    : q.status}
                               </span>
                             );
                           })}
@@ -448,31 +456,45 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                       ? ` · Credits $${q.credits_balance.toFixed(2)}`
                       : ""}
                   </div>
-                  {q.windows.map((w) => (
+                  {q.windows.map((w) => {
+                    const isMetered = w.metered !== false;
+                    const isBurst = isMetered && isShortBurstQuotaWindow(w.window, w.id);
+                    const isLowBurst = isBurst && w.remaining_percent < 20;
+                    return (
                     <div key={w.id} style={{ marginTop: 8 }}>
                       <div className="wb-meter-row">
-                        <span>{w.label}</span>
+                        <span>
+                          {w.label}
+                          {isBurst && (
+                            <span className="wb-meta-xs" style={{ marginLeft: 6, color: isLowBurst ? "#dc2626" : undefined }}>
+                              ({isLowBurst ? "5h low · switch pool" : "burst guard"})
+                            </span>
+                          )}
+                        </span>
                         <strong>
-                          {Math.round(w.remaining_percent)}% left{" "}
+                          {isMetered ? `${Math.round(w.remaining_percent)}% left` : "Active pool"}{" "}
                           <span className="wb-meta-xs">{fmtReset(w.reset_after_secs)}</span>
                         </strong>
                       </div>
-                      <div className="wb-meter-track">
-                        <div
-                          className="wb-meter-fill"
-                          style={{
-                            width: `${pct(w.remaining_percent)}%`,
-                            background:
-                              w.remaining_percent < 15
-                                ? "#dc2626"
-                                : w.remaining_percent < 35
-                                  ? "#d97706"
-                                  : "#15803d",
-                          }}
-                        />
-                      </div>
+                      {isMetered && (
+                        <div className="wb-meter-track">
+                          <div
+                            className="wb-meter-fill"
+                            style={{
+                              width: `${pct(w.remaining_percent)}%`,
+                              background:
+                                w.remaining_percent < 15
+                                  ? "#dc2626"
+                                  : w.remaining_percent < 35
+                                    ? "#d97706"
+                                    : "#15803d",
+                            }}
+                          />
+                        </div>
+                      )}
                     </div>
-                  ))}
+                    );
+                  })}
                   {q.error && <div className="wb-meta-xs">{q.error}</div>}
                 </div>
               ))}

@@ -3700,7 +3700,24 @@ impl AnvilRuntime {
         // Low provider quotas -> AgentWaitingResources
         let quotas = self.inspect_subscription_quotas(false).await;
         for sub in &quotas.subscriptions {
-            if let Some(low) = sub.windows.iter().find(|w| w.remaining_percent <= 10.0) {
+            if let Some(low) = sub
+                .windows
+                .iter()
+                .find(|w| w.metered && w.remaining_percent <= 10.0)
+            {
+                let summary = if low.is_short_burst_window() {
+                    format!(
+                        "Short-window rate limit '{}' is running low — switch to another provider/harness until reset (affects [{}]).",
+                        low.label,
+                        sub.harnesses.join(", ")
+                    )
+                } else {
+                    format!(
+                        "Window '{}' is nearly exhausted; agents on [{}] may stall.",
+                        low.label,
+                        sub.harnesses.join(", ")
+                    )
+                };
                 entries.push(InboxEntryDto {
                     id: format!("low_quota:{}:{}", sub.provider, low.id),
                     category: InboxCategory::AgentWaitingResources,
@@ -3709,11 +3726,7 @@ impl AnvilRuntime {
                         "{} quota low ({:.0}% left)",
                         sub.display_name, low.remaining_percent
                     ),
-                    summary: format!(
-                        "Window '{}' is nearly exhausted; agents on [{}] may stall.",
-                        low.label,
-                        sub.harnesses.join(", ")
-                    ),
+                    summary,
                     detail: low.resets_at.as_ref().map(|r| format!("Resets at {r}")),
                     project_id: None,
                     work_item_id: None,

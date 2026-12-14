@@ -844,7 +844,7 @@ impl LiveBridge {
             ),
         };
 
-        let (wire_tx, _) = broadcast::channel(512);
+        let (wire_tx, _) = broadcast::channel(4096);
         let event_log = Arc::new(RwLock::new(EventRecorder::new()));
         let tracker = Arc::new(Mutex::new(OpenBurstTracker::default()));
         let burst_seq = Arc::new(AtomicU64::new(0));
@@ -916,7 +916,7 @@ impl LiveBridge {
             error: health.llm_error,
         };
 
-        let (wire_tx, _) = broadcast::channel(512);
+        let (wire_tx, _) = broadcast::channel(4096);
         let event_log = Arc::new(RwLock::new(EventRecorder::new()));
         let tracker = Arc::new(Mutex::new(OpenBurstTracker::default()));
         let burst_seq = Arc::new(AtomicU64::new(0));
@@ -2656,14 +2656,12 @@ impl LiveBridge {
                 .filter_map(|q| {
                     let lbl = short_label(q);
                     if q.status == "ok" {
-                        let min_pct = q
-                            .windows
-                            .iter()
-                            .filter(|w| w.metered)
-                            .map(|w| w.remaining_percent)
-                            .fold(f64::INFINITY, f64::min);
-                        if min_pct.is_finite() {
-                            Some(format!("{lbl} {:.0}%", min_pct))
+                        if let Some((win, is_low_burst)) = q.compact_summary_window(20.0) {
+                            if is_low_burst {
+                                Some(format!("{lbl} {:.0}% (5h!)", win.remaining_percent))
+                            } else {
+                                Some(format!("{lbl} {:.0}%", win.remaining_percent))
+                            }
                         } else if q.windows.iter().any(|w| !w.metered) {
                             Some(format!("{lbl} active"))
                         } else {

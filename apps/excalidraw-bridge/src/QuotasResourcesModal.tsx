@@ -1,9 +1,77 @@
 import React from "react";
 import type {
   ClusterResourcesSnapshot,
+  QuotaWindowDto,
   SubscriptionQuotaDto,
   SubscriptionQuotasSnapshot,
 } from "./types";
+
+export function isShortBurstQuotaWindow(windowKind?: string | null, windowId?: string | null): boolean {
+  const kind = (windowKind ?? "").trim().toLowerCase();
+  if (kind === "5h" || kind === "five_hour" || kind === "5-hour" || kind === "5_hour") {
+    return true;
+  }
+  if (/^\d+h$/.test(kind)) {
+    const hours = Number.parseInt(kind.slice(0, -1), 10);
+    if (hours > 0 && hours < 24) return true;
+  }
+  if (/^\d+m$/.test(kind)) {
+    const mins = Number.parseInt(kind.slice(0, -1), 10);
+    if (mins > 0) return true;
+  }
+  const id = (windowId ?? "").trim().toLowerCase();
+  return (
+    id === "5h" ||
+    id === "five_hour" ||
+    id.endsWith("-5h") ||
+    id.endsWith("_5h") ||
+    id.includes("five_hour") ||
+    id.includes("5-hour") ||
+    id.includes("5_hour")
+  );
+}
+
+export function isWeeklyQuotaWindow(windowKind?: string | null): boolean {
+  const kind = (windowKind ?? "").trim().toLowerCase();
+  return kind === "weekly" || kind === "7d";
+}
+
+/**
+ * Picks the primary metered window for compact quota badges/pills.
+ * Ignores healthy short-burst (5h) windows and prefers weekly resetting windows;
+ * surfaces a 5h window ONLY when it drops below `lowGuardPct` (default 20%) and is
+ * tighter than the weekly window (signaling that we should switch providers).
+ */
+export function pickCompactQuotaWindow(
+  windows: QuotaWindowDto[],
+  lowGuardPct = 20
+): { window: QuotaWindowDto; isLowBurst: boolean } | null {
+  const metered = windows.filter((w) => w.metered !== false);
+  if (metered.length === 0) return null;
+  const pickMin = (list: QuotaWindowDto[]): QuotaWindowDto | null =>
+    list.length === 0
+      ? null
+      : list.reduce((min, w) => (w.remaining_percent < min.remaining_percent ? w : min), list[0]);
+
+  const weeklyMin = pickMin(metered.filter((w) => isWeeklyQuotaWindow(w.window)));
+  const otherLongMin = pickMin(
+    metered.filter((w) => !isShortBurstQuotaWindow(w.window, w.id) && !isWeeklyQuotaWindow(w.window))
+  );
+  const primaryLong = weeklyMin ?? otherLongMin;
+  const lowBurstMin = pickMin(
+    metered.filter((w) => isShortBurstQuotaWindow(w.window, w.id) && w.remaining_percent < lowGuardPct)
+  );
+
+  if (primaryLong && lowBurstMin) {
+    return lowBurstMin.remaining_percent < primaryLong.remaining_percent
+      ? { window: lowBurstMin, isLowBurst: true }
+      : { window: primaryLong, isLowBurst: false };
+  }
+  if (lowBurstMin) return { window: lowBurstMin, isLowBurst: true };
+  if (primaryLong) return { window: primaryLong, isLowBurst: false };
+  const fallback = pickMin(metered);
+  return fallback ? { window: fallback, isLowBurst: false } : null;
+}
 
 function formatResetCountdown(secs?: number | null, resetsAt?: string | null): string {
   if (typeof secs === "number" && Number.isFinite(secs) && secs > 0) {
@@ -49,13 +117,10 @@ export function formatCompactQuotaPill(quotas: SubscriptionQuotasSnapshot | null
   };
   for (const sub of quotas.subscriptions) {
     if (sub.status !== "ok" || sub.windows.length === 0) continue;
-    const meteredWindows = sub.windows.filter((w) => w.metered !== false);
-    if (meteredWindows.length > 0) {
-      const minRem = meteredWindows.reduce(
-        (acc, w) => Math.min(acc, w.remaining_percent),
-        100
-      );
-      parts.push(`${labelFor(sub)} ${Math.round(minRem)}%`);
+    const picked = pickCompactQuotaWindow(sub.windows, 20);
+    if (picked) {
+      const suffix = picked.isLowBurst ? " (5h!)" : "";
+      parts.push(`${labelFor(sub)} ${Math.round(picked.window.remaining_percent)}%${suffix}`);
     } else {
       parts.push(`${labelFor(sub)} ✓`);
     }
@@ -215,6 +280,8 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                       )}
                       {sub.windows.map((w) => {
                         const isMetered = w.metered !== false;
+                        const isShortBurst = isMetered && isShortBurstQuotaWindow(w.window, w.id);
+                        const isLowBurst = isShortBurst && w.remaining_percent < 20;
                         const tone = isMetered ? quotaTone(w.remaining_percent) : "#0284c7";
                         const resetStr = formatResetCountdown(w.reset_after_secs, w.resets_at);
                         return (
@@ -227,7 +294,25 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                                 marginBottom: 3,
                               }}
                             >
-                              <span style={{ color: "#334155", fontWeight: 600 }}>{w.label}</span>
+                              <span style={{ color: "#334155", fontWeight: 600 }}>
+                                {w.label}
+                                {isShortBurst && (
+                                  <span
+                                    style={{
+                                      marginLeft: 6,
+                                      fontSize: 9.5,
+                                      fontWeight: 600,
+                                      padding: "1px 5px",
+                                      borderRadius: 999,
+                                      background: isLowBurst ? "#fef2f2" : "#f1f5f9",
+                                      color: isLowBurst ? "#b91c1c" : "#64748b",
+                                    }}
+                                    title="Short burst rate-limit guardrail — only switch away if running low; not a weekly pool to consume."
+                                  >
+                                    {isLowBurst ? "5h low · switch pool" : "burst guard"}
+                                  </span>
+                                )}
+                              </span>
                               <span style={{ color: tone, fontWeight: 700 }}>
                                 {isMetered ? `${w.remaining_percent.toFixed(1)}% left` : "Separate Pool · Active"}
                                 {resetStr && (

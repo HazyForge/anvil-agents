@@ -3427,21 +3427,35 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(7);
             let analytics = client.daily_usage_analytics(days).await?;
-            println!("Quota Pace Insights (last {}d):", analytics.days);
+            println!("Weekly Quota Pace Insights & Low 5h Guardrails (last {}d):", analytics.days);
             for p in &analytics.pace_insights {
-                let proj = p
-                    .projected_unspent_at_reset_percent
-                    .map(|v| format!("proj_unused={v:.1}%"))
-                    .unwrap_or_else(|| "proj_unused=n/a".to_string());
-                println!(
-                    "  {} [{}] rem={:.1}% | today={:.1}% | 7d_avg={:.1}%/d | {}",
-                    p.display_name,
-                    p.window_label,
-                    p.remaining_percent,
-                    p.today_burn_percent,
-                    p.avg_daily_burn_percent_7d,
-                    proj
-                );
+                if p.is_short_burst_window() {
+                    println!(
+                        "  {} [{}] rem={:.1}% | LOW 5h guard — switch to another provider until reset",
+                        p.display_name,
+                        p.window_label,
+                        p.remaining_percent,
+                    );
+                } else if !p.metered {
+                    println!(
+                        "  {} [{}] active unmetered external-harness pool",
+                        p.display_name, p.window_label,
+                    );
+                } else {
+                    let proj = p
+                        .projected_unspent_at_reset_percent
+                        .map(|v| format!("proj_unused={v:.1}%"))
+                        .unwrap_or_else(|| "proj_unused=n/a".to_string());
+                    println!(
+                        "  {} [{}] rem={:.1}% | today={:.1}% | 7d_avg={:.1}%/d | {}",
+                        p.display_name,
+                        p.window_label,
+                        p.remaining_percent,
+                        p.today_burn_percent,
+                        p.avg_daily_burn_percent_7d,
+                        proj
+                    );
+                }
             }
             if !analytics.model_daily.is_empty() {
                 println!("\nDaily Model Usage:");

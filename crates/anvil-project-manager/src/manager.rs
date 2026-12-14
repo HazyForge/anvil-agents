@@ -10347,7 +10347,7 @@ pub fn render_scoped_cluster_context(
         && !qs.trim().is_empty()
     {
         out.push_str(&format!(
-            "- Live Subscription Quota Pools (distribute parallel read-only research/search & non-locked work across separate pools with headroom): {}\n",
+            "- Live Subscription Quota Pools (prioritize weekly pools with headroom; switch away from a pool only if its 5h guard is LOW): {}\n",
             qs.trim()
         ));
     }

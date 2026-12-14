@@ -450,9 +450,21 @@ pub struct ProviderPaceInsightDto {
     pub today_burn_percent: f64,
     pub avg_daily_burn_percent_7d: f64,
     /// Estimated remaining % that will expire unused at reset if recent daily burn pace continues.
+    /// Computed ONLY for metered weekly resetting windows — never for 5-hour burst/rate-limit windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projected_unspent_at_reset_percent: Option<f64>,
     pub above_reserve_floor: bool,
+}
+
+impl ProviderPaceInsightDto {
+    pub fn is_weekly_reset_window(&self) -> bool {
+        crate::is_weekly_quota_window_kind(&self.window_kind)
+    }
+
+    pub fn is_short_burst_window(&self) -> bool {
+        crate::is_short_burst_quota_window_kind(&self.window_kind)
+            || crate::is_short_burst_quota_window_id(&self.window_id)
+    }
 }
 
 /// Complete daily usage & quota pace snapshot fed to the Goal Director AI and UI dashboards.

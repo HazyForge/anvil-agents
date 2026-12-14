@@ -9,6 +9,7 @@ import type {
   ProjectOverviewDto,
 } from "../types";
 import { RefreshIcon, XIcon } from "./AnvilIcon";
+import { isShortBurstQuotaWindow } from "./QuotasModal";
 
 interface GoalsModalProps {
   open: boolean;
@@ -437,12 +438,14 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
               </div>
             )}
 
-            <div className="section-label">Daily Quota Burn &amp; Projected Unused at Reset</div>
+            <div className="section-label">Weekly Quota Pace &amp; Projected Unused at Reset</div>
             {pace.length === 0 ? (
               <div className="drawer-empty">No quota pace insights sampled yet.</div>
             ) : (
               <div className="quota-grid">
-                {pace.map((p) => (
+                {pace.map((p) => {
+                  const isLowBurst = p.metered !== false && isShortBurstQuotaWindow(p.window_kind, p.window_id);
+                  return (
                   <div key={`${p.provider}:${p.window_id}`} className="telemetry-card">
                     <div className="telemetry-head">
                       <div>
@@ -454,21 +457,32 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                             : ""}
                         </div>
                       </div>
-                      <span className="mono-chip">{Math.round(p.remaining_percent)}% left</span>
+                      <span className="mono-chip">
+                        {p.metered === false ? "Active Pool" : `${Math.round(p.remaining_percent)}% left`}
+                      </span>
                     </div>
                     <div style={{ fontSize: 12, marginTop: 6, opacity: 0.88 }}>
-                      Today: <strong>{p.today_burn_percent.toFixed(1)}%</strong> · 7d avg:{" "}
-                      <strong>{p.avg_daily_burn_percent_7d.toFixed(1)}%/d</strong>
-                      {typeof p.projected_unspent_at_reset_percent === "number" && (
+                      {p.metered === false ? (
+                        <>Separate monthly external-harness allowance (unmetered by API)</>
+                      ) : isLowBurst ? (
+                        <>5h burst limit running low — switch to another provider until reset</>
+                      ) : (
                         <>
-                          {" "}
-                          · Est. unused at reset:{" "}
-                          <strong>{p.projected_unspent_at_reset_percent.toFixed(1)}%</strong>
+                          Today: <strong>{p.today_burn_percent.toFixed(1)}%</strong> · 7d avg:{" "}
+                          <strong>{p.avg_daily_burn_percent_7d.toFixed(1)}%/d</strong>
+                          {typeof p.projected_unspent_at_reset_percent === "number" && (
+                            <>
+                              {" "}
+                              · Est. unused at reset:{" "}
+                              <strong>{p.projected_unspent_at_reset_percent.toFixed(1)}%</strong>
+                            </>
+                          )}
                         </>
                       )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
