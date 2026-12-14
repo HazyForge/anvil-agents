@@ -14762,6 +14762,82 @@ impl AnvilRuntime {
             }));
         }
 
+        // 5e. Zero-LLM Continuous Worktree Hygiene Watcher:
+        //     Periodically audits locally-hosted tracked git workspaces (0 LLM tokens when clean):
+        //     1) Losslessly prunes dead/missing `prunable` worktrees (`git worktree prune`) and
+        //        removes unleased linked worktrees that are 100% clean AND 100% merged into main
+        //        whenever a `direct-to-master` / worktree-hygiene Law applies or count > limit.
+        //     2) On the writable leader, docks a rate-limited `worktree_hygiene_watch` signal onto
+        //        the project's PM Docking Pad when unmerged/dirty/over-limit worktrees remain.
+        {
+            let rt = self.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut tracker = crate::worktree_hygiene::WorktreeHygieneCooldownTracker::default();
+                let interval_dur = Duration::from_secs(
+                    crate::worktree_hygiene::DEFAULT_WORKTREE_HYGIENE_INTERVAL_SECS,
+                );
+                let cooldown_dur = Duration::from_secs(
+                    crate::worktree_hygiene::DEFAULT_WORKTREE_HYGIENE_COOLDOWN_SECS,
+                );
+                // Initial pass 45s after startup so peer heartbeats & leases settle first.
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                let mut ticker = tokio::time::interval(interval_dur);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    let is_leader = rt.leadership.is_writable_leader();
+                    let self_node_id = rt.identity.node_id.as_str();
+                    let reg = rt.registry();
+                    let projects = reg.list_projects().await.unwrap_or_default();
+                    let contexts = reg.list_composable_contexts().await.unwrap_or_default();
+                    let now = std::time::Instant::now();
+
+                    for proj in projects {
+                        let Some(binding) = proj.properties.git_repo.as_acquired() else {
+                            continue;
+                        };
+                        let owned_locally = binding.worker_id.as_str() == self_node_id
+                            || binding.worker_id.as_str() == anvil_projects::LOCAL_WORKER_ID;
+                        if !owned_locally {
+                            continue;
+                        }
+                        if let Some((report, maybe_signal)) =
+                            crate::worktree_hygiene::sweep_project_worktrees(
+                                &reg,
+                                &proj,
+                                &contexts,
+                                if is_leader { Some(&mut tracker) } else { None },
+                                now,
+                                cooldown_dur,
+                            )
+                            .await
+                        {
+                            if report.prunable_pruned > 0
+                                || !report.merged_clean_removed.is_empty()
+                            {
+                                tracing::info!(
+                                    project_id = %report.project_id,
+                                    prunable_pruned = report.prunable_pruned,
+                                    merged_clean_removed = report.merged_clean_removed.len(),
+                                    remaining = report.total_after,
+                                    "worktree hygiene watcher safely cleaned stale worktrees"
+                                );
+                            }
+                            if is_leader
+                                && rt.enable_live_llm
+                                && let Some(signal) = maybe_signal
+                            {
+                                let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                    project_id: proj.id.clone(),
+                                    signal: Box::new(signal),
+                                });
+                            }
+                        }
+                    }
+                    ticker.tick().await;
+                }
+            }));
+        }
+
         // 5e. Dynamic Quota-Aware Goal Director Evaluation Loop (Leader-only):
         //     Runs a lightweight 0-LLM pre-gate (enabled, active Global Goals, idle cluster,
         //     headroom above reserve floor, evaluation cadence / dynamic next_evaluation_at)

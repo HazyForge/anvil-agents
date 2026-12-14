@@ -22,6 +22,7 @@ pub mod readiness;
 pub mod runtime;
 pub mod system_ops;
 pub mod telemetry;
+pub mod worktree_hygiene;
 
 pub use artifacts::{NewArtifactInput, ProjectArtifactStore, stitch_screenshots_to_mp4};
 pub use browser::{
@@ -67,4 +68,10 @@ pub use runtime::{AnvilRuntime, AnvilRuntimeConfig, AnvilRuntimeOverrides};
 pub use system_ops::{
     HarnessSystemOpsAgent, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
     RuntimeClusterContextProvider,
+};
+pub use worktree_hygiene::{
+    DEFAULT_WORKTREE_HYGIENE_COOLDOWN_SECS, DEFAULT_WORKTREE_HYGIENE_INTERVAL_SECS,
+    ProjectWorktreeHygieneReport, StaleWorktreeCandidate, WorktreeHygieneCooldownTracker,
+    format_worktree_hygiene_signal_markdown, project_has_worktree_hygiene_law,
+    sweep_project_worktrees,
 };

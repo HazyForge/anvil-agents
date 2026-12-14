@@ -752,12 +752,23 @@ pub async fn inspect_local_worktrees(
         let mut touched_files: Vec<String> = Vec::new();
 
         if exists_dir && !is_prunable && idx < MAX_WORKTREES_DETAIL_SCAN {
-            if let Ok(status_out) =
-                run_git(&raw_pb, &["status", "--short", "--untracked-files=all"]).await
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                run_git(&raw_pb, &["status", "--short", "--untracked-files=all"]),
+            )
+            .await
             {
-                let dirty_files = parse_git_status_changed_files(&status_out);
-                dirty_count = dirty_files.len();
-                touched_files.extend(dirty_files);
+                Ok(Ok(status_out)) => {
+                    let dirty_files = parse_git_status_changed_files(&status_out);
+                    dirty_count = dirty_files.len();
+                    touched_files.extend(dirty_files);
+                }
+                _ => {
+                    // Fail closed on timeout/error (e.g. slow Windows DrvFs mount): never report
+                    // an unverified worktree as clean so hygiene automation will not auto-remove it.
+                    dirty_count = 1;
+                    touched_files.push("(status-unverified)".to_string());
+                }
             }
 
             if let Some(ref target_ref) = resolved_target

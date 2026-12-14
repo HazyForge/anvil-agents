@@ -1026,7 +1026,7 @@ pub fn starter_context_templates() -> Vec<ComposableContext> {
             "direct-to-master",
             "Direct-to-Master Delivery",
             ContextKind::Law,
-            "Operate directly on `master` (or the repository's primary branch) by default unless the operator explicitly asks for isolated side work. Passing verification is integration approval: commit and push linearly to `master` without opening unsolicited pull requests or creating tickets. Never force-push or weaken branch protections, always preserve unrelated work, and never leave stale linked worktrees or stray temporary branches behind after changes integrate.",
+            "Operate directly on `master` (or the repository's primary branch) by default unless the operator explicitly asks for isolated side work. Passing verification is integration approval: commit and push linearly to `master` without opening unsolicited pull requests or creating tickets. Never force-push or weaken branch protections, always preserve unrelated work, treat linked worktrees as strictly temporary (zero idle linked worktrees by default), and proactively prune or triage stale/inherited linked worktrees and stray temporary branches via `coordinate_worktrees` (auto-removing clean merged ones, consolidating or asking the operator before discarding unmerged/dirty ones).",
         )
         .with_short_label("MASTER·LAW")
         .with_description(

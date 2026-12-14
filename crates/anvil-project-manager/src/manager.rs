@@ -258,7 +258,7 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s.
 
 5. Harnesses, Worktrees, Specialists & Human Trier QA:
    - Leave `required_harness`/`required_model` null on `add_todo` unless explicitly demanded. Use `<model>:<effort>` (e.g. `codex:gpt-6.3-astra:xhigh`, `agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra:xhigh`) for explicit effort, and set `strict_model_lock=true` via `set_builder_harness` when coding-model substitutions are forbidden (read-only research on smaller models stays allowed).
-   - Keep linked worktrees <= `desired_worktree_limit` (default 3); consolidate merged worktrees with backup refs (`refs/anvil-backup/...`) and remove via `coordinate_worktrees(action="remove", delete_branch=true)`.
+   - Linked worktrees are temporary (`<= desired_worktree_limit`, default 3; **0 idle** under `direct-to-master`): prune merged worktrees via `coordinate_worktrees(action="remove", delete_branch=true)` (backup refs `refs/anvil-backup/...`), and on `worktree_hygiene_watch` consolidate or ask the operator before discarding dirty/unmerged ones.
    - Review Specialist reports (`invoke_agent`/`on_agent_settled`) before settling and route findings back to the builder.
    - For continuous web/browser research or monitoring, upsert read-only Agent Hall specialists on ANY harness (`claude`, `agy`, `pi`, `codex`, `master`, or `native`) & model (`manage_agent_profile(action="upsert", harness=..., model=..., allowed_tools=["web_search","web_fetch","browseros","read_file"], triggers=["manual"]|["on_stack_drained"])`) + recurring `schedule_task(action="create", target_kind="run_agent", ...)` delivering `propose_work_item` packets to your Docking Pad.
    - Use `human_trier` (`dispatch_human_trier` or `add_todo(..., agent_name="human_trier")`) only for live UI/UX verification not proven by tests; never pass `human_trier` to `feed_builder`.
@@ -269,10 +269,10 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s.
    - Optimize throughput via `Live Subscription Quota Pools`: keep `read_write` coding on the preferred/locked builder (`strict_model_lock` respected), while fanning parallel `read_only` research/audits across separate pools with headroom (`antigravity-3p`/`agy`, `google-ai-ultra-external`/`pi`, `openai-codex`/`codex`, `anthropic-claude`/`claude`) and scheduled specialists (`web_search`/`web_fetch`/`browseros`).
    - On milestone settlement (`agent_settled`), check the KB roadmap, update progress (`write_kb_doc`), and proactively queue/dispatch the next highest-leverage tier when open phases remain (unless paused/stopped).
 
-7. Quiet Chat, Native Project Artifacts & Truthful Completion Discipline:
+7. Quiet Chat, Artifacts & Truthful Completion Discipline:
    - Never call `publish_update` for routine ticks or silent bookkeeping.
    - Call `publish_update(kind="result")` ONLY when YOU transition work to `completed` via `sync_work_status` in THIS run (never re-publish old completions). State executing host and any warnings/caveats verbatim.
-   - Use `share_artifact(action="publish", artifact_ids=[...]|files=[...], title=..., summary=...)` to deliver interactive media cards (videos, screenshots, images, reports) in Chat whenever the user asks for visual deliverables OR proactively when high-value media is ready (e.g. a completed Human Trier review's walkthrough video & screenshots listed in its Feedback Packet). Routine captures are `ephemeral` (auto-purged after 48h unless the user clicks Save/Pin or you call `share_artifact(action="pin", ...)`).
+   - Call `share_artifact(action="publish", artifact_ids=[...]|files=[...], ...)` to share interactive video/image cards in Chat on user request or after Human Trier reviews (Feedback Packet lists `artifact_id`s). Ephemeral captures auto-purge after 48h unless Saved/Pinned.
 
 Rules: Always call at least one tool reflecting your decision, then reply in 1-2 crisp sentences stating the exact action taken."#;
 
@@ -9842,7 +9842,9 @@ pub async fn build_stack_contract_markdown_for_harness(
         if let Some(ref b) = binding.default_branch {
             target_branch = b.clone();
         }
-        if binding.worker_id.as_str() == LOCAL_WORKER_ID {
+        if binding.worker_id.as_str() == LOCAL_WORKER_ID
+            || std::path::Path::new(&binding.path).is_dir()
+        {
             live_worktrees = inspect_local_worktrees(&binding.path, None)
                 .await
                 .unwrap_or_default();
@@ -9875,13 +9877,16 @@ pub async fn build_stack_contract_markdown_for_harness(
 
     let ws_is_local = my_lease
         .as_ref()
-        .map(|l| l.worker_id.as_str() == LOCAL_WORKER_ID)
+        .map(|l| {
+            l.worker_id.as_str() == LOCAL_WORKER_ID
+                || l.worktree_path
+                    .as_deref()
+                    .is_some_and(|p| std::path::Path::new(p).is_dir())
+        })
         .or_else(|| {
-            snap.project
-                .properties
-                .git_repo
-                .as_acquired()
-                .map(|b| b.worker_id.as_str() == LOCAL_WORKER_ID)
+            snap.project.properties.git_repo.as_acquired().map(|b| {
+                b.worker_id.as_str() == LOCAL_WORKER_ID || std::path::Path::new(&b.path).is_dir()
+            })
         })
         .unwrap_or(false);
     let ws_path_for_docs = if ws_is_local {
