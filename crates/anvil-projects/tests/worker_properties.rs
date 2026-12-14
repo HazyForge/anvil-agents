@@ -621,3 +621,274 @@ async fn wildcard_global_scheduled_task_persists_and_filters_exclusions() {
         assert_eq!(beta_tasks[0].id, saved_local.id);
     }
 }
+
+#[tokio::test]
+async fn wi8_fenced_lease_settlement_blocks_stale_success_failure_and_reopen_in_memory_and_sqlite() {
+    use anvil_projects::LeaseState;
+
+    let sqlite_store: Arc<dyn anvil_projects::ProjectStore> =
+        Arc::new(SqliteProjectStore::in_memory().unwrap());
+    let mem_store: Arc<dyn anvil_projects::ProjectStore> = Arc::new(InMemoryProjectStore::new());
+
+    for store in [mem_store, sqlite_store] {
+        let reg = ProjectRegistry::new(
+            store,
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(NoopGitLogReader),
+        );
+        let pid = ProjectId::new("fence-proj");
+        reg.register_project(Project::new(pid.clone(), "Fence Proj"))
+            .await
+            .unwrap();
+
+        // --- Scenario A: Explicit release A -> reassign to B (different harness) ---
+        let w1 = reg
+            .enqueue(&pid, NewWorkItem::new("Task 1", "Implement feature 1"))
+            .await
+            .unwrap();
+        reg.sync_work_status(&pid, &w1.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+        reg.update_work_assignment(
+            &pid,
+            &w1.id,
+            Some("worker-a".into()),
+            Some("thread-a".into()),
+            Some("codex".into()),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let mut lease_a = StackLease::new(
+            "lease-a",
+            pid.clone(),
+            "thread-a",
+            WorkerId::new("worker-a"),
+            HarnessKind::Codex,
+            1,
+            vec![w1.id.clone()],
+        );
+        reg.upsert_lease(lease_a.clone()).await.unwrap();
+
+        // Explicitly release A.
+        lease_a.state = LeaseState::Released;
+        lease_a.updated_at = chrono::Utc::now();
+        reg.upsert_lease(lease_a.clone()).await.unwrap();
+
+        // Reassign w1 to B on Claude.
+        let lease_b = StackLease::new(
+            "lease-b",
+            pid.clone(),
+            "thread-b",
+            WorkerId::new("worker-b"),
+            HarnessKind::Claude,
+            2,
+            vec![w1.id.clone()],
+        );
+        reg.upsert_lease(lease_b.clone()).await.unwrap();
+        reg.update_work_assignment(
+            &pid,
+            &w1.id,
+            Some("worker-b".into()),
+            Some("thread-b".into()),
+            Some("claude".into()),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        // Delayed A success MUST be rejected atomically.
+        let stale_ok = reg
+            .settle_work_for_lease(
+                &pid,
+                "lease-a",
+                Some("thread-a"),
+                &[w1.id.clone()],
+                WorkItemStatus::Completed,
+                Some("stale A success"),
+                Some(LeaseState::Released),
+            )
+            .await;
+        assert!(
+            stale_ok.is_err(),
+            "stale released lease-a success must be rejected atomically"
+        );
+
+        // Delayed A failure MUST be rejected atomically.
+        let stale_err = reg
+            .settle_work_for_lease(
+                &pid,
+                "lease-a",
+                Some("thread-a"),
+                &[w1.id.clone()],
+                WorkItemStatus::Failed,
+                Some("stale A failure"),
+                Some(LeaseState::Released),
+            )
+            .await;
+        assert!(
+            stale_err.is_err(),
+            "stale released lease-a failure must be rejected atomically"
+        );
+
+        // Attempt to re-open closed lease-a MUST be rejected atomically.
+        let mut reopened_a = lease_a.clone();
+        reopened_a.state = LeaseState::Active;
+        assert!(
+            reg.upsert_lease(reopened_a).await.is_err(),
+            "re-opening an already closed lease must be rejected"
+        );
+
+        // Assert B's lease and w1 status are completely untouched.
+        let active_leases = reg.list_active_leases(&pid).await.unwrap();
+        assert_eq!(active_leases.len(), 1);
+        assert_eq!(active_leases[0].lease_id, "lease-b");
+        assert_eq!(active_leases[0].state, LeaseState::Active);
+        let w1_mid = reg.get_work_item(&pid, &w1.id).await.unwrap().unwrap();
+        assert_eq!(w1_mid.status, WorkItemStatus::Active);
+        assert_eq!(w1_mid.assigned_thread_id.as_deref(), Some("thread-b"));
+        assert!(w1_mid.result_summary.is_none());
+
+        // B completes normally.
+        let (done_items, closed_b) = reg
+            .settle_work_for_lease(
+                &pid,
+                "lease-b",
+                Some("thread-b"),
+                &[w1.id.clone()],
+                WorkItemStatus::Completed,
+                Some("B completed cleanly"),
+                Some(LeaseState::Settled),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done_items.len(), 1);
+        assert_eq!(done_items[0].status, WorkItemStatus::Completed);
+        assert_eq!(
+            done_items[0].result_summary.as_deref(),
+            Some("B completed cleanly")
+        );
+        assert_eq!(closed_b.state, LeaseState::Settled);
+        assert!(reg.list_active_leases(&pid).await.unwrap().is_empty());
+
+        // --- Scenario B: Same harness reuse + displacement on the same (worker, harness) ---
+        let w2 = reg
+            .enqueue(&pid, NewWorkItem::new("Task 2", "Implement feature 2"))
+            .await
+            .unwrap();
+        reg.sync_work_status(&pid, &w2.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+        reg.update_work_assignment(
+            &pid,
+            &w2.id,
+            Some("worker-a".into()),
+            Some("thread-a2".into()),
+            Some("codex".into()),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let lease_a2 = StackLease::new(
+            "lease-a2",
+            pid.clone(),
+            "thread-a2",
+            WorkerId::new("worker-a"),
+            HarnessKind::Codex,
+            3,
+            vec![w2.id.clone()],
+        );
+        reg.upsert_lease(lease_a2.clone()).await.unwrap();
+
+        // Displace lease-a2 by acquiring lease-b2 on the EXACT SAME (worker-a, Codex).
+        let lease_b2 = StackLease::new(
+            "lease-b2",
+            pid.clone(),
+            "thread-b2",
+            WorkerId::new("worker-a"),
+            HarnessKind::Codex,
+            4,
+            vec![w2.id.clone()],
+        );
+        reg.upsert_lease(lease_b2.clone()).await.unwrap();
+        reg.update_work_assignment(
+            &pid,
+            &w2.id,
+            Some("worker-a".into()),
+            Some("thread-b2".into()),
+            Some("codex".into()),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        // Stale displaced lease-a2 success/failure AND thread mismatch on lease-b2 MUST fail.
+        assert!(
+            reg.settle_work_for_lease(
+                &pid,
+                "lease-a2",
+                Some("thread-a2"),
+                &[w2.id.clone()],
+                WorkItemStatus::Completed,
+                Some("stale A2 ok"),
+                Some(LeaseState::Released),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            reg.settle_work_for_lease(
+                &pid,
+                "lease-a2",
+                Some("thread-a2"),
+                &[w2.id.clone()],
+                WorkItemStatus::Failed,
+                Some("stale A2 err"),
+                Some(LeaseState::Released),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            reg.settle_work_for_lease(
+                &pid,
+                "lease-b2",
+                Some("thread-a2"),
+                &[w2.id.clone()],
+                WorkItemStatus::Completed,
+                Some("wrong thread on lease-b2"),
+                Some(LeaseState::Released),
+            )
+            .await
+            .is_err()
+        );
+        // Re-opening lease-a2 MUST fail AND must NOT displace lease-b2!
+        assert!(reg.upsert_lease(lease_a2).await.is_err());
+
+        let active_after = reg.list_active_leases(&pid).await.unwrap();
+        assert_eq!(active_after.len(), 1);
+        assert_eq!(active_after[0].lease_id, "lease-b2");
+        assert_eq!(active_after[0].state, LeaseState::Active);
+        let w2_mid = reg.get_work_item(&pid, &w2.id).await.unwrap().unwrap();
+        assert_eq!(w2_mid.status, WorkItemStatus::Active);
+
+        // B2 completes normally on the reused harness.
+        let (done_b2, closed_b2) = reg
+            .settle_work_for_lease(
+                &pid,
+                "lease-b2",
+                Some("thread-b2"),
+                &[w2.id.clone()],
+                WorkItemStatus::Completed,
+                Some("B2 completed cleanly on reused Codex"),
+                Some(LeaseState::Released),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done_b2.len(), 1);
+        assert_eq!(done_b2[0].status, WorkItemStatus::Completed);
+        assert_eq!(closed_b2.state, LeaseState::Released);
+    }
+}

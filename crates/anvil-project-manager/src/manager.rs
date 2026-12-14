@@ -1226,7 +1226,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             let leases = reg.list_leases(&pid, 12).await.unwrap_or_default();
                             let matched_lease = leases
                                 .iter()
-                                .find(|l| l.claimed_work_ids.contains(&work_id))
+                                .find(|l| l.state.is_open() && l.claimed_work_ids.contains(&work_id))
+                                .or_else(|| {
+                                    leases
+                                        .iter()
+                                        .find(|l| l.claimed_work_ids.contains(&work_id))
+                                })
                                 .or_else(|| leases.iter().find(|l| l.state.is_open()));
                             let exec_worker = matched_lease
                                 .map(|l| l.worker_id.clone())
@@ -8368,6 +8373,7 @@ pub async fn try_fast_dispatch_next_queued_item(
     events: &broadcast::Sender<CategorizerEvent>,
     pid: &ProjectId,
     harness: HarnessKind,
+    thread_id: &str,
     settled_text: &str,
     settled_started_at: std::time::Instant,
     has_pending_questions: bool,
@@ -8466,11 +8472,54 @@ pub async fn try_fast_dispatch_next_queued_item(
     }
     let next_item = next_item?;
 
+    // Fence delayed settlements from released/displaced executions by validating the
+    // originating `thread_id` against the project's active and historical leases BEFORE
+    // touching any work item, evidence, or lease (wi-8).
+    let placeholder_tid = format!("{harness}-{pid}");
+    let expected_tid = (!thread_id.trim().is_empty()).then_some(thread_id.trim());
+    let settling_lease = active_leases.iter().find(|l| {
+        l.harness_kind == harness
+            && l.state.is_open()
+            && match expected_tid {
+                Some(tid) => {
+                    l.thread_id == tid
+                        || l.thread_id.is_empty()
+                        || l.thread_id == placeholder_tid
+                }
+                None => true,
+            }
+    });
+    if settling_lease.is_none() {
+        // Another execution owns an active lease on this harness -> stale settlement!
+        if active_leases
+            .iter()
+            .any(|l| l.harness_kind == harness && l.state.is_open())
+        {
+            return None;
+        }
+        // Originating thread already belongs to a Released/Settled lease -> stale settlement!
+        if let Some(tid) = expected_tid {
+            let recent_leases = reg.list_leases(pid, 64).await.unwrap_or_default();
+            if recent_leases
+                .iter()
+                .any(|l| !l.state.is_open() && l.thread_id == tid)
+            {
+                return None;
+            }
+        }
+    }
+    if let Some(tid) = expected_tid
+        && active_on_harness.iter().any(|w| {
+            w.assigned_thread_id
+                .as_deref()
+                .is_some_and(|assigned| !assigned.is_empty() && assigned != tid)
+        })
+    {
+        return None;
+    }
+
     // Capture baseline-aware workspace diff evidence on the ACTUAL executing worker & worktree
     // before releasing the lease & re-dispatching (AA-015 / Cross-Node #7).
-    let settling_lease = active_leases
-        .iter()
-        .find(|l| l.harness_kind == harness && l.state.is_open());
     let exec_worker = settling_lease
         .map(|l| l.worker_id.clone())
         .unwrap_or_else(|| binding.worker_id.clone());
@@ -8480,8 +8529,19 @@ pub async fn try_fast_dispatch_next_queued_item(
     let exec_baseline = settling_lease.and_then(|l| l.baseline_git_head.as_deref());
     let exec_thread_id = settling_lease
         .map(|l| l.thread_id.as_str())
-        .filter(|s| !s.is_empty());
-    let settling_ids: Vec<WorkItemId> = active_on_harness.iter().map(|w| w.id.clone()).collect();
+        .filter(|s| !s.is_empty())
+        .or(expected_tid);
+    let settling_ids: Vec<WorkItemId> = if let Some(lease) = settling_lease
+        && !lease.claimed_work_ids.is_empty()
+    {
+        active_on_harness
+            .iter()
+            .filter(|w| lease.claimed_work_ids.contains(&w.id))
+            .map(|w| w.id.clone())
+            .collect()
+    } else {
+        active_on_harness.iter().map(|w| w.id.clone()).collect()
+    };
     let files_modified = if !settling_ids.is_empty() {
         capture_settlement_workspace_evidence_with_baseline(
             reg,
@@ -8500,30 +8560,48 @@ pub async fn try_fast_dispatch_next_queued_item(
         Vec::new()
     };
 
-    // Settle active items cleanly & release their lease.
-    let mut settled_work_ids = Vec::with_capacity(active_on_harness.len());
+    // Settle active items cleanly & release their lease atomically so a concurrent release or
+    // reassignment cannot be clobbered by a delayed completion (wi-8).
     let summary_snippet = settled_text.trim().to_string();
-    for item in &active_on_harness {
-        let note = if summary_snippet.is_empty() {
-            format!("Completed on `{}` ({harness})", binding.worker_id)
+    let note = if summary_snippet.is_empty() {
+        format!("Completed on `{}` ({harness})", exec_worker)
+    } else {
+        summary_snippet
+    };
+    let settled_work_ids: Vec<String> = if let Some(lease) = settling_lease {
+        let fence_tid = if lease.thread_id == placeholder_tid || lease.thread_id.is_empty() {
+            None
         } else {
-            summary_snippet.clone()
+            expected_tid
         };
-        if reg
-            .sync_work_status(pid, &item.id, WorkItemStatus::Completed, Some(note))
+        let Ok((settled_items, _)) = reg
+            .settle_work_for_lease(
+                pid,
+                &lease.lease_id,
+                fence_tid,
+                &settling_ids,
+                WorkItemStatus::Completed,
+                Some(&note),
+                Some(LeaseState::Released),
+            )
             .await
-            .is_ok()
-        {
-            settled_work_ids.push(item.id.to_string());
+        else {
+            return None;
+        };
+        settled_items.into_iter().map(|w| w.id.to_string()).collect()
+    } else {
+        let mut ids = Vec::with_capacity(settling_ids.len());
+        for wid in &settling_ids {
+            if reg
+                .sync_work_status(pid, wid, WorkItemStatus::Completed, Some(note.clone()))
+                .await
+                .is_ok()
+            {
+                ids.push(wid.to_string());
+            }
         }
-    }
-    for mut lease in active_leases {
-        if lease.harness_kind == harness && lease.state.is_open() {
-            lease.state = LeaseState::Released;
-            lease.updated_at = chrono::Utc::now();
-            let _ = reg.upsert_lease(lease).await;
-        }
-    }
+        ids
+    };
     let settlement_ms = settled_started_at.elapsed().as_millis() as u64;
 
     // Immediately dispatch the eligible follow-up item in 0 LLM round-trips.

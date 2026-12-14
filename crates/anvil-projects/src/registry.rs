@@ -8,10 +8,10 @@ use crate::error::{ProjectError, Result};
 use crate::ports::{GitLogReader, KnowledgeBase, ProjectStore};
 use crate::types::{
     AgentProfile, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE, GitRepoSnapshot, GlobalProjectContext,
-    HarnessEventRecord, HarnessKind, KbDoc, NewHarnessEvent, NewWorkItem, Project, ProjectEvent,
-    ProjectId, ProjectPlinthContext, ProjectProperties, ProjectSnapshot, ProjectStack,
-    PropertyState, ScheduledTask, StackLease, SteeringNote, TrackedThread, WorkItem, WorkItemId,
-    WorkItemStatus, WorkReviewStatus, WorkVerificationEvidence, WorkspaceBinding,
+    HarnessEventRecord, HarnessKind, KbDoc, LeaseState, NewHarnessEvent, NewWorkItem, Project,
+    ProjectEvent, ProjectId, ProjectPlinthContext, ProjectProperties, ProjectSnapshot,
+    ProjectStack, PropertyState, ScheduledTask, StackLease, SteeringNote, TrackedThread, WorkItem,
+    WorkItemId, WorkItemStatus, WorkReviewStatus, WorkVerificationEvidence, WorkspaceBinding,
 };
 
 /// Globally accessible project & job-stack registry.
@@ -969,6 +969,60 @@ impl ProjectRegistry {
             }
         }
         Ok(item)
+    }
+
+    /// Atomically fence and settle work item(s) under an originating `StackLease`,
+    /// rejecting stale/released/displaced leases without mutating any work item or active lease.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn settle_work_for_lease(
+        &self,
+        project_id: &ProjectId,
+        lease_id: &str,
+        expected_thread_id: Option<&str>,
+        work_ids: &[WorkItemId],
+        target_status: WorkItemStatus,
+        note: Option<&str>,
+        release_state: Option<LeaseState>,
+    ) -> Result<(Vec<WorkItem>, StackLease)> {
+        let (items, lease) = self
+            .store
+            .settle_work_for_lease(
+                project_id,
+                lease_id,
+                expected_thread_id,
+                work_ids,
+                target_status,
+                note,
+                release_state,
+            )
+            .await?;
+        for item in &items {
+            match item.status {
+                WorkItemStatus::Completed => {
+                    let _ = self.events.send(ProjectEvent::WorkCompleted {
+                        project_id: project_id.clone(),
+                        work_item: item.clone(),
+                    });
+                }
+                WorkItemStatus::Failed => {
+                    let _ = self.events.send(ProjectEvent::WorkFailed {
+                        project_id: project_id.clone(),
+                        work_item: item.clone(),
+                        error: item
+                            .result_summary
+                            .clone()
+                            .unwrap_or_else(|| "Builder reported failure/blocker".to_string()),
+                    });
+                }
+                _ => {}
+            }
+        }
+        if release_state.is_some() {
+            let _ = self.events.send(ProjectEvent::LeaseUpdated {
+                lease: lease.clone(),
+            });
+        }
+        Ok((items, lease))
     }
 
     /// Push a new `Queued` work item onto `project_id`'s job stack (allocating `wi-N`).

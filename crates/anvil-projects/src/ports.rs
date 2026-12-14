@@ -5,9 +5,10 @@ use async_trait::async_trait;
 
 use crate::error::Result;
 use crate::types::{
-    AgentProfile, GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord, KbDoc,
+    AgentProfile, GitRepoSnapshot, GlobalProjectContext, HarnessEventRecord, KbDoc, LeaseState,
     NewHarnessEvent, NewWorkItem, Project, ProjectArtifact, ProjectId, ProjectProperties,
     ProjectSnapshot, ProjectStack, ScheduledTask, StackLease, TrackedThread, WorkItem, WorkItemId,
+    WorkItemStatus,
 };
 
 /// Swappable database adapter for projects and per-project job stacks.
@@ -182,6 +183,25 @@ pub trait ProjectStore: Send + Sync {
 
     /// Persist changes to an existing work item (status, steering notes, progress, prompt, result).
     async fn update_work_item(&self, item: &WorkItem) -> Result<()>;
+
+    /// Atomically validate that `lease_id` is still open (and matches `expected_thread_id`, if
+    /// provided) and that none of `work_ids` are claimed by a different open ReadWrite lease or
+    /// assigned to a different thread, then transition `work_ids` to `target_status` (`Completed`
+    /// or `Failed`) and optionally close the lease (`release_state`).
+    ///
+    /// Returns `(updated_work_items, updated_lease)` on success, or `ProjectError::InvalidTransition`
+    /// without mutating any work item or lease if the originating execution identity is stale.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_work_for_lease(
+        &self,
+        project_id: &ProjectId,
+        lease_id: &str,
+        expected_thread_id: Option<&str>,
+        work_ids: &[WorkItemId],
+        target_status: WorkItemStatus,
+        note: Option<&str>,
+        release_state: Option<LeaseState>,
+    ) -> Result<(Vec<WorkItem>, StackLease)>;
 
     /// Insert or replace a work item preserving its exact `WorkItemId` (used for peer replication
     /// and snapshot restore) while advancing the project's work-item sequence counter past it.

@@ -5262,3 +5262,509 @@ async fn send_message_with_reply_context_enriches_resolves_pending_and_persists_
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn wi8_late_worker_success_and_failure_fenced_after_release_and_same_harness_reassignment() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use anvil_categorizer::{
+        CategorizerEvent, ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput,
+        ProjectStackOrganizer,
+    };
+    use anvil_runtime::AnvilRuntimeOverrides;
+    use anvil_projects::{
+        HarnessKind, LeaseAccess, LeaseState, NewWorkItem, Project, ProjectId, ProjectRegistry,
+        StackLease, ThreadStatus, TrackedThread, WorkItemStatus, WorkerId, WorkspaceBinding,
+    };
+    use anvil_workers::{
+        CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
+        RawHarnessEmit, ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult,
+        WorkspaceEvidence,
+    };
+    use async_trait::async_trait;
+    use tokio::sync::broadcast;
+
+    struct FencingMockAdapter {
+        worker_id: WorkerId,
+        harness: HarnessKind,
+        ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+        live_thread_id: Arc<Mutex<String>>,
+        dispatched_prompts: Arc<Mutex<Vec<String>>>,
+        delta_drains: Arc<AtomicUsize>,
+    }
+
+    impl FencingMockAdapter {
+        fn new(harness: HarnessKind, initial_tid: &str) -> Self {
+            let (ev_tx, _) = broadcast::channel(64);
+            let (raw_tx, _) = broadcast::channel(64);
+            Self {
+                worker_id: WorkerId::local(),
+                harness,
+                ev_tx,
+                raw_tx,
+                live_thread_id: Arc::new(Mutex::new(initial_tid.to_string())),
+                dispatched_prompts: Arc::new(Mutex::new(Vec::new())),
+                delta_drains: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for FencingMockAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            &self.worker_id
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            self.harness
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: self.harness,
+                transport: "mock".into(),
+                contract_injection: "mock".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "mock".into(),
+                default_model: "mock-model".into(),
+                persist_external_sessions: None,
+            }
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.ev_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+        async fn verify_workspace(&self, _path: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult {
+                exists: true,
+                is_git_repo: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::on_worker(self.worker_id.clone(), path).with_git_verified(true))
+        }
+        async fn sync_stack_contract(
+            &self,
+            _project_id: &ProjectId,
+            _contract_markdown: &str,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(
+            &self,
+            _project_id: &ProjectId,
+            _scope: anvil_workers::BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn inspect_workspace_diff(
+            &self,
+            workspace_path: &str,
+        ) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: workspace_path.to_string(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: Some("cafebabe0001".into()),
+                status_short: " M src/fencing.rs".into(),
+                diff_stat: " src/fencing.rs | 12 ++++++".into(),
+                changed_files: vec!["src/fencing.rs".into()],
+                recent_commits: vec!["cafebabe0001 Add fencing".into()],
+                worktrees: Vec::new(),
+            })
+        }
+        async fn consult_side_thread(
+            &self,
+            _binding: &WorkspaceBinding,
+            _model: &str,
+            _question: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok(String::new())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _project_id: &ProjectId,
+            _binding: &WorkspaceBinding,
+            _max_sessions: usize,
+        ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            project_id: &ProjectId,
+            binding: &WorkspaceBinding,
+            model: &str,
+        ) -> anvil_workers::Result<TrackedThread> {
+            let tid = self.live_thread_id.lock().unwrap().clone();
+            let mut t = TrackedThread::new_managed(
+                tid,
+                project_id.clone(),
+                self.worker_id.clone(),
+                self.harness,
+                &binding.path,
+                model,
+            );
+            t.effective_permissions = Some(anvil_projects::EffectiveLaunchPermissions {
+                requested_access: LeaseAccess::ReadWrite,
+                effective_access: LeaseAccess::ReadWrite,
+                sandbox_mode: "workspace-write".into(),
+                permission_mode: "workspace-write".into(),
+                enforced_allowed_tools: Vec::new(),
+                enforced_disallowed_tools: Vec::new(),
+                enforced_context_policy: anvil_projects::ContextPolicy::Strict,
+                enforced_owned_paths: Vec::new(),
+                enforced_by_worker_id: self.worker_id.to_string(),
+                acknowledged_at: chrono::Utc::now(),
+            });
+            Ok(t)
+        }
+        async fn dispatch(
+            &self,
+            _project_id: &ProjectId,
+            _mode: DispatchMode,
+            prompt: &str,
+        ) -> anvil_workers::Result<String> {
+            self.dispatched_prompts
+                .lock()
+                .unwrap()
+                .push(prompt.to_string());
+            Ok("dispatched_now".into())
+        }
+        async fn abort(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn shutdown_project(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(
+            &self,
+            project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            let tid = self.live_thread_id.lock().unwrap().clone();
+            Ok(Some(ThreadSnapshot {
+                project_id: project_id.clone(),
+                thread_id: tid,
+                worker_id: self.worker_id.clone(),
+                harness_kind: self.harness,
+                session_ref: "/tmp/fence-repo".into(),
+                model: "mock-model".into(),
+                requested_model: None,
+                is_busy: true,
+                active_tool: None,
+                active_turn_id: Some("turn-b".into()),
+                provider_backoff: None,
+                paired_state: None,
+                rolling_summary: "B actively working".into(),
+                effective_permissions: None,
+                pending_steering: 0,
+                pending_follow_up: 0,
+                tool_calls_since_start: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                last_reasoning_summary: None,
+                last_assistant_text: None,
+                updated_at: chrono::Utc::now(),
+            }))
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            self.delta_drains.fetch_add(1, Ordering::SeqCst);
+            let snap = self.thread_snapshot(project_id).await?.unwrap();
+            Ok(Some(("B live delta".into(), snap)))
+        }
+    }
+
+    struct CountingOrganizer {
+        pm_triggers: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl ProjectStackOrganizer for CountingOrganizer {
+        async fn organize(
+            &self,
+            _req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            Ok(ProjectOrganizerOutput {
+                summary: "ok".into(),
+                model: Some("mock-pm".into()),
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                context_report_json: None,
+                tool_calls_executed: 0,
+                mutated_stack: false,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+        async fn handle_trigger(
+            &self,
+            _trigger: ProjectFloorTrigger,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            self.pm_triggers.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    let dir = temp_dir("wi8_fenced_late_events");
+    let pm_triggers = Arc::new(AtomicUsize::new(0));
+    let rt = AnvilRuntime::start_with_overrides(
+        test_config(Some(dir.clone()), "node-fence"),
+        AnvilRuntimeOverrides {
+            organizer: Some(Arc::new(CountingOrganizer {
+                pm_triggers: Arc::clone(&pm_triggers),
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start runtime");
+
+    let codex_adapter = Arc::new(FencingMockAdapter::new(HarnessKind::Codex, "thr-b"));
+    let codex_ev_tx = codex_adapter.ev_tx.clone();
+    let codex_prompts = Arc::clone(&codex_adapter.dispatched_prompts);
+    let codex_drains = Arc::clone(&codex_adapter.delta_drains);
+    rt.workers().register(codex_adapter).await;
+
+    let claude_adapter = Arc::new(FencingMockAdapter::new(HarnessKind::Claude, "thr-b-claude"));
+    let claude_ev_tx = claude_adapter.ev_tx.clone();
+    rt.workers().register(claude_adapter).await;
+
+    let pid = ProjectId::new("fence-lab");
+    let mut proj = Project::new(pid.clone(), "Fence Lab");
+    proj.properties.preferred_harness = HarnessKind::Codex;
+    proj.properties.preferred_model = "mock-model".into();
+    proj.properties.git_repo = anvil_projects::PropertyState::Acquired(
+        WorkspaceBinding::on_worker(WorkerId::local(), "/tmp/fence-repo").with_git_verified(true),
+    );
+    rt.registry().register_project(proj).await.unwrap();
+
+    let w1 = rt
+        .registry()
+        .enqueue(&pid, NewWorkItem::new("Primary Task", "Implement fencing"))
+        .await
+        .unwrap();
+    let w2 = rt
+        .registry()
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Follow-up Task", "Run verification")
+                .with_depends_on(vec![w1.id.clone()]),
+        )
+        .await
+        .unwrap();
+    rt.registry()
+        .sync_work_status(&pid, &w1.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+
+    // 1. Worker A claims w1 under Codex (`lease-a`, `thr-a`), then is explicitly released.
+    let mut lease_a = StackLease::new(
+        "lease-a",
+        pid.clone(),
+        "thr-a",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        1,
+        vec![w1.id.clone()],
+    );
+    rt.registry().upsert_lease(lease_a.clone()).await.unwrap();
+    lease_a.state = LeaseState::Released;
+    lease_a.updated_at = chrono::Utc::now();
+    rt.registry().upsert_lease(lease_a).await.unwrap();
+
+    // 2. Reassign w1 to Worker B REUSING THE SAME HARNESS (Codex) with `lease-b` / `thr-b`.
+    let lease_b = StackLease::new(
+        "lease-b",
+        pid.clone(),
+        "thr-b",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        2,
+        vec![w1.id.clone()],
+    );
+    rt.registry().upsert_lease(lease_b).await.unwrap();
+    rt.registry()
+        .update_work_assignment(
+            &pid,
+            &w1.id,
+            Some("node-fence".into()),
+            Some("thr-b".into()),
+            Some("codex".into()),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let mut thread_b = TrackedThread::new_managed(
+        "thr-b",
+        pid.clone(),
+        WorkerId::new("node-fence"),
+        HarnessKind::Codex,
+        "/tmp/fence-repo",
+        "mock-model",
+    );
+    thread_b.status = ThreadStatus::Busy;
+    rt.registry().upsert_thread(thread_b).await.unwrap();
+
+    // 3. Deliver delayed A success AND delayed A failure on the reused Codex harness!
+    let _ = codex_ev_tx.send(CanonicalThreadEvent::AgentSettled {
+        project_id: pid.clone(),
+        thread_id: "thr-a".into(),
+        aborted: false,
+        last_assistant_text: Some("Stale A claims completion!".into()),
+    });
+    let _ = codex_ev_tx.send(CanonicalThreadEvent::Error {
+        project_id: pid.clone(),
+        thread_id: "thr-a".into(),
+        message: "Stale A runtime crash!".into(),
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 4. Assert B's lease, work status, queued follow-up, live delta, and Busy thread are UNTOUCHED!
+    let active_leases = rt.registry().list_active_leases(&pid).await.unwrap();
+    assert_eq!(active_leases.len(), 1);
+    assert_eq!(active_leases[0].lease_id, "lease-b");
+    assert_eq!(active_leases[0].thread_id, "thr-b");
+    assert_eq!(active_leases[0].state, LeaseState::Active);
+
+    let w1_mid = rt.registry().get_work_item(&pid, &w1.id).await.unwrap().unwrap();
+    let w2_mid = rt.registry().get_work_item(&pid, &w2.id).await.unwrap().unwrap();
+    assert_eq!(w1_mid.status, WorkItemStatus::Active);
+    assert_eq!(w1_mid.assigned_thread_id.as_deref(), Some("thr-b"));
+    assert!(w1_mid.result_summary.is_none());
+    assert_eq!(w2_mid.status, WorkItemStatus::Queued);
+
+    let threads_mid = rt.registry().list_threads(&pid).await.unwrap();
+    let thr_b_mid = threads_mid
+        .iter()
+        .find(|t| t.thread_id == "thr-b")
+        .expect("thr-b must exist");
+    assert_eq!(
+        thr_b_mid.status,
+        ThreadStatus::Busy,
+        "stale A events must not clobber B's Busy thread status"
+    );
+    assert_eq!(
+        codex_drains.load(Ordering::SeqCst),
+        0,
+        "stale A events must not drain B's live worker delta"
+    );
+    assert!(
+        codex_prompts.lock().unwrap().is_empty(),
+        "stale A settlement must not trigger fast-dispatch of w2"
+    );
+    assert_eq!(
+        pm_triggers.load(Ordering::SeqCst),
+        0,
+        "stale A events must not wake PM"
+    );
+
+    // 5. Now B completes normally on the reused Codex harness -> w1 completes & w2 dispatches!
+    let _ = codex_ev_tx.send(CanonicalThreadEvent::AgentSettled {
+        project_id: pid.clone(),
+        thread_id: "thr-b".into(),
+        aborted: false,
+        last_assistant_text: Some("B implemented and verified wi-1 cleanly.".into()),
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if !codex_prompts.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        codex_prompts.lock().unwrap().len(),
+        1,
+        "B's legitimate completion must fast-dispatch w2"
+    );
+    let w1_done = rt.registry().get_work_item(&pid, &w1.id).await.unwrap().unwrap();
+    let w2_active = rt.registry().get_work_item(&pid, &w2.id).await.unwrap().unwrap();
+    assert_eq!(w1_done.status, WorkItemStatus::Completed);
+    assert_eq!(
+        w1_done.result_summary.as_deref(),
+        Some("B implemented and verified wi-1 cleanly.")
+    );
+    assert_eq!(w2_active.status, WorkItemStatus::Active);
+
+    let all_leases = rt.registry().list_leases(&pid, 16).await.unwrap();
+    assert!(
+        all_leases
+            .iter()
+            .any(|l| l.lease_id == "lease-b" && l.state == LeaseState::Released),
+        "lease-b must be Released after B completes"
+    );
+
+    // 6. Cross-harness reassignment check: release Codex lease on w2, reassign to Claude (`thr-b-claude`),
+    //    deliver stale Codex success/failure -> Claude lease & w2 stay untouched!
+    for mut l in rt.registry().list_active_leases(&pid).await.unwrap() {
+        l.state = LeaseState::Released;
+        l.updated_at = chrono::Utc::now();
+        rt.registry().upsert_lease(l).await.unwrap();
+    }
+    let claude_lease = StackLease::new(
+        "lease-b-claude",
+        pid.clone(),
+        "thr-b-claude",
+        WorkerId::local(),
+        HarnessKind::Claude,
+        5,
+        vec![w2.id.clone()],
+    );
+    rt.registry().upsert_lease(claude_lease).await.unwrap();
+    rt.registry()
+        .update_work_assignment(
+            &pid,
+            &w2.id,
+            Some("node-fence".into()),
+            Some("thr-b-claude".into()),
+            Some("claude".into()),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    // Deliver stale Codex events for the just-released `thr-b`.
+    let _ = codex_ev_tx.send(CanonicalThreadEvent::AgentSettled {
+        project_id: pid.clone(),
+        thread_id: "thr-b".into(),
+        aborted: false,
+        last_assistant_text: Some("Stale Codex completion on w2".into()),
+    });
+    let _ = codex_ev_tx.send(CanonicalThreadEvent::Error {
+        project_id: pid.clone(),
+        thread_id: "thr-b".into(),
+        message: "Stale Codex error on w2".into(),
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let active_after_cross = rt.registry().list_active_leases(&pid).await.unwrap();
+    assert_eq!(active_after_cross.len(), 1);
+    assert_eq!(active_after_cross[0].lease_id, "lease-b-claude");
+    assert_eq!(active_after_cross[0].state, LeaseState::Active);
+    let w2_after_cross = rt.registry().get_work_item(&pid, &w2.id).await.unwrap().unwrap();
+    assert_eq!(w2_after_cross.status, WorkItemStatus::Active);
+    assert_eq!(pm_triggers.load(Ordering::SeqCst), 0);
+
+    // Keep claude_ev_tx alive until shutdown.
+    drop(claude_ev_tx);
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

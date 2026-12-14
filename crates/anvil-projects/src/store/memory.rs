@@ -11,10 +11,10 @@ use tokio::sync::RwLock;
 use crate::error::{ProjectError, Result};
 use crate::ports::ProjectStore;
 use crate::types::{
-    AgentProfile, GLOBAL_AGENT_SCOPE, GlobalProjectContext, HarnessEventRecord, NewHarnessEvent,
-    NewWorkItem, Project, ProjectArtifact, ProjectId, ProjectProperties, ProjectSnapshot,
-    ProjectStack, ScheduledTask, StackLease, ThreadOwnership, TrackedThread, WorkItem, WorkItemId,
-    WorkItemStatus,
+    AgentProfile, GLOBAL_AGENT_SCOPE, GlobalProjectContext, HarnessEventRecord, LeaseAccess,
+    LeaseState, NewHarnessEvent, NewWorkItem, Project, ProjectArtifact, ProjectId,
+    ProjectProperties, ProjectSnapshot, ProjectStack, ScheduledTask, StackLease, ThreadOwnership,
+    TrackedThread, WorkItem, WorkItemId, WorkItemStatus, WorkReviewStatus,
 };
 
 #[derive(Default)]
@@ -154,6 +154,17 @@ impl ProjectStore for InMemoryProjectStore {
         let list = guard.leases.entry(lease.project_id.clone()).or_default();
         let mut displaced: Vec<StackLease> = Vec::new();
         if lease.state.is_open() {
+            // Never allow re-opening an already-closed lease_id (prevents a stale worker upsert
+            // from displacing a reassigned active lease on the same `(worker_id, harness_kind)`).
+            if let Some(existing) = list.iter().find(|l| l.lease_id == lease.lease_id)
+                && !existing.state.is_open()
+            {
+                return Err(ProjectError::InvalidTransition(format!(
+                    "cannot re-open already closed lease '{}' (state={})",
+                    lease.lease_id,
+                    existing.state.as_str()
+                )));
+            }
             // AA-003: Atomically enforce single execution owner per work item across distinct
             // open ReadWrite leases on the same project.
             if lease.access == crate::types::LeaseAccess::ReadWrite
@@ -671,6 +682,181 @@ impl ProjectStore for InMemoryProjectStore {
             proj.updated_at = Utc::now();
         }
         Ok(())
+    }
+
+    async fn settle_work_for_lease(
+        &self,
+        project_id: &ProjectId,
+        lease_id: &str,
+        expected_thread_id: Option<&str>,
+        work_ids: &[WorkItemId],
+        target_status: WorkItemStatus,
+        note: Option<&str>,
+        release_state: Option<LeaseState>,
+    ) -> Result<(Vec<WorkItem>, StackLease)> {
+        if !matches!(
+            target_status,
+            WorkItemStatus::Completed | WorkItemStatus::Failed
+        ) {
+            return Err(ProjectError::InvalidTransition(format!(
+                "settle_work_for_lease only accepts terminal Completed/Failed status, got '{}'",
+                target_status.as_str()
+            )));
+        }
+        if let Some(rel) = release_state
+            && rel.is_open()
+        {
+            return Err(ProjectError::InvalidTransition(format!(
+                "settle_work_for_lease release_state must be closed, got '{}'",
+                rel.as_str()
+            )));
+        }
+        let mut guard = self.inner.write().await;
+        if !guard.projects.contains_key(project_id) {
+            return Err(ProjectError::ProjectNotFound(project_id.to_string()));
+        }
+
+        let leases = guard.leases.get(project_id).ok_or_else(|| {
+            ProjectError::InvalidTransition(format!(
+                "lease '{lease_id}' not found on project '{project_id}'"
+            ))
+        })?;
+        let lease_idx = leases
+            .iter()
+            .position(|l| l.lease_id == lease_id)
+            .ok_or_else(|| {
+                ProjectError::InvalidTransition(format!(
+                    "lease '{lease_id}' not found on project '{project_id}'"
+                ))
+            })?;
+        let lease_snapshot = leases[lease_idx].clone();
+        if !lease_snapshot.state.is_open() {
+            return Err(ProjectError::InvalidTransition(format!(
+                "lease '{}' is no longer open (state={})",
+                lease_snapshot.lease_id,
+                lease_snapshot.state.as_str()
+            )));
+        }
+        let expected_tid = expected_thread_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(tid) = expected_tid
+            && !lease_snapshot.thread_id.is_empty()
+            && lease_snapshot.thread_id != tid
+        {
+            return Err(ProjectError::InvalidTransition(format!(
+                "lease '{}' is bound to thread '{}', not '{tid}'",
+                lease_snapshot.lease_id, lease_snapshot.thread_id
+            )));
+        }
+
+        // Validate every target work item BEFORE mutating anything.
+        for wid in work_ids {
+            if !lease_snapshot.claimed_work_ids.is_empty()
+                && !lease_snapshot.claimed_work_ids.contains(wid)
+            {
+                return Err(ProjectError::InvalidTransition(format!(
+                    "work item '{wid}' is not claimed by lease '{}'",
+                    lease_snapshot.lease_id
+                )));
+            }
+            for other in leases.iter() {
+                if other.lease_id != lease_snapshot.lease_id
+                    && other.state.is_open()
+                    && other.access == LeaseAccess::ReadWrite
+                    && other.claimed_work_ids.contains(wid)
+                {
+                    return Err(ProjectError::InvalidTransition(format!(
+                        "work item '{wid}' is currently claimed by active ReadWrite lease '{}' ({}@{})",
+                        other.lease_id, other.harness_kind, other.worker_id
+                    )));
+                }
+            }
+        }
+
+        let check_tid = expected_tid.or_else(|| {
+            if lease_snapshot.thread_id.is_empty() {
+                None
+            } else {
+                Some(lease_snapshot.thread_id.as_str())
+            }
+        });
+        let items_list = guard.items.get(project_id);
+        let mut target_indices = Vec::with_capacity(work_ids.len());
+        for wid in work_ids {
+            let list = items_list.ok_or_else(|| ProjectError::WorkItemNotFound {
+                project_id: project_id.to_string(),
+                work_item_id: wid.to_string(),
+            })?;
+            let idx = list.iter().position(|w| &w.id == wid).ok_or_else(|| {
+                ProjectError::WorkItemNotFound {
+                    project_id: project_id.to_string(),
+                    work_item_id: wid.to_string(),
+                }
+            })?;
+            if let Some(tid) = check_tid
+                && let Some(ref assigned) = list[idx].assigned_thread_id
+                && !assigned.trim().is_empty()
+                && assigned != tid
+            {
+                return Err(ProjectError::InvalidTransition(format!(
+                    "work item '{wid}' is currently assigned to thread '{assigned}', not '{tid}'"
+                )));
+            }
+            target_indices.push(idx);
+        }
+
+        // All fencing checks passed; apply work-item and lease mutations atomically.
+        let now = Utc::now();
+        let mut updated_items = Vec::with_capacity(target_indices.len());
+        if let Some(list) = guard.items.get_mut(project_id) {
+            for idx in target_indices {
+                let item = &mut list[idx];
+                item.status = target_status;
+                item.updated_at = now;
+                match target_status {
+                    WorkItemStatus::Completed => {
+                        let summary = note
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "Completed by builder thread".to_string());
+                        item.result_summary = Some(summary.clone());
+                        item.review_status = WorkReviewStatus::PendingReview;
+                        item.push_lifecycle("completed", "project_manager", summary, None);
+                    }
+                    WorkItemStatus::Failed => {
+                        let err = note
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "Builder reported failure/blocker".to_string());
+                        item.result_summary = Some(err.clone());
+                        item.push_lifecycle("failed", "project_manager", err, None);
+                    }
+                    _ => {}
+                }
+                updated_items.push(item.clone());
+            }
+        }
+
+        let updated_lease = {
+            let leases_mut = guard.leases.get_mut(project_id).expect("checked above");
+            let slot = &mut leases_mut[lease_idx];
+            if let Some(rel) = release_state {
+                slot.state = rel;
+                slot.updated_at = now;
+            }
+            slot.clone()
+        };
+
+        if let Some(proj) = guard.projects.get_mut(project_id) {
+            if !updated_items.is_empty() {
+                proj.stack_revision += 1;
+            }
+            proj.last_active_at = now;
+            proj.updated_at = now;
+        }
+
+        Ok((updated_items, updated_lease))
     }
 
     async fn upsert_work_item(&self, item: &WorkItem) -> Result<()> {

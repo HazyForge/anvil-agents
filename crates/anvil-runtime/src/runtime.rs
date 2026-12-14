@@ -13383,12 +13383,28 @@ impl AnvilRuntime {
                             let t_json = serde_json::to_value(&t).ok();
                             if rt.leadership.is_writable_leader() {
                                 let _ = rt.registry().upsert_thread(t).await;
-                                // Keep any open StackLease for this harness bound to the authoritative thread_id
-                                if let Ok(Some(mut lease)) = rt
+                                // Keep any open StackLease for this `(worker, harness)` bound to
+                                // the authoritative thread_id ONLY when the lease still holds a
+                                // placeholder/empty thread_id and the incoming thread_id is not
+                                // from an already-closed lease (wi-8).
+                                let placeholder_tid = format!("{harness_kind}-{project_id}");
+                                let all_leases = rt
                                     .registry()
-                                    .get_active_lease_for_harness(&project_id, harness_kind)
+                                    .list_leases(&project_id, 64)
                                     .await
+                                    .unwrap_or_default();
+                                let is_closed_thread = all_leases
+                                    .iter()
+                                    .any(|l| !l.state.is_open() && l.thread_id == thread_id);
+                                if !is_closed_thread
+                                    && let Some(mut lease) = all_leases.into_iter().find(|l| {
+                                        l.state.is_open()
+                                            && l.harness_kind == harness_kind
+                                            && rt.worker_ids_match(&l.worker_id, &canonical_wid)
+                                    })
                                     && lease.thread_id != thread_id
+                                    && (lease.thread_id.is_empty()
+                                        || lease.thread_id == placeholder_tid)
                                 {
                                     lease.thread_id = thread_id.clone();
                                     lease.updated_at = chrono::Utc::now();
@@ -13908,6 +13924,26 @@ impl AnvilRuntime {
                             } else {
                                 wid.clone()
                             };
+                            // wi-8: Fence delayed AgentSettled from released/displaced executions
+                            // before draining live deltas, mutating TrackedThread/spans, or
+                            // triggering fast-dispatch / PM checkpoints.
+                            if rt
+                                .is_stale_worker_thread_event(
+                                    &project_id,
+                                    &thread_id,
+                                    &canonical_wid,
+                                    harness,
+                                )
+                                .await
+                            {
+                                tracing::debug!(
+                                    project_id = %project_id,
+                                    thread_id = %thread_id,
+                                    harness = %harness,
+                                    "fenced stale AgentSettled event from released/displaced worker thread"
+                                );
+                                continue;
+                            }
                             // AA-003: ONLY the writable Leader calls destructive `take_delta_since_last_check`
                             // so executing Followers never starve the Leader's remote delta fetch!
                             let snap_and_delta = if is_leader {
@@ -13916,12 +13952,16 @@ impl AnvilRuntime {
                                     .await
                                     .ok()
                                     .flatten()
+                                    .filter(|(_, s)| {
+                                        s.thread_id.is_empty() || s.thread_id == thread_id
+                                    })
                             } else {
                                 rt.workers()
                                     .thread_snapshot(&project_id, &wid, harness)
                                     .await
                                     .ok()
                                     .flatten()
+                                    .filter(|s| s.thread_id.is_empty() || s.thread_id == thread_id)
                                     .map(|s| (String::new(), s))
                             };
                             let (delta_text, settled_model, settled_req_model, settled_perms, settled_thread_json) =
@@ -13962,12 +14002,9 @@ impl AnvilRuntime {
                                             .await
                                             .ok()
                                             .and_then(|threads| {
-                                                threads.into_iter().find(|t| {
-                                                    t.thread_id == thread_id
-                                                        || (t.harness_kind == harness
-                                                            && (t.worker_id == wid
-                                                                || t.worker_id == canonical_wid))
-                                                })
+                                                threads
+                                                    .into_iter()
+                                                    .find(|t| t.thread_id == thread_id)
                                             })
                                             .unwrap_or_else(|| {
                                                 TrackedThread::new_managed(
@@ -14067,6 +14104,7 @@ impl AnvilRuntime {
                                             &fast_events_tx,
                                             &project_id,
                                             harness,
+                                            &thread_id,
                                             settled_text_for_fast,
                                             settled_started_at,
                                             has_pending_questions,
@@ -14159,16 +14197,15 @@ impl AnvilRuntime {
                                                 .list_leases(&project_id, 12)
                                                 .await
                                                 .unwrap_or_default();
+                                            let placeholder_tid = format!("{harness}-{project_id}");
                                             let matched_lease = leases
                                                 .iter()
                                                 .find(|l| {
-                                                    l.harness_kind == harness && l.state.is_open()
-                                                })
-                                                .or_else(|| {
-                                                    leases.iter().find(|l| {
-                                                        l.harness_kind == harness
-                                                            && l.thread_id == thread_id
-                                                    })
+                                                    l.harness_kind == harness
+                                                        && l.state.is_open()
+                                                        && (l.thread_id == thread_id
+                                                            || l.thread_id.is_empty()
+                                                            || l.thread_id == placeholder_tid)
                                                 });
                                             let exec_worker = matched_lease
                                                 .map(|l| l.worker_id.clone())
@@ -14190,6 +14227,14 @@ impl AnvilRuntime {
                                                 target_ids = stack
                                                     .all_active()
                                                     .into_iter()
+                                                    .filter(|w| {
+                                                        w.assigned_thread_id
+                                                            .as_deref()
+                                                            .is_none_or(|assigned| {
+                                                                assigned.is_empty()
+                                                                    || assigned == thread_id
+                                                            })
+                                                    })
                                                     .map(|w| w.id.clone())
                                                     .collect();
                                             }
@@ -14300,18 +14345,42 @@ impl AnvilRuntime {
                             } else {
                                 wid.clone()
                             };
+                            // wi-8: Fence delayed Error events from released/displaced executions
+                            // before draining live deltas, marking TrackedThread/spans failed,
+                            // capturing checkpoints, or waking the PM / error-loop guard.
+                            if rt
+                                .is_stale_worker_thread_event(
+                                    &project_id,
+                                    &thread_id,
+                                    &canonical_wid,
+                                    harness,
+                                )
+                                .await
+                            {
+                                tracing::debug!(
+                                    project_id = %project_id,
+                                    thread_id = %thread_id,
+                                    harness = %harness,
+                                    "fenced stale Error event from released/displaced worker thread"
+                                );
+                                continue;
+                            }
                             let err_snap_and_delta = if is_leader {
                                 rt.workers()
                                     .take_delta_since_last_check(&project_id, &wid, harness)
                                     .await
                                     .ok()
                                     .flatten()
+                                    .filter(|(_, s)| {
+                                        s.thread_id.is_empty() || s.thread_id == thread_id
+                                    })
                             } else {
                                 rt.workers()
                                     .thread_snapshot(&project_id, &wid, harness)
                                     .await
                                     .ok()
                                     .flatten()
+                                    .filter(|s| s.thread_id.is_empty() || s.thread_id == thread_id)
                                     .map(|s| (String::new(), s))
                             };
                             let (drained_delta, err_model, err_req_model, err_perms, err_thread_json) =
@@ -14349,12 +14418,9 @@ impl AnvilRuntime {
                                             .await
                                             .ok()
                                             .and_then(|threads| {
-                                                threads.into_iter().find(|t| {
-                                                    t.thread_id == thread_id
-                                                        || (t.harness_kind == harness
-                                                            && (t.worker_id == wid
-                                                                || t.worker_id == canonical_wid))
-                                                })
+                                                threads
+                                                    .into_iter()
+                                                    .find(|t| t.thread_id == thread_id)
                                             })
                                             .unwrap_or_else(|| {
                                                 TrackedThread::new_managed(
@@ -17167,6 +17233,69 @@ impl AnvilRuntime {
             }
         }
         (wid, default_harness)
+    }
+
+    fn worker_ids_match(&self, a: &WorkerId, b: &WorkerId) -> bool {
+        if a == b {
+            return true;
+        }
+        let local_node = self.identity.node_id.as_str();
+        let a_local = a.is_local() || a.as_str() == local_node;
+        let b_local = b.is_local() || b.as_str() == local_node;
+        a_local && b_local
+    }
+
+    /// Returns `true` when a terminal worker event (`AgentSettled` / `Error`) originates from a
+    /// `thread_id` whose lease has already been released/displaced or superseded by another open
+    /// lease on the same `(worker_id, harness_kind)` (wi-8).
+    async fn is_stale_worker_thread_event(
+        &self,
+        project_id: &ProjectId,
+        thread_id: &str,
+        canonical_wid: &WorkerId,
+        harness: HarnessKind,
+    ) -> bool {
+        if thread_id.trim().is_empty() {
+            return false;
+        }
+        let leases = self
+            .registry()
+            .list_leases(project_id, 64)
+            .await
+            .unwrap_or_default();
+        if leases.is_empty() {
+            return false;
+        }
+        // 1. If this exact thread currently owns an open lease, the event is authoritative.
+        if leases
+            .iter()
+            .any(|l| l.state.is_open() && l.thread_id == thread_id)
+        {
+            return false;
+        }
+        // 2. If this thread belongs to an already-closed (Released/Settled) lease and does not
+        //    hold any open lease, it is a delayed event after release or displacement.
+        if leases
+            .iter()
+            .any(|l| !l.state.is_open() && l.thread_id == thread_id)
+        {
+            return true;
+        }
+        // 3. If another thread currently holds an open lease on the same `(worker_id, harness)`
+        //    (with a real, non-placeholder thread_id), this event belongs to a displaced/foreign
+        //    execution on that slot.
+        let placeholder_tid = format!("{harness}-{project_id}");
+        if leases.iter().any(|l| {
+            l.state.is_open()
+                && l.harness_kind == harness
+                && self.worker_ids_match(&l.worker_id, canonical_wid)
+                && !l.thread_id.is_empty()
+                && l.thread_id != placeholder_tid
+                && l.thread_id != thread_id
+        }) {
+            return true;
+        }
+        false
     }
 }
 

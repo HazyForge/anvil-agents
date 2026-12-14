@@ -574,6 +574,26 @@ impl ProjectStore for SqliteProjectStore {
             }
             let mut displaced: Vec<StackLease> = Vec::new();
             if lease.state.is_open() {
+                // Never allow re-opening an already-closed lease_id (prevents a stale worker upsert
+                // from displacing a reassigned active lease on the same `(worker_id, harness_kind)`).
+                let existing_state: Option<String> = tx
+                    .query_row(
+                        "SELECT state FROM project_leases WHERE project_id = ?1 AND lease_id = ?2",
+                        params![lease.project_id.as_str(), &lease.lease_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_err)?;
+                if let Some(ref st) = existing_state
+                    && let Some(parsed) = LeaseState::parse_loose(st)
+                    && !parsed.is_open()
+                {
+                    return Err(ProjectError::InvalidTransition(format!(
+                        "cannot re-open already closed lease '{}' (state={})",
+                        lease.lease_id,
+                        parsed.as_str()
+                    )));
+                }
                 // AA-003: Transactionally enforce single execution owner per work item across
                 // distinct open ReadWrite leases on the same project.
                 if lease.access == crate::types::LeaseAccess::ReadWrite
@@ -1788,6 +1808,287 @@ impl ProjectStore for SqliteProjectStore {
                 params![item.project_id.as_str(), format_ts(&Utc::now())],
             );
             Ok(())
+        })
+        .await
+    }
+
+    async fn settle_work_for_lease(
+        &self,
+        project_id: &ProjectId,
+        lease_id: &str,
+        expected_thread_id: Option<&str>,
+        work_ids: &[WorkItemId],
+        target_status: WorkItemStatus,
+        note: Option<&str>,
+        release_state: Option<LeaseState>,
+    ) -> Result<(Vec<WorkItem>, StackLease)> {
+        if !matches!(
+            target_status,
+            WorkItemStatus::Completed | WorkItemStatus::Failed
+        ) {
+            return Err(ProjectError::InvalidTransition(format!(
+                "settle_work_for_lease only accepts terminal Completed/Failed status, got '{}'",
+                target_status.as_str()
+            )));
+        }
+        if let Some(rel) = release_state
+            && rel.is_open()
+        {
+            return Err(ProjectError::InvalidTransition(format!(
+                "settle_work_for_lease release_state must be closed, got '{}'",
+                rel.as_str()
+            )));
+        }
+        let pid = project_id.clone();
+        let lease_id = lease_id.to_string();
+        let expected_tid = expected_thread_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let work_ids = work_ids.to_vec();
+        let note = note.map(str::to_string);
+        self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM projects WHERE id = ?1",
+                    params![pid.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if exists.is_none() {
+                return Err(ProjectError::ProjectNotFound(pid.to_string()));
+            }
+
+            let mut lease: StackLease = tx
+                .query_row(
+                    "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
+                            claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                            role, owned_paths_json, worktree_path, access, skills_json, context_policy,
+                            created_at, updated_at
+                     FROM project_leases
+                     WHERE project_id = ?1 AND lease_id = ?2",
+                    params![pid.as_str(), &lease_id],
+                    map_lease_row,
+                )
+                .optional()
+                .map_err(sqlite_err)?
+                .transpose()?
+                .ok_or_else(|| {
+                    ProjectError::InvalidTransition(format!(
+                        "lease '{lease_id}' not found on project '{pid}'"
+                    ))
+                })?;
+
+            if !lease.state.is_open() {
+                return Err(ProjectError::InvalidTransition(format!(
+                    "lease '{}' is no longer open (state={})",
+                    lease.lease_id,
+                    lease.state.as_str()
+                )));
+            }
+            if let Some(ref tid) = expected_tid
+                && !lease.thread_id.is_empty()
+                && lease.thread_id != *tid
+            {
+                return Err(ProjectError::InvalidTransition(format!(
+                    "lease '{}' is bound to thread '{}', not '{tid}'",
+                    lease.lease_id, lease.thread_id
+                )));
+            }
+
+            // Check no conflicting active ReadWrite lease claims any target work item.
+            if !work_ids.is_empty() {
+                for wid in &work_ids {
+                    if !lease.claimed_work_ids.is_empty() && !lease.claimed_work_ids.contains(wid) {
+                        return Err(ProjectError::InvalidTransition(format!(
+                            "work item '{wid}' is not claimed by lease '{}'",
+                            lease.lease_id
+                        )));
+                    }
+                }
+                let mut other_stmt = tx
+                    .prepare(
+                        "SELECT lease_id, worker_id, harness_kind, claimed_work_ids_json, access
+                         FROM project_leases
+                         WHERE project_id = ?1
+                           AND lease_id != ?2
+                           AND state IN ('active', 'negotiating', 'waiting_for_user')",
+                    )
+                    .map_err(sqlite_err)?;
+                let other_rows = other_stmt
+                    .query_map(params![pid.as_str(), &lease.lease_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    })
+                    .map_err(sqlite_err)?;
+                for row in other_rows {
+                    let (other_id, other_wid, other_hk, other_claimed_json, other_access) =
+                        row.map_err(sqlite_err)?;
+                    if other_access != "read_write" {
+                        continue;
+                    }
+                    let other_claimed: Vec<WorkItemId> =
+                        serde_json::from_str(&other_claimed_json).unwrap_or_default();
+                    for wid in &work_ids {
+                        if other_claimed.contains(wid) {
+                            return Err(ProjectError::InvalidTransition(format!(
+                                "work item '{wid}' is currently claimed by active ReadWrite lease '{other_id}' ({other_hk}@{other_wid})"
+                            )));
+                        }
+                    }
+                }
+            }
+
+            let check_tid = expected_tid.as_deref().or_else(|| {
+                if lease.thread_id.is_empty() {
+                    None
+                } else {
+                    Some(lease.thread_id.as_str())
+                }
+            });
+
+            // Load and validate every target work item BEFORE mutating.
+            let mut items_to_update = Vec::with_capacity(work_ids.len());
+            for wid in &work_ids {
+                let item = tx
+                    .query_row(
+                        "SELECT project_id, id, title, prompt, status, priority, agent_name,
+                                source_message_ids_json, steering_notes_json, progress_note,
+                                result_summary, created_at, updated_at, origin,
+                                required_harness, required_model, metadata_json
+                         FROM work_items WHERE project_id = ?1 AND id = ?2",
+                        params![pid.as_str(), wid.as_str()],
+                        map_work_item_row,
+                    )
+                    .optional()
+                    .map_err(sqlite_err)?
+                    .transpose()?
+                    .ok_or_else(|| ProjectError::WorkItemNotFound {
+                        project_id: pid.to_string(),
+                        work_item_id: wid.to_string(),
+                    })?;
+                if let Some(tid) = check_tid
+                    && let Some(ref assigned) = item.assigned_thread_id
+                    && !assigned.trim().is_empty()
+                    && assigned != tid
+                {
+                    return Err(ProjectError::InvalidTransition(format!(
+                        "work item '{wid}' is currently assigned to thread '{assigned}', not '{tid}'"
+                    )));
+                }
+                items_to_update.push(item);
+            }
+
+            // All fencing checks passed; apply mutations atomically inside the transaction.
+            let now = Utc::now();
+            let now_str = format_ts(&now);
+            for item in &mut items_to_update {
+                item.status = target_status;
+                item.updated_at = now;
+                match target_status {
+                    WorkItemStatus::Completed => {
+                        let summary = note
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "Completed by builder thread".to_string());
+                        item.result_summary = Some(summary.clone());
+                        item.review_status = WorkReviewStatus::PendingReview;
+                        item.push_lifecycle("completed", "project_manager", summary, None);
+                    }
+                    WorkItemStatus::Failed => {
+                        let err = note
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "Builder reported failure/blocker".to_string());
+                        item.result_summary = Some(err.clone());
+                        item.push_lifecycle("failed", "project_manager", err, None);
+                    }
+                    _ => {}
+                }
+                let src_json = serde_json::to_string(&item.source_message_ids)?;
+                let steer_json = serde_json::to_string(&item.steering_notes)?;
+                let metadata_json = serde_json::to_string(&WorkItemMetadata::from_item(item))?;
+                tx.execute(
+                    "UPDATE work_items
+                     SET title = ?3,
+                         prompt = ?4,
+                         status = ?5,
+                         priority = ?6,
+                         agent_name = ?7,
+                         source_message_ids_json = ?8,
+                         steering_notes_json = ?9,
+                         progress_note = ?10,
+                         result_summary = ?11,
+                         updated_at = ?12,
+                         required_harness = ?13,
+                         required_model = ?14,
+                         metadata_json = ?15
+                     WHERE project_id = ?1 AND id = ?2",
+                    params![
+                        item.project_id.as_str(),
+                        item.id.as_str(),
+                        &item.title,
+                        &item.prompt,
+                        item.status.as_str(),
+                        item.priority,
+                        &item.agent_name,
+                        src_json,
+                        steer_json,
+                        &item.progress_note,
+                        &item.result_summary,
+                        &now_str,
+                        &item.required_harness,
+                        &item.required_model,
+                        metadata_json,
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            }
+
+            if let Some(rel) = release_state {
+                lease.state = rel;
+                lease.updated_at = now;
+                tx.execute(
+                    "UPDATE project_leases
+                     SET state = ?3, updated_at = ?4
+                     WHERE project_id = ?1 AND lease_id = ?2",
+                    params![pid.as_str(), &lease.lease_id, rel.as_str(), &now_str],
+                )
+                .map_err(sqlite_err)?;
+            }
+
+            if !items_to_update.is_empty() {
+                tx.execute(
+                    "UPDATE projects
+                     SET stack_revision = stack_revision + 1,
+                         last_active_at = ?2,
+                         updated_at = ?2
+                     WHERE id = ?1",
+                    params![pid.as_str(), &now_str],
+                )
+                .map_err(sqlite_err)?;
+            } else {
+                tx.execute(
+                    "UPDATE projects
+                     SET last_active_at = ?2,
+                         updated_at = ?2
+                     WHERE id = ?1",
+                    params![pid.as_str(), &now_str],
+                )
+                .map_err(sqlite_err)?;
+            }
+
+            tx.commit().map_err(sqlite_err)?;
+            Ok((items_to_update, lease))
         })
         .await
     }
