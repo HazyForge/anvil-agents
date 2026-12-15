@@ -8074,13 +8074,14 @@ impl LiveBridge {
         Ok(deleted)
     }
 
-    /// Render the exact effective composed prompt, skill list, and isolation summary for a `(project, target, harness, model)`.
+    /// Render the exact effective composed prompt, skill list, and isolation summary for a `(project, target, harness, model, profile_id)`.
     pub async fn preview_composed_contexts(
         &self,
         project_id: Option<String>,
         target: String,
         harness: Option<String>,
         model: Option<String>,
+        profile_id: Option<String>,
     ) -> Result<serde_json::Value, String> {
         if let Some(ref cli) = self.daemon_client {
             let frame = cli
@@ -8090,6 +8091,7 @@ impl LiveBridge {
                         target: target.clone(),
                         harness: harness.clone(),
                         model: model.clone(),
+                        profile_id: profile_id.clone(),
                     },
                     None,
                 )
@@ -8168,7 +8170,11 @@ impl LiveBridge {
                     .map(str::to_string),
             ),
         };
-        let bundle = anvil_project_manager::compose_project_contexts_with_model(
+        let profile_arg = profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let bundle = anvil_project_manager::compose_project_contexts_for_agent(
             &reg,
             pid.as_ref(),
             &[],
@@ -8176,6 +8182,7 @@ impl LiveBridge {
             role,
             harness_arg.as_deref(),
             model_arg.as_deref(),
+            profile_arg,
         )
         .await;
         let effective_policy = project
@@ -8200,16 +8207,24 @@ impl LiveBridge {
         } else {
             None
         };
+        let agent_tuning = project.as_ref().and_then(|p| {
+            profile_arg.and_then(|prof| p.properties.tuning_for_agent(prof).cloned())
+        });
         Ok(serde_json::json!({
             "bundle": bundle,
             "context_policy": effective_policy.as_str(),
             "isolation_summary": isolation_summary,
             "repo_root_instructions_present": repo_root_instructions.is_some(),
             "repo_root_instructions_preview": repo_root_instructions,
+            "project_preview_url": project.as_ref().and_then(|p| p.properties.preview_url.clone()),
+            "project_launch_hint": project.as_ref().and_then(|p| p.properties.launch_hint.clone()),
+            "agent_tuning": agent_tuning,
         }))
     }
 
-    /// Update per-project context isolation policy, attached/disabled contexts, and default skills.
+    /// Update per-project context isolation policy, attached/disabled contexts, default skills,
+    /// shared preview/launch defaults, and strictly per-project Shared Agent Hall tunings.
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_project_context_config(
         &self,
         project_id: String,
@@ -8217,8 +8232,16 @@ impl LiveBridge {
         attached_contexts: Option<Vec<String>>,
         disabled_contexts: Option<Vec<String>>,
         default_skills: Option<Vec<String>>,
+        preview_url: Option<String>,
+        launch_hint: Option<String>,
+        agent_tunings: Option<BTreeMap<String, anvil_projects::ProjectAgentTuning>>,
     ) -> Result<Project, String> {
         if let Some(ref cli) = self.daemon_client {
+            let tunings_val = agent_tunings
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|e| format!("failed to serialize agent_tunings: {e}"))?;
             let frame = cli
                 .call(
                     anvil_protocol::ClientRequest::UpdateProjectContextConfig {
@@ -8227,6 +8250,9 @@ impl LiveBridge {
                         attached_contexts,
                         disabled_contexts,
                         default_skills,
+                        preview_url,
+                        launch_hint,
+                        agent_tunings: tunings_val,
                     },
                     None,
                 )
@@ -8262,6 +8288,9 @@ impl LiveBridge {
                 attached_contexts,
                 disabled_contexts,
                 default_skills,
+                preview_url,
+                launch_hint,
+                agent_tunings,
             )
             .await
             .map_err(|e| e.to_string())?;

@@ -42,7 +42,7 @@ use anvil_project_manager::{
     ProjectArtifactIngestRequest, ProjectArtifactPort, ProjectArtifactProducerPort,
     ProjectArtifactProducerRequest, ProjectBuilderQuestionAction, ProjectBuilderQuestionPort,
     ProjectHumanTrierPort, ProjectSystemOpsPort, ProjectSystemOpsReport, ProjectSystemOpsRequest,
-    compose_project_contexts_with_model, sync_all_projects_stack_contracts,
+    compose_project_contexts_for_agent, sync_all_projects_stack_contracts,
 };
 use anvil_projects::{
     AgentProfile, AgentTrigger, ArtifactPurgeSummary, ArtifactRetentionPolicy, ArtifactSourceKind,
@@ -648,6 +648,15 @@ impl AnvilRuntime {
         // Iso Studio via `ListAgentProfiles` on attach).
         if let Err(err) = runtime.registry().ensure_builtin_agent_profiles().await {
             tracing::warn!("failed seeding built-in Agent Hall profiles on startup: {err}");
+        }
+        if let Err(err) = runtime
+            .registry()
+            .ensure_builtin_backing_steward_contexts()
+            .await
+        {
+            tracing::warn!(
+                "failed seeding built-in backing suite steward context on startup: {err}"
+            );
         }
 
         runtime
@@ -10203,10 +10212,18 @@ impl AnvilRuntime {
                 }
                 parsed.updated_at = Utc::now();
                 match self.registry().upsert_agent_profile(parsed).await {
-                    Ok(saved) => DaemonWireFrame::ok(
-                        req_id,
-                        ClientResponsePayload::Json(json!({ "profile": saved })),
-                    ),
+                    Ok(saved) => {
+                        if saved.backing_project_id.is_some() {
+                            let _ = self
+                                .registry()
+                                .ensure_builtin_backing_steward_contexts()
+                                .await;
+                        }
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({ "profile": saved })),
+                        )
+                    }
                     Err(err) => DaemonWireFrame::err(
                         req_id,
                         WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
@@ -11039,6 +11056,7 @@ impl AnvilRuntime {
                 target,
                 harness,
                 model,
+                profile_id,
             } => {
                 let role = anvil_tools::CompositionRole::parse_loose(&target)
                     .unwrap_or(anvil_tools::CompositionRole::Builder);
@@ -11093,7 +11111,11 @@ impl AnvilRuntime {
                         model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
                     ),
                 };
-                let bundle = compose_project_contexts_with_model(
+                let profile_arg = profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let bundle = compose_project_contexts_for_agent(
                     &self.registry(),
                     pid.as_ref(),
                     &[],
@@ -11101,6 +11123,7 @@ impl AnvilRuntime {
                     role,
                     harness_arg.as_deref(),
                     model_arg.as_deref(),
+                    profile_arg,
                 )
                 .await;
                 let effective_policy = project
@@ -11125,6 +11148,9 @@ impl AnvilRuntime {
                 } else {
                     None
                 };
+                let agent_tuning = project.as_ref().and_then(|p| {
+                    profile_arg.and_then(|prof| p.properties.tuning_for_agent(prof).cloned())
+                });
                 DaemonWireFrame::ok(
                     req_id,
                     ClientResponsePayload::Json(json!({
@@ -11133,6 +11159,9 @@ impl AnvilRuntime {
                         "isolation_summary": isolation_summary,
                         "repo_root_instructions_present": repo_root_instructions.is_some(),
                         "repo_root_instructions_preview": repo_root_instructions,
+                        "project_preview_url": project.as_ref().and_then(|p| p.properties.preview_url.clone()),
+                        "project_launch_hint": project.as_ref().and_then(|p| p.properties.launch_hint.clone()),
+                        "agent_tuning": agent_tuning,
                     })),
                 )
             }
@@ -11142,6 +11171,9 @@ impl AnvilRuntime {
                 attached_contexts,
                 disabled_contexts,
                 default_skills,
+                preview_url,
+                launch_hint,
+                agent_tunings,
             } => {
                 let pid = ProjectId::new(project_id);
                 let parsed_policy = match default_context_policy.as_deref() {
@@ -11161,6 +11193,24 @@ impl AnvilRuntime {
                     },
                     _ => None,
                 };
+                let parsed_tunings = match agent_tunings {
+                    Some(val) => match serde_json::from_value::<
+                        std::collections::BTreeMap<String, anvil_projects::ProjectAgentTuning>,
+                    >(val)
+                    {
+                        Ok(map) => Some(map),
+                        Err(e) => {
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(
+                                    WireErrorCode::InvalidRequest,
+                                    format!("invalid agent_tunings payload: {e}"),
+                                ),
+                            );
+                        }
+                    },
+                    None => None,
+                };
                 match self
                     .registry()
                     .update_project_context_config(
@@ -11169,6 +11219,9 @@ impl AnvilRuntime {
                         attached_contexts,
                         disabled_contexts,
                         default_skills,
+                        preview_url,
+                        launch_hint,
+                        parsed_tunings,
                     )
                     .await
                 {

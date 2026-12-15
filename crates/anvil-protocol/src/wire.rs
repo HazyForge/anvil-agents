@@ -845,6 +845,8 @@ pub enum ClientRequest {
         harness: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
     },
     UpdateProjectContextConfig {
         project_id: String,
@@ -856,6 +858,12 @@ pub enum ClientRequest {
         disabled_contexts: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_skills: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_tunings: Option<Value>,
     },
     ListAvailableSkills {
         #[serde(default, skip_serializing_if = "Option::is_none")]

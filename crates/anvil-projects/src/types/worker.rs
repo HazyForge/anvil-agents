@@ -1,5 +1,6 @@
 use std::fmt;
 
+use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -757,6 +758,80 @@ fn default_desired_worktree_limit() -> u8 {
     DEFAULT_DESIRED_WORKTREE_LIMIT
 }
 
+/// Per-project tuning overrides for one Shared Agent Hall profile (`human-trier`, `videographer`,
+/// or any Hall specialist), stored strictly inside a single project's [`ProjectProperties`] so
+/// project-specific instructions, URLs, launch hints, and model overrides NEVER bleed across projects.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAgentTuning {
+    /// Standing project-specific instructions injected ONLY when this Hall profile runs on this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Optional app/preview URL override for this Hall profile on this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_url: Option<String>,
+    /// Optional launch command/hint override for this Hall profile on this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_hint: Option<String>,
+    /// Optional preferred execution cluster node for this Hall profile on this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
+    /// Optional harness override for this Hall profile on this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_override: Option<String>,
+    /// Optional model override for this Hall profile on this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+    /// Additional `AttachedOnly` Composable Context IDs attached ONLY for this profile on this project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_contexts: Vec<String>,
+    /// When `true`, this global Shared Agent Hall profile is disabled for this specific project.
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+impl ProjectAgentTuning {
+    pub fn normalized(&self) -> Self {
+        let trim_opt = |opt: &Option<String>| -> Option<String> {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        let mut attached_contexts = Vec::new();
+        for c in &self.attached_contexts {
+            let trimmed = c.trim();
+            if !trimmed.is_empty()
+                && !attached_contexts
+                    .iter()
+                    .any(|e: &String| e.eq_ignore_ascii_case(trimmed))
+            {
+                attached_contexts.push(trimmed.to_string());
+            }
+        }
+        Self {
+            instructions: trim_opt(&self.instructions),
+            target_url: trim_opt(&self.target_url),
+            launch_hint: trim_opt(&self.launch_hint),
+            target_node: trim_opt(&self.target_node),
+            harness_override: trim_opt(&self.harness_override),
+            model_override: trim_opt(&self.model_override),
+            attached_contexts,
+            disabled: self.disabled,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.disabled
+            && self.instructions.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self.target_url.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self.launch_hint.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self.target_node.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self.harness_override.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self.model_override.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self.attached_contexts.is_empty()
+    }
+}
+
 /// Dedicated structured properties tracked on each project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectProperties {
@@ -800,6 +875,16 @@ pub struct ProjectProperties {
     /// Application-controlled skills always composed onto this project's builders.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_skills: Vec<String>,
+    /// Project-level default preview/app URL shared by Human Trier & Artifact Producer runs on this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    /// Project-level default launch command/hint shared by Human Trier & Artifact Producer runs on this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_hint: Option<String>,
+    /// Strictly per-project Shared Agent Hall tuning overrides keyed by Hall `profile_id`
+    /// (e.g. `"human-trier"`, `"videographer"`, `"security-auditor"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_tunings: BTreeMap<String, ProjectAgentTuning>,
 }
 
 impl ProjectProperties {
@@ -858,6 +943,26 @@ impl ProjectProperties {
                     .then_with(|| a.last_synced_at.cmp(&b.last_synced_at))
             })
     }
+
+    /// Look up strictly project-scoped tuning for one Shared Agent Hall `profile_id` (case-insensitive).
+    pub fn tuning_for_agent(&self, profile_id: &str) -> Option<&ProjectAgentTuning> {
+        let needle = profile_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.agent_tunings.get(needle).or_else(|| {
+            self.agent_tunings
+                .iter()
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case(needle))
+                .map(|(_, v)| v)
+        })
+    }
+
+    /// True if this project explicitly disabled the named Shared Agent Hall profile.
+    pub fn is_agent_disabled(&self, profile_id: &str) -> bool {
+        self.tuning_for_agent(profile_id)
+            .is_some_and(|t| t.disabled)
+    }
 }
 
 impl Default for ProjectProperties {
@@ -876,6 +981,9 @@ impl Default for ProjectProperties {
             attached_contexts: Vec::new(),
             disabled_contexts: Vec::new(),
             default_skills: Vec::new(),
+            preview_url: None,
+            launch_hint: None,
+            agent_tunings: BTreeMap::new(),
         }
     }
 }

@@ -49,6 +49,7 @@ import type {
   ProfileCatalogDto,
   ProfileSeedMode,
   ProjectMetaSnapshot,
+  ProjectAgentTuning,
   ProjectPropertiesSnapshot,
   QuestionAnswer,
   ArtifactPurgeSummary,
@@ -691,11 +692,13 @@ export const bridgeApi = {
     target: string;
     harness?: string | null;
     model?: string | null;
+    profile_id?: string | null;
   }) => {
     const qs = new URLSearchParams({ target: params.target });
     if (params.project_id) qs.set("project_id", params.project_id);
     if (params.harness) qs.set("harness", params.harness);
     if (params.model) qs.set("model", params.model);
+    if (params.profile_id) qs.set("profile_id", params.profile_id);
     return getJson<ComposedContextsPreviewResponse>(
       `/api/process-contexts/preview?${qs.toString()}`
     );
@@ -706,6 +709,9 @@ export const bridgeApi = {
     attached_contexts?: string[];
     disabled_contexts?: string[];
     default_skills?: string[];
+    preview_url?: string;
+    launch_hint?: string;
+    agent_tunings?: Record<string, ProjectAgentTuning>;
   }) => postJson<{ ok: boolean; project: ProjectMetaSnapshot }>("/api/projects/context-config", req),
   listAvailableSkills: (project_id?: string | null) => {
     const qs = project_id ? `?project_id=${encodeURIComponent(project_id)}` : "";

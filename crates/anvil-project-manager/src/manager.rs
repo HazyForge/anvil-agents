@@ -2342,31 +2342,71 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "agent profile `{profile_id}` is currently disabled"
                             )));
                         }
+                        let project_props = reg
+                            .get_project(&pid)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|p| p.properties)
+                            .unwrap_or_default();
+                        if project_props.is_agent_disabled(&profile.id) {
+                            return Ok(ToolOutput::error(format!(
+                                "agent profile `{}` is disabled for project `{pid}` in per-project tuning",
+                                profile.id
+                            )));
+                        }
+                        if profile.is_artifact_producer()
+                            && profile
+                                .backing_project_id
+                                .as_deref()
+                                .is_some_and(|bp| bp.trim().eq_ignore_ascii_case(pid.as_str()))
+                        {
+                            return Ok(ToolOutput::error(format!(
+                                "`{pid}` is the backing capability suite for `{}` — backing suites supply tools/style and receive improvement notes from client runs rather than filming themselves",
+                                profile.id
+                            )));
+                        }
+                        let agent_tuning = project_props.tuning_for_agent(&profile.id).cloned();
                         let harness_override = args["harness_override"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
+                            .map(ToString::to_string)
+                            .or_else(|| {
+                                agent_tuning
+                                    .as_ref()
+                                    .and_then(|t| t.harness_override.clone())
+                            });
                         let model_override = args["model_override"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
+                            .map(ToString::to_string)
+                            .or_else(|| {
+                                agent_tuning
+                                    .as_ref()
+                                    .and_then(|t| t.model_override.clone())
+                            });
                         let arg_target_url = args["target_url"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
+                            .map(ToString::to_string)
+                            .or_else(|| agent_tuning.as_ref().and_then(|t| t.target_url.clone()))
+                            .or_else(|| project_props.preview_url.clone());
                         let arg_launch_hint = args["launch_hint"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
+                            .map(ToString::to_string)
+                            .or_else(|| agent_tuning.as_ref().and_then(|t| t.launch_hint.clone()))
+                            .or_else(|| project_props.launch_hint.clone());
                         let arg_target_node = args["target_node"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
+                            .map(ToString::to_string)
+                            .or_else(|| agent_tuning.as_ref().and_then(|t| t.target_node.clone()));
                         let focus_areas: Vec<String> = args["focus_areas"]
                             .as_array()
                             .map(|arr| {
@@ -6708,11 +6748,43 @@ pub(crate) async fn render_builder_context_snapshot(
         }
     }
 
+    let project_props_for_hall = registry
+        .get_project(project_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|p| p.properties)
+        .unwrap_or_default();
     if let Ok(profiles) = registry.list_agent_profiles(project_id).await {
-        let enabled: Vec<_> = profiles.into_iter().filter(|p| p.enabled).collect();
+        let enabled: Vec<_> = profiles
+            .into_iter()
+            .filter(|p| {
+                p.enabled
+                    && !project_props_for_hall.is_agent_disabled(&p.id)
+                    && !(p.is_artifact_producer()
+                        && p.backing_project_id
+                            .as_deref()
+                            .is_some_and(|bp| bp.trim().eq_ignore_ascii_case(project_id.as_str())))
+            })
+            .collect();
         if !enabled.is_empty() {
             out.push_str("\n## Shared Agent Hall Profiles (invoke via `invoke_agent(profile_id=..., ...)` or schedule via `schedule_task(target_kind=\"run_agent\", target_agent_id=...)`)\n");
-            out.push_str("NOTE: `[BUILTIN]` and `[OPERATOR]` profiles are protected — you may invoke or schedule them, NEVER modify/pause/delete them. `[PM]` profiles were created by Project Managers from context and may be refined/retired.\n");
+            out.push_str("NOTE: `[BUILTIN]` and `[OPERATOR]` profiles are protected — you may invoke or schedule them, NEVER modify/pause/delete them. `[PM]` profiles were created by Project Managers from context and may be refined/retired. When a `[PROJECT CLONE]` exists for this project alongside a generic default of the same kind, prefer the project clone unless asked otherwise.\n");
+            if project_props_for_hall.preview_url.is_some()
+                || project_props_for_hall.launch_hint.is_some()
+            {
+                out.push_str(&format!(
+                    "- Project Default Runtime Wiring (auto-applied to Human Trier & Artifact Producer runs unless overridden): preview_url={}, launch_hint={}\n",
+                    project_props_for_hall
+                        .preview_url
+                        .as_deref()
+                        .unwrap_or("(unset)"),
+                    project_props_for_hall
+                        .launch_hint
+                        .as_deref()
+                        .unwrap_or("(unset)")
+                ));
+            }
             for p in enabled {
                 let trigger_tags: Vec<String> = p
                     .triggers
@@ -6795,12 +6867,27 @@ pub(crate) async fn render_builder_context_snapshot(
                 } else {
                     "SPECIALIST".to_string()
                 };
-                let url_part = match p.target_url.as_deref() {
+                let url_part = match project_props_for_hall
+                    .tuning_for_agent(&p.id)
+                    .and_then(|t| t.target_url.as_deref())
+                    .or(project_props_for_hall.preview_url.as_deref())
+                    .or(p.target_url.as_deref())
+                {
                     Some(u) if !u.trim().is_empty() => format!(" | url={}", u.trim()),
                     _ => String::new(),
                 };
+                let clone_part = if !p.bound_projects.is_empty() {
+                    " | PROJECT CLONE"
+                } else {
+                    ""
+                };
+                let tuned_part = if project_props_for_hall.tuning_for_agent(&p.id).is_some() {
+                    " | PROJECT TUNED"
+                } else {
+                    ""
+                };
                 out.push_str(&format!(
-                    "- `{}` ({}) [{origin_badge} | {kind_badge} | access={} | triggers=[{}]{model_part}{url_part}{tools_part}{skills_part}{ctx_part}{cmds_part}] — {}\n",
+                    "- `{}` ({}) [{origin_badge} | {kind_badge}{clone_part}{tuned_part} | access={} | triggers=[{}]{model_part}{url_part}{tools_part}{skills_part}{ctx_part}{cmds_part}] — {}\n",
                     p.id,
                     p.name,
                     p.access.as_str(),
@@ -7743,6 +7830,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     )
                 } else if is_artifact_producer_signal {
                     let is_backing_feedback = signal.trigger_reason == "artifact_producer:debrief"
+                        || signal.trigger_reason == "artifact_producer:improvement_note"
                         || signal.trigger_reason == "artifact_producer:user_feedback"
                         || signal.trigger_reason == "artifact_producer:escalation";
                     if is_backing_feedback {
@@ -7750,15 +7838,16 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
                              ## Scoped Cluster Context\n{cluster_ctx}\n\
                              ## Trigger: Repo-Backed Artifact Producer Improvement Signal (`{}` -> `{project_id}` DOCK · source=`{}`)\n\
-                             `{project_id}` serves as a **backing capability repository** for Artifact Producers (such as Videographer). A production debrief, user taste feedback, or heavy-production escalation just docked!\n\
+                             `{project_id}` serves as a **backing capability suite** for Artifact Producers (such as Videographer). An improvement note, production debrief, user taste rating, or heavy-production escalation just docked!\n\
                              - Packet label: {}\n\
                              - Signal Details:\n{}\n\n\
-                             ## Instructions For Backing Capability Project Manager (`{project_id}`)\n\
-                             1. **Always preserve user taste & repeatable lessons in KB (`write_kb_doc`):**\n\
-                                - For `artifact_producer:user_feedback` or `artifact_producer:debrief`: update `taste-and-feedback.md` (recording concrete likes/dislikes and visual standards) and/or `golden-paths.md` (promoting techniques that looked great, documenting traps to avoid) so EVERY future Artifact Producer run automatically gets better!\n\
-                             2. **Curated, anti-churn upgrades:**\n\
-                                - Queue and dispatch repo/CLI/template work (`add_todo` with `origin=\"{internal_origin}\"` + `feed_builder`) ONLY when there is a clear repeatable tooling/recipe win (e.g., adding a reusable capture command, fixing a broken template) OR when `trigger_reason == \"artifact_producer:escalation\"` explicitly requested a heavy multi-scene production on this project's stack.\n\
-                                - If no code change is needed after updating the KB, call `keep_stack_unchanged` and stay quiet in Chat (do NOT spam Chat for routine background debriefs).\n",
+                             ## Instructions For Backing Capability Suite Project Manager (`{project_id}`)\n\
+                             1. **Maintain Structured Suite Memory in KB (`write_kb_doc`):**\n\
+                                - Keep `production-history.md` up to date with concise entries of what was produced for each client project and which technique worked.\n\
+                                - For `artifact_producer:user_feedback`, `artifact_producer:improvement_note`, or `artifact_producer:debrief`: update `taste-and-feedback.md` (concrete operator likes/dislikes & visual standards) and/or `golden-paths.md` (promote winning recipes, document traps to avoid) so EVERY future run across all projects automatically benefits.\n\
+                             2. **Proactive, High-Signal Suite Improvements:**\n\
+                                - Think like a product owner of this shared suite: when `trigger_reason == \"artifact_producer:improvement_note\"` surfaces a concrete reusable upgrade (missing preset/template, capture glue, shader/motion helper, CLI command), OR when recurring friction shows up across debriefs, OR when `trigger_reason == \"artifact_producer:escalation\"` requests a heavy multi-scene build, proactively queue and dispatch concrete repo work (`add_todo` with `origin=\"{internal_origin}\"` + `feed_builder`).\n\
+                                - Keep suite upgrades reusable across projects (never hardcode one client's specifics into shared defaults). If no code change is warranted after updating the KB, call `keep_stack_unchanged` and stay quiet in Chat.\n",
                             signal.trigger_reason,
                             signal.source_id,
                             signal.source_label,

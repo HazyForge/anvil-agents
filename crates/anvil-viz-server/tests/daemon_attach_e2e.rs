@@ -341,10 +341,10 @@ async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
         .await
         .expect("attach LiveBridge to daemon");
 
-    // 1. Clean by default: zero custom contexts, 6 editable starter templates (including 2 Inbox Law templates), 4 built-in capabilities.
+    // 1. Clean by default: zero custom contexts, 8 editable starter templates (including 2 Inbox Law + 2 per-project Hall QA/Recording templates), 4 built-in capabilities.
     let initial = bridge.list_composable_contexts().await.unwrap();
     assert_eq!(initial["contexts"].as_array().unwrap().len(), 0);
-    assert_eq!(initial["templates"].as_array().unwrap().len(), 6);
+    assert_eq!(initial["templates"].as_array().unwrap().len(), 8);
     assert_eq!(initial["process_contexts"].as_array().unwrap().len(), 4);
 
     // 2. Register a project + upsert a Law and a Guardrail over LiveBridge -> UDS -> anvil-agentd.
@@ -398,6 +398,7 @@ async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
             "builders".into(),
             Some("codex".into()),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -413,7 +414,7 @@ async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
     assert!(md.find("Pause When Unsure").unwrap() < md.find("Direct-to-Master Delivery").unwrap());
     assert_eq!(preview["bundle"]["composed_skills"][0]["skill"], "linear-git");
 
-    // 4. Mute `direct-to-master` on `hazy-trade` and attach a project default skill.
+    // 4. Mute `direct-to-master` on `hazy-trade`, attach a project default skill, and save per-project agent tuning.
     let updated_proj = bridge
         .update_project_context_config(
             "hazy-trade".into(),
@@ -421,6 +422,15 @@ async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
             None,
             Some(vec!["direct-to-master".into()]),
             Some(vec!["rust-canonical".into()]),
+            Some("http://127.0.0.1:5179".into()),
+            Some("npm run dev".into()),
+            Some(std::collections::BTreeMap::from([(
+                "videographer".to_string(),
+                anvil_projects::ProjectAgentTuning {
+                    instructions: Some("Film hazy-trade in dark mode 16:9.".into()),
+                    ..Default::default()
+                },
+            )])),
         )
         .await
         .unwrap();
@@ -428,21 +438,45 @@ async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
         updated_proj.properties.disabled_contexts,
         vec!["direct-to-master"]
     );
+    assert_eq!(
+        updated_proj.properties.preview_url.as_deref(),
+        Some("http://127.0.0.1:5179")
+    );
     let preview_after = bridge
         .preview_composed_contexts(
             Some("hazy-trade".into()),
             "builders".into(),
             Some("claude".into()),
             None,
+            None,
         )
         .await
         .unwrap();
+    let producer_preview = bridge
+        .preview_composed_contexts(
+            Some("hazy-trade".into()),
+            "artifact_producer".into(),
+            None,
+            None,
+            Some("videographer".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        producer_preview["project_preview_url"].as_str(),
+        Some("http://127.0.0.1:5179")
+    );
+    assert_eq!(
+        producer_preview["agent_tuning"]["instructions"].as_str(),
+        Some("Film hazy-trade in dark mode 16:9.")
+    );
     let master_preview = bridge
         .preview_composed_contexts(
             Some("hazy-trade".into()),
             "master_driver".into(),
             Some("codex".into()),
             Some("gpt-6.3-astra".into()),
+            None,
         )
         .await
         .unwrap();

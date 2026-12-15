@@ -14,13 +14,15 @@ pub mod process_context;
 
 pub use anvil_tool_macros::AnvilToolCatalog;
 pub use process_context::{
-    BUILTIN_PROCESS_CONTEXTS, CHAT_ARCHIVE_SPEC, ComposableContext, ComposedContextBundle,
-    ComposedSkillRef, CompositionRole, ContextKind, ContextResponsibility, ContextScope,
-    ContextTarget, PM_CONFER_SPEC, PROJECT_STACKS_SPEC, ProcessContextId, ProcessContextSpec,
-    ResolvedComposedContext, SCHEDULE_SELF_TUNE_SPEC, SkippedComposedContext,
-    auto_tools_for_process_contexts, builtin_model_driving_contexts, builtin_process_contexts,
-    compose_contexts_for_target, compose_contexts_for_target_with_model, find_process_context,
-    resolve_process_contexts, sanitize_context_id, starter_context_templates, wildcard_match_ci,
+    BUILTIN_PROCESS_CONTEXTS, CAPABILITY_SUITE_STEWARD_CONTEXT_ID, CHAT_ARCHIVE_SPEC,
+    ComposableContext, ComposedContextBundle, ComposedSkillRef, CompositionRole, ContextKind,
+    ContextResponsibility, ContextScope, ContextTarget, PM_CONFER_SPEC, PROJECT_STACKS_SPEC,
+    ProcessContextId, ProcessContextSpec, ResolvedComposedContext, SCHEDULE_SELF_TUNE_SPEC,
+    SkippedComposedContext, auto_tools_for_process_contexts, builtin_backing_suite_steward_context,
+    builtin_model_driving_contexts, builtin_process_contexts, compose_contexts_for_target,
+    compose_contexts_for_target_with_model, compose_contexts_for_target_with_profile,
+    find_process_context, resolve_process_contexts, sanitize_context_id,
+    starter_context_templates, wildcard_match_ci,
 };
 use serde::{Deserialize, Serialize};
 

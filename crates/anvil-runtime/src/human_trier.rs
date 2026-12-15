@@ -26,7 +26,7 @@ use anvil_categorizer::{
 };
 use anvil_project_manager::{
     ProjectHumanTrierPort, ProjectHumanTrierReport, ProjectHumanTrierRequest,
-    compose_project_contexts, run_readonly_pm_consult,
+    compose_project_contexts_for_agent, run_readonly_pm_consult,
 };
 use anvil_projects::{
     HarnessKind, ProjectId, ProjectSignalPacket, ProjectSignalSourceKind, ScheduleTarget,
@@ -1804,8 +1804,51 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
         };
         req.profile_id = Some(active_profile_id.clone());
 
-        // Hydrate any unset persona, origin, URL, launch_hint, harness, and model defaults
-        // directly from the Shared Agent Hall profile.
+        let project_record = match target_project.as_ref() {
+            Some(pid) => self.runtime.registry().get_project(pid).await.ok().flatten(),
+            None => None,
+        };
+        if let Some(ref proj) = project_record
+            && proj.properties.is_agent_disabled(&active_profile_id)
+        {
+            return Err(CategorizerError::Other(format!(
+                "Human Trier profile `{active_profile_id}` is disabled for project `{}` in per-project tuning",
+                proj.id
+            )));
+        }
+        let project_tuning = project_record
+            .as_ref()
+            .and_then(|p| p.properties.tuning_for_agent(&active_profile_id))
+            .cloned();
+
+        // Hydrate any unset persona, origin, URL, launch_hint, node, harness, and model defaults
+        // with strict precedence: per-call arg -> per-project agent tuning -> project preview/launch
+        // default -> Shared Agent Hall profile default (zero cross-project bleed!).
+        if let Some(ref tuning) = project_tuning {
+            if req.target_url.is_none() {
+                req.target_url = tuning.target_url.clone();
+            }
+            if req.launch_hint.is_none() {
+                req.launch_hint = tuning.launch_hint.clone();
+            }
+            if req.target_node.is_none() {
+                req.target_node = tuning.target_node.clone();
+            }
+            if req.harness_override.is_none() {
+                req.harness_override = tuning.harness_override.clone();
+            }
+            if req.model_override.is_none() {
+                req.model_override = tuning.model_override.clone();
+            }
+        }
+        if let Some(ref proj) = project_record {
+            if req.target_url.is_none() {
+                req.target_url = proj.properties.preview_url.clone();
+            }
+            if req.launch_hint.is_none() {
+                req.launch_hint = proj.properties.launch_hint.clone();
+            }
+        }
         {
             let lookup_pid = target_project
                 .clone()
@@ -1840,10 +1883,6 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             }
         }
 
-        let project_record = match target_project.as_ref() {
-            Some(pid) => self.runtime.registry().get_project(pid).await.ok().flatten(),
-            None => None,
-        };
         let binding = project_record
             .as_ref()
             .and_then(|p| p.properties.git_repo.as_acquired());
@@ -1861,13 +1900,15 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 .unwrap_or("general")
         ));
 
-        let composed = compose_project_contexts(
+        let composed = compose_project_contexts_for_agent(
             &self.runtime.registry(),
             target_project.as_ref(),
             &[],
             &[],
             CompositionRole::HumanTrier,
-            None,
+            req.harness_override.as_deref(),
+            req.model_override.as_deref(),
+            Some(&active_profile_id),
         )
         .await;
 
@@ -1897,6 +1938,19 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 "\n\n## Active User Persona ({persona_badge})\n\
                  Adopt this exact human-user mindset, level of expertise, and evaluation priorities while strictly maintaining the zero-code-edit black-box boundary:\n\
                  {persona_instr}\n"
+            ));
+        }
+        if let Some(proj_id_str) = target_project.as_ref().map(|p| p.as_str())
+            && let Some(tuning_instr) = project_tuning
+                .as_ref()
+                .and_then(|t| t.instructions.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            system_prompt.push_str(&format!(
+                "\n\n## Project-Specific QA Tuning (`{proj_id_str}` × `{active_profile_id}` — Strictly Scoped)\n\
+                 These standing instructions apply ONLY to `{proj_id_str}` and never carry over to other projects:\n\
+                 {tuning_instr}\n"
             ));
         }
 

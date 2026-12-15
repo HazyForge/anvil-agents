@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { bridgeApi } from "./client";
 import type {
+  AgentProfileSnapshot,
   AvailableSkillInfo,
   BuiltinProcessContextSpec,
   ComposableContext,
@@ -10,6 +11,7 @@ import type {
   ContextResponsibility,
   ContextScope,
   ContextTarget,
+  ProjectAgentTuning,
   ProjectSnapshot,
 } from "./types";
 
@@ -37,6 +39,16 @@ const TARGET_OPTIONS: { value: ContextTarget; label: string; hint: string }[] = 
     hint: "Master harness driving a subordinate harness (model playbooks)",
   },
   { value: "specialists", label: "Specialists", hint: "Read-only auditor/verifier agents" },
+  {
+    value: "human_trier",
+    label: "Human Trier",
+    hint: "Black-box exploratory QA tester (per-project QA guides)",
+  },
+  {
+    value: "artifact_producer",
+    label: "Artifact Producer",
+    hint: "Repo-backed Videographer & media producers (per-project recording/brand guides)",
+  },
   { value: "system_ops", label: "System Ops", hint: "Cluster & host ops agent" },
   {
     value: "inbox_steward",
@@ -48,9 +60,10 @@ const TARGET_OPTIONS: { value: ContextTarget; label: string; hint: string }[] = 
 const RESPONSIBILITY_OPTIONS: { value: ContextResponsibility; label: string }[] = [
   { value: "general", label: "General (Auto-Infer)" },
   { value: "delivery_and_git", label: "Delivery & Git (PM + Builders)" },
-  { value: "safety_and_uncertainty", label: "Safety & Uncertainty (PM + Builders + Specialists)" },
+  { value: "safety_and_uncertainty", label: "Safety & Uncertainty (PM + Builders + Hall)" },
   { value: "architecture_and_code", label: "Architecture & Code (Builders + Specialists)" },
-  { value: "verification_and_review", label: "Verification & Review (PM + Builders + Specialists)" },
+  { value: "verification_and_review", label: "Verification & Review (PM + Builders + Trier)" },
+  { value: "artifact_production", label: "Artifact Production / Recording (Videographer)" },
   { value: "ops_and_cluster", label: "Ops & Cluster (System Ops + PM)" },
   { value: "harness_driving", label: "Harness Driving (Master → Subordinate)" },
   { value: "inbox_triage", label: "Inbox Triage (Inbox Steward)" },
@@ -66,6 +79,7 @@ const BLANK_DRAFT: ComposableContext = {
   scope: "global",
   targets: ["auto"],
   target_models: [],
+  target_profiles: [],
   priority: 65,
   directive: "",
   skills: [],
@@ -113,13 +127,18 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
   const [customSkillInput, setCustomSkillInput] = useState("");
   const [customModelPattern, setCustomModelPattern] = useState("");
 
-  // Per-project context & isolation settings state
+  // Per-project context, runtime launch defaults & strictly isolated Hall agent tuning state
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [projPolicy, setProjPolicy] = useState<ContextPolicy>("strict");
   const [projAttached, setProjAttached] = useState<string[]>([]);
   const [projDisabled, setProjDisabled] = useState<string[]>([]);
   const [projSkills, setProjSkills] = useState<string[]>([]);
   const [projCustomSkill, setProjCustomSkill] = useState("");
+  const [projPreviewUrl, setProjPreviewUrl] = useState("");
+  const [projLaunchHint, setProjLaunchHint] = useState("");
+  const [projAgentTunings, setProjAgentTunings] = useState<Record<string, ProjectAgentTuning>>({});
+  const [selectedTuningProfileId, setSelectedTuningProfileId] = useState<string>("human-trier");
+  const [hallProfiles, setHallProfiles] = useState<AgentProfileSnapshot[]>([]);
   const [savingProjCfg, setSavingProjCfg] = useState(false);
 
   // Effective prompt preview state
@@ -127,6 +146,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
   const [previewTarget, setPreviewTarget] = useState<string>("builders");
   const [previewHarness, setPreviewHarness] = useState<string>("codex");
   const [previewModel, setPreviewModel] = useState<string>("gpt-6.3-astra");
+  const [previewProfileId, setPreviewProfileId] = useState<string>("");
   const [preview, setPreview] = useState<ComposedContextsPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
@@ -155,6 +175,9 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
     setProjAttached([...(props?.attached_contexts ?? [])]);
     setProjDisabled([...(props?.disabled_contexts ?? [])]);
     setProjSkills([...(props?.default_skills ?? [])]);
+    setProjPreviewUrl(props?.preview_url ?? "");
+    setProjLaunchHint(props?.launch_hint ?? "");
+    setProjAgentTunings({ ...(props?.agent_tunings ?? {}) });
   }, [selectedProjectSnap]);
 
   const loadAll = useCallback(async () => {
@@ -162,11 +185,15 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const [ctxRes, skillsRes] = await Promise.all([
+      const [ctxRes, skillsRes, agentsRes] = await Promise.all([
         bridgeApi.listProcessContexts(),
         bridgeApi.listAvailableSkills(selectedProjectId || null).catch(() => ({
           ok: true,
           skills: [] as AvailableSkillInfo[],
+        })),
+        bridgeApi.listProjectAgents("*").catch(() => ({
+          ok: true,
+          profiles: [] as AgentProfileSnapshot[],
         })),
       ]);
       setContexts(ctxRes.contexts ?? []);
@@ -174,12 +201,20 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
       setTemplates(ctxRes.templates ?? []);
       setDrivingPlaybooks(ctxRes.driving_playbooks ?? []);
       setAvailableSkills(skillsRes.skills ?? []);
+      const fetchedProfiles = agentsRes.profiles ?? [];
+      setHallProfiles(fetchedProfiles);
+      if (
+        fetchedProfiles.length > 0 &&
+        !fetchedProfiles.some((p) => p.id === selectedTuningProfileId)
+      ) {
+        setSelectedTuningProfileId(fetchedProfiles[0].id);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [connected, selectedProjectId]);
+  }, [connected, selectedProjectId, selectedTuningProfileId]);
 
   useEffect(() => {
     void loadAll();
@@ -189,6 +224,10 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
     if (!connected) return;
     setPreviewLoading(true);
     try {
+      const isHallRole =
+        previewTarget === "human_trier" ||
+        previewTarget === "artifact_producer" ||
+        previewTarget === "specialists";
       const res = await bridgeApi.previewComposedContexts({
         project_id: previewProjectId || null,
         target: previewTarget,
@@ -197,6 +236,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
             ? previewHarness
             : null,
         model: previewTarget === "master_driver" ? previewModel.trim() || null : null,
+        profile_id: isHallRole && previewProfileId.trim() ? previewProfileId.trim() : null,
       });
       setPreview(res);
     } catch (err) {
@@ -204,7 +244,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
     } finally {
       setPreviewLoading(false);
     }
-  }, [connected, previewProjectId, previewTarget, previewHarness, previewModel]);
+  }, [connected, previewProjectId, previewTarget, previewHarness, previewModel, previewProfileId]);
 
   useEffect(() => {
     void loadPreview();
@@ -242,6 +282,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
       ...ctx,
       targets: ctx.targets.length > 0 ? [...ctx.targets] : ["auto"],
       target_models: [...(ctx.target_models ?? [])],
+      target_profiles: [...(ctx.target_profiles ?? [])],
       skills: [...(ctx.skills ?? [])],
       bound_projects: [...(ctx.bound_projects ?? [])],
       excluded_projects: [...(ctx.excluded_projects ?? [])],
@@ -257,6 +298,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
       ...tpl,
       targets: tpl.targets.length > 0 ? [...tpl.targets] : ["auto"],
       target_models: [...(tpl.target_models ?? [])],
+      target_profiles: [...(tpl.target_profiles ?? [])],
       skills: [...(tpl.skills ?? [])],
       bound_projects: [...(tpl.bound_projects ?? [])],
       excluded_projects: [...(tpl.excluded_projects ?? [])],
@@ -472,6 +514,26 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
     });
   };
 
+  const toggleDraftTargetProfile = (profileId: string) => {
+    setDraft((prev) => {
+      const curr = prev.target_profiles ?? [];
+      const next = curr.includes(profileId)
+        ? curr.filter((p) => p !== profileId)
+        : [...curr, profileId];
+      return { ...prev, target_profiles: next };
+    });
+  };
+
+  const activeTuning: ProjectAgentTuning = projAgentTunings[selectedTuningProfileId] ?? {};
+
+  const updateActiveTuning = (patch: Partial<ProjectAgentTuning>) => {
+    if (!selectedTuningProfileId) return;
+    setProjAgentTunings((prev) => {
+      const merged: ProjectAgentTuning = { ...(prev[selectedTuningProfileId] ?? {}), ...patch };
+      return { ...prev, [selectedTuningProfileId]: merged };
+    });
+  };
+
   const handleSaveProjectConfig = async () => {
     if (!connected || !selectedProjectId) return;
     setSavingProjCfg(true);
@@ -483,8 +545,11 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
         attached_contexts: projAttached,
         disabled_contexts: projDisabled,
         default_skills: projSkills,
+        preview_url: projPreviewUrl.trim(),
+        launch_hint: projLaunchHint.trim(),
+        agent_tunings: projAgentTunings,
       });
-      onToast(`Updated context & isolation policy for ${selectedProjectId}`);
+      onToast(`Saved isolated context & agent tuning for ${selectedProjectId}`);
       onProjectsUpdated?.();
       await loadPreview();
     } catch (err) {
@@ -1032,6 +1097,36 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
             </div>
           </div>
 
+          {hallProfiles.length > 0 && (
+            <div className="ctx-field">
+              <span>
+                Target Shared Agent Hall Profiles (optional — pin strictly to named Hall agents so
+                sibling profiles never bleed)
+              </span>
+              <div className="ctx-chip-wrap">
+                {hallProfiles.map((prof) => {
+                  const active = (draft.target_profiles ?? []).includes(prof.id);
+                  return (
+                    <button
+                      key={prof.id}
+                      type="button"
+                      className={`ctx-chip-btn ${active ? "active" : ""}`}
+                      onClick={() => toggleDraftTargetProfile(prof.id)}
+                    >
+                      {active ? "✓ " : ""}
+                      {prof.id}
+                    </button>
+                  );
+                })}
+                {(draft.target_profiles ?? []).length === 0 && (
+                  <span className="ctx-subtle" style={{ margin: 0 }}>
+                    All Hall profiles matching selected role targets.
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="ctx-field">
             <span>Bundled Skills (Anvil-Controlled — Never Auto-Loaded Unless Composed)</span>
             <div className="ctx-chip-wrap">
@@ -1270,9 +1365,164 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
             </div>
           </div>
 
+          <div className="ctx-form-grid">
+            <label className="ctx-field">
+              <span>Project Default Preview URL (shared by Human Trier &amp; Videographer)</span>
+              <input
+                type="text"
+                value={projPreviewUrl}
+                onChange={(e) => setProjPreviewUrl(e.target.value)}
+                placeholder="e.g. http://127.0.0.1:5173"
+              />
+            </label>
+            <label className="ctx-field">
+              <span>Project Default Launch Hint (how to start this app)</span>
+              <input
+                type="text"
+                value={projLaunchHint}
+                onChange={(e) => setProjLaunchHint(e.target.value)}
+                placeholder="e.g. npm run dev -- --port 5173"
+              />
+            </label>
+          </div>
+
+          <div
+            className="ctx-field"
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              border: "1px solid rgba(148, 163, 184, 0.25)",
+              background: "rgba(15, 23, 42, 0.22)",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 8,
+                flexWrap: "wrap",
+                marginBottom: 8,
+              }}
+            >
+              <span>
+                <strong>Per-Project Shared Agent Hall Tuning</strong>{" "}
+                <span className="ctx-subtle" style={{ margin: 0 }}>
+                  (Strictly isolated to <code>{selectedProjectId}</code> — never shared with other
+                  projects)
+                </span>
+              </span>
+              <select
+                value={selectedTuningProfileId}
+                onChange={(e) => setSelectedTuningProfileId(e.target.value)}
+                style={{ minWidth: 190 }}
+              >
+                {hallProfiles.length > 0 ? (
+                  hallProfiles.map((prof) => {
+                    const tuned = projAgentTunings[prof.id];
+                    const badge = tuned?.disabled
+                      ? " [DISABLED]"
+                      : tuned?.instructions || tuned?.target_url || tuned?.model_override
+                        ? " [TUNED]"
+                        : "";
+                    return (
+                      <option key={prof.id} value={prof.id}>
+                        {prof.name} ({prof.id}){badge}
+                      </option>
+                    );
+                  })
+                ) : (
+                  <>
+                    <option value="human-trier">Human Trier (human-trier)</option>
+                    <option value="videographer">Videographer (videographer)</option>
+                  </>
+                )}
+              </select>
+            </div>
+
+            <div className="ctx-form-grid">
+              <label className="ctx-field">
+                <span>Override URL for {selectedTuningProfileId} (optional)</span>
+                <input
+                  type="text"
+                  value={activeTuning.target_url ?? ""}
+                  onChange={(e) => updateActiveTuning({ target_url: e.target.value })}
+                  placeholder={projPreviewUrl || "inherits project preview URL"}
+                />
+              </label>
+              <label className="ctx-field">
+                <span>Override Launch Hint (optional)</span>
+                <input
+                  type="text"
+                  value={activeTuning.launch_hint ?? ""}
+                  onChange={(e) => updateActiveTuning({ launch_hint: e.target.value })}
+                  placeholder={projLaunchHint || "inherits project launch hint"}
+                />
+              </label>
+            </div>
+
+            <div className="ctx-form-grid">
+              <label className="ctx-field">
+                <span>Override Model for {selectedTuningProfileId} (optional)</span>
+                <input
+                  type="text"
+                  value={activeTuning.model_override ?? ""}
+                  onChange={(e) => updateActiveTuning({ model_override: e.target.value })}
+                  placeholder="inherits Hall profile default model"
+                />
+              </label>
+              <label className="ctx-field">
+                <span>Override Execution Node (optional)</span>
+                <input
+                  type="text"
+                  value={activeTuning.target_node ?? ""}
+                  onChange={(e) => updateActiveTuning({ target_node: e.target.value })}
+                  placeholder="e.g. ubuntu-wsl or archlinux"
+                />
+              </label>
+            </div>
+
+            <label className="ctx-field">
+              <span>
+                Project-Specific Instructions for <code>{selectedTuningProfileId}</code> on{" "}
+                <code>{selectedProjectId}</code>
+              </span>
+              <textarea
+                rows={3}
+                value={activeTuning.instructions ?? ""}
+                onChange={(e) => updateActiveTuning({ instructions: e.target.value })}
+                placeholder={
+                  selectedTuningProfileId.includes("video")
+                    ? "e.g. Capture in 16:9 dark mode, hide debug overlay, focus on globe zoom + search bar (layered on top of hazy-media-suite unified house style)."
+                    : "e.g. Sign in with demo@example.com, test desktop + 390px mobile drawer, verify zero console errors."
+                }
+              />
+            </label>
+
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 12,
+                marginTop: 4,
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(activeTuning.disabled)}
+                onChange={(e) => updateActiveTuning({ disabled: e.target.checked })}
+              />
+              Disable <code>{selectedTuningProfileId}</code> on <code>{selectedProjectId}</code>{" "}
+              (hides it from this project&apos;s PM without pausing it globally)
+            </label>
+          </div>
+
           <div className="ctx-form-footer">
             <span className="ctx-subtle" style={{ margin: 0 }}>
-              Saving re-syncs active builder <code>stack-contract.md</code> immediately.
+              Saving re-syncs active builder <code>stack-contract.md</code> and project Hall tuning
+              immediately.
             </span>
             <button
               type="button"
@@ -1316,10 +1566,28 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
             <option value="builders">Coding Builders</option>
             <option value="master_driver">Master Driver (Master → Subordinate)</option>
             <option value="project_manager">Project Manager</option>
-            <option value="specialists">Specialists</option>
+            <option value="human_trier">Human Trier (Shared Agent Hall)</option>
+            <option value="artifact_producer">Artifact Producer / Videographer</option>
+            <option value="specialists">Specialists (Shared Agent Hall)</option>
             <option value="system_ops">System Ops</option>
             <option value="inbox_steward">Inbox Steward (Inbox Laws)</option>
           </select>
+          {(previewTarget === "human_trier" ||
+            previewTarget === "artifact_producer" ||
+            previewTarget === "specialists") && (
+            <select
+              value={previewProfileId}
+              onChange={(e) => setPreviewProfileId(e.target.value)}
+              title="Filter composed contexts & inspect per-project tuning for one specific Hall profile"
+            >
+              <option value="">All profiles for role</option>
+              {hallProfiles.map((prof) => (
+                <option key={prof.id} value={prof.id}>
+                  Profile: {prof.id}
+                </option>
+              ))}
+            </select>
+          )}
           {(previewTarget === "builders" || previewTarget === "master_driver") && (
             <select
               value={previewHarness}
@@ -1373,6 +1641,25 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
             {preview.isolation_summary && (
               <div className="ctx-isolation-line">
                 <strong>Isolation ({preview.context_policy}):</strong> {preview.isolation_summary}
+              </div>
+            )}
+            {(preview.project_preview_url || preview.project_launch_hint || preview.agent_tuning) && (
+              <div className="ctx-isolation-line">
+                <strong>Project Runtime &amp; Hall Tuning:</strong>{" "}
+                {preview.agent_tuning?.disabled ? (
+                  <span style={{ color: "#f87171" }}>DISABLED on this project</span>
+                ) : (
+                  <>
+                    url=<code>{preview.agent_tuning?.target_url || preview.project_preview_url || "(unset)"}</code>{" "}
+                    · launch=
+                    <code>{preview.agent_tuning?.launch_hint || preview.project_launch_hint || "(unset)"}</code>
+                    {preview.agent_tuning?.instructions && (
+                      <div style={{ marginTop: 4, whiteSpace: "pre-wrap" }}>
+                        <strong>Scoped Instructions:</strong> {preview.agent_tuning.instructions}
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
             )}
 

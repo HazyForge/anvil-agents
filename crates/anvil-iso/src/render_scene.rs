@@ -8207,14 +8207,19 @@ impl IsoSceneEngine {
             }
         }
 
-        // Pass B: Shared Read-Only Specialist Agent Hall bays
+        // Pass B: Shared Agent Hall bays (Human Trier, Artifact Producer, and Read-Only Specialists)
         for (bidx, profile_id) in agent_hall_ids.iter().enumerate() {
             let Some(agent) = self.global_agents.get(profile_id) else {
                 continue;
             };
             let bx = agent_hall_cell.x + 1.0 + (bidx as f64) * (AGENT_BAY_W + AGENT_BAY_GAP);
             let by = agent_hall_cell.y + 2.15;
-            let spec_bundle = compose_contexts_for_target(
+            let bay_role = match agent.agent_kind.as_str() {
+                "human_trier" => CompositionRole::HumanTrier,
+                "artifact_producer" => CompositionRole::ArtifactProducer,
+                _ => CompositionRole::Specialist,
+            };
+            let spec_bundle = anvil_tools::compose_contexts_for_target_with_profile(
                 &self.composable_contexts,
                 agent.active_project_id.as_deref(),
                 empty_slice,
@@ -8222,16 +8227,23 @@ impl IsoSceneEngine {
                 &agent.process_contexts,
                 empty_slice,
                 &agent.skills,
-                CompositionRole::Specialist,
+                bay_role,
                 None,
+                agent.model.as_deref(),
+                Some(profile_id),
             );
+            let bay_role_desc = match bay_role {
+                CompositionRole::HumanTrier => "Human Trier black-box QA prompt",
+                CompositionRole::ArtifactProducer => "Artifact Producer client context",
+                _ => "Specialist harness-core system prompt",
+            };
             push_bundle_wires(
                 spec_bundle,
                 &format!("agent_{profile_id}"),
                 "agent_hall",
-                "specialist",
+                bay_role.as_str(),
                 format!("AGENT · {profile_id}"),
-                "Specialist harness-core system prompt".into(),
+                bay_role_desc.into(),
                 IsoCoord::new(bx + AGENT_BAY_W * 0.5, by + 3.8, 3.35),
             );
         }
@@ -10306,7 +10318,11 @@ impl IsoSceneEngine {
                     self.format_applied_contexts_field(
                         agent.active_project_id.as_deref(),
                         &agent.process_contexts,
-                        CompositionRole::Specialist,
+                        match agent.agent_kind.as_str() {
+                            "human_trier" => CompositionRole::HumanTrier,
+                            "artifact_producer" => CompositionRole::ArtifactProducer,
+                            _ => CompositionRole::Specialist,
+                        },
                         None,
                     ),
                 ),

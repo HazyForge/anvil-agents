@@ -31,8 +31,9 @@ pub use manager::{
 };
 pub use process_context::{
     ReadOnlyPmConsultOutput, RenderedProcessContexts, compose_project_contexts,
-    compose_project_contexts_with_model, render_full_project_stacks_markdown,
-    resolve_and_render_process_contexts, run_readonly_pm_consult,
+    compose_project_contexts_for_agent, compose_project_contexts_with_model,
+    render_full_project_stacks_markdown, resolve_and_render_process_contexts,
+    run_readonly_pm_consult,
 };
 pub use specialist::{
     SpecialistBrowserMcpPort, SpecialistBrowserMcpSession, SpecialistRuntimeDeps,

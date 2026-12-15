@@ -696,7 +696,8 @@ export type ContextResponsibility =
   | "verification_and_review"
   | "ops_and_cluster"
   | "harness_driving"
-  | "inbox_triage";
+  | "inbox_triage"
+  | "artifact_production";
 
 export type ContextScope = "global" | "projects" | "attached_only";
 
@@ -710,6 +711,8 @@ export type ContextTarget =
   | "agy"
   | "master_driver"
   | "specialists"
+  | "human_trier"
+  | "artifact_producer"
   | "system_ops"
   | "inbox_steward";
 
@@ -733,6 +736,7 @@ export interface ComposableContext {
   scope: ContextScope;
   targets: ContextTarget[];
   target_models?: string[];
+  target_profiles?: string[];
   priority: number;
   directive: string;
   skills: string[];
@@ -756,6 +760,7 @@ export interface ResolvedComposedContext {
   activation_source: string;
   resolved_targets: ContextTarget[];
   target_models?: string[];
+  target_profiles?: string[];
   skills?: string[];
   directive: string;
 }
@@ -776,6 +781,7 @@ export interface ComposedContextBundle {
   target_role: string;
   target_harness?: string | null;
   target_model?: string | null;
+  target_profile?: string | null;
   project_id?: string | null;
   active: ResolvedComposedContext[];
   skipped: SkippedComposedContext[];
@@ -785,6 +791,17 @@ export interface ComposedContextBundle {
   prompt_markdown: string;
 }
 
+export interface ProjectAgentTuning {
+  instructions?: string | null;
+  target_url?: string | null;
+  launch_hint?: string | null;
+  target_node?: string | null;
+  harness_override?: string | null;
+  model_override?: string | null;
+  attached_contexts?: string[];
+  disabled?: boolean;
+}
+
 export interface ComposedContextsPreviewResponse {
   ok?: boolean;
   bundle: ComposedContextBundle;
@@ -792,6 +809,9 @@ export interface ComposedContextsPreviewResponse {
   isolation_summary?: string | null;
   repo_root_instructions_present?: boolean;
   repo_root_instructions_preview?: string | null;
+  project_preview_url?: string | null;
+  project_launch_hint?: string | null;
+  agent_tuning?: ProjectAgentTuning | null;
 }
 
 export interface AvailableSkillInfo {
@@ -814,6 +834,9 @@ export interface ProjectPropertiesSnapshot {
   attached_contexts?: string[];
   disabled_contexts?: string[];
   default_skills?: string[];
+  preview_url?: string | null;
+  launch_hint?: string | null;
+  agent_tunings?: Record<string, ProjectAgentTuning>;
 }
 
 export interface EffectiveLaunchPermissionsSnapshot {

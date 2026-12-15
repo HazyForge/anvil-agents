@@ -538,6 +538,21 @@ async fn composable_contexts_and_project_context_overrides_persist_in_memory_and
                 Some(vec!["custom-extra".into()]),
                 Some(vec!["direct-to-master".into()]),
                 Some(vec!["rust-style".into()]),
+                Some("http://127.0.0.1:5173".into()),
+                Some("npm run dev".into()),
+                Some(std::collections::BTreeMap::from([(
+                    "human-trier".to_string(),
+                    anvil_projects::ProjectAgentTuning {
+                        instructions: Some("Sign in as demo@example.com".into()),
+                        target_url: Some("http://127.0.0.1:5173/app".into()),
+                        launch_hint: None,
+                        target_node: Some("ubuntu-wsl".into()),
+                        harness_override: None,
+                        model_override: Some("gpt-6-luna".into()),
+                        attached_contexts: vec!["qa-extra".into()],
+                        disabled: false,
+                    },
+                )])),
             )
             .await
             .unwrap();
@@ -551,6 +566,27 @@ async fn composable_contexts_and_project_context_overrides_persist_in_memory_and
             vec!["direct-to-master"]
         );
         assert_eq!(updated_proj.properties.default_skills, vec!["rust-style"]);
+        assert_eq!(
+            updated_proj.properties.preview_url.as_deref(),
+            Some("http://127.0.0.1:5173")
+        );
+        assert_eq!(
+            updated_proj.properties.launch_hint.as_deref(),
+            Some("npm run dev")
+        );
+        let ht_tuning = updated_proj
+            .properties
+            .tuning_for_agent("human-trier")
+            .expect("human-trier tuning persisted");
+        assert_eq!(
+            ht_tuning.instructions.as_deref(),
+            Some("Sign in as demo@example.com")
+        );
+        assert_eq!(
+            ht_tuning.target_url.as_deref(),
+            Some("http://127.0.0.1:5173/app")
+        );
+        assert_eq!(ht_tuning.attached_contexts, vec!["qa-extra"]);
 
         assert!(reg.delete_composable_context("direct-to-master").await.unwrap());
         assert_eq!(reg.list_composable_contexts().await.unwrap().len(), 1);
@@ -983,6 +1019,60 @@ async fn builtin_agent_hall_profiles_seed_idempotently_and_legacy_trier_schedule
     );
     assert_eq!(migrated.required_harness.as_deref(), Some("agy"));
     assert_eq!(migrated.required_model.as_deref(), Some("gemini-4-neon-high"));
+
+    // Backing Capability Suite Steward seeds idempotently ONLY for registered backing projects,
+    // and never overwrites operator edits!
+    assert!(
+        reg.ensure_builtin_backing_steward_contexts()
+            .await
+            .unwrap()
+            .is_none(),
+        "no backing projects registered yet -> seeds nothing"
+    );
+    reg.register_project(Project::new(
+        ProjectId::new("hazy-media-suite"),
+        "Hazy Media Suite",
+    ))
+    .await
+    .unwrap();
+    let steward = reg
+        .ensure_builtin_backing_steward_contexts()
+        .await
+        .unwrap()
+        .expect("seeded capability-suite-steward for hazy-media-suite");
+    assert_eq!(steward.id, anvil_tools::CAPABILITY_SUITE_STEWARD_CONTEXT_ID);
+    assert_eq!(steward.bound_projects, vec!["hazy-media-suite"]);
+    assert!(steward.builtin);
+    // Re-running is idempotent (no duplicate or re-write).
+    assert!(
+        reg.ensure_builtin_backing_steward_contexts()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Operator edits mark `builtin=false` and are preserved on future startups!
+    let mut customized = steward.clone();
+    customized.directive = "Custom operator suite rules.".into();
+    reg.upsert_composable_context(customized).await.unwrap();
+    reg.register_project(Project::new(
+        ProjectId::new("brand-kit"),
+        "Brand Kit",
+    ))
+    .await
+    .unwrap();
+    assert!(
+        reg.ensure_builtin_backing_steward_contexts()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let kept = reg
+        .get_composable_context(anvil_tools::CAPABILITY_SUITE_STEWARD_CONTEXT_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.directive, "Custom operator suite rules.");
+    assert!(!kept.builtin);
 
     let _ = std::fs::remove_file(&tmp);
 }

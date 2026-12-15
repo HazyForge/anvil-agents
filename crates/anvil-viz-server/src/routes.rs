@@ -1903,6 +1903,8 @@ struct PreviewContextsQuery {
     harness: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    profile_id: Option<String>,
 }
 
 fn default_preview_target() -> String {
@@ -1914,7 +1916,7 @@ async fn preview_composed_contexts(
     Query(q): Query<PreviewContextsQuery>,
 ) -> impl IntoResponse {
     match bridge
-        .preview_composed_contexts(q.project_id, q.target, q.harness, q.model)
+        .preview_composed_contexts(q.project_id, q.target, q.harness, q.model, q.profile_id)
         .await
     {
         Ok(mut payload) => {
@@ -1938,6 +1940,12 @@ struct UpdateProjectContextConfigReq {
     disabled_contexts: Option<Vec<String>>,
     #[serde(default)]
     default_skills: Option<Vec<String>>,
+    #[serde(default)]
+    preview_url: Option<String>,
+    #[serde(default)]
+    launch_hint: Option<String>,
+    #[serde(default)]
+    agent_tunings: Option<std::collections::BTreeMap<String, anvil_projects::ProjectAgentTuning>>,
 }
 
 async fn update_project_context_config(
@@ -1951,6 +1959,9 @@ async fn update_project_context_config(
             body.attached_contexts,
             body.disabled_contexts,
             body.default_skills,
+            body.preview_url,
+            body.launch_hint,
+            body.agent_tunings,
         )
         .await
     {

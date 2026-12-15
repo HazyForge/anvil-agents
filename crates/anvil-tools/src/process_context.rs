@@ -251,6 +251,8 @@ pub enum ContextResponsibility {
     HarnessDriving,
     /// Operator Execution Inbox curation, deduplication, bundling, and signal-to-noise rules -> InboxSteward.
     InboxTriage,
+    /// Client-project media recording, branding, visual style, and deliverable specs -> ArtifactProducer.
+    ArtifactProduction,
 }
 
 impl ContextResponsibility {
@@ -264,6 +266,7 @@ impl ContextResponsibility {
             Self::OpsAndCluster => "ops_and_cluster",
             Self::HarnessDriving => "harness_driving",
             Self::InboxTriage => "inbox_triage",
+            Self::ArtifactProduction => "artifact_production",
         }
     }
 
@@ -288,6 +291,9 @@ impl ContextResponsibility {
             }
             "inbox_triage" | "inbox" | "triage" | "attention" | "curation" | "steward" => {
                 Some(Self::InboxTriage)
+            }
+            "artifact_production" | "artifact" | "media" | "video" | "videographer" | "recording" | "brand" => {
+                Some(Self::ArtifactProduction)
             }
             _ => None,
         }
@@ -347,6 +353,8 @@ pub enum ContextTarget {
     SystemOps,
     /// Human Trier exploratory QA tester (`human_trier`).
     HumanTrier,
+    /// Repo-backed Artifact Producer (`artifact_producer`, e.g. Videographer).
+    ArtifactProducer,
     /// Master coding harness driving a subordinate coding harness (`HarnessKind::Master`).
     MasterDriver,
     /// Execution Inbox Steward AI (`inbox_steward`).
@@ -366,6 +374,7 @@ impl ContextTarget {
             Self::Specialists => "specialists",
             Self::SystemOps => "system_ops",
             Self::HumanTrier => "human_trier",
+            Self::ArtifactProducer => "artifact_producer",
             Self::MasterDriver => "master_driver",
             Self::InboxSteward => "inbox_steward",
         }
@@ -383,6 +392,9 @@ impl ContextTarget {
             "specialists" | "specialist" | "agents" => Some(Self::Specialists),
             "system_ops" | "system-ops" | "ops" => Some(Self::SystemOps),
             "human_trier" | "human-trier" | "trier" | "qa" | "tester" => Some(Self::HumanTrier),
+            "artifact_producer" | "artifact-producer" | "producer" | "videographer" | "media" => {
+                Some(Self::ArtifactProducer)
+            }
             "master_driver" | "master-driver" | "master" | "driver" | "paired" => {
                 Some(Self::MasterDriver)
             }
@@ -404,6 +416,7 @@ pub enum CompositionRole {
     Specialist,
     SystemOps,
     HumanTrier,
+    ArtifactProducer,
     InboxSteward,
 }
 
@@ -417,6 +430,7 @@ impl CompositionRole {
             Self::Specialist => "specialists",
             Self::SystemOps => "system_ops",
             Self::HumanTrier => "human_trier",
+            Self::ArtifactProducer => "artifact_producer",
             Self::InboxSteward => "inbox_steward",
         }
     }
@@ -434,6 +448,9 @@ impl CompositionRole {
             "specialist" | "specialists" | "agent" => Some(Self::Specialist),
             "system_ops" | "system-ops" | "ops" => Some(Self::SystemOps),
             "human_trier" | "human-trier" | "trier" | "qa" | "tester" => Some(Self::HumanTrier),
+            "artifact_producer" | "artifact-producer" | "producer" | "videographer" | "media" => {
+                Some(Self::ArtifactProducer)
+            }
             "inbox_steward" | "inbox-steward" | "inbox_curator" | "inbox" | "steward" => {
                 Some(Self::InboxSteward)
             }
@@ -516,6 +533,11 @@ pub struct ComposableContext {
     /// Empty matches any model; for `MasterDriver` contexts, patterns match the subordinate model/harness.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_models: Vec<String>,
+    /// Optional Shared Agent Hall profile IDs (e.g. `["human-trier"]`, `["videographer"]`).
+    /// Empty matches every Hall profile for the matched role; non-empty pins this context strictly
+    /// to those profile IDs so sibling agents never bleed into each other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_profiles: Vec<String>,
     #[serde(default = "default_priority")]
     pub priority: i32,
     pub directive: String,
@@ -569,6 +591,7 @@ impl ComposableContext {
             scope: ContextScope::Global,
             targets: vec![ContextTarget::Auto],
             target_models: Vec::new(),
+            target_profiles: Vec::new(),
             priority: kind.default_priority(),
             directive: directive.into().trim().to_string(),
             skills: Vec::new(),
@@ -593,6 +616,7 @@ impl ComposableContext {
             scope: ContextScope::AttachedOnly,
             targets: vec![ContextTarget::Specialists],
             target_models: Vec::new(),
+            target_profiles: Vec::new(),
             priority: ContextKind::Capability.default_priority(),
             directive: spec.directive.to_string(),
             skills: Vec::new(),
@@ -643,6 +667,19 @@ impl ComposableContext {
         S: Into<String>,
     {
         self.target_models = models
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_target_profiles<I, S>(mut self, profiles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.target_profiles = profiles
             .into_iter()
             .map(|s| s.into().trim().to_string())
             .filter(|s| !s.is_empty())
@@ -728,6 +765,7 @@ impl ComposableContext {
             self.targets = deduped;
         }
         self.target_models = dedupe_strings(&self.target_models);
+        self.target_profiles = dedupe_strings(&self.target_profiles);
         self.skills = dedupe_strings(&self.skills);
         self.bound_projects = dedupe_strings(&self.bound_projects);
         self.excluded_projects = dedupe_strings(&self.excluded_projects);
@@ -783,8 +821,25 @@ impl ComposableContext {
             CompositionRole::Specialist => resolved.contains(&ContextTarget::Specialists),
             CompositionRole::SystemOps => resolved.contains(&ContextTarget::SystemOps),
             CompositionRole::HumanTrier => resolved.contains(&ContextTarget::HumanTrier),
+            CompositionRole::ArtifactProducer => {
+                resolved.contains(&ContextTarget::ArtifactProducer)
+            }
             CompositionRole::InboxSteward => resolved.contains(&ContextTarget::InboxSteward),
         }
+    }
+
+    /// True when `target_profiles` is empty OR matches `profile_id` (case-insensitively).
+    /// When `profile_id` is absent during a generic role preview, returns `true`.
+    pub fn matches_profile(&self, profile_id: Option<&str>) -> bool {
+        if self.target_profiles.is_empty() {
+            return true;
+        }
+        let Some(pid) = profile_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        self.target_profiles
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(pid))
     }
 
     /// True when `target_models` is empty OR any pattern matches `model` (full or bare slug after `/`)
@@ -889,6 +944,7 @@ fn infer_responsible_targets(ctx: &ComposableContext) -> Vec<ContextTarget> {
             ContextTarget::Builders,
             ContextTarget::Specialists,
             ContextTarget::HumanTrier,
+            ContextTarget::ArtifactProducer,
         ],
         ContextResponsibility::ArchitectureAndCode => {
             vec![ContextTarget::Builders, ContextTarget::Specialists]
@@ -904,6 +960,7 @@ fn infer_responsible_targets(ctx: &ComposableContext) -> Vec<ContextTarget> {
         }
         ContextResponsibility::HarnessDriving => vec![ContextTarget::MasterDriver],
         ContextResponsibility::InboxTriage => vec![ContextTarget::InboxSteward],
+        ContextResponsibility::ArtifactProduction => vec![ContextTarget::ArtifactProducer],
         ContextResponsibility::General => {
             let text = format!(
                 "{} {} {}",
@@ -948,6 +1005,38 @@ fn infer_responsible_targets(ctx: &ComposableContext) -> Vec<ContextTarget> {
             }
         }
     }
+}
+
+/// Canonical ID for the built-in backing capability suite steward context seeded onto
+/// backing projects such as `hazy-media-suite`.
+pub const CAPABILITY_SUITE_STEWARD_CONTEXT_ID: &str = "capability-suite-steward";
+
+/// Built-in, operator-editable guidance attached to backing capability suite projects (e.g.
+/// `hazy-media-suite`) so their Project Manager and builders maintain production history,
+/// synthesize user taste/feedback, and proactively build reusable suite improvements whenever
+/// Artifact Producer runs report opportunities or recurring friction.
+pub fn builtin_backing_suite_steward_context(bound_projects: Vec<String>) -> ComposableContext {
+    let mut ctx = ComposableContext::new(
+        CAPABILITY_SUITE_STEWARD_CONTEXT_ID,
+        "Capability Suite Steward (History & Self-Improvement)",
+        ContextKind::Guidance,
+        "This repository is a shared **Backing Capability Suite** powering Artifact Producer agents (such as the Videographer) across other tracked projects — it is the shared studio, toolchain, and visual style library rather than a client project that films itself.\n\
+         1. **Keep Structured Memory in KB:** Maintain three crisp KB docs as debriefs, improvement notes, and user artifact ratings arrive: `production-history.md` (concise log of what was produced for which client project and which pipeline worked), `taste-and-feedback.md` (operator aesthetic preferences, visual standards, likes/dislikes), and `golden-paths.md` (proven recipes, settings, and traps to avoid).\n\
+         2. **Think Proactively About Suite Improvements:** Whenever an `artifact_producer:improvement_note`, `artifact_producer:debrief`, `artifact_producer:escalation`, or `artifact_producer:user_feedback` packet lands—or whenever you spot the same friction/manual workaround showing up across client projects—think proactively: *\"Should we upgrade the suite itself so future runs get this cleanly out of the box?\"* Queue concrete, reusable builder todos (new preset/template, shader/motion recipe, capture helper, CLI subcommand, or quality check) when the improvement will pay off across future productions.\n\
+         3. **Preserve Unified Identity While Staying Project-Agnostic:** Bake reusable craft, styling, pacing, and capture reliability into this suite; keep client-specific branding or app quirks inside each client project's own context/tuning rather than hardcoding one client's specifics into shared defaults.",
+    )
+    .with_short_label("SUITE·STW")
+    .with_description(
+        "Gives backing capability repos (like hazy-media-suite) a continuous-improvement mindset: log production history & taste in KB and proactively turn Videographer improvement notes into reusable suite upgrades.",
+    )
+    .with_responsibility(ContextResponsibility::General)
+    .with_scope(ContextScope::Projects)
+    .with_targets([ContextTarget::ProjectManager, ContextTarget::Builders])
+    .with_bound_projects(bound_projects)
+    .with_priority(72)
+    .with_builtin(true);
+    ctx.normalize();
+    ctx
 }
 
 /// Built-in, operator-editable default contexts & model-driving playbooks for `MasterDriver`
@@ -1125,6 +1214,34 @@ pub fn starter_context_templates() -> Vec<ComposableContext> {
         .with_scope(ContextScope::Global)
         .with_targets([ContextTarget::InboxSteward])
         .with_priority(65),
+        ComposableContext::new(
+            "project-qa-playbook",
+            "Project QA Playbook (Human Trier)",
+            ContextKind::Guidance,
+            "Project-specific QA instructions for Human Trier (strictly isolated to the bound project(s)):\n- App entry & auth: specify seeded demo login or startup route here.\n- Core user journeys to verify on every run (e.g. primary flow, error states, mobile + desktop viewports).\n- Known non-bugs or environment quirks to avoid false positives.",
+        )
+        .with_short_label("QA·GUIDE")
+        .with_description(
+            "Attach to one specific project to give the shared Human Trier project-tailored QA instructions without cloning the agent.",
+        )
+        .with_responsibility(ContextResponsibility::VerificationAndReview)
+        .with_scope(ContextScope::Projects)
+        .with_targets([ContextTarget::HumanTrier])
+        .with_priority(70),
+        ComposableContext::new(
+            "project-recording-guide",
+            "Project Recording & Brand Guide (Videographer)",
+            ContextKind::Guidance,
+            "Project-specific recording & brand requirements for the shared Videographer (strictly isolated to the bound project(s), layered on top of hazy-media-suite's unified house style):\n- Capture framing: preferred viewport/aspect ratio, theme mode, and hero screens to showcase.\n- Brand accents: typography/palette notes or watermark preferences for this project.\n- Privacy/safety: redact or avoid any sensitive data, internal debug panels, or noisy test banners.",
+        )
+        .with_short_label("REC·GUIDE")
+        .with_description(
+            "Attach to one specific project to give the shared Videographer project-specific capture & brand specs while keeping your unified studio style.",
+        )
+        .with_responsibility(ContextResponsibility::ArtifactProduction)
+        .with_scope(ContextScope::Projects)
+        .with_targets([ContextTarget::ArtifactProducer])
+        .with_priority(70),
     ]
 }
 
@@ -1143,6 +1260,8 @@ pub struct ResolvedComposedContext {
     pub resolved_targets: Vec<ContextTarget>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
     pub directive: String,
@@ -1173,6 +1292,8 @@ pub struct ComposedContextBundle {
     pub target_harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     pub active: Vec<ResolvedComposedContext>,
@@ -1239,10 +1360,46 @@ pub fn compose_contexts_for_target_with_model(
     harness: Option<&str>,
     model: Option<&str>,
 ) -> ComposedContextBundle {
+    compose_contexts_for_target_with_profile(
+        all_contexts,
+        project_id,
+        project_attached,
+        project_disabled,
+        extra_attached,
+        project_default_skills,
+        extra_skills,
+        role,
+        harness,
+        model,
+        None,
+    )
+}
+
+/// Deterministically resolve, order, balance, and render all applicable [`ComposableContext`]s
+/// and Anvil-controlled skills for one `(role, harness, model, profile_id, project_id)` invocation.
+///
+/// Guarantees strict per-project and per-profile isolation: `ContextScope::Projects` entries ONLY
+/// match when `project_id` is explicitly in `bound_projects`, and non-empty `target_profiles` ONLY
+/// match the named Shared Agent Hall profile ID(s).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_contexts_for_target_with_profile(
+    all_contexts: &[ComposableContext],
+    project_id: Option<&str>,
+    project_attached: &[String],
+    project_disabled: &[String],
+    extra_attached: &[String],
+    project_default_skills: &[String],
+    extra_skills: &[String],
+    role: CompositionRole,
+    harness: Option<&str>,
+    model: Option<&str>,
+    profile_id: Option<&str>,
+) -> ComposedContextBundle {
     let norm_pid = project_id
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let norm_model = model.map(str::trim).filter(|s| !s.is_empty());
+    let norm_profile = profile_id.map(str::trim).filter(|s| !s.is_empty());
     let mut active: Vec<ResolvedComposedContext> = Vec::new();
     let mut skipped: Vec<SkippedComposedContext> = Vec::new();
 
@@ -1380,6 +1537,21 @@ pub fn compose_contexts_for_target_with_model(
             continue;
         }
 
+        // Shared Agent Hall profile filter (pins a context strictly to named profile IDs so sibling agents never bleed).
+        if !is_extra_attached && !ctx.matches_profile(norm_profile) {
+            skipped.push(SkippedComposedContext {
+                id: ctx.id.clone(),
+                name: ctx.name.clone(),
+                kind: ctx.kind,
+                reason: format!(
+                    "profile_mismatch (want [{}], got {})",
+                    ctx.target_profiles.join(", "),
+                    norm_profile.unwrap_or("unspecified")
+                ),
+            });
+            continue;
+        }
+
         active.push(ResolvedComposedContext {
             id: ctx.id.clone(),
             name: ctx.name.clone(),
@@ -1391,6 +1563,7 @@ pub fn compose_contexts_for_target_with_model(
             activation_source: activation_source.unwrap_or("global").to_string(),
             resolved_targets: ctx.resolved_targets(),
             target_models: ctx.target_models.clone(),
+            target_profiles: ctx.target_profiles.clone(),
             skills: ctx.skills.clone(),
             directive: ctx.directive.clone(),
         });
@@ -1460,6 +1633,7 @@ pub fn compose_contexts_for_target_with_model(
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         target_model: norm_model.map(str::to_string),
+        target_profile: norm_profile.map(str::to_string),
         project_id: norm_pid.map(str::to_string),
         active,
         skipped,
@@ -1508,7 +1682,10 @@ fn render_composed_prompt_markdown(
             "Role mandate (`system_ops`): Apply these operator-composed operational contexts when diagnosing or updating cluster nodes and daemon settings."
         }
         CompositionRole::HumanTrier => {
-            "Role mandate (`human_trier`): Test the running software from an authentic human user perspective while respecting these operator-composed guardrails and verification criteria, then deploy your full feedback packet back to the Project Manager."
+            "Role mandate (`human_trier`): Test the running software from an authentic human user perspective while respecting these strictly project-scoped operator guardrails and QA instructions, then deploy your full feedback packet back to the Project Manager."
+        }
+        CompositionRole::ArtifactProducer => {
+            "Role mandate (`artifact_producer`): Produce high-craft visual/media deliverables for this client project by combining your backing capability suite's tools & unified house style with these strictly client-scoped project requirements and guardrails."
         }
         CompositionRole::InboxSteward => {
             "Role mandate (`inbox_steward`): Curate the operator's Execution Inbox according to these standing Inbox Laws and Guardrails—collapsing semantic duplicates, auto-resolving redundant questions already settled by recent operator answers, bundling repetitive noise, and never silently suppressing critical blockers, sync conflicts, or browser handoffs."
@@ -1804,5 +1981,120 @@ mod tests {
             future_ids,
             vec!["master-driver-protocol", "playbook-drive-gpt-7-nova"]
         );
+    }
+
+    #[test]
+    fn per_project_and_per_profile_contexts_stay_strictly_isolated_for_trier_and_producer() {
+        let proj_a_rec = ComposableContext::new(
+            "proj-a-recording",
+            "Project A Recording Spec",
+            ContextKind::Guidance,
+            "Film Project A in 16:9 dark mode, hide debug HUD.",
+        )
+        .with_scope(ContextScope::Projects)
+        .with_targets([ContextTarget::ArtifactProducer])
+        .with_bound_projects(["project-a"])
+        .with_target_profiles(["videographer"]);
+
+        let proj_b_rec = ComposableContext::new(
+            "proj-b-recording",
+            "Project B Recording Spec",
+            ContextKind::Guidance,
+            "Film Project B in 9:16 mobile portrait with light theme.",
+        )
+        .with_scope(ContextScope::Projects)
+        .with_targets([ContextTarget::ArtifactProducer])
+        .with_bound_projects(["project-b"]);
+
+        let proj_a_qa = ComposableContext::new(
+            "proj-a-qa",
+            "Project A QA Flow",
+            ContextKind::Guidance,
+            "Sign in as demo@project-a.test and verify checkout.",
+        )
+        .with_scope(ContextScope::Projects)
+        .with_targets([ContextTarget::HumanTrier])
+        .with_bound_projects(["project-a"]);
+
+        let suite_steward =
+            builtin_backing_suite_steward_context(vec!["hazy-media-suite".to_string()]);
+
+        let all = vec![proj_a_rec, proj_b_rec, proj_a_qa, suite_steward];
+
+        // 1. Project A Videographer sees ONLY proj-a-recording — zero bleed from Project B, QA, or suite steward!
+        let a_vid = compose_contexts_for_target_with_profile(
+            &all,
+            Some("project-a"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            CompositionRole::ArtifactProducer,
+            None,
+            None,
+            Some("videographer"),
+        );
+        let a_vid_ids: Vec<&str> = a_vid.active.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(a_vid_ids, vec!["proj-a-recording"]);
+        assert!(a_vid.prompt_markdown.contains("16:9 dark mode"));
+        assert!(!a_vid.prompt_markdown.contains("9:16 mobile portrait"));
+        assert!(!a_vid.prompt_markdown.contains("demo@project-a.test"));
+
+        // 2. Sibling producer profile on Project A does NOT get context pinned to `videographer`.
+        let a_other_prod = compose_contexts_for_target_with_profile(
+            &all,
+            Some("project-a"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            CompositionRole::ArtifactProducer,
+            None,
+            None,
+            Some("diagram-illustrator"),
+        );
+        assert!(a_other_prod.active.is_empty());
+        assert!(
+            a_other_prod
+                .skipped
+                .iter()
+                .any(|s| s.id == "proj-a-recording" && s.reason.starts_with("profile_mismatch"))
+        );
+
+        // 3. Project B Human Trier sees ZERO contexts from Project A.
+        let b_qa = compose_contexts_for_target_with_profile(
+            &all,
+            Some("project-b"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            CompositionRole::HumanTrier,
+            None,
+            None,
+            Some("human-trier"),
+        );
+        assert!(b_qa.active.is_empty());
+
+        // 4. Backing project `hazy-media-suite` PM receives `capability-suite-steward` cleanly.
+        let suite_pm = compose_contexts_for_target_with_profile(
+            &all,
+            Some("hazy-media-suite"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            CompositionRole::ProjectManager,
+            None,
+            None,
+            None,
+        );
+        let suite_pm_ids: Vec<&str> = suite_pm.active.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(suite_pm_ids, vec![CAPABILITY_SUITE_STEWARD_CONTEXT_ID]);
+        assert!(suite_pm.prompt_markdown.contains("production-history.md"));
     }
 }

@@ -295,6 +295,43 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
     setShowCreateForm(true);
   };
 
+  const startCloneForProject = (p: AgentProfileSnapshot, targetProjectId: string) => {
+    const cleanProj = targetProjectId.trim();
+    const projSlug = slugify(cleanProj);
+    const clonedId = projSlug ? `${projSlug}-${p.id}` : `${p.id}-clone`;
+    const projLabel =
+      projects.find((pr) => pr.project.id === cleanProj)?.project.name || cleanProj || "Project";
+    setEditingId(null);
+    setDraft({
+      id: clonedId,
+      name: `${projLabel} ${p.name}`,
+      description: p.description
+        ? `${p.description} (tailored for ${projLabel})`
+        : `Tailored ${p.name} clone for ${projLabel}`,
+      pm_context: p.pm_context ?? "",
+      agent_kind:
+        p.agent_kind === "human_trier"
+          ? "human_trier"
+          : p.agent_kind === "artifact_producer"
+            ? "artifact_producer"
+            : "specialist",
+      bound_project: cleanProj,
+      backing_project_id: p.backing_project_id || "",
+      auto_debrief_backing_project: p.auto_debrief_backing_project ?? true,
+      harness: p.harness || "native",
+      model: p.model || "",
+      target_url: p.target_url || "",
+      launch_hint: p.launch_hint || "",
+      job_instructions: p.job_instructions,
+      allowed_tools: p.allowed_tools ?? [],
+      enabled: true,
+    });
+    setShowCreateForm(true);
+    onToast(
+      `Pre-filled project clone "${clonedId}" for ${projLabel} — review & save to pin it.`
+    );
+  };
+
   const startEdit = (p: AgentProfileSnapshot) => {
     setEditingId(p.id);
     setDraft({
@@ -605,10 +642,20 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
             <button type="button" className="btn" onClick={() => startEdit(p)}>
               Edit
             </button>
+            {selectedProj && (!p.bound_projects || p.bound_projects.length === 0) && (
+              <button
+                type="button"
+                className="btn"
+                title={`Clone "${p.name}" specifically for ${selectedProj} (keeps backing repo & debrief link)`}
+                onClick={() => startCloneForProject(p, selectedProj)}
+              >
+                Clone for {selectedProj}
+              </button>
+            )}
             <button type="button" className="btn" onClick={() => void handleToggleEnabled(p)}>
               {p.enabled ? "Pause" : "Resume"}
             </button>
@@ -725,8 +772,11 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
           <p className="wb-muted" style={{ margin: "4px 0 0", fontSize: 12.5 }}>
             One unified roster for all reusable cross-project agents (<strong>Human Triers</strong>,{" "}
             <strong>Artifact Producers</strong> like Videographer, and{" "}
-            <strong>Read-Only Specialists</strong>). Each profile carries its own{" "}
-            <strong>PM Context</strong> so every Project Manager dynamically knows when and how to invoke it.
+            <strong>Read-Only Specialists</strong>). Prefer keeping one shared agent here and setting
+            strictly isolated per-project instructions, preview URLs, and contexts in{" "}
+            <strong>Contexts Hub → Per-Project Agent Tuning</strong>; use{" "}
+            <strong>Clone for &lt;project&gt;</strong> when a project wants its own dedicated persona
+            still feeding back to a shared backing suite (e.g. <code>hazy-media-suite</code>).
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>

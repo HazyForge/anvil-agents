@@ -11,7 +11,7 @@ use anvil_messages::HistoryStore;
 use anvil_projects::{HarnessKind, ProjectId, ProjectRegistry, ScheduleKind, ScheduledTask};
 use anvil_tools::{
     ComposedContextBundle, CompositionRole, ProcessContextId, ProcessContextSpec,
-    compose_contexts_for_target_with_model, resolve_process_contexts,
+    compose_contexts_for_target_with_profile, resolve_process_contexts,
 };
 use anvil_workers::WorkerRegistry;
 use harness::openai::response_model;
@@ -85,6 +85,34 @@ pub async fn compose_project_contexts_with_model(
     harness: Option<&str>,
     model: Option<&str>,
 ) -> ComposedContextBundle {
+    compose_project_contexts_for_agent(
+        registry,
+        project_id,
+        extra_attached,
+        extra_skills,
+        role,
+        harness,
+        model,
+        None,
+    )
+    .await
+}
+
+/// Resolve and render all applicable application-level [`anvil_tools::ComposableContext`]s
+/// and Anvil-controlled skills for one `(project_id, role, harness, model, profile_id)` run,
+/// automatically merging strictly project-scoped `ProjectAgentTuning.attached_contexts` for
+/// `(project_id, profile_id)` without ever leaking another project's contexts or tunings.
+#[allow(clippy::too_many_arguments)]
+pub async fn compose_project_contexts_for_agent(
+    registry: &ProjectRegistry,
+    project_id: Option<&ProjectId>,
+    extra_attached: &[String],
+    extra_skills: &[String],
+    role: CompositionRole,
+    harness: Option<&str>,
+    model: Option<&str>,
+    profile_id: Option<&str>,
+) -> ComposedContextBundle {
     let all_contexts = registry
         .list_composable_contexts()
         .await
@@ -93,6 +121,20 @@ pub async fn compose_project_contexts_with_model(
         Some(pid) => registry.get_project(pid).await.ok().flatten(),
         None => None,
     };
+    let mut merged_extra_attached: Vec<String> = extra_attached.to_vec();
+    if let Some(ref p) = project
+        && let Some(pid_str) = profile_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(tuning) = p.properties.tuning_for_agent(pid_str)
+    {
+        for ctx_id in &tuning.attached_contexts {
+            if !merged_extra_attached
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(ctx_id))
+            {
+                merged_extra_attached.push(ctx_id.clone());
+            }
+        }
+    }
     let (proj_attached, proj_disabled, proj_skills) = match project.as_ref() {
         Some(p) => (
             p.properties.attached_contexts.as_slice(),
@@ -101,17 +143,18 @@ pub async fn compose_project_contexts_with_model(
         ),
         None => (&[][..], &[][..], &[][..]),
     };
-    compose_contexts_for_target_with_model(
+    compose_contexts_for_target_with_profile(
         &all_contexts,
         project_id.map(ProjectId::as_str),
         proj_attached,
         proj_disabled,
-        extra_attached,
+        &merged_extra_attached,
         proj_skills,
         extra_skills,
         role,
         harness,
         model,
+        profile_id,
     )
 }
 
@@ -333,12 +376,15 @@ pub async fn resolve_and_render_process_contexts(
         calling_schedule,
         None,
         None,
+        None,
     )
     .await
 }
 
 /// Resolve an agent's attached Process Context IDs into prompt directives, live runtime
 /// snapshots (including optional archived past chats index), and auto-registered tools.
+/// When `profile_id` is supplied, also filters profile-targeted Composable Contexts and
+/// injects strictly project-scoped `ProjectAgentTuning` instructions for `(project_id, profile_id)`.
 pub async fn resolve_and_render_process_contexts_with_history(
     attached_ids: &[String],
     registry: Option<&ProjectRegistry>,
@@ -346,6 +392,7 @@ pub async fn resolve_and_render_process_contexts_with_history(
     calling_schedule: Option<&ScheduledTask>,
     history: Option<&Arc<dyn HistoryStore>>,
     active_destination: Option<&str>,
+    profile_id: Option<&str>,
 ) -> RenderedProcessContexts {
     let mut specs = resolve_process_contexts(attached_ids);
     // Preserve backward compatibility for scheduled agents that have not explicitly listed
@@ -422,13 +469,15 @@ pub async fn resolve_and_render_process_contexts_with_history(
     }
 
     let composed_bundle = if let Some(reg) = registry {
-        compose_project_contexts(
+        compose_project_contexts_for_agent(
             reg,
             Some(project_id),
             attached_ids,
             &[],
             CompositionRole::Specialist,
             None,
+            None,
+            profile_id,
         )
         .await
     } else {
@@ -437,6 +486,22 @@ pub async fn resolve_and_render_process_contexts_with_history(
     if !composed_bundle.prompt_markdown.is_empty() {
         directives_md.push('\n');
         directives_md.push_str(&composed_bundle.prompt_markdown);
+    }
+    if let Some(reg) = registry
+        && let Some(pid_str) = profile_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(Some(proj)) = reg.get_project(project_id).await
+        && let Some(tuning) = proj.properties.tuning_for_agent(pid_str)
+        && let Some(instr) = tuning
+            .instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        directives_md.push_str(&format!(
+            "\n## Project-Specific Agent Tuning (`{project_id}` × `{pid_str}` — Strictly Scoped)\n\
+             These standing instructions apply ONLY to `{project_id}` and never carry over to other projects:\n\
+             {instr}\n"
+        ));
     }
 
     RenderedProcessContexts {

@@ -2179,6 +2179,7 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
             let mut target = "builders".to_string();
             let mut harness: Option<String> = None;
             let mut model: Option<String> = None;
+            let mut profile_id: Option<String> = None;
             let mut i = 1;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -2198,6 +2199,10 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                         i += 1;
                         model = Some(rest.get(i).ok_or("--model requires a value")?.clone());
                     }
+                    "--profile" => {
+                        i += 1;
+                        profile_id = Some(rest.get(i).ok_or("--profile requires a value")?.clone());
+                    }
                     other => {
                         return Err(format!(
                             "unrecognized `contexts preview` option '{other}'. Run `anvil-agentd contexts preview --help` for usage."
@@ -2213,6 +2218,7 @@ async fn cmd_contexts(args: Vec<String>) -> Result<(), String> {
                         target,
                         harness,
                         model,
+                        profile_id,
                     },
                     None,
                 )

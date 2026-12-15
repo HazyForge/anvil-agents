@@ -3807,6 +3807,9 @@ async fn composable_contexts_balance_laws_guardrails_skills_and_isolation_across
             None,
             Some(vec!["direct-to-master".into()]),
             None,
+            None,
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -3822,7 +3825,16 @@ async fn composable_contexts_balance_laws_guardrails_skills_and_isolation_across
     // 3. Re-enable `direct-to-master` and verify Project Manager's own system prompt receives
     //    the balanced Guardrail + Law block!
     registry
-        .update_project_context_config(&pid, Some(anvil_projects::ContextPolicy::Strict), None, Some(vec![]), None)
+        .update_project_context_config(
+            &pid,
+            Some(anvil_projects::ContextPolicy::Strict),
+            None,
+            Some(vec![]),
+            None,
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap();
     let mock = MockModel::new()

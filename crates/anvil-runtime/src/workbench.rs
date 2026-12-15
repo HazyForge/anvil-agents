@@ -1854,6 +1854,7 @@ impl AnvilRuntime {
             "system_ops" | "ops" | "lane_ops" => "system_ops",
             "readonly_pm" | "ro_pm" => "readonly_pm",
             "human_trier" | "trier" => "human_trier",
+            "artifact_producer" | "producer" | "videographer" => "artifact_producer",
             "categorizer" | "belt" => "categorizer",
             "general_q" | "lane_q" | "q" => "general_q",
             "lookback" | "lane_unsure" | "unsure" => "lookback",
@@ -1868,6 +1869,7 @@ impl AnvilRuntime {
             "system_ops" => CompositionRole::SystemOps,
             "readonly_pm" => CompositionRole::ReadOnlyPm,
             "human_trier" => CompositionRole::HumanTrier,
+            "artifact_producer" => CompositionRole::ArtifactProducer,
             "inbox_steward" => CompositionRole::InboxSteward,
             _ => CompositionRole::ProjectManager,
         };

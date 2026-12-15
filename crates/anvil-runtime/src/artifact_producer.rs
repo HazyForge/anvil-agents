@@ -32,12 +32,13 @@ use anvil_categorizer::{
 };
 use anvil_project_manager::{
     ProjectArtifactFeedbackRequest, ProjectArtifactProducerPort, ProjectArtifactProducerReport,
-    ProjectArtifactProducerRequest, run_readonly_pm_consult,
+    ProjectArtifactProducerRequest, compose_project_contexts_for_agent, run_readonly_pm_consult,
 };
 use anvil_projects::{
     AgentProfile, ArtifactRetentionPolicy, ArtifactSourceKind, ProjectArtifact, ProjectId,
     ProjectSignalPacket, ProjectSignalSourceKind, WorkItemId, WorkItemStatus,
 };
+use anvil_tools::CompositionRole;
 use async_trait::async_trait;
 use base64::Engine as _;
 use harness::openai::{META_IMAGE_DATA_URL, response_model};
@@ -77,7 +78,11 @@ Core Principles:
    - Call `commit_artifact` on every final verified deliverable file so it is stored cleanly in `<data_dir>/artifacts/<client_project>/` with proper title, caption, and `requested_by_user` retention.
    - Never leave the final deliverable stranded in temporary storage.
 
-5. **MANDATORY HANDOFF & CONTINUOUS IMPROVEMENT DEBRIEF (`submit_production_result`):**
+5. **PROACTIVE SUITE IMPROVEMENT DETECTION (`send_backing_improvement_note`):**
+   - While producing deliverables using the backing capability suite (e.g. `hazy-media-suite`), actively watch for concrete opportunities to make the suite better across future projects: repetitive capture/FFmpeg glue that should become a reusable CLI helper, missing motion/shader/branding templates, visual polish or pacing patterns worth standardizing, or flaky capture recipes.
+   - Whenever you detect a genuine reusable opportunity (not one-off client specifics!), call `send_backing_improvement_note(title, category, observation, proposed_improvement, priority)` so the backing project's PM wakes up with an actionable improvement proposal. Keep notes crisp and high-signal (only call when you spot a real improvement opportunity).
+
+6. **MANDATORY HANDOFF & CONTINUOUS IMPROVEMENT DEBRIEF (`submit_production_result`):**
    - Always finish by calling `submit_production_result` with:
      - `status`: `"delivered"` | `"blocked_env"` | `"escalated_to_backing_project"` | `"failed"`
      - `summary`: crisp summary of what was created, exact format/duration/resolution, what you visually verified, and any honest caveats (e.g. captured existing `dist/` build rather than an in-progress ingestion branch).
@@ -218,6 +223,23 @@ impl ProjectArtifactProducerPort for RuntimeProjectArtifactProducerBridge {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        if backing_pid
+            .as_deref()
+            .is_some_and(|bp| bp.eq_ignore_ascii_case(req.project_id.as_str()))
+        {
+            return Err(format!(
+                "`{}` is the backing capability suite for `{}` — backing suites supply tools/style and receive improvement notes from client runs rather than filming themselves",
+                req.project_id, profile.id
+            ));
+        }
+        if let Ok(Some(client_proj)) = self.runtime.registry().get_project(&req.project_id).await
+            && client_proj.properties.is_agent_disabled(&profile.id)
+        {
+            return Err(format!(
+                "artifact producer profile `{}` is disabled for project `{}` in per-project tuning",
+                profile.id, req.project_id
+            ));
+        }
 
         if !is_sync {
             self.check_async_budget(&req.project_id)?;
@@ -318,6 +340,15 @@ pub async fn run_artifact_producer_once(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ProjectId::new);
+    if backing_pid
+        .as_ref()
+        .is_some_and(|bp| bp.as_str().eq_ignore_ascii_case(client_pid.as_str()))
+    {
+        return Err(format!(
+            "`{client_pid}` is the backing capability suite for `{}` — backing suites supply tools/style and receive improvement notes from client runs rather than filming themselves",
+            profile.id
+        ));
+    }
 
     let client_project = runtime
         .registry()
@@ -325,6 +356,18 @@ pub async fn run_artifact_producer_once(
         .await
         .ok()
         .flatten();
+    if let Some(ref cp) = client_project
+        && cp.properties.is_agent_disabled(&profile.id)
+    {
+        return Err(format!(
+            "artifact producer profile `{}` is disabled for project `{client_pid}` in per-project tuning",
+            profile.id
+        ));
+    }
+    let client_tuning = client_project
+        .as_ref()
+        .and_then(|p| p.properties.tuning_for_agent(&profile.id))
+        .cloned();
     let client_workspace: Option<PathBuf> = client_project
         .as_ref()
         .and_then(|p| p.properties.git_repo.as_acquired())
@@ -344,12 +387,21 @@ pub async fn run_artifact_producer_once(
         .create_staging_dir(&client_pid, &packet_id)
         .await?;
 
+    let effective_harness_override = req
+        .harness_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| client_tuning.as_ref().and_then(|t| t.harness_override.clone()))
+        .or_else(|| profile.harness.map(|h| h.as_str().to_string()));
     let effective_model_override = req
         .model_override
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+        .or_else(|| client_tuning.as_ref().and_then(|t| t.model_override.clone()))
         .or_else(|| {
             profile
                 .model
@@ -358,6 +410,24 @@ pub async fn run_artifact_producer_once(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
         });
+    let effective_preview_url = req
+        .target_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| client_tuning.as_ref().and_then(|t| t.target_url.clone()))
+        .or_else(|| client_project.as_ref().and_then(|p| p.properties.preview_url.clone()))
+        .or_else(|| profile.target_url.clone());
+    let effective_launch_hint = req
+        .launch_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| client_tuning.as_ref().and_then(|t| t.launch_hint.clone()))
+        .or_else(|| client_project.as_ref().and_then(|p| p.properties.launch_hint.clone()))
+        .or_else(|| profile.launch_hint.clone());
 
     let active_model: DynamicModel = match building_models.as_ref() {
         Some(reg) => DynamicModel::from_model(
@@ -393,6 +463,8 @@ pub async fn run_artifact_producer_once(
         &staging_dir,
         &profile,
         &req,
+        effective_preview_url.as_deref(),
+        effective_launch_hint.as_deref(),
     )
     .await;
 
@@ -432,14 +504,6 @@ pub async fn run_artifact_producer_once(
     let client_docked = Arc::new(AtomicBool::new(false));
     let tool_calls_executed = Arc::new(AtomicUsize::new(0));
 
-    let effective_preview_url = req
-        .target_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| profile.target_url.clone());
-
     let tools = build_producer_tools(
         runtime.clone(),
         active_model.clone(),
@@ -462,6 +526,18 @@ pub async fn run_artifact_producer_once(
         events.clone(),
     );
 
+    let composed_client_contexts = compose_project_contexts_for_agent(
+        &runtime.registry(),
+        Some(&client_pid),
+        &[],
+        &profile.skills,
+        CompositionRole::ArtifactProducer,
+        effective_harness_override.as_deref(),
+        effective_model_override.as_deref(),
+        Some(&profile.id),
+    )
+    .await;
+
     let mut sys_prompt = ARTIFACT_PRODUCER_SYSTEM_PROMPT.to_string();
     if !profile.job_instructions.trim().is_empty() {
         sys_prompt.push_str(&format!(
@@ -469,6 +545,25 @@ pub async fn run_artifact_producer_once(
             profile.name,
             profile.id,
             profile.job_instructions.trim()
+        ));
+    }
+    if !composed_client_contexts.prompt_markdown.is_empty() {
+        sys_prompt.push_str(&format!(
+            "\n\n## Client Project Standing Contexts (Strictly Scoped to `{client_pid}` — Do Not Leak To Other Projects)\n{}\n",
+            composed_client_contexts.prompt_markdown
+        ));
+    }
+    if let Some(tuning_instr) = client_tuning
+        .as_ref()
+        .and_then(|t| t.instructions.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sys_prompt.push_str(&format!(
+            "\n\n## Project-Specific Producer Tuning (`{client_pid}` × `{}` — Strictly Scoped)\n\
+             These standing recording/brand requirements apply ONLY to `{client_pid}` (layered on top of your unified backing suite craft) and never carry over to other projects:\n\
+             {tuning_instr}\n",
+            profile.id
         ));
     }
 
@@ -826,6 +921,8 @@ async fn build_dual_producer_context(
     staging_dir: &Path,
     profile: &AgentProfile,
     req: &ProjectArtifactProducerRequest,
+    effective_preview_url: Option<&str>,
+    effective_launch_hint: Option<&str>,
 ) -> String {
     let mut out = String::new();
     out.push_str("## Production Assignment\n");
@@ -843,10 +940,10 @@ async fn build_dual_producer_context(
             ws.display()
         ));
     }
-    if let Some(url) = req.target_url.as_deref().or(profile.target_url.as_deref()) {
+    if let Some(url) = effective_preview_url {
         out.push_str(&format!("- Starting Preview URL Hint: `{url}`\n"));
     }
-    if let Some(hint) = req.launch_hint.as_deref().or(profile.launch_hint.as_deref()) {
+    if let Some(hint) = effective_launch_hint {
         out.push_str(&format!("- Client Launch Hint: `{hint}`\n"));
     }
     out.push_str(&format!(
@@ -940,6 +1037,10 @@ fn build_producer_tools(
     tool_calls_executed: Arc<AtomicUsize>,
     events: broadcast::Sender<CategorizerEvent>,
 ) -> Vec<Arc<dyn Tool>> {
+    let backing_pid_present = backing_pid
+        .as_ref()
+        .is_some_and(|b| !b.as_str().eq_ignore_ascii_case(client_pid.as_str()));
+
     // 1. list_backing_repo
     let t_list_backing = {
         let bws = backing_workspace.clone();
@@ -1527,7 +1628,111 @@ fn build_producer_tools(
         )) as Arc<dyn Tool>
     };
 
-    // 8. submit_production_result
+    // 8. send_backing_improvement_note (proactive suite improvement signal when the producer
+    //    harness spots a concrete reusable opportunity for its backing capability repo)
+    let improvement_notes_sent = Arc::new(AtomicUsize::new(0));
+    let t_improvement_note = {
+        let rt = runtime.clone();
+        let prof = profile.clone();
+        let cpid = client_pid.clone();
+        let bpid = backing_pid.clone();
+        let pkt_id = packet_id.clone();
+        let notes_counter = Arc::clone(&improvement_notes_sent);
+        let counter = Arc::clone(&tool_calls_executed);
+        Arc::new(FnTool::new(
+            ToolSpec::new(
+                "send_backing_improvement_note",
+                "Send a focused, proactive improvement proposal to the backing capability suite's PM Docking Pad (e.g. `hazy-media-suite`) whenever you detect a genuine reusable opportunity during production — such as missing templates/presets, repetitive capture/FFmpeg glue, shader/motion patterns, or visual polish improvements.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short, actionable title for the proposed suite improvement." },
+                        "category": {
+                            "type": "string",
+                            "enum": ["reusable_recipe", "cli_or_tooling", "style_or_taste", "capture_reliability", "template_or_shader"]
+                        },
+                        "observation": { "type": "string", "description": "Concrete friction, manual workaround, or quality gap observed while producing for this client project." },
+                        "proposed_improvement": { "type": "string", "description": "Concrete reusable upgrade the backing suite should build or record in KB so future projects benefit automatically." },
+                        "priority": {
+                            "type": ["string", "null"],
+                            "enum": ["low", "medium", "high", null]
+                        }
+                    },
+                    "required": ["title", "category", "observation", "proposed_improvement"],
+                    "additionalProperties": false
+                }),
+            ),
+            move |args, _ctx| {
+                let rt = rt.clone();
+                let prof = prof.clone();
+                let cpid = cpid.clone();
+                let bpid = bpid.clone();
+                let pkt_id = pkt_id.clone();
+                let notes_counter = Arc::clone(&notes_counter);
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let Some(backing) = bpid.filter(|b| !b.as_str().eq_ignore_ascii_case(cpid.as_str())) else {
+                        return Ok(ToolOutput::error(
+                            "no distinct backing capability project is linked to this Artifact Producer profile",
+                        ));
+                    };
+                    let title = args["title"].as_str().unwrap_or("").trim();
+                    let category = args["category"].as_str().unwrap_or("reusable_recipe").trim();
+                    let observation = args["observation"].as_str().unwrap_or("").trim();
+                    let proposed = args["proposed_improvement"].as_str().unwrap_or("").trim();
+                    let priority = args["priority"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("medium");
+                    if title.is_empty() || observation.is_empty() || proposed.is_empty() {
+                        return Ok(ToolOutput::error(
+                            "send_backing_improvement_note requires non-empty `title`, `observation`, and `proposed_improvement`",
+                        ));
+                    }
+                    let seq = notes_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    if seq > 3 {
+                        return Ok(ToolOutput::error(
+                            "improvement note cap (3 per production run) reached — include any remaining items in `submit_production_result.friction_and_improvements`",
+                        ));
+                    }
+                    let note_id = format!("{pkt_id}-imp-{seq}");
+                    let md = render_backing_improvement_note_markdown(
+                        &note_id,
+                        &prof,
+                        &cpid,
+                        title,
+                        category,
+                        priority,
+                        observation,
+                        proposed,
+                    );
+                    let sig = ProjectSignalPacket::new(
+                        note_id.clone(),
+                        backing.clone(),
+                        ProjectSignalSourceKind::ArtifactProducer,
+                        prof.id.clone(),
+                        format!("{} · Improvement Note: {}", prof.name, truncate_chars(title, 60)),
+                        "artifact_producer:improvement_note",
+                        md,
+                    );
+                    let delivered = rt
+                        .floor_tx()
+                        .send(ProjectFloorTrigger::InternalSignal {
+                            project_id: backing.clone(),
+                            signal: Box::new(sig),
+                        })
+                        .is_ok();
+                    Ok(ToolOutput::text(format!(
+                        "Sent proactive improvement note `{note_id}` (`{category}`, priority=`{priority}`) to backing suite `{backing}` PM Docking Pad (delivered={delivered})."
+                    )))
+                }
+            },
+        )) as Arc<dyn Tool>
+    };
+
+    // 9. submit_production_result
     let t_submit = {
         let rt = runtime;
         let prof = profile;
@@ -1748,7 +1953,7 @@ fn build_producer_tools(
         )) as Arc<dyn Tool>
     };
 
-    vec![
+    let mut tools = vec![
         t_list_backing,
         t_read_backing,
         t_read_client_docs,
@@ -1756,8 +1961,12 @@ fn build_producer_tools(
         t_inspect_frame,
         t_commit,
         t_ask_pm,
-        t_submit,
-    ]
+    ];
+    if backing_pid_present {
+        tools.push(t_improvement_note);
+    }
+    tools.push(t_submit);
+    tools
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1981,6 +2190,30 @@ pub fn render_artifact_user_feedback_markdown(
          Record what worked well and what did not in `taste-and-feedback.md` (and `golden-paths.md` when a technique should be promoted or demoted) so every future Artifact Producer run incorporates this exact user taste automatically. Queue code/template/CLI upgrades ONLY when a clear repeatable improvement is warranted.\n",
     );
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_backing_improvement_note_markdown(
+    note_id: &str,
+    profile: &AgentProfile,
+    client_pid: &ProjectId,
+    title: &str,
+    category: &str,
+    priority: &str,
+    observation: &str,
+    proposed_improvement: &str,
+) -> String {
+    format!(
+        "### Proactive Suite Improvement Opportunity `{note_id}` from `{}` (while producing for `{client_pid}`)\n\
+         - **Title:** {title}\n\
+         - **Category:** `{category}` · **Priority:** `{priority}`\n\
+         - **Client Project Context:** `{client_pid}`\n\n\
+         #### What Was Observed\n{observation}\n\n\
+         #### Proposed Reusable Suite Improvement\n{proposed_improvement}\n\n\
+         #### Action For Backing Suite PM\n\
+         Evaluate whether this should be recorded in `golden-paths.md`/`taste-and-feedback.md` and/or queued as a concrete reusable improvement todo (`add_todo` + `feed_builder`) so future productions across all projects benefit automatically.\n",
+        profile.id
+    )
 }
 
 /// Strict boundary guard for `run_production_command`: forbids git mutations, in-place edits,
@@ -2283,6 +2516,353 @@ mod tests {
         assert!(received[0].3.contains("Taiwan zoom"));
         assert_eq!(received[1].0, "hazy-media-suite");
         assert!(received[1].3.contains("Reset globe at the end"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn producer_refuses_self_filming_enforces_per_project_isolation_and_sends_improvement_notes()
+    {
+        use anvil_categorizer::{
+            ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
+        };
+        use anvil_projects::{
+            AgentKind, AgentOrigin, ComposableContext, Project, ProjectAgentTuning,
+        };
+        use anvil_tools::{ContextKind, ContextScope, ContextTarget};
+
+        struct ScriptedProducerModel {
+            recorded: Arc<StdMutex<Vec<ModelRequest>>>,
+            responses: Arc<StdMutex<std::collections::VecDeque<ModelResponse>>>,
+        }
+        #[async_trait]
+        impl Model for ScriptedProducerModel {
+            fn name(&self) -> &str {
+                "mock-model"
+            }
+            async fn complete(
+                &self,
+                request: ModelRequest,
+                _ctx: &RunContext,
+            ) -> harness::Result<ModelResponse> {
+                self.recorded.lock().unwrap().push(request);
+                Ok(self
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| ModelResponse::text("Done.")))
+            }
+        }
+
+        struct CaptureSignalsOrganizer {
+            captured: Arc<StdMutex<Vec<(String, String, String)>>>,
+        }
+        #[async_trait]
+        impl ProjectStackOrganizer for CaptureSignalsOrganizer {
+            async fn organize(
+                &self,
+                _req: ProjectOrganizeRequest,
+                _registry: &anvil_projects::ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+                Ok(ProjectOrganizerOutput {
+                    summary: "ok".into(),
+                    model: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    uncached_input_tokens: 0,
+                    tool_calls_executed: 0,
+                    mutated_stack: false,
+                    published_to_outbound: false,
+                    accepted_receipt_hint: None,
+                    context_report_json: None,
+                })
+            }
+
+            async fn handle_trigger(
+                &self,
+                trigger: ProjectFloorTrigger,
+                _registry: &anvil_projects::ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+                if let ProjectFloorTrigger::InternalSignal { project_id, signal } = trigger {
+                    self.captured.lock().unwrap().push((
+                        project_id.to_string(),
+                        signal.trigger_reason,
+                        signal.summary,
+                    ));
+                }
+                Ok(None)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-artifact-producer-iso-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let captured: Arc<StdMutex<Vec<(String, String, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+
+        let runtime = AnvilRuntime::start_with_overrides(
+            crate::runtime::AnvilRuntimeConfig {
+                data_dir: Some(tmp.clone()),
+                node_id: Some("node-prod-iso-test".into()),
+                node_label: Some("test-host".into()),
+                enable_live_llm: false,
+                ..crate::runtime::AnvilRuntimeConfig::default()
+            },
+            crate::runtime::AnvilRuntimeOverrides {
+                organizer: Some(Arc::new(CaptureSignalsOrganizer {
+                    captured: Arc::clone(&captured),
+                })),
+                ..crate::runtime::AnvilRuntimeOverrides::default()
+            },
+        )
+        .await
+        .unwrap();
+        let reg = runtime.registry();
+
+        let proj_a = ProjectId::new("project-alpha");
+        let proj_b = ProjectId::new("project-beta");
+        let backing_pid = ProjectId::new("hazy-media-suite");
+        reg.register_project(Project::new(proj_a.clone(), "Project Alpha"))
+            .await
+            .unwrap();
+        reg.register_project(Project::new(proj_b.clone(), "Project Beta"))
+            .await
+            .unwrap();
+        reg.register_project(Project::new(backing_pid.clone(), "Hazy Media Suite"))
+            .await
+            .unwrap();
+
+        let videographer = AgentProfile::new_global(
+            "videographer",
+            "Videographer",
+            "Unified house-style producer.",
+            "Apply unified pacing and polish.",
+        )
+        .with_origin(AgentOrigin::Builtin, None)
+        .with_agent_kind(AgentKind::ArtifactProducer)
+        .with_backing_project(Some("hazy-media-suite".into()), true);
+        reg.upsert_agent_profile(videographer.clone()).await.unwrap();
+
+        // Add strictly scoped Composable Contexts + per-project tunings for Alpha vs Beta.
+        reg.upsert_composable_context(
+            ComposableContext::new(
+                "alpha-rec-ctx",
+                "Alpha Recording Rules",
+                ContextKind::Guidance,
+                "ALPHA_ONLY_DARK_16X9",
+            )
+            .with_scope(ContextScope::Projects)
+            .with_targets([ContextTarget::ArtifactProducer])
+            .with_bound_projects(["project-alpha"]),
+        )
+        .await
+        .unwrap();
+        reg.upsert_composable_context(
+            ComposableContext::new(
+                "beta-rec-ctx",
+                "Beta Recording Rules",
+                ContextKind::Guidance,
+                "BETA_ONLY_PORTRAIT_LIGHT",
+            )
+            .with_scope(ContextScope::Projects)
+            .with_targets([ContextTarget::ArtifactProducer])
+            .with_bound_projects(["project-beta"]),
+        )
+        .await
+        .unwrap();
+        reg.update_project_context_config(
+            &proj_a,
+            None,
+            None,
+            None,
+            None,
+            Some("http://127.0.0.1:4101".into()),
+            Some("npm run dev -- --port 4101".into()),
+            Some(std::collections::BTreeMap::from([(
+                "videographer".to_string(),
+                ProjectAgentTuning {
+                    instructions: Some("ALPHA_TUNING_HIDE_DEBUG_HUD".into()),
+                    ..Default::default()
+                },
+            )])),
+        )
+        .await
+        .unwrap();
+        reg.update_project_context_config(
+            &proj_b,
+            None,
+            None,
+            None,
+            None,
+            Some("http://127.0.0.1:4202".into()),
+            None,
+            Some(std::collections::BTreeMap::from([(
+                "videographer".to_string(),
+                ProjectAgentTuning {
+                    instructions: Some("BETA_TUNING_ONLY".into()),
+                    disabled: true,
+                    ..Default::default()
+                },
+            )])),
+        )
+        .await
+        .unwrap();
+
+        let (ev_tx, _ev_rx) = broadcast::channel(64);
+
+        // 1. Backing suite (`hazy-media-suite`) refuses to film itself!
+        let self_err = run_artifact_producer_once(
+            runtime.clone(),
+            None,
+            videographer.clone(),
+            ProjectArtifactProducerRequest {
+                project_id: backing_pid.clone(),
+                profile_id: "videographer".into(),
+                directive: "Film hazy-media-suite".into(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+                work_ids: Vec::new(),
+                requested_by_user: true,
+                harness_override: None,
+                model_override: None,
+                delivery_mode: "sync".into(),
+            },
+            "pkt-self".into(),
+            false,
+            ev_tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            self_err.contains("backing capability suite"),
+            "expected self-filming guard error, got: {self_err}"
+        );
+
+        // 2. Project Beta disabled `videographer` in per-project tuning -> cleanly rejected!
+        let beta_err = run_artifact_producer_once(
+            runtime.clone(),
+            None,
+            videographer.clone(),
+            ProjectArtifactProducerRequest {
+                project_id: proj_b.clone(),
+                profile_id: "videographer".into(),
+                directive: "Film beta".into(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+                work_ids: Vec::new(),
+                requested_by_user: true,
+                harness_override: None,
+                model_override: None,
+                delivery_mode: "sync".into(),
+            },
+            "pkt-beta".into(),
+            false,
+            ev_tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            beta_err.contains("disabled for project `project-beta`"),
+            "expected per-project disable error, got: {beta_err}"
+        );
+
+        // 3. Project Alpha runs with strictly isolated context + tuning AND proactively calls
+        //    `send_backing_improvement_note` -> delivers `artifact_producer:improvement_note` to `hazy-media-suite`!
+        let recorded_reqs: Arc<StdMutex<Vec<ModelRequest>>> = Arc::new(StdMutex::new(Vec::new()));
+        let scripted_responses = Arc::new(StdMutex::new(std::collections::VecDeque::from(vec![
+            ModelResponse::tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "tc_imp_1".into(),
+                    name: "send_backing_improvement_note".into(),
+                    arguments: json!({
+                        "title": "Add reusable WebGL warmup + steady-fps Playwright preset",
+                        "category": "reusable_recipe",
+                        "observation": "Had to hand-roll a 2s canvas readiness check before recording.",
+                        "proposed_improvement": "Add a `--wait-canvas-ready` flag to hazy-media capture helper.",
+                        "priority": "high"
+                    }),
+                }],
+            ),
+            ModelResponse::tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "tc_sub_1".into(),
+                    name: "submit_production_result".into(),
+                    arguments: json!({
+                        "status": "delivered",
+                        "summary": "Captured Alpha demo cleanly.",
+                        "technique_used": "playwright-16x9",
+                        "what_worked_well": ["Crisp dark mode framing"],
+                        "friction_and_improvements": ["Canvas readiness helper needed"]
+                    }),
+                }],
+            ),
+            ModelResponse::text("Done."),
+        ])));
+        let mock = ScriptedProducerModel {
+            recorded: Arc::clone(&recorded_reqs),
+            responses: scripted_responses,
+        };
+        let fallback = FallbackModel::new(vec![FallbackTier::new("mock", Arc::new(mock))]).unwrap();
+        let model_reg = BuildingModelRegistry::new(fallback, "mock-model");
+
+        let report = run_artifact_producer_once(
+            runtime.clone(),
+            Some(model_reg),
+            videographer.clone(),
+            ProjectArtifactProducerRequest {
+                project_id: proj_a.clone(),
+                profile_id: "videographer".into(),
+                directive: "Make a clean product teaser.".into(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+                work_ids: Vec::new(),
+                requested_by_user: true,
+                harness_override: None,
+                model_override: None,
+                delivery_mode: "sync".into(),
+            },
+            "pkt-alpha".into(),
+            true,
+            ev_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.status, "delivered");
+
+        // Verify exact prompt isolation: Alpha saw Alpha's context, tuning, and URL — ZERO Beta bleed!
+        let reqs = recorded_reqs.lock().unwrap().clone();
+        assert!(!reqs.is_empty());
+        let first_sys = reqs[0].system_prompt.as_deref().unwrap_or("");
+        assert!(first_sys.contains("ALPHA_ONLY_DARK_16X9"));
+        assert!(first_sys.contains("ALPHA_TUNING_HIDE_DEBUG_HUD"));
+        assert!(!first_sys.contains("BETA_ONLY_PORTRAIT_LIGHT"));
+        assert!(!first_sys.contains("BETA_TUNING_ONLY"));
+        let first_user = format!("{:?}", reqs[0].messages);
+        assert!(first_user.contains("http://127.0.0.1:4101"));
+        assert!(first_user.contains("npm run dev -- --port 4101"));
+        assert!(!first_user.contains("4202"));
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let signals = captured.lock().unwrap().clone();
+        assert!(
+            signals.iter().any(|(pid, reason, body)| {
+                pid == "hazy-media-suite"
+                    && reason == "artifact_producer:improvement_note"
+                    && body.contains("--wait-canvas-ready")
+            }),
+            "expected proactive improvement_note docked at hazy-media-suite, got: {signals:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1707,8 +1707,29 @@ where
         runtime_deps
             .as_ref()
             .and_then(|d| d.active_destination.as_deref()),
+        Some(&profile.id),
     )
     .await;
+
+    // Apply strictly project-scoped model/harness tuning overrides (if configured for this
+    // `(target_project_id, profile.id)` pair) on an ephemeral clone without mutating the global profile.
+    let mut effective_profile = profile.clone();
+    if let Some(ref deps) = runtime_deps
+        && let Ok(Some(proj)) = deps.registry.get_project(target_project_id).await
+        && let Some(tuning) = proj.properties.tuning_for_agent(&profile.id)
+    {
+        if let Some(ref ho) = tuning.harness_override {
+            if ho.eq_ignore_ascii_case("native") {
+                effective_profile.harness = None;
+            } else if let Some(parsed) = HarnessKind::parse_loose(ho) {
+                effective_profile.harness = Some(parsed);
+            }
+        }
+        if let Some(ref mo) = tuning.model_override {
+            effective_profile.model = Some(mo.clone());
+        }
+    }
+    let profile = &effective_profile;
 
     // Merge profile skills with any skills bundled onto matched Composable Contexts.
     let mut merged_skills = profile.skills.clone();

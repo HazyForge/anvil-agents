@@ -417,7 +417,9 @@ impl ProjectRegistry {
         self.update_properties(project_id, props).await
     }
 
-    /// Update per-project composable context overrides, isolation policy, and default skills.
+    /// Update per-project composable context overrides, isolation policy, default skills,
+    /// shared preview/launch defaults, and strictly per-project Shared Agent Hall tunings.
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_project_context_config(
         &self,
         project_id: &ProjectId,
@@ -425,6 +427,9 @@ impl ProjectRegistry {
         attached_contexts: Option<Vec<String>>,
         disabled_contexts: Option<Vec<String>>,
         default_skills: Option<Vec<String>>,
+        preview_url: Option<String>,
+        launch_hint: Option<String>,
+        agent_tunings: Option<std::collections::BTreeMap<String, crate::types::ProjectAgentTuning>>,
     ) -> Result<Project> {
         let proj = self
             .store
@@ -455,6 +460,36 @@ impl ProjectRegistry {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+        }
+        if let Some(url) = preview_url {
+            let trimmed = url.trim().to_string();
+            props.preview_url = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(hint) = launch_hint {
+            let trimmed = hint.trim().to_string();
+            props.launch_hint = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(tunings) = agent_tunings {
+            let mut clean = std::collections::BTreeMap::new();
+            for (raw_pid, tuning) in tunings {
+                let key = crate::sanitize_profile_id(&raw_pid);
+                if key.is_empty() {
+                    continue;
+                }
+                let norm = tuning.normalized();
+                if !norm.is_empty() {
+                    clean.insert(key, norm);
+                }
+            }
+            props.agent_tunings = clean;
         }
         self.update_properties(project_id, props).await
     }
@@ -756,6 +791,88 @@ impl ProjectRegistry {
             action: "upserted".to_string(),
         });
         Ok(context)
+    }
+
+    /// Idempotently seed or refresh the built-in `capability-suite-steward` [`ComposableContext`]
+    /// for registered backing capability projects (such as `hazy-media-suite` or any registered
+    /// project referenced as `backing_project_id` on an `ArtifactProducer` profile).
+    ///
+    /// Never overwrites an operator-edited copy (`builtin == false`). Returns `Some(ctx)` when
+    /// newly created or when newly registered backing projects were added.
+    pub async fn ensure_builtin_backing_steward_contexts(&self) -> Result<Option<ComposableContext>> {
+        let projects = self.store.list_projects().await?;
+        if projects.is_empty() {
+            return Ok(None);
+        }
+        let registered_ids: std::collections::BTreeMap<String, String> = projects
+            .into_iter()
+            .map(|p| (p.id.as_str().to_ascii_lowercase(), p.id.to_string()))
+            .collect();
+
+        let mut backing_ids: Vec<String> = Vec::new();
+        let mut push_registered = |raw: &str| {
+            let key = raw.trim().to_ascii_lowercase();
+            if let Some(canonical) = registered_ids.get(&key)
+                && !backing_ids
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(canonical))
+            {
+                backing_ids.push(canonical.clone());
+            }
+        };
+
+        push_registered("hazy-media-suite");
+        for profile in self.store.list_all_agent_profiles().await? {
+            if let Some(ref bpid) = profile.backing_project_id {
+                push_registered(bpid);
+            }
+        }
+        if backing_ids.is_empty() {
+            return Ok(None);
+        }
+        backing_ids.sort();
+
+        if let Some(mut existing) = self
+            .store
+            .get_composable_context(anvil_tools::CAPABILITY_SUITE_STEWARD_CONTEXT_ID)
+            .await?
+        {
+            // Respect operator customizations once they edit/save the context (`builtin == false`).
+            if !existing.builtin {
+                return Ok(None);
+            }
+            let mut changed = false;
+            for bpid in backing_ids {
+                if !existing
+                    .bound_projects
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&bpid))
+                {
+                    existing.bound_projects.push(bpid);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Ok(None);
+            }
+            existing.normalize();
+            existing.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            self.store.upsert_composable_context(&existing).await?;
+            let _ = self.events.send(ProjectEvent::ComposableContextChanged {
+                context: existing.clone(),
+                action: "upserted".to_string(),
+            });
+            return Ok(Some(existing));
+        }
+
+        let mut ctx = anvil_tools::builtin_backing_suite_steward_context(backing_ids);
+        ctx.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        self.store.upsert_composable_context(&ctx).await?;
+        let _ = self.events.send(ProjectEvent::ComposableContextChanged {
+            context: ctx.clone(),
+            action: "upserted".to_string(),
+        });
+        Ok(Some(ctx))
     }
 
     /// Fetch one application-level [`ComposableContext`] by ID.

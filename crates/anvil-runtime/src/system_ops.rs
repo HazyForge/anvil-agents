@@ -2083,6 +2083,13 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                         attached,
                                         disabled,
                                         skills,
+                                        args.get("preview_url")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string),
+                                        args.get("launch_hint")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string),
+                                        None,
                                     )
                                     .await
                                 {
