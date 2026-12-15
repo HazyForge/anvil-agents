@@ -6351,3 +6351,66 @@ fn compound_spacing_engine_keeps_six_multi_node_multi_builder_projects_and_core_
     engine.reset_layout();
     assert_all_well_spaced(&engine.render_scene(), "after-reset-layout", 12.0);
 }
+
+#[test]
+fn shared_agent_hall_renders_kind_aware_tool_decks_for_trier_producer_and_specialist() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+    for (id, name, kind, backing) in [
+        ("human-trier", "Human Trier", "human_trier", None),
+        (
+            "videographer",
+            "Videographer",
+            "artifact_producer",
+            Some("hazy-media-suite".to_string()),
+        ),
+        ("drift-watch", "Drift Watch", "specialist", None),
+    ] {
+        engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
+            project_id: "*".into(),
+            profile_id: id.into(),
+            profile_name: name.into(),
+            enabled: true,
+            action: "upserted".into(),
+            has_stack_drained_listener: false,
+            has_agent_settled_listener: false,
+            timer_interval_secs: None,
+            description: format!("Test {name}"),
+            access: "read_only".into(),
+            skills: vec![],
+            process_contexts: vec![],
+            allowed_tools: vec![],
+            model: Some("gpt-6.3-astra".into()),
+            agent_kind: kind.into(),
+            origin: "builtin".into(),
+            backing_project_id: backing,
+        });
+    }
+
+    let scene = engine.render_scene();
+    let box_ids: Vec<&str> = scene
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            anvil_iso::RenderPrimitive::Box { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    // Human Trier bay shows black-box QA tools, NOT read-only Specialist `git_diff` / `submit_report`!
+    assert!(box_ids.contains(&"spec_tool_global_human-trier_open_target_app"));
+    assert!(box_ids.contains(&"spec_tool_global_human-trier_look_at_screen"));
+    assert!(box_ids.contains(&"spec_tool_global_human-trier_deploy_feedback_packet"));
+    assert!(!box_ids.contains(&"spec_tool_global_human-trier_git_diff"));
+    assert!(!box_ids.contains(&"spec_tool_global_human-trier_submit_report"));
+
+    // Videographer (artifact_producer) bay shows media studio & backing improvement tools!
+    assert!(box_ids.contains(&"spec_tool_global_videographer_read_backing_file"));
+    assert!(box_ids.contains(&"spec_tool_global_videographer_run_production_command"));
+    assert!(box_ids.contains(&"spec_tool_global_videographer_send_backing_improvement_note"));
+    assert!(box_ids.contains(&"spec_tool_global_videographer_submit_production_result"));
+    assert!(!box_ids.contains(&"spec_tool_global_videographer_git_diff"));
+
+    // Specialist bay keeps read-only specialist tools!
+    assert!(box_ids.contains(&"spec_tool_global_drift-watch_git_diff"));
+    assert!(box_ids.contains(&"spec_tool_global_drift-watch_submit_report"));
+}

@@ -14,7 +14,7 @@
 //!   callback relay (`http://127.0.0.1:<port>/...`) for human-in-the-loop sign-ins, MFA, and CAPTCHAs.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -756,7 +756,8 @@ impl BrowserRuntimeManager {
         if let Some((cdp_port, browser_path, display)) = existing
             && self.find_cdp_page_ws_url(cdp_port).await.is_ok()
         {
-            let nav_ok = if let Some(url) = start_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let target_opt = start_url.map(str::trim).filter(|s| !s.is_empty());
+            let nav_ok = if let Some(url) = target_opt {
                 self.cdp_dispatch_input_on_port(
                     cdp_port,
                     BrowserHandoffInput::Navigate {
@@ -768,21 +769,25 @@ impl BrowserRuntimeManager {
             } else {
                 true
             };
-            // Verify the CDP renderer actually responds to `Runtime.evaluate` before reusing.
-            // If the page is wedged/timing out, stop the stale Chromium process and spawn a fresh
-            // browser on a new CDP port instead of endlessly handing back a hung port.
-            if nav_ok
-                && let Ok((current_url, page_title)) = self.cdp_read_url_and_title(cdp_port).await
-            {
-                return Ok(PeerBrowserRpcResponse::ManagedBrowserReady {
-                    profile: slug,
-                    cdp_port,
-                    browser_path,
-                    display,
-                    current_url,
-                    page_title,
-                    reused_existing: true,
-                });
+            // Verify the CDP renderer actually responds to `Runtime.evaluate` and committed
+            // navigation (not stuck on `about:blank` or a wedged NetworkService) before reusing.
+            // If wedged/timing out, stop the stale Chromium process and spawn a fresh browser
+            // on a new CDP port instead of endlessly handing back a hung port.
+            if nav_ok {
+                let eval_res = self
+                    .wait_for_cdp_page_settle(cdp_port, target_opt, Duration::from_millis(2200))
+                    .await;
+                if let Ok((current_url, page_title)) = eval_res {
+                    return Ok(PeerBrowserRpcResponse::ManagedBrowserReady {
+                        profile: slug,
+                        cdp_port,
+                        browser_path,
+                        display,
+                        current_url,
+                        page_title,
+                        reused_existing: true,
+                    });
+                }
             }
             let mut guard = self.managed.lock().await;
             if let Some(mut wedged) = guard.remove(&slug) {
@@ -831,40 +836,28 @@ impl BrowserRuntimeManager {
             }
         }
 
-        let mut cmd = Command::new(&browser_path);
-        cmd.arg(format!("--remote-debugging-port={cdp_port}"))
-            .arg("--remote-debugging-address=127.0.0.1")
-            .arg(format!("--user-data-dir={}", profile_dir.display()))
-            .arg(format!("--window-size={width},{height}"))
-            .arg("--window-position=0,0")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-dev-shm-usage")
-            .arg("--use-gl=angle")
-            .arg("--use-angle=swiftshader")
-            .arg("--enable-unsafe-swiftshader")
-            .arg("--disable-background-networking")
-            .arg("--disable-sync")
-            .arg("--metrics-recording-only")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-
-        if use_headless {
-            cmd.arg("--headless=new");
-        }
-        if is_running_as_root() || is_wsl_env() {
-            cmd.arg("--no-sandbox");
-        }
-        if let Some(ref disp) = display {
-            cmd.env("DISPLAY", disp);
-        }
         let target = start_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("about:blank");
-        cmd.arg(target);
+        let launch_args = managed_browser_launch_args(
+            cdp_port,
+            &profile_dir,
+            width,
+            height,
+            use_headless,
+            is_running_as_root() || is_wsl_env(),
+            target,
+        );
+        let mut cmd = Command::new(&browser_path);
+        cmd.args(&launch_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(ref disp) = display {
+            cmd.env("DISPLAY", disp);
+        }
 
         let mut browser_child = cmd.spawn().map_err(|e| {
             if let Some(mut x) = xvfb_child.take() {
@@ -902,14 +895,18 @@ impl BrowserRuntimeManager {
             ));
         }
 
-        // Brief settle if a start_url was requested
-        if target != "about:blank" {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-        }
-        let (current_url, page_title) = self
-            .cdp_read_url_and_title(cdp_port)
+        // Wait briefly for initial navigation to commit & hydrate when a real target URL was requested.
+        let target_opt = (target != "about:blank").then_some(target);
+        let (current_url, page_title) = match self
+            .wait_for_cdp_page_settle(cdp_port, target_opt, Duration::from_millis(2800))
             .await
-            .unwrap_or((Some(target.to_string()), None));
+        {
+            Ok(pair) => pair,
+            Err(_) => self
+                .cdp_read_url_and_title(cdp_port)
+                .await
+                .unwrap_or((Some(target.to_string()), None)),
+        };
 
         {
             let mut guard = self.managed.lock().await;
@@ -1620,6 +1617,115 @@ impl BrowserRuntimeManager {
         })
     }
 
+    async fn cdp_eval_url_title_and_ready_state(
+        &self,
+        cdp_port: u16,
+    ) -> std::result::Result<(Option<String>, Option<String>, Option<String>), String> {
+        let ws_url = self.find_cdp_page_ws_url(cdp_port).await?;
+        let (mut ws, _) = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio_tungstenite::connect_async(&ws_url),
+        )
+        .await
+        .map_err(|_| "timed out connecting to Chromium CDP WebSocket".to_string())?
+        .map_err(|e| format!("failed connecting to Chromium CDP WebSocket: {e}"))?;
+
+        let meta_res = tokio::time::timeout(
+            Duration::from_secs(3),
+            cdp_send_command(
+                &mut ws,
+                1,
+                "Runtime.evaluate",
+                json!({
+                    "expression": "JSON.stringify({ url: String(location.href || ''), title: String(document.title || ''), readyState: String(document.readyState || '') })",
+                    "returnByValue": true
+                }),
+            ),
+        )
+        .await
+        .map_err(|_| "timed out waiting for CDP Runtime.evaluate".to_string())??;
+        let _ = ws.close(None).await;
+
+        let raw = meta_res
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "CDP Runtime.evaluate returned empty page metadata".to_string())?;
+        let parsed: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid page metadata JSON from CDP: {e}"))?;
+        let url = parsed
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let title = parsed
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let ready_state = parsed
+            .get("readyState")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        Ok((url, title, ready_state))
+    }
+
+    async fn wait_for_cdp_page_settle(
+        &self,
+        cdp_port: u16,
+        expected_target: Option<&str>,
+        max_wait: Duration,
+    ) -> std::result::Result<(Option<String>, Option<String>), String> {
+        let want_non_blank = expected_target
+            .map(str::trim)
+            .is_some_and(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+        let deadline = tokio::time::Instant::now() + max_wait;
+        let mut last_ok: Option<(Option<String>, Option<String>)> = None;
+        let mut last_err: Option<String> = None;
+
+        loop {
+            match self.cdp_eval_url_title_and_ready_state(cdp_port).await {
+                Ok((url, title, ready_state)) => {
+                    let is_blank = url
+                        .as_deref()
+                        .is_none_or(|u| u.eq_ignore_ascii_case("about:blank"));
+                    let is_loaded = ready_state.as_deref() == Some("complete");
+                    last_ok = Some((url.clone(), title.clone()));
+                    if !want_non_blank || (!is_blank && (title.is_some() || is_loaded)) {
+                        return Ok((url, title));
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        if let Some((url, title)) = last_ok {
+            // If we explicitly requested a real URL and the renderer stayed stuck on `about:blank`
+            // for the whole settle window, treat it as wedged when reusing an existing process.
+            if want_non_blank
+                && url
+                    .as_deref()
+                    .is_none_or(|u| u.eq_ignore_ascii_case("about:blank"))
+            {
+                return Err(format!(
+                    "page remained on about:blank after navigating to {}",
+                    expected_target.unwrap_or("")
+                ));
+            }
+            return Ok((url, title));
+        }
+        Err(last_err.unwrap_or_else(|| "CDP renderer did not respond".to_string()))
+    }
+
     async fn cdp_read_url_and_title(
         &self,
         cdp_port: u16,
@@ -1803,6 +1909,48 @@ pub fn resolve_oauth_callback_input(
         }
     }
     validate_loopback_oauth_callback(trimmed, expected_port)
+}
+
+/// Canonical Chromium launch arguments for managed QA / CUA browser sessions.
+///
+/// Always includes `--password-store=basic` and `--use-mock-keychain` so headless/WSL Linux
+/// Chromium instances never deadlock `NetworkService` waiting on GNOME Keyring / SecretService
+/// (`org.freedesktop.secrets`) over D-Bus before sending HTTP requests.
+fn managed_browser_launch_args(
+    cdp_port: u16,
+    profile_dir: &Path,
+    width: u32,
+    height: u32,
+    use_headless: bool,
+    no_sandbox: bool,
+    target: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--remote-debugging-port={cdp_port}"),
+        "--remote-debugging-address=127.0.0.1".to_string(),
+        format!("--user-data-dir={}", profile_dir.display()),
+        format!("--window-size={width},{height}"),
+        "--window-position=0,0".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--disable-dev-shm-usage".to_string(),
+        "--use-gl=angle".to_string(),
+        "--use-angle=swiftshader".to_string(),
+        "--enable-unsafe-swiftshader".to_string(),
+        "--password-store=basic".to_string(),
+        "--use-mock-keychain".to_string(),
+        "--disable-background-networking".to_string(),
+        "--disable-sync".to_string(),
+        "--metrics-recording-only".to_string(),
+    ];
+    if use_headless {
+        args.push("--headless=new".to_string());
+    }
+    if no_sandbox {
+        args.push("--no-sandbox".to_string());
+    }
+    args.push(target.to_string());
+    args
 }
 
 fn normalize_nav_url(raw: &str) -> String {
@@ -2289,5 +2437,32 @@ mod tests {
             resolve_oauth_callback_input("abcCODE123#stateXYZ_9", None, None).is_err(),
             "code#state without loopback port must be rejected"
         );
+    }
+
+    #[test]
+    fn managed_browser_launch_args_disable_os_keyring_deadlock() {
+        let args = managed_browser_launch_args(
+            45123,
+            Path::new("/tmp/anvil-prof"),
+            1280,
+            800,
+            true,
+            true,
+            "http://127.0.0.1:8080/",
+        );
+        assert!(args.iter().any(|a| a == "--remote-debugging-port=45123"));
+        assert!(
+            args.iter().any(|a| a == "--password-store=basic"),
+            "must disable Linux SecretService/GNOME Keyring D-Bus OSCrypt wait"
+        );
+        assert!(
+            args.iter().any(|a| a == "--use-mock-keychain"),
+            "must disable macOS/OS keychain prompts in managed Chromium"
+        );
+        assert!(args.iter().any(|a| a == "--use-angle=swiftshader"));
+        assert!(args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        assert!(args.iter().any(|a| a == "--headless=new"));
+        assert!(args.iter().any(|a| a == "--no-sandbox"));
+        assert_eq!(args.last().map(String::as_str), Some("http://127.0.0.1:8080/"));
     }
 }

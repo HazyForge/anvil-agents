@@ -432,12 +432,21 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
     }
   };
 
-  const handleRunNow = async (p: AgentProfileSnapshot) => {
+  const handleRunNow = async (p: AgentProfileSnapshot, targetPidOverride?: string) => {
     if (!connected) return;
-    const targetPid =
+    const backingLower =
+      p.agent_kind === "artifact_producer" && p.backing_project_id
+        ? p.backing_project_id.trim().toLowerCase()
+        : "";
+    const rawTargetPid =
+      targetPidOverride ||
       runProjectByCard[p.id] ||
       (p.bound_projects && p.bound_projects[0]) ||
       defaultProj;
+    const targetPid =
+      backingLower && rawTargetPid.toLowerCase() === backingLower
+        ? projects.find((proj) => proj.project.id.toLowerCase() !== backingLower)?.project.id ?? ""
+        : rawTargetPid;
     if (!targetPid) {
       onToast("Select a target project to run this agent against.");
       return;
@@ -456,14 +465,16 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
 
     setRunningId(p.id);
     try {
+      // Leave `target_url` and `launch_hint` null so backend precedence applies cleanly:
+      // per-project agent tuning -> project preview_url/launch_hint -> Hall profile default.
       const res = await bridgeApi.runProjectAgent({
         project_id: targetPid,
         profile_id: p.id,
         directive: (runDirectiveByCard[p.id] ?? "").trim() || null,
         harness_override,
         model_override,
-        target_url: p.target_url ?? null,
-        launch_hint: p.launch_hint ?? null,
+        target_url: null,
+        launch_hint: null,
       });
       const r = res.result;
       const modelLabel = r.model ? `${r.harness}:${r.model}` : r.harness;
@@ -752,8 +763,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
           <button
             type="button"
             className="btn primary"
-            disabled={!connected || !p.enabled || runningId === p.id}
-            onClick={() => void handleRunNow(p)}
+            disabled={!connected || !p.enabled || !selectedProj || runningId === p.id}
+            onClick={() => void handleRunNow(p, selectedProj)}
           >
             {runningId === p.id
               ? "Dispatching…"

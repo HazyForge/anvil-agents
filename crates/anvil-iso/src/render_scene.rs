@@ -10885,7 +10885,17 @@ Trigger: {trigger_summary}",
                 animated: ctx_active,
             });
 
-            // 5. Narrow Read-Only Tool Deck (allowlisted tools + Process Context auto-registered tools)
+            // 5. Kind-Aware Tool Deck (Human Trier QA tools, Artifact Producer studio tools, or
+            // narrow Read-Only Specialist tools + Process Context auto-registered tools).
+            let is_human_trier_kind = agent.agent_kind == "human_trier";
+            let is_artifact_producer_kind = agent.agent_kind == "artifact_producer";
+            let terminal_tool = if is_human_trier_kind {
+                "deploy_feedback_packet"
+            } else if is_artifact_producer_kind {
+                "submit_production_result"
+            } else {
+                "submit_report"
+            };
             let mut tool_names: Vec<String> = Vec::new();
             // Always prioritize Process Context auto-registered tools (`ask_project_manager`, `tune_schedule`)
             // and actually invoked tools so they are never truncated off the 3×2 deck!
@@ -10901,35 +10911,76 @@ Trigger: {trigger_summary}",
                     tool_names.push(c.capability_name.clone());
                 }
             }
-            let base_tools: Vec<String> = if agent.allowed_tools.is_empty() {
+            let base_tools: Vec<String> = if !agent.allowed_tools.is_empty() {
+                agent.allowed_tools.clone()
+            } else if is_human_trier_kind {
+                vec![
+                    "open_target_app".into(),
+                    "look_at_screen".into(),
+                    "interact_ui".into(),
+                    "run_app_as_user".into(),
+                    "log_observation".into(),
+                    "deploy_feedback_packet".into(),
+                ]
+            } else if is_artifact_producer_kind {
+                vec![
+                    "read_backing_file".into(),
+                    "run_production_command".into(),
+                    "inspect_media_frame".into(),
+                    "commit_artifact".into(),
+                    "send_backing_improvement_note".into(),
+                    "submit_production_result".into(),
+                ]
+            } else {
                 vec![
                     "git_diff".into(),
                     "read_file".into(),
                     "grep".into(),
                     "propose_work_item".into(),
                 ]
-            } else {
-                agent.allowed_tools.clone()
             };
             for t in base_tools {
                 if !tool_names.iter().any(|existing| existing == &t) {
                     tool_names.push(t);
                 }
             }
-            if !tool_names.iter().any(|t| t == "tune_schedule") {
+            if !is_human_trier_kind
+                && !is_artifact_producer_kind
+                && !tool_names.iter().any(|t| t == "tune_schedule")
+            {
                 tool_names.push("tune_schedule".into());
             }
-            if !tool_names.iter().any(|t| t == "submit_report") {
-                tool_names.push("submit_report".into());
+            if !tool_names.iter().any(|t| t == terminal_tool) {
+                tool_names.push(terminal_tool.into());
             }
-            // Keep at most 6 tiles on the 3×2 deck, always retaining `submit_report` if present.
+            // Keep at most 6 tiles on the 3×2 deck, always retaining the kind's terminal handoff tool.
             if tool_names.len() > 6 {
-                let has_submit = tool_names.iter().any(|t| t == "submit_report");
-                tool_names.truncate(if has_submit { 5 } else { 6 });
-                if has_submit && !tool_names.iter().any(|t| t == "submit_report") {
-                    tool_names.push("submit_report".into());
+                let has_terminal = tool_names.iter().any(|t| t == terminal_tool);
+                tool_names.truncate(if has_terminal { 5 } else { 6 });
+                if has_terminal && !tool_names.iter().any(|t| t == terminal_tool) {
+                    tool_names.push(terminal_tool.into());
                 }
             }
+
+            let (deck_title, deck_subtitle, tool_subtitle_prefix) = if is_human_trier_kind {
+                (
+                    format!("Black-Box QA Tool Deck — {}", agent.profile_name),
+                    "Black-box browser, visual inspection, user shell & Courier Feedback Packet",
+                    "Black-box QA tool",
+                )
+            } else if is_artifact_producer_kind {
+                (
+                    format!("Media & Production Deck — {}", agent.profile_name),
+                    "Repo-backed production, frame review, artifact commit & backing debrief",
+                    "Artifact production tool",
+                )
+            } else {
+                (
+                    format!("Read-Only Tool Deck — {}", agent.profile_name),
+                    "Strictly read-only allowlisted tools + Courier message handoff",
+                    "Read-only tool",
+                )
+            };
 
             let tdeck_x = bx + 0.4;
             let tdeck_y = by + 7.05;
@@ -10962,12 +11013,10 @@ Trigger: {trigger_summary}",
                 face_label: None,
                 anim: AnimHint::Static,
                 inspect: Some(InspectInfo {
-                    title: format!("Read-Only Tool Deck — {}", agent.profile_name),
+                    title: deck_title,
                     badge: format!("{called_tools_count}/{} USED", tool_names.len()),
                     accent: bay_accent.into(),
-                    subtitle: Some(
-                        "Strictly read-only allowlisted tools + Courier message handoff".into(),
-                    ),
+                    subtitle: Some(deck_subtitle.into()),
                     body: None,
                     fields: vec![
                         ("Allowlisted Tools".into(), tool_names.join(", ")),
@@ -10996,7 +11045,7 @@ Trigger: {trigger_summary}",
                 let is_calling = latest.is_some_and(|c| c.status == "calling");
                 let is_failed = latest.is_some_and(|c| c.status == "failed");
                 let was_called = !matching.is_empty()
-                    || (tname == "submit_report" && agent.run_count > 0 && !is_running);
+                    || (tname == terminal_tool && agent.run_count > 0 && !is_running);
 
                 let short_tlabel = match tname.as_str() {
                     "git_diff" => "git diff",
@@ -11010,6 +11059,23 @@ Trigger: {trigger_summary}",
                     "ask_project_manager" => "ask pm",
                     "tune_schedule" => "tune",
                     "submit_report" => "report",
+                    "open_target_app" => "open app",
+                    "look_at_screen" => "look",
+                    "interact_ui" => "interact",
+                    "run_app_as_user" => "run app",
+                    "run_desktop_cua" => "cua",
+                    "read_user_docs" => "docs",
+                    "log_observation" => "observe",
+                    "deploy_feedback_packet" => "feedback",
+                    "read_backing_file" => "backing",
+                    "list_backing_files" => "b-files",
+                    "read_target_file" => "target",
+                    "list_target_files" => "t-files",
+                    "run_production_command" => "render",
+                    "inspect_media_frame" => "inspect",
+                    "commit_artifact" => "commit",
+                    "send_backing_improvement_note" => "improve",
+                    "submit_production_result" => "submit",
                     other => other,
                 };
                 let tool_pal = if is_calling {
@@ -11018,8 +11084,16 @@ Trigger: {trigger_summary}",
                     IsoPalette::Red
                 } else if was_called {
                     match tname.as_str() {
-                        "propose_work_item" | "web_search" | "web_fetch" => IsoPalette::Purple,
-                        "tune_schedule" | "submit_report" => IsoPalette::Green,
+                        "propose_work_item"
+                        | "web_search"
+                        | "web_fetch"
+                        | "commit_artifact"
+                        | "send_backing_improvement_note"
+                        | "log_observation" => IsoPalette::Purple,
+                        "tune_schedule"
+                        | "submit_report"
+                        | "deploy_feedback_packet"
+                        | "submit_production_result" => IsoPalette::Green,
                         _ => IsoPalette::Cyan,
                     }
                 } else {
@@ -11085,7 +11159,7 @@ Trigger: {trigger_summary}",
                             "READY".into()
                         },
                         accent: if is_calling { "#ea580c" } else { bay_accent }.into(),
-                        subtitle: Some(format!("Read-only tool on `{profile_id}`")),
+                        subtitle: Some(format!("{tool_subtitle_prefix} on `{profile_id}`")),
                         body: latest.and_then(|c| c.result_summary.clone()),
                         fields: tfields,
                     }),

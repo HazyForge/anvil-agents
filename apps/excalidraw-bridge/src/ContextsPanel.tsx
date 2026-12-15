@@ -220,6 +220,41 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
     void loadAll();
   }, [loadAll, refreshVersion]);
 
+  const previewRoleProfiles = useMemo(() => {
+    const wantKind =
+      previewTarget === "human_trier"
+        ? "human_trier"
+        : previewTarget === "artifact_producer"
+          ? "artifact_producer"
+          : previewTarget === "specialists"
+            ? "specialist"
+            : null;
+    if (!wantKind) return [];
+    return hallProfiles.filter((p) => (p.agent_kind || "specialist") === wantKind);
+  }, [hallProfiles, previewTarget]);
+
+  const handlePreviewTargetChange = (nextTarget: string) => {
+    setPreviewTarget(nextTarget);
+    const wantKind =
+      nextTarget === "human_trier"
+        ? "human_trier"
+        : nextTarget === "artifact_producer"
+          ? "artifact_producer"
+          : nextTarget === "specialists"
+            ? "specialist"
+            : null;
+    if (!wantKind) {
+      setPreviewProfileId("");
+      return;
+    }
+    const matching = hallProfiles.filter((p) => (p.agent_kind || "specialist") === wantKind);
+    if (matching.length === 1) {
+      setPreviewProfileId(matching[0].id);
+    } else if (!matching.some((p) => p.id === previewProfileId)) {
+      setPreviewProfileId("");
+    }
+  };
+
   const loadPreview = useCallback(async () => {
     if (!connected) return;
     setPreviewLoading(true);
@@ -1562,7 +1597,10 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
               </option>
             ))}
           </select>
-          <select value={previewTarget} onChange={(e) => setPreviewTarget(e.target.value)}>
+          <select
+            value={previewTarget}
+            onChange={(e) => handlePreviewTargetChange(e.target.value)}
+          >
             <option value="builders">Coding Builders</option>
             <option value="master_driver">Master Driver (Master → Subordinate)</option>
             <option value="project_manager">Project Manager</option>
@@ -1581,7 +1619,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
               title="Filter composed contexts & inspect per-project tuning for one specific Hall profile"
             >
               <option value="">All profiles for role</option>
-              {hallProfiles.map((prof) => (
+              {(previewRoleProfiles.length > 0 ? previewRoleProfiles : hallProfiles).map((prof) => (
                 <option key={prof.id} value={prof.id}>
                   Profile: {prof.id}
                 </option>
