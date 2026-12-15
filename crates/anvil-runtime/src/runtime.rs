@@ -7834,7 +7834,39 @@ impl AnvilRuntime {
 
     // --- Workspace Sync Conflict Registry (ANV-02) ---
 
+    /// Record a workspace sync conflict, automatically superseding any older open conflict for the
+    /// same `(project_id, source_worker, target_worker)` pair so repeated peer reconnects or
+    /// retries never pile up duplicate CRITICAL cards in the Execution Inbox.
     pub fn record_workspace_sync_conflict(&self, conflict: WorkspaceSyncConflictDto) {
+        let superseded_ids: Vec<String> = self
+            .workspace_sync_conflicts
+            .read()
+            .ok()
+            .map(|m| {
+                m.values()
+                    .filter(|existing| {
+                        existing.conflict_id != conflict.conflict_id
+                            && existing.project_id.eq_ignore_ascii_case(&conflict.project_id)
+                            && existing
+                                .source_worker
+                                .eq_ignore_ascii_case(&conflict.source_worker)
+                            && existing
+                                .target_worker
+                                .eq_ignore_ascii_case(&conflict.target_worker)
+                    })
+                    .map(|existing| existing.conflict_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for old_id in superseded_ids {
+            if self.take_workspace_sync_conflict(&old_id).is_some() {
+                let _ = self.emit_event(DaemonEvent::WorkspaceSyncConflictResolved {
+                    conflict_id: old_id,
+                    project_id: conflict.project_id.clone(),
+                    resolution: WorkspaceSyncResolution::KeepDestination,
+                });
+            }
+        }
         let already_present = self
             .workspace_sync_conflicts
             .read()
@@ -7847,6 +7879,110 @@ impl AnvilRuntime {
         if !already_present {
             let _ = self.emit_event(DaemonEvent::WorkspaceSyncConflictDetected { conflict });
         }
+    }
+
+    /// Canonical predicate determining whether a persisted/candidate workspace sync conflict is
+    /// genuinely valid (returns `Some(reason)` when the conflict is invalid/inverted/obsolete and
+    /// must be pruned or suppressed).
+    fn workspace_sync_conflict_invalidation_reason(
+        conflict: &WorkspaceSyncConflictDto,
+        project: Option<&Project>,
+        local_node_id: &str,
+    ) -> Option<&'static str> {
+        let Some(proj) = project else {
+            return Some("project no longer exists");
+        };
+        // Never nominate an empty/unborn git repo (`source_head == None`) as source over a
+        // destination that already has real commits.
+        if conflict.source_head.is_none() && conflict.target_head.is_some() {
+            return Some("empty/unborn source replica cannot supersede committed destination");
+        }
+        let primary_worker_id = proj.properties.git_repo.as_acquired().map(|b| {
+            if b.worker_id.as_str() == anvil_projects::LOCAL_WORKER_ID {
+                local_node_id
+            } else {
+                b.worker_id.as_str()
+            }
+        });
+        let target_is_primary = primary_worker_id
+            .is_some_and(|pw| pw.eq_ignore_ascii_case(&conflict.target_worker));
+        if target_is_primary {
+            // The authoritative primary workspace can only genuinely conflict with a returning/other
+            // replica if that source replica has a real commit AND a strictly newer sync generation
+            // (e.g. a real failover promoted and synced forward while the primary was offline).
+            let src_rep = proj
+                .properties
+                .replica_for_worker(&conflict.source_worker)
+                .or_else(|| proj.properties.replica_for_worker(&conflict.source_label));
+            let dst_rep = proj
+                .properties
+                .replica_for_worker(&conflict.target_worker)
+                .or_else(|| proj.properties.replica_for_worker(&conflict.target_label));
+            let source_has_newer_committed_gen = match (src_rep, dst_rep) {
+                (Some(s), Some(d)) => s.head_commit.is_some() && s.sync_generation > d.sync_generation,
+                (Some(s), None) => s.head_commit.is_some() && conflict.source_head.is_some(),
+                _ => false,
+            };
+            if !source_has_newer_committed_gen {
+                return Some("target is authoritative primary and source has no newer committed generation");
+            }
+        }
+        None
+    }
+
+    /// Prune any invalid, inverted, unborn-source, or duplicate open workspace sync conflicts
+    /// on the writable leader, emitting `WorkspaceSyncConflictResolved` so followers and event
+    /// log replays never resurrect them.
+    pub async fn prune_invalid_workspace_sync_conflicts(&self) -> usize {
+        if !self.leadership.is_writable_leader() {
+            return 0;
+        }
+        let open = self.list_workspace_sync_conflicts(None);
+        if open.is_empty() {
+            return 0;
+        }
+        let projects = self.registry().list_projects().await.unwrap_or_default();
+        let proj_by_id: HashMap<String, Project> = projects
+            .into_iter()
+            .map(|p| (p.id.as_str().to_ascii_lowercase(), p))
+            .collect();
+        let local_nid = self.identity.node_id.as_str();
+
+        // `open` is sorted newest-first (`detected_at DESC`), so the first valid entry per
+        // `(project, source_worker, target_worker)` is kept and older duplicates are pruned.
+        let mut seen_pairs: HashSet<(String, String, String)> = HashSet::new();
+        let mut pruned = 0usize;
+        for conflict in open {
+            let proj = proj_by_id.get(&conflict.project_id.to_ascii_lowercase());
+            let invalid_reason =
+                Self::workspace_sync_conflict_invalidation_reason(&conflict, proj, local_nid);
+            let pair_key = (
+                conflict.project_id.to_ascii_lowercase(),
+                conflict.source_worker.to_ascii_lowercase(),
+                conflict.target_worker.to_ascii_lowercase(),
+            );
+            let is_duplicate = invalid_reason.is_none() && !seen_pairs.insert(pair_key);
+            if invalid_reason.is_some() || is_duplicate {
+                let reason = invalid_reason.unwrap_or("superseded duplicate sync conflict");
+                if self.take_workspace_sync_conflict(&conflict.conflict_id).is_some() {
+                    let _ = self.emit_event(DaemonEvent::WorkspaceSyncConflictResolved {
+                        conflict_id: conflict.conflict_id.clone(),
+                        project_id: conflict.project_id.clone(),
+                        resolution: WorkspaceSyncResolution::KeepDestination,
+                    });
+                    tracing::info!(
+                        conflict_id = %conflict.conflict_id,
+                        project_id = %conflict.project_id,
+                        source = %conflict.source_label,
+                        target = %conflict.target_label,
+                        reason,
+                        "Auto-pruned invalid or duplicate workspace sync conflict"
+                    );
+                    pruned += 1;
+                }
+            }
+        }
+        pruned
     }
 
     pub fn list_workspace_sync_conflicts(
@@ -8686,12 +8822,14 @@ impl AnvilRuntime {
         if !self.leadership.is_writable_leader() {
             return;
         }
+        let _ = self.prune_invalid_workspace_sync_conflicts().await;
         let Some(peer_ops) = self.peer_ops() else {
             return;
         };
         let Ok(projects) = self.registry().list_projects().await else {
             return;
         };
+        let local_nid = self.identity.node_id.as_str();
         for proj in projects {
             let Some(peer_rep) = proj.properties.replica_for_worker(peer_node_id) else {
                 continue;
@@ -8715,13 +8853,41 @@ impl AnvilRuntime {
                 continue;
             }
 
-            // Compare against primary / freshest other replica to detect true divergence.
+            let primary_worker_id = proj.properties.git_repo.as_acquired().map(|b| {
+                if b.worker_id.as_str() == anvil_projects::LOCAL_WORKER_ID {
+                    local_nid
+                } else {
+                    b.worker_id.as_str()
+                }
+            });
+            let peer_is_primary = primary_worker_id
+                .is_some_and(|pw| pw.eq_ignore_ascii_case(peer_node_id));
+
+            // Compare against primary / freshest committed other replica to detect true divergence.
+            // Prefer the project's authoritative primary (when it is not `peer_node_id`), then fall
+            // back to the highest sync_generation replica that actually holds a commit.
             let other_rep = proj
                 .properties
                 .workspace_replicas
                 .iter()
                 .filter(|r| r.worker_id.as_str() != peer_node_id)
-                .max_by_key(|r| r.sync_generation);
+                .filter(|r| {
+                    // Never nominate an empty/unborn replica (`head_commit == None`) as source over
+                    // a committed workspace or over another blank stub that received its first commits.
+                    r.head_commit.is_some()
+                })
+                .filter(|r| {
+                    // If the reconnecting peer IS the authoritative primary, only flag a conflict
+                    // when another replica genuinely advanced to a strictly newer sync_generation
+                    // (e.g. via failover promotion while the primary was offline). Normal local
+                    // work on the primary while a secondary replica sits behind is NOT a conflict!
+                    !peer_is_primary || r.sync_generation > peer_rep.sync_generation
+                })
+                .max_by_key(|r| {
+                    let is_primary = primary_worker_id
+                        .is_some_and(|pw| pw.eq_ignore_ascii_case(r.worker_id.as_str()));
+                    (is_primary, r.sync_generation)
+                });
             let other_diverged = other_rep.is_some_and(|o| {
                 o.sync_generation > peer_rep.sync_generation
                     || o.head_commit != live_state.head_commit
@@ -8737,7 +8903,8 @@ impl AnvilRuntime {
                 .list_workspace_sync_conflicts(Some(proj.id.as_str()))
                 .into_iter()
                 .any(|c| {
-                    c.target_worker == peer_node_id
+                    c.source_worker.eq_ignore_ascii_case(other.worker_id.as_str())
+                        && c.target_worker.eq_ignore_ascii_case(peer_node_id)
                         && c.target_head == live_state.head_commit
                         && c.target_tree_oid == live_state.working_tree_oid
                 });
@@ -10108,12 +10275,35 @@ impl AnvilRuntime {
                 };
                 match outcome {
                     Ok(message) => {
+                        // Resolve the targeted conflict AND any sibling duplicate open conflicts
+                        // for the same `(project, source_worker, target_worker)` pair.
+                        let sibling_ids: Vec<String> = self
+                            .list_workspace_sync_conflicts(Some(&conflict.project_id))
+                            .into_iter()
+                            .filter(|c| {
+                                c.conflict_id != conflict_id
+                                    && c.source_worker
+                                        .eq_ignore_ascii_case(&conflict.source_worker)
+                                    && c.target_worker
+                                        .eq_ignore_ascii_case(&conflict.target_worker)
+                            })
+                            .map(|c| c.conflict_id)
+                            .collect();
                         let _ = self.take_workspace_sync_conflict(&conflict_id);
                         let _ = self.emit_event(DaemonEvent::WorkspaceSyncConflictResolved {
                             conflict_id,
-                            project_id: conflict.project_id,
+                            project_id: conflict.project_id.clone(),
                             resolution,
                         });
+                        for sib_id in sibling_ids {
+                            if self.take_workspace_sync_conflict(&sib_id).is_some() {
+                                let _ = self.emit_event(DaemonEvent::WorkspaceSyncConflictResolved {
+                                    conflict_id: sib_id,
+                                    project_id: conflict.project_id.clone(),
+                                    resolution,
+                                });
+                            }
+                        }
                         DaemonWireFrame::ok(req_id, ClientResponsePayload::Ack { message })
                     }
                     Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
@@ -16650,12 +16840,16 @@ impl AnvilRuntime {
                 );
                 let cooldown_secs = crate::worktree_hygiene::DEFAULT_WORKTREE_HYGIENE_COOLDOWN_SECS;
                 let cooldown_dur = Duration::from_secs(cooldown_secs);
-                // Initial pass 45s after startup so peer heartbeats & leases settle first.
-                tokio::time::sleep(Duration::from_secs(45)).await;
+                // Initial pass 15s after startup so peer heartbeats & leases settle first, while
+                // quickly auto-pruning any invalid sync conflicts and obsolete worktree prompts.
+                tokio::time::sleep(Duration::from_secs(15)).await;
                 let mut ticker = tokio::time::interval(interval_dur);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     let is_leader = rt.leadership.is_writable_leader();
+                    if is_leader {
+                        let _ = rt.prune_invalid_workspace_sync_conflicts().await;
+                    }
                     let self_node_id = rt.identity.node_id.as_str();
                     let reg = rt.registry();
                     let projects = reg.list_projects().await.unwrap_or_default();
@@ -16671,6 +16865,22 @@ impl AnvilRuntime {
                             || binding.worker_id.as_str() == anvil_projects::LOCAL_WORKER_ID;
                         if !owned_locally {
                             continue;
+                        }
+                        if is_leader {
+                            // Leader IS the host owning this project's workspace — any pending
+                            // question complaining that a remote coordinator cannot clean local
+                            // worktrees is now obsolete and auto-clears cleanly.
+                            let route_topic = format!(
+                                "worktree_coordinator_route:{}",
+                                proj.id.as_str().to_ascii_lowercase()
+                            );
+                            let _ = rt
+                                .auto_resolve_obsolete_question_topic(
+                                    proj.id.as_str(),
+                                    &route_topic,
+                                    "worktree_hygiene_auto",
+                                )
+                                .await;
                         }
                         if let Some((report, maybe_signal)) =
                             crate::worktree_hygiene::sweep_project_worktrees(
@@ -16693,6 +16903,21 @@ impl AnvilRuntime {
                                     remaining = report.total_after,
                                     "worktree hygiene watcher safely cleaned stale worktrees"
                                 );
+                            }
+                            if is_leader && report.leftover_for_triage.is_empty() {
+                                // All dirty/unmerged/over-limit linked worktrees are gone — auto-clear
+                                // any lingering `worktree_hygiene:<pid>` Inbox question automatically!
+                                let hygiene_topic = format!(
+                                    "worktree_hygiene:{}",
+                                    proj.id.as_str().to_ascii_lowercase()
+                                );
+                                let _ = rt
+                                    .auto_resolve_obsolete_question_topic(
+                                        proj.id.as_str(),
+                                        &hygiene_topic,
+                                        "worktree_hygiene_auto",
+                                    )
+                                    .await;
                             }
                             if is_leader
                                 && rt.enable_live_llm
@@ -21035,6 +21260,86 @@ impl AnvilRuntime {
         Ok(prompt)
     }
 
+    /// Deterministically auto-expire any open `QuestionPrompt` for `(project_id, topic_key)`
+    /// whose underlying condition is no longer true (e.g. a temporary worktree was merged &
+    /// deleted, or cluster leadership returned to the workspace owner). Emits authoritative
+    /// `QuestionPromptUpdated` + `PendingReplyResolved` events so all peers & Inbox views clear.
+    pub async fn auto_resolve_obsolete_question_topic(
+        &self,
+        project_id: &str,
+        topic_key: &str,
+        resolved_by: &str,
+    ) -> usize {
+        let Some(norm_target) = crate::inbox_ingress::normalize_topic_key(topic_key) else {
+            return 0;
+        };
+        let open = self
+            .daemon_store
+            .list_question_prompts(None, false)
+            .unwrap_or_default();
+        let now = Utc::now();
+        let mut resolved_count = 0usize;
+        for mut prompt in open {
+            if prompt.status != QuestionPromptStatus::Pending {
+                continue;
+            }
+            let same_proj = prompt
+                .project_id
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(project_id));
+            if !same_proj {
+                continue;
+            }
+            let derived = crate::inbox_ingress::derive_question_topic_key(
+                prompt.topic_key.as_deref(),
+                prompt.project_id.as_deref(),
+                &prompt.title,
+                prompt.questions.first().map(|q| q.question.as_str()),
+            );
+            let stored = prompt
+                .topic_key
+                .as_deref()
+                .and_then(crate::inbox_ingress::normalize_topic_key);
+            if derived != norm_target && stored.as_deref() != Some(norm_target.as_str()) {
+                continue;
+            }
+            let dest = prompt
+                .destination
+                .clone()
+                .unwrap_or_else(|| "local_chat".to_string());
+            prompt.status = QuestionPromptStatus::Expired;
+            prompt.resolved_by = Some(resolved_by.to_string());
+            prompt.resolved_at = Some(now);
+            if self.daemon_store.upsert_question_prompt(&prompt, None).is_ok() {
+                if let Ok(Some(msg_id)) = self
+                    .daemon_store
+                    .find_message_id_for_prompt(&prompt.prompt_id)
+                    && let Ok(Some(pending_dest)) = self.daemon_store.resolve_pending_reply(&msg_id)
+                {
+                    let resolved_by_seq = self.head_cursor().seq + 1;
+                    let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
+                        message_id: msg_id,
+                        destination: pending_dest,
+                        resolved_by_seq,
+                    });
+                }
+                let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                    destination: dest,
+                    prompt: prompt.clone(),
+                });
+                tracing::info!(
+                    prompt_id = %prompt.prompt_id,
+                    project_id,
+                    topic_key = %norm_target,
+                    resolved_by,
+                    "Auto-expired obsolete Execution Inbox question prompt"
+                );
+                resolved_count += 1;
+            }
+        }
+        resolved_count
+    }
+
     pub async fn dismiss_question_prompt(
         &self,
         prompt_id: &str,
@@ -22700,6 +23005,209 @@ mod builder_error_tests {
             1,
             "steady_daily mode must stay at baseline concurrency"
         );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_conflict_dedupe_primary_guard_human_labels_and_obsolete_worktree_question_cleanup() {
+        use anvil_projects::{
+            Project, ProjectId, PropertyState, WorkerId, WorkspaceBinding, WorkspaceReplica,
+        };
+        use anvil_protocol::{
+            QuestionPromptDto, QuestionPromptSource, QuestionPromptStatus, StructuredQuestionDto,
+            WorkspaceSyncConflictDto,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-inbox-conflict-guard-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-ubuntu".into()),
+            node_label: Some("ubuntu-wsl".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let pid = ProjectId::new("world-economy");
+        let mut proj = Project::new(pid.clone(), "World Economy");
+        proj.properties.git_repo = PropertyState::Acquired(WorkspaceBinding::on_worker(
+            WorkerId::new("node-ubuntu"),
+            "/tmp/world-economy",
+        ));
+        proj.properties.workspace_replicas = vec![
+            WorkspaceReplica {
+                worker_id: WorkerId::new("node-ubuntu"),
+                worker_label: "ubuntu-wsl".into(),
+                path: "/tmp/world-economy".into(),
+                head_commit: Some("b7b9ca0".into()),
+                sync_commit: Some("b7b9ca0".into()),
+                branch: Some("master".into()),
+                has_dirty_snapshot: false,
+                sync_generation: 2,
+                working_tree_oid: Some("tree-ubuntu".into()),
+                last_synced_at: Utc::now(),
+            },
+            WorkspaceReplica {
+                worker_id: WorkerId::new("node-arch"),
+                worker_label: "archlinux".into(),
+                path: "/var/lib/world-economy".into(),
+                head_commit: None, // unborn empty stub!
+                sync_commit: None,
+                branch: Some("master".into()),
+                has_dirty_snapshot: false,
+                sync_generation: 2,
+                working_tree_oid: Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904".into()),
+                last_synced_at: Utc::now(),
+            },
+        ];
+        rt.registry().register_project(proj).await.unwrap();
+
+        let mk_conflict = |id: &str,
+                           src_w: &str,
+                           src_l: &str,
+                           src_head: Option<&str>,
+                           dst_w: &str,
+                           dst_l: &str,
+                           dst_head: Option<&str>| {
+            WorkspaceSyncConflictDto {
+                conflict_id: id.into(),
+                project_id: "world-economy".into(),
+                source_worker: src_w.into(),
+                source_label: src_l.into(),
+                source_path: "/src".into(),
+                target_worker: dst_w.into(),
+                target_label: dst_l.into(),
+                target_path: "/dst".into(),
+                source_branch: Some("master".into()),
+                target_branch: Some("master".into()),
+                source_head: src_head.map(str::to_string),
+                target_head: dst_head.map(str::to_string),
+                baseline_head: None,
+                baseline_tree_oid: Some("4b825dc6".into()),
+                source_tree_oid: Some("4b825dc6".into()),
+                target_tree_oid: Some("dirty-oid".into()),
+                reason: "returning peer has 18 local uncommitted file change(s) made while offline"
+                    .into(),
+                destination_commits_ahead: 0,
+                files: Vec::new(),
+                detected_at: Utc::now(),
+            }
+        };
+
+        // 1. Recording 3 conflicts for the same (project, source, target) must supersede older ones
+        //    so only 1 remains open at a time!
+        rt.record_workspace_sync_conflict(mk_conflict(
+            "sc-inv-1",
+            "node-arch",
+            "archlinux",
+            None,
+            "node-ubuntu",
+            "ubuntu-wsl",
+            Some("b7b9ca0"),
+        ));
+        rt.record_workspace_sync_conflict(mk_conflict(
+            "sc-inv-2",
+            "node-arch",
+            "archlinux",
+            None,
+            "node-ubuntu",
+            "ubuntu-wsl",
+            Some("b7b9ca0"),
+        ));
+        assert_eq!(
+            rt.list_workspace_sync_conflicts(Some("world-economy")).len(),
+            1,
+            "record_workspace_sync_conflict must supersede duplicates for the same (project, source, target)"
+        );
+
+        // Also record a genuine valid conflict in the right direction (committed primary -> secondary).
+        rt.record_workspace_sync_conflict(mk_conflict(
+            "sc-valid-1",
+            "node-ubuntu",
+            "ubuntu-wsl",
+            Some("b7b9ca0"),
+            "node-arch",
+            "archlinux",
+            Some("aaa1111"),
+        ));
+
+        // 2. Pruning must remove the inverted unborn-source primary conflict while keeping `sc-valid-1`.
+        let pruned = rt.prune_invalid_workspace_sync_conflicts().await;
+        assert_eq!(pruned, 1, "must prune the inverted empty-source primary conflict");
+        let remaining = rt.list_workspace_sync_conflicts(Some("world-economy"));
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].conflict_id, "sc-valid-1");
+
+        // 3. Execution Inbox card must display human-readable node labels (`ubuntu-wsl → archlinux`)
+        //    instead of raw UUIDs and default safely to `Keep archlinux`.
+        let inbox = rt.get_execution_inbox().await.unwrap();
+        let card = inbox
+            .entries
+            .iter()
+            .find(|e| e.id == "sync_conflict:sc-valid-1")
+            .expect("valid sync conflict card present in Execution Inbox");
+        assert!(
+            card.title.contains("ubuntu-wsl → archlinux"),
+            "expected human-readable node labels in title, got: {}",
+            card.title
+        );
+        assert_eq!(card.actions[0].label, "Keep archlinux");
+        assert_eq!(card.actions[1].label, "Backup & Apply ubuntu-wsl");
+
+        // 4. Obsolete worktree hygiene / coordinator-route question prompts auto-expire cleanly.
+        let stale_qp = QuestionPromptDto {
+            prompt_id: "qprompt-stale-wt".into(),
+            source: QuestionPromptSource::AnvilAgent,
+            title: "Uncommitted Goal Director work".into(),
+            summary: Some("Old worktree question".into()),
+            project_id: Some("world-economy".into()),
+            destination: Some("local_chat".into()),
+            worker_id: None,
+            harness: None,
+            thread_id: None,
+            topic_key: Some("worktree_hygiene:world-economy".into()),
+            fingerprint: Some("fp-1".into()),
+            questions: vec![StructuredQuestionDto {
+                id: "q1".into(),
+                header: Some("Worktree".into()),
+                question: "Remove stale worktree?".into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_other: true,
+                is_secret: false,
+            }],
+            status: QuestionPromptStatus::Pending,
+            answers: Vec::new(),
+            resolved_by: None,
+            superseded_by: None,
+            created_at: Utc::now(),
+            resolved_at: None,
+        };
+        rt.daemon_store
+            .upsert_question_prompt(&stale_qp, None)
+            .unwrap();
+        let cleared = rt
+            .auto_resolve_obsolete_question_topic(
+                "world-economy",
+                "worktree_hygiene:world-economy",
+                "worktree_hygiene_auto",
+            )
+            .await;
+        assert_eq!(cleared, 1);
+        let stored = rt
+            .daemon_store
+            .get_question_prompt("qprompt-stale-wt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, QuestionPromptStatus::Expired);
+        assert_eq!(stored.resolved_by.as_deref(), Some("worktree_hygiene_auto"));
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

@@ -3303,16 +3303,31 @@ impl AnvilRuntime {
 
         // 4. Conflicting changes (workspace sync conflicts & cluster partition reconciliation)
         for conflict in self.list_workspace_sync_conflicts(None) {
+            let source_display = if conflict.source_label.trim().is_empty() {
+                conflict.source_worker.as_str()
+            } else {
+                conflict.source_label.as_str()
+            };
+            let target_display = if conflict.target_label.trim().is_empty() {
+                conflict.target_worker.as_str()
+            } else {
+                conflict.target_label.as_str()
+            };
             entries.push(InboxEntryDto {
                 id: format!("sync_conflict:{}", conflict.conflict_id),
                 category: InboxCategory::ConflictingChange,
                 severity: InboxSeverity::Critical,
                 title: format!(
-                    "Workspace sync conflict on {} ({} → {})",
-                    conflict.project_id, conflict.source_worker, conflict.target_worker
+                    "Workspace sync conflict on {} ({source_display} → {target_display})",
+                    conflict.project_id
                 ),
                 summary: conflict.reason.clone(),
-                detail: Some(format!("{} conflicting file(s)", conflict.files.len())),
+                detail: Some(format!(
+                    "{} conflicting file(s) · {} → {}",
+                    conflict.files.len(),
+                    source_display,
+                    target_display
+                )),
                 project_id: Some(conflict.project_id.clone()),
                 work_item_id: None,
                 iso_node_id: project_iso_map.get(&conflict.project_id).cloned(),
@@ -3321,20 +3336,20 @@ impl AnvilRuntime {
                 actions: vec![
                     InboxActionDto {
                         kind: "resolve_conflict".to_string(),
-                        label: "Backup & Apply Source".to_string(),
+                        label: format!("Keep {target_display}"),
                         style: "primary".to_string(),
                         payload: json!({
                             "conflict_id": conflict.conflict_id,
-                            "resolution": "backup_target_and_apply_source"
+                            "resolution": "keep_destination"
                         }),
                     },
                     InboxActionDto {
                         kind: "resolve_conflict".to_string(),
-                        label: "Keep Destination".to_string(),
+                        label: format!("Backup & Apply {source_display}"),
                         style: "secondary".to_string(),
                         payload: json!({
                             "conflict_id": conflict.conflict_id,
-                            "resolution": "keep_destination"
+                            "resolution": "backup_target_and_apply_source"
                         }),
                     },
                     InboxActionDto {
