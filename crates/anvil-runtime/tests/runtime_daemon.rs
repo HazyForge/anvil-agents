@@ -835,9 +835,7 @@ async fn global_scheduler_skips_unchanged_recurring_intervals_until_project_stat
         "Impatient 15s Scout",
         "Check readiness.",
         15,
-        ScheduleTarget::RunAgent {
-            profile_id: "grill-me-scout".into(),
-        },
+        ScheduleTarget::run_agent("grill-me-scout"),
     );
     assert!(
         task.skip_if_unchanged,
@@ -2578,20 +2576,18 @@ async fn scheduled_pm_asking_question_re_routes_reply_deterministically_and_sche
         "answering the PM question must auto-resolve the PendingReplyItem"
     );
 
-    // 3. PM schedules a Human Trier QA run on Global Scheduler and fires it -> Trier runs and
-    //    deploys a `HumanTrier` feedback packet straight back to hazy-chat's PM floor!
+    // 3. PM schedules a Human Trier QA run via unified RunAgent(human-trier) on Global Scheduler
+    //    and fires it -> Trier runs and deploys a `HumanTrier` feedback packet back to hazy-chat's PM floor!
     let trier_task = ScheduledTask::new_one_shot(
         pid.clone(),
         "Run Human Trier QA",
         "Check tooltip layout on chat view",
         60,
-        ScheduleTarget::RunHumanTrier {
+        ScheduleTarget::RunAgent {
+            profile_id: anvil_projects::BUILTIN_HUMAN_TRIER_PROFILE_ID.into(),
             target_url: Some("http://127.0.0.1:5173".into()),
             launch_hint: None,
             target_node: None,
-            profile_id: None,
-            harness_override: None,
-            model_override: None,
         },
     );
     let saved_trier = rt.registry().upsert_scheduled_task(trier_task).await.unwrap();

@@ -908,6 +908,7 @@ export interface AgentProfileSnapshot {
   agent_kind?: AgentKindSnapshot;
   name: string;
   description: string;
+  pm_context?: string | null;
   job_instructions: string;
   target_url?: string | null;
   launch_hint?: string | null;
@@ -1616,15 +1617,12 @@ export type ScheduleKindSnapshot =
 
 export type ScheduleTargetSnapshot =
   | { kind: "ping_project" }
-  | { kind: "run_agent"; profile_id: string }
   | {
-      kind: "run_human_trier";
+      kind: "run_agent";
+      profile_id: string;
       target_url?: string | null;
       launch_hint?: string | null;
       target_node?: string | null;
-      profile_id?: string | null;
-      harness_override?: string | null;
-      model_override?: string | null;
     }
   | {
       kind: "ask_project_question";
@@ -1674,6 +1672,7 @@ export type ServerWireMsg =
       browser_handoffs?: BrowserHandoffSessionDto[];
       composable_contexts?: ComposableContext[];
       scheduled_tasks?: ScheduledTaskSnapshot[];
+      agent_profiles?: AgentProfileSnapshot[];
       building_models?: Record<string, string>;
       profiles_catalog?: ProfileCatalogDto | null;
       workspace_sync_conflicts?: WorkspaceSyncConflictDto[];

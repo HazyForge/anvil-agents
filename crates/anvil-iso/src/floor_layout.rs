@@ -98,7 +98,6 @@ pub fn default_core_anchor(node_id: &str) -> IsoCoord {
         "scheduler" => IsoCoord::new(100.0, -24.0, 0.0),
         "agent_hall" => IsoCoord::new(132.0, -26.0, 0.0),
         "goal_director" => IsoCoord::new(132.0, -68.0, 0.0),
-        "human_trier" => IsoCoord::new(166.0, -68.0, 0.0),
         "fluff_bin" => IsoCoord::new(-28.0, 26.0, 0.0),
         "lane_unsure" => IsoCoord::new(-28.0, 54.0, 0.0),
         "lane_q" => IsoCoord::new(2.0, 36.0, 0.0),
@@ -296,9 +295,7 @@ pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
         "scheduler" => IsoBounds::new(0.0, -0.9, 0.0, 13.0, 11.5, 4.2),
         // Goal Director station (13.8 x 13.8 + 3x3 Tool Board)
         "goal_director" => IsoBounds::new(0.0, -0.9, 0.0, 13.8, 13.8, 4.6),
-        // Human Trier QA station (14.4 x 14.2 + 3-row 11-tool Human QA Board)
-        "human_trier" => IsoBounds::new(0.0, -0.9, 0.0, 14.4, 14.2, 4.6),
-        // Shared Read-Only Agent Hall (minimum 2-bay width; grows dynamically with registered shared agents)
+        // Shared Agent Hall (Specialists, Human Triers & Artifact Producers; grows dynamically)
         "agent_hall" => IsoBounds::new(0.0, 0.0, 0.0, 30.7, AGENT_FLOOR_D, 5.4),
         // Live Cluster Mesh floor pad (Leader + connected peer machines like archlinux)
         "cluster_mesh" => IsoBounds::new(0.0, -1.2, 0.0, 34.2, CLUSTER_MESH_D, 5.4),
@@ -516,10 +513,10 @@ pub fn fs_island_dimensions(
     }
 }
 
-/// Single-source-of-truth `(total_w, total_d)` dimensions of the Shared Read-Only Agent Hall (`agent_hall`)
-/// for `agent_count` reusable read-only Specialist Mini LLM Factories (clamped to `1..=4`).
+/// Single-source-of-truth `(total_w, total_d)` dimensions of the Shared Agent Hall (`agent_hall`)
+/// for `agent_count` reusable Agent Hall bays (Specialists, Human Triers, Artifact Producers; clamped to `1..=8`).
 pub fn agent_hall_dimensions(agent_count: usize) -> (f64, f64) {
-    let n = agent_count.min(4);
+    let n = agent_count.min(8);
     if n == 0 {
         return (0.0, 0.0);
     }

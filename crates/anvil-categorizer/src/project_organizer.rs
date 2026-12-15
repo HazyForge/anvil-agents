@@ -119,10 +119,8 @@ impl ProjectFloorTrigger {
 }
 
 /// Typed wake ping sent by the Global Scheduler (or a project lifecycle hook) directly to a
-/// reusable read-only Specialist Agent on the Shared Agent Hall (`agent_hall`), carrying the
-/// project context and references set by the Project Manager. The woken Agent runs read-only
-/// and returns its outgoing [`ProjectSignalPacket`] (`source_kind = Agent`) to deliver back to
-/// the target Project Manager's Docking Pad (`DOCK`).
+/// reusable agent profile on the Shared Agent Hall (`agent_hall`: Specialist, Human Trier, or
+/// Artifact Producer), carrying project context and optional runtime overrides.
 #[derive(Debug, Clone)]
 pub struct AgentWakeRequest {
     pub wake_id: String,
@@ -138,6 +136,12 @@ pub struct AgentWakeRequest {
     pub required_harness: Option<String>,
     pub required_model: Option<String>,
     pub skills: Vec<String>,
+    /// Optional target URL override forwarded to Human Trier / Artifact Producer runs.
+    pub target_url: Option<String>,
+    /// Optional app launch command override forwarded to Human Trier / Artifact Producer runs.
+    pub launch_hint: Option<String>,
+    /// Optional cluster target node override forwarded to Human Trier / Artifact Producer runs.
+    pub target_node: Option<String>,
 }
 
 /// Real LLM + tool execution result from a Project Floor Agent run.

@@ -93,6 +93,57 @@ struct SubmittedProductionState {
     debrief_delivered: bool,
 }
 
+/// Live [`harness::Hook`] observing every Artifact Producer tool call so its Shared Agent Hall
+/// bay (`agent_hall:<profile_id>`) lights up in Iso Studio with live tool activity.
+struct ArtifactProducerCapabilityHook {
+    factory_id: String,
+    call_id: String,
+    events: broadcast::Sender<CategorizerEvent>,
+}
+
+#[async_trait]
+impl Hook for ArtifactProducerCapabilityHook {
+    fn name(&self) -> &str {
+        "anvil-artifact-producer-capability-hook"
+    }
+
+    async fn before_tool(
+        &self,
+        call: &mut ToolCall,
+        _ctx: &RunContext,
+    ) -> harness::Result<ToolHookAction> {
+        let clipped: String = call.arguments.to_string().chars().take(180).collect();
+        let _ = self.events.send(CategorizerEvent::FactoryCapabilityStarted {
+            factory_id: self.factory_id.clone(),
+            call_id: self.call_id.clone(),
+            invocation_id: call.id.clone(),
+            capability_name: call.name.clone(),
+            capability_kind: "tool".to_string(),
+            arguments_summary: clipped,
+        });
+        Ok(ToolHookAction::Continue)
+    }
+
+    async fn after_tool(
+        &self,
+        call: &ToolCall,
+        output: &mut ToolOutput,
+        _ctx: &RunContext,
+    ) -> harness::Result<HookAction> {
+        let clipped: String = output.content.chars().take(140).collect();
+        let _ = self.events.send(CategorizerEvent::FactoryCapabilityCompleted {
+            factory_id: self.factory_id.clone(),
+            call_id: self.call_id.clone(),
+            invocation_id: call.id.clone(),
+            capability_name: call.name.clone(),
+            capability_kind: "tool".to_string(),
+            success: !output.is_error,
+            result_summary: clipped,
+        });
+        Ok(HookAction::Continue)
+    }
+}
+
 /// Runtime bridge implementing [`ProjectArtifactProducerPort`] for `HarnessProjectOrganizer`.
 pub(crate) struct RuntimeProjectArtifactProducerBridge {
     runtime: AnvilRuntime,
@@ -358,6 +409,21 @@ pub async fn run_artifact_producer_once(
         ),
         context_preview: truncate_chars(&dual_context, 2400),
     });
+    let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
+        project_id: client_pid.to_string(),
+        profile_id: profile.id.clone(),
+        profile_name: profile.name.clone(),
+        trigger: "artifact_producer".to_string(),
+        access: "read_only".to_string(),
+        status: "running".to_string(),
+        target_harness: req.harness_override.clone(),
+        skills: profile.skills.clone(),
+        summary: format!("Producing artifact for `{}`", client_pid),
+        findings: Vec::new(),
+        model: configured_model.clone(),
+        input_tokens: 0,
+        output_tokens: 0,
+    });
 
     let committed_artifacts: Arc<StdMutex<Vec<ProjectArtifact>>> =
         Arc::new(StdMutex::new(Vec::new()));
@@ -408,6 +474,11 @@ pub async fn run_artifact_producer_once(
 
     let mut builder = Harness::builder(active_model)
         .system_prompt(sys_prompt)
+        .hook(ArtifactProducerCapabilityHook {
+            factory_id: format!("agent_hall:{}", profile.id),
+            call_id: call_id.clone(),
+            events: events.clone(),
+        })
         .max_turns(ARTIFACT_PRODUCER_MAX_TURNS)
         .parallel_tool_calls(false)
         .tool_timeout(Some(Duration::from_secs(300)));
@@ -425,10 +496,25 @@ pub async fn run_artifact_producer_once(
                 burst_id,
                 lane: "artifact_producer".to_string(),
                 project_id: Some(client_pid.to_string()),
-                model: configured_model,
+                model: configured_model.clone(),
                 error: err_msg.clone(),
                 destination: None,
                 message_ids: Vec::new(),
+            });
+            let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
+                project_id: client_pid.to_string(),
+                profile_id: profile.id.clone(),
+                profile_name: profile.name.clone(),
+                trigger: "artifact_producer".to_string(),
+                access: "read_only".to_string(),
+                status: "error".to_string(),
+                target_harness: req.harness_override.clone(),
+                skills: profile.skills.clone(),
+                summary: err_msg.clone(),
+                findings: Vec::new(),
+                model: configured_model,
+                input_tokens: 0,
+                output_tokens: 0,
             });
             return Err(err_msg);
         }
@@ -452,10 +538,25 @@ pub async fn run_artifact_producer_once(
                 burst_id,
                 lane: "artifact_producer".to_string(),
                 project_id: Some(client_pid.to_string()),
-                model: configured_model,
+                model: configured_model.clone(),
                 error: err_msg.clone(),
                 destination: None,
                 message_ids: Vec::new(),
+            });
+            let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
+                project_id: client_pid.to_string(),
+                profile_id: profile.id.clone(),
+                profile_name: profile.name.clone(),
+                trigger: "artifact_producer".to_string(),
+                access: "read_only".to_string(),
+                status: "error".to_string(),
+                target_harness: req.harness_override.clone(),
+                skills: profile.skills.clone(),
+                summary: err_msg.clone(),
+                findings: Vec::new(),
+                model: configured_model,
+                input_tokens: 0,
+                output_tokens: 0,
             });
             return Err(err_msg);
         }
@@ -558,6 +659,30 @@ pub async fn run_artifact_producer_once(
         input_tokens: out.usage.input_tokens,
         output_tokens: out.usage.output_tokens,
         output_preview: summary.clone(),
+    });
+    let bay_status = match status.as_str() {
+        "delivered" => "pass",
+        "blocked_env" | "escalated_to_backing_project" => "findings",
+        _ => "error",
+    };
+    let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
+        project_id: client_pid.to_string(),
+        profile_id: profile.id.clone(),
+        profile_name: profile.name.clone(),
+        trigger: format!("artifact_producer:{status}"),
+        access: "read_only".to_string(),
+        status: bay_status.to_string(),
+        target_harness: req.harness_override.clone(),
+        skills: profile.skills.clone(),
+        summary: summary.clone(),
+        findings: artifacts_snap
+            .iter()
+            .take(5)
+            .map(|a| format!("{} ({})", a.title, a.id))
+            .collect(),
+        model: resolved_model.clone(),
+        input_tokens: out.usage.input_tokens,
+        output_tokens: out.usage.output_tokens,
     });
 
     Ok(ProjectArtifactProducerReport {

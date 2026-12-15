@@ -642,6 +642,14 @@ impl AnvilRuntime {
             runtime.reconcile_workers_on_leadership_takeover().await;
         }
 
+        // Idempotently seed built-in Shared Agent Hall profiles (`human-trier`, `videographer`)
+        // before background event forwarders start so fresh daemons keep a clean 0-event log while
+        // built-in profiles are immediately live in SQLite & `ProjectRegistry` (and hydrated into
+        // Iso Studio via `ListAgentProfiles` on attach).
+        if let Err(err) = runtime.registry().ensure_builtin_agent_profiles().await {
+            tracing::warn!("failed seeding built-in Agent Hall profiles on startup: {err}");
+        }
+
         runtime
             .spawn_background_loops(
                 burst_rx,
@@ -10178,6 +10186,11 @@ impl AnvilRuntime {
                 parsed.access = LeaseAccess::ReadOnly;
                 parsed.name = parsed.name.trim().to_string();
                 parsed.description = parsed.description.trim().to_string();
+                parsed.pm_context = parsed
+                    .pm_context
+                    .take()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 parsed.job_instructions = parsed.job_instructions.trim().to_string();
                 if parsed.name.is_empty() || parsed.job_instructions.is_empty() {
                     return DaemonWireFrame::err(
@@ -10559,6 +10572,23 @@ impl AnvilRuntime {
                         required_harness: eff_harness.clone(),
                         required_model: eff_model.clone(),
                         skills: profile.skills.clone(),
+                        target_url: target_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or_else(|| profile.target_url.clone()),
+                        launch_hint: launch_hint
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or_else(|| profile.launch_hint.clone()),
+                        target_node: target_node
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
                     });
                     DaemonWireFrame::ok(
                         req_id,
@@ -13521,6 +13551,177 @@ impl AnvilRuntime {
                         } else {
                             None
                         };
+                        let profile_opt = rt
+                            .registry()
+                            .get_agent_profile(&pid, &wake_req.profile_id)
+                            .await
+                            .ok()
+                            .flatten();
+
+                        if let Some(profile) = profile_opt.as_ref().filter(|p| p.enabled && p.is_human_trier()) {
+                            if let Some(trier_agent) = rt.resolve_human_trier_agent() {
+                                let eff_h = wake_req
+                                    .required_harness
+                                    .clone()
+                                    .or_else(|| profile.harness.map(|h| h.as_str().to_string()));
+                                let eff_m = wake_req
+                                    .required_model
+                                    .clone()
+                                    .or_else(|| profile.model.clone());
+                                let mut global_context =
+                                    rt.registry().global_context().await.unwrap_or_default();
+                                global_context.nodes = rt.cluster_node_summaries().await;
+                                global_context.quota_summary = rt.cached_quota_summary_line().await;
+                                let history_tail = rt.history().recent(6).await.unwrap_or_default();
+                                let burst_id = anvil_messages::BurstId::generate();
+                                let configured_model = eff_m
+                                    .clone()
+                                    .or_else(|| trier_agent.resolved_model_name());
+                                let _ = ev_tx.send(CategorizerEvent::SchedulerPingedAgent {
+                                    wake_id: wake_req.wake_id.clone(),
+                                    source_kind: wake_req.source_kind.clone(),
+                                    source_id: wake_req.source_id.clone(),
+                                    source_label: wake_req.source_label.clone(),
+                                    project_id: pid.to_string(),
+                                    profile_id: profile.id.clone(),
+                                    trigger_reason: wake_req.trigger_reason.clone(),
+                                    summary: wake_req.context_prompt.clone(),
+                                    required_harness: eff_h.clone(),
+                                    required_model: eff_m.clone(),
+                                });
+                                let req = HumanTrierRequest {
+                                    call_id: wake_req.wake_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    project_id: Some(pid.to_string()),
+                                    topic: wake_req.source_label.clone(),
+                                    directive: wake_req.context_prompt.clone(),
+                                    target_url: wake_req
+                                        .target_url
+                                        .clone()
+                                        .or_else(|| profile.target_url.clone()),
+                                    launch_hint: wake_req
+                                        .launch_hint
+                                        .clone()
+                                        .or_else(|| profile.launch_hint.clone()),
+                                    target_node: wake_req.target_node.clone(),
+                                    focus_areas: Vec::new(),
+                                    question: None,
+                                    work_ids: wake_req.completed_work_ids.clone(),
+                                    harness_override: eff_h,
+                                    model_override: eff_m,
+                                    profile_id: Some(profile.id.clone()),
+                                    persona_name: Some(profile.name.clone()),
+                                    persona_instructions: Some(profile.job_instructions.clone()),
+                                    origin: Some(profile.origin.as_str().to_string()),
+                                    auto_deploy_feedback_packet: true,
+                                    history_tail,
+                                    global_context,
+                                };
+                                match trier_agent.handle(req, Some(&ev_tx)).await {
+                                    Ok(out) => {
+                                        let _ = ev_tx.send(CategorizerEvent::ResponderCompleted {
+                                            call_id: wake_req.wake_id.clone(),
+                                            burst_id,
+                                            lane: "human_trier".to_string(),
+                                            project_id: Some(pid.to_string()),
+                                            model: out.model.or(configured_model),
+                                            input_tokens: out.input_tokens,
+                                            output_tokens: out.output_tokens,
+                                            output_preview: out.content,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let _ = ev_tx.send(CategorizerEvent::ResponderFailed {
+                                            call_id: wake_req.wake_id.clone(),
+                                            burst_id,
+                                            lane: "human_trier".to_string(),
+                                            project_id: Some(pid.to_string()),
+                                            model: configured_model,
+                                            error: err.to_string(),
+                                            destination: None,
+                                            message_ids: Vec::new(),
+                                        });
+                                        let signal = ProjectSignalPacket::new(
+                                            wake_req.wake_id.clone(),
+                                            pid.clone(),
+                                            ProjectSignalSourceKind::HumanTrier,
+                                            profile.id.clone(),
+                                            format!("{} (error)", profile.name),
+                                            "human_trier:error",
+                                            format!("Scheduled Human Trier run failed: {err}"),
+                                        );
+                                        let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                            project_id: pid.clone(),
+                                            signal: Box::new(signal),
+                                        });
+                                    }
+                                }
+                            }
+                            if let Some(ref key) = sched_in_flight_key {
+                                rt.in_flight_schedules.lock().await.remove(key);
+                            }
+                            return;
+                        }
+
+                        if let Some(profile) = profile_opt
+                            .as_ref()
+                            .filter(|p| p.enabled && p.is_artifact_producer())
+                        {
+                            let eff_h = wake_req
+                                .required_harness
+                                .clone()
+                                .or_else(|| profile.harness.map(|h| h.as_str().to_string()));
+                            let eff_m = wake_req
+                                .required_model
+                                .clone()
+                                .or_else(|| profile.model.clone());
+                            let _ = ev_tx.send(CategorizerEvent::SchedulerPingedAgent {
+                                wake_id: wake_req.wake_id.clone(),
+                                source_kind: wake_req.source_kind.clone(),
+                                source_id: wake_req.source_id.clone(),
+                                source_label: wake_req.source_label.clone(),
+                                project_id: pid.to_string(),
+                                profile_id: profile.id.clone(),
+                                trigger_reason: wake_req.trigger_reason.clone(),
+                                summary: wake_req.context_prompt.clone(),
+                                required_harness: eff_h.clone(),
+                                required_model: eff_m.clone(),
+                            });
+                            let prod_req = ProjectArtifactProducerRequest {
+                                project_id: pid.clone(),
+                                profile_id: profile.id.clone(),
+                                directive: wake_req.context_prompt.clone(),
+                                target_url: wake_req
+                                    .target_url
+                                    .clone()
+                                    .or_else(|| profile.target_url.clone()),
+                                launch_hint: wake_req
+                                    .launch_hint
+                                    .clone()
+                                    .or_else(|| profile.launch_hint.clone()),
+                                target_node: wake_req.target_node.clone(),
+                                work_ids: wake_req.completed_work_ids.clone(),
+                                requested_by_user: false,
+                                harness_override: eff_h,
+                                model_override: eff_m,
+                                delivery_mode: "async_packet".to_string(),
+                            };
+                            let _ = crate::artifact_producer::run_artifact_producer_once(
+                                rt.clone(),
+                                rt.ai_components.building_models.clone(),
+                                profile.clone(),
+                                prod_req,
+                                wake_req.wake_id.clone(),
+                                true,
+                                ev_tx.clone(),
+                            )
+                            .await;
+                            if let Some(ref key) = sched_in_flight_key {
+                                rt.in_flight_schedules.lock().await.remove(key);
+                            }
+                            return;
+                        }
+
                         let outcome = org.wake_shared_agent(wake_req, &rt.registry(), &ev_tx).await;
                         if let Some(ref key) = sched_in_flight_key {
                             rt.in_flight_schedules.lock().await.remove(key);
@@ -15240,6 +15441,9 @@ impl AnvilRuntime {
                                 required_harness: None,
                                 required_model: None,
                                 skills: profile.skills.clone(),
+                                target_url: profile.target_url.clone(),
+                                launch_hint: profile.launch_hint.clone(),
+                                target_node: None,
                             });
                         }
                     }
@@ -16040,12 +16244,15 @@ impl AnvilRuntime {
                 factory_id,
                 capability_name,
                 ..
-            } if factory_id == "human_trier" => {
+            } if factory_id == "human_trier" || factory_id.starts_with("agent_hall:") => {
+                let agent_label = factory_id
+                    .strip_prefix("agent_hall:")
+                    .unwrap_or("human-trier");
                 let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
                     destination: "local_chat".to_string(),
                     project_id: None,
                     activity: ChatActivityState::Thinking {
-                        summary: format!("Human Trier ({capability_name})"),
+                        summary: format!("Agent Hall · {agent_label} ({capability_name})"),
                     },
                 });
             }
@@ -16717,6 +16924,9 @@ impl AnvilRuntime {
                     process_contexts: profile.process_contexts,
                     allowed_tools: profile.allowed_tools,
                     model: profile.model,
+                    agent_kind: profile.agent_kind.as_str().to_string(),
+                    origin: profile.origin.as_str().to_string(),
+                    backing_project_id: profile.backing_project_id,
                     profile_json,
                 });
             }
@@ -16737,11 +16947,8 @@ impl AnvilRuntime {
                 };
                 let (target_kind, target_agent_id) = match task.target {
                     ScheduleTarget::PingProject => ("ping_project".to_string(), None),
-                    ScheduleTarget::RunAgent { profile_id } => {
+                    ScheduleTarget::RunAgent { profile_id, .. } => {
                         ("run_agent".to_string(), Some(profile_id))
-                    }
-                    ScheduleTarget::RunHumanTrier { .. } => {
-                        ("run_human_trier".to_string(), Some("human_trier".to_string()))
                     }
                     ScheduleTarget::AskProjectQuestion { .. } => {
                         ("ask_question".to_string(), None)
@@ -16988,7 +17195,12 @@ impl AnvilRuntime {
             .collect();
         let in_flight_key = schedule_in_flight_key(&task.id, target_pid);
         match &task.target {
-            ScheduleTarget::RunAgent { profile_id } => {
+            ScheduleTarget::RunAgent {
+                profile_id,
+                target_url,
+                launch_hint,
+                target_node,
+            } => {
                 let wake_id = format!(
                     "wake-sch-{}",
                     &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -17012,6 +17224,9 @@ impl AnvilRuntime {
                         required_harness: task.required_harness.clone(),
                         required_model: task.required_model.clone(),
                         skills: task.skills.clone(),
+                        target_url: target_url.clone(),
+                        launch_hint: launch_hint.clone(),
+                        target_node: target_node.clone(),
                     })
                     .is_err()
                 {
@@ -17072,132 +17287,6 @@ impl AnvilRuntime {
                     self.in_flight_schedules.lock().await.remove(&in_flight_key);
                 }
                 signal_id
-            }
-            ScheduleTarget::RunHumanTrier {
-                target_url,
-                launch_hint,
-                target_node,
-                profile_id,
-                harness_override,
-                model_override,
-            } => {
-                let run_id = format!(
-                    "trier-sch-{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..8]
-                );
-                if let Some(trier_agent) = self.resolve_human_trier_agent() {
-                    let rt = self.clone();
-                    let pid = target_pid.clone();
-                    let in_flight = Arc::clone(&self.in_flight_schedules);
-                    let key = in_flight_key.clone();
-                    let title = task.title.clone();
-                    let prompt = task.prompt.clone();
-                    let url = target_url.clone();
-                    let hint = launch_hint.clone();
-                    let node = target_node.clone();
-                    let prof_id = profile_id.clone();
-                    let h_ov = harness_override
-                        .clone()
-                        .or_else(|| task.required_harness.clone());
-                    let m_ov = model_override
-                        .clone()
-                        .or_else(|| task.required_model.clone());
-                    let rid = run_id.clone();
-                    in_flight.lock().await.insert(key.clone());
-                    tokio::spawn(async move {
-                        let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
-                        let rt_fwd = rt.clone();
-                        let fwd_task = tokio::spawn(async move {
-                            while let Ok(ev) = ev_rx.recv().await {
-                                rt_fwd.forward_categorizer_event(ev);
-                            }
-                        });
-                        let mut global_context =
-                            rt.registry().global_context().await.unwrap_or_default();
-                        global_context.nodes = rt.cluster_node_summaries().await;
-                        global_context.quota_summary = rt.cached_quota_summary_line().await;
-                        let history_tail = rt.history().recent(6).await.unwrap_or_default();
-                        let burst_id = anvil_messages::BurstId::generate();
-                        let configured_model = m_ov
-                            .clone()
-                            .or_else(|| trier_agent.resolved_model_name());
-                        let _ = ev_tx.send(CategorizerEvent::ResponderStarted {
-                            call_id: rid.clone(),
-                            burst_id: burst_id.clone(),
-                            lane: "human_trier".to_string(),
-                            project_id: Some(pid.to_string()),
-                            model: configured_model.clone(),
-                            uses_global_context: true,
-                            input_preview: format!("[Scheduled Trier: {title}] {prompt}"),
-                            context_preview: global_context.render_for_prompt(),
-                        });
-                        let req = HumanTrierRequest {
-                            call_id: rid.clone(),
-                            burst_id: burst_id.clone(),
-                            project_id: Some(pid.to_string()),
-                            topic: title,
-                            directive: prompt,
-                            target_url: url,
-                            launch_hint: hint,
-                            target_node: node,
-                            focus_areas: Vec::new(),
-                            question: None,
-                            work_ids: Vec::new(),
-                            harness_override: h_ov,
-                            model_override: m_ov,
-                            profile_id: prof_id,
-                            persona_name: None,
-                            persona_instructions: None,
-                            origin: None,
-                            auto_deploy_feedback_packet: true,
-                            history_tail,
-                            global_context,
-                        };
-                        match trier_agent.handle(req, Some(&ev_tx)).await {
-                            Ok(out) => {
-                                let _ = ev_tx.send(CategorizerEvent::ResponderCompleted {
-                                    call_id: rid,
-                                    burst_id,
-                                    lane: "human_trier".to_string(),
-                                    project_id: Some(pid.to_string()),
-                                    model: out.model.or(configured_model),
-                                    input_tokens: out.input_tokens,
-                                    output_tokens: out.output_tokens,
-                                    output_preview: out.content,
-                                });
-                            }
-                            Err(err) => {
-                                let _ = ev_tx.send(CategorizerEvent::ResponderFailed {
-                                    call_id: rid.clone(),
-                                    burst_id,
-                                    lane: "human_trier".to_string(),
-                                    project_id: Some(pid.to_string()),
-                                    model: configured_model,
-                                    error: err.to_string(),
-                                    destination: None,
-                                    message_ids: Vec::new(),
-                                });
-                                let signal = ProjectSignalPacket::new(
-                                    rid.clone(),
-                                    pid.clone(),
-                                    ProjectSignalSourceKind::HumanTrier,
-                                    rid,
-                                    "Human Trier (error)",
-                                    "human_trier:error",
-                                    format!("Scheduled Human Trier run failed: {err}"),
-                                );
-                                let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                                    project_id: pid,
-                                    signal: Box::new(signal),
-                                });
-                            }
-                        }
-                        drop(ev_tx);
-                        let _ = fwd_task.await;
-                        in_flight.lock().await.remove(&key);
-                    });
-                }
-                run_id
             }
             ScheduleTarget::AskProjectQuestion {
                 question,
@@ -17580,6 +17669,9 @@ impl AnvilRuntime {
                 required_harness: None,
                 required_model: None,
                 skills: profile.skills.clone(),
+                target_url: profile.target_url.clone(),
+                launch_hint: profile.launch_hint.clone(),
+                target_node: None,
             });
         }
     }

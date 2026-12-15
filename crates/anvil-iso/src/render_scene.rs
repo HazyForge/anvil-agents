@@ -447,7 +447,6 @@ impl IsoSceneEngine {
         let global_cell = self.anchor("global", default_core_anchor("global"));
         let scheduler_cell = self.anchor("scheduler", default_core_anchor("scheduler"));
         let goal_director_cell = self.anchor("goal_director", default_core_anchor("goal_director"));
-        let human_trier_cell = self.anchor("human_trier", default_core_anchor("human_trier"));
         let agent_hall_cell = self.anchor("agent_hall", default_core_anchor("agent_hall"));
         let bin_cell = self.anchor("fluff_bin", default_core_anchor("fluff_bin"));
         let lane_q_cell = self.anchor("lane_q", default_core_anchor("lane_q"));
@@ -456,10 +455,10 @@ impl IsoSceneEngine {
         let cluster_mesh_cell = self.anchor("cluster_mesh", default_core_anchor("cluster_mesh"));
         let contexts_hub_cell = self.anchor("contexts_hub", default_core_anchor("contexts_hub"));
 
-        // Stable sorted bay ordering for the Shared Read-Only Agent Hall (`agent_hall`).
+        // Stable sorted bay ordering for the Shared Agent Hall (`agent_hall`).
         let mut agent_hall_ids: Vec<String> = self.global_agents.keys().cloned().collect();
         agent_hall_ids.sort();
-        agent_hall_ids.truncate(4);
+        agent_hall_ids.truncate(8);
 
         let on_belt_bursts: Vec<_> = self
             .flushed_bursts
@@ -2830,13 +2829,25 @@ impl IsoSceneEngine {
                     animated: sig_is_fresh,
                 });
 
-                if sig.source_kind == "agent" {
-                    // ONLY Agents on the Shared Agent Hall walk/deliver messages via the animated
-                    // Packet Courier Bot to the target Project Manager's Docking Pad (`DOCK`).
-                    // The Global Scheduler NEVER spawns a Courier Bot — it only wakes agents!
+                if matches!(
+                    sig.source_kind.as_str(),
+                    "agent" | "human_trier" | "artifact_producer"
+                ) {
+                    // ALL Shared Agent Hall agents (Specialists, Human Triers, Artifact Producers)
+                    // deliver packets from their exact bay in `agent_hall` via the animated
+                    // Packet Courier Bot straight to the target Project Manager's Docking Pad (`DOCK`)!
                     let bay_match = agent_hall_ids
                         .iter()
-                        .position(|id| id == &sig.source_id);
+                        .position(|id| id == &sig.source_id)
+                        .or_else(|| {
+                            if sig.source_kind == "human_trier" {
+                                agent_hall_ids
+                                    .iter()
+                                    .position(|id| id == "human-trier" || id == "human_trier")
+                            } else {
+                                None
+                            }
+                        });
                     let origin = if let Some(bidx) = bay_match {
                         let bx = agent_hall_cell.x
                             + 1.0
@@ -2909,16 +2920,6 @@ impl IsoSceneEngine {
                         from: goal_director_cell.add(6.9, 8.0, 1.9),
                         to: dock_target,
                         color: if sig_is_fresh { "#d97706" } else { "#b45309" }.into(),
-                        dashed: !sig_is_fresh,
-                        animated: sig_is_fresh,
-                    });
-                } else if sig.source_kind == "human_trier" {
-                    // Feedback packet return arc from Human Trier (`human_trier`) -> Project Docking Pad (`DOCK`)
-                    primitives.push(RenderPrimitive::Connector {
-                        id: format!("conn_human_trier_to_dock_{}", proj.id),
-                        from: human_trier_cell.add(7.2, 8.0, 1.9),
-                        to: dock_target,
-                        color: if sig_is_fresh { "#0891b2" } else { "#0e7490" }.into(),
                         dashed: !sig_is_fresh,
                         animated: sig_is_fresh,
                     });
@@ -6088,129 +6089,6 @@ impl IsoSceneEngine {
             },
         );
 
-        // Dedicated Human Trier QA Harness Station (`human_trier`, always visible)
-        let trier_thinking = self.human_trier_call.is_calling();
-        let (trier_call_eff, trier_is_override) =
-            self.effective_llm_call_state("human_trier", &self.human_trier_call);
-        nodes.push(DraggableNodeInfo {
-            node_id: "human_trier".into(),
-            label: "HUMAN TRIER (QA TESTER)".into(),
-            anchor: human_trier_cell,
-            width: 14.4,
-            depth: 14.2,
-            bounds: IsoBounds::from_box(
-                human_trier_cell.x,
-                human_trier_cell.y,
-                human_trier_cell.z,
-                14.4,
-                14.2,
-                0.5,
-            ),
-            accent: "#0891b2".into(),
-        });
-        let trier_badge = if trier_thinking {
-            "TESTING…".to_string()
-        } else if let Some(ref pid) = self.human_trier_last_project {
-            format!("LAST: {pid}")
-        } else {
-            "READY".to_string()
-        };
-        primitives.push(RenderPrimitive::Box {
-            id: "human_trier_floor".into(),
-            node_id: "human_trier".into(),
-            x: human_trier_cell.x,
-            y: human_trier_cell.y,
-            z: 0.0,
-            w: 14.4,
-            d: 8.0,
-            h: 0.55,
-            palette: if trier_thinking {
-                IsoPalette::Orange
-            } else {
-                IsoPalette::Cyan
-            },
-            opacity: 0.96,
-            dashed: false,
-            struck: false,
-            face_label: None,
-            anim: AnimHint::Static,
-            inspect: Some(InspectInfo {
-                title: "Human Trier · Exploratory QA Tester".into(),
-                badge: trier_badge.clone(),
-                accent: "#0891b2".into(),
-                subtitle: Some(
-                    "Black-box human-like tester (browser/GUI CUA, vision, CLI/HTTP, zero code edits) deploying Feedback Packets to PM".into(),
-                ),
-                body: Some(
-                    trier_call_eff
-                        .output_preview
-                        .clone()
-                        .unwrap_or_else(|| {
-                            "Tests running software as a real human user using browser/desktop CUA, visual screenshots, console/network diagnostics, and user-level commands, then deploys its complete Feedback Packet to the Project Manager's Docking Pad.".into()
-                        }),
-                ),
-                fields: vec![
-                    ("Model".into(), trier_call_eff.model_label().to_string()),
-                    (
-                        "Last Target".into(),
-                        self.human_trier_last_project
-                            .clone()
-                            .unwrap_or_else(|| "(none yet)".into()),
-                    ),
-                    ("Status".into(), trier_call_eff.status.clone()),
-                ],
-            }),
-        });
-        primitives.push(RenderPrimitive::FloorCaption {
-            id: "cap_human_trier".into(),
-            node_id: "human_trier".into(),
-            at: human_trier_cell.add(1.6, 14.3, 0.0),
-            title: "HUMAN TRIER".into(),
-            metric: Some(trier_badge),
-            color: "#0e7490".into(),
-        });
-        emit_llm_building(
-            &mut primitives,
-            LlmBuildingSpec {
-                prefix: "human_trier_ai",
-                node_id: "human_trier",
-                origin: human_trier_cell.add(4.8, 1.5, 0.6),
-                w: 4.8,
-                d: 4.8,
-                housing_h: 1.65,
-                building_title: "Human Trier AI",
-                building_subtitle:
-                    "Human-perspective exploratory software tester & Feedback Packet deployer",
-                accent: "#0891b2",
-                state: &trier_call_eff,
-                detail_override: None,
-                context_fallback: "Browser/CUA vision, user docs, console/CLI & PM Feedback Packets",
-            },
-        );
-        building_models.push(BuildingModelTarget {
-            id: "human_trier".into(),
-            kind: "llm_building".into(),
-            label: "Human Trier AI".into(),
-            target_id: "human_trier".into(),
-            harness: None,
-            current_model: trier_call_eff.model_label().to_string(),
-            default_model: self.default_llm_model.clone(),
-            is_override: trier_is_override,
-            linked_prim_ids: llm_building_prim_ids("human_trier_ai"),
-        });
-        emit_mini_factory_tool_board(
-            &mut primitives,
-            MiniFactoryToolBoardSpec {
-                factory: HarnessFactoryId::HumanTrier,
-                node_id: "human_trier",
-                deck_origin: human_trier_cell.add(1.2, 8.4, 0.0),
-                llm_anchor: human_trier_cell.add(7.2, 3.9, 4.1),
-                accent: "#0891b2",
-                llm_state: &self.human_trier_call,
-                history: &self.factory_capability_calls,
-            },
-        );
-
         // -------------------------------------------------------------------
         // NODE 8: CATEGORIZER OUTPUT CONVEYOR, DETERMINISTIC SPLITTER & BRANCH BELTS
         // Depicts the deterministic routing decision already resolved by Categorizer + route_clause.
@@ -7422,17 +7300,22 @@ impl IsoSceneEngine {
                     outbound_bus_cell.add(2.7, 4.0, 1.55),
                     "Outbound Chat Bus (in)".to_string(),
                 ),
-                ToolTarget::SpecialistAgent => (
-                    pcell.add(5.6, 9.6, 1.55),
-                    format!("{} Specialist Agent Dock", proj.id),
-                ),
+                ToolTarget::SpecialistAgent | ToolTarget::TrierSession => {
+                    if !agent_hall_ids.is_empty() {
+                        (
+                            agent_hall_cell.add(1.0 + AGENT_BAY_W * 0.5, AGENT_FLOOR_D * 0.5, 2.2),
+                            "Shared Agent Hall (agent_hall)".to_string(),
+                        )
+                    } else {
+                        (
+                            pcell.add(5.6, 9.6, 1.55),
+                            format!("{} Shared Agent Hall Dock", proj.id),
+                        )
+                    }
+                }
                 ToolTarget::ClusterMesh => (
                     lane_ops_cell.add(6.9, 3.8, 2.2),
                     "System Ops & Cluster Gate (lane_ops)".to_string(),
-                ),
-                ToolTarget::TrierSession => (
-                    human_trier_cell.add(7.2, 3.8, 2.2),
-                    "Human Trier QA Station (human_trier)".to_string(),
                 ),
                 ToolTarget::StackUnchanged
                 | ToolTarget::ModelTurn
@@ -9831,8 +9714,6 @@ impl IsoSceneEngine {
                     IsoPalette::Grey
                 } else if task.target_kind == "run_agent" {
                     IsoPalette::Purple
-                } else if task.target_kind == "run_human_trier" {
-                    IsoPalette::Cyan
                 } else if task.target_kind == "ask_question" {
                     IsoPalette::Orange
                 } else {
@@ -9855,7 +9736,6 @@ impl IsoSceneEngine {
                     }),
                     ("Next Run".into(), task.next_run_at.clone()),
                     ("Target".into(), match task.target_kind.as_str() {
-                        "run_human_trier" => "Human Trier QA Harness (`human_trier`)".into(),
                         "ask_question" => "Scheduled PM Asking Question (deterministic reply → PM)".into(),
                         _ => match &task.target_agent_id {
                             Some(aid) => format!("Wake Shared Agent `{aid}`"),
@@ -10209,7 +10089,7 @@ impl IsoSceneEngine {
             face_label: None,
             anim: AnimHint::Static,
             inspect: Some(InspectInfo {
-                title: "Shared Read-Only Agent Hall".into(),
+                title: "Shared Agent Hall".into(),
                 badge: format!(
                     "{} REUSABLE {}",
                     agent_ids.len(),
@@ -10217,13 +10097,13 @@ impl IsoSceneEngine {
                 ),
                 accent: floor_accent.into(),
                 subtitle: Some(
-                    "Global reusable read-only Specialist Mini LLM Factories shared across all projects".into(),
+                    "Global reusable Agents (Specialists, Human Triers, and Artifact Producers) shared across all projects".into(),
                 ),
                 body: Some(
-                    "Each agent runs strictly read-only sandboxed to one target project per invocation, then dispatches a Packet Courier Bot with its message/proposal to that project's Docking Pad.".into(),
+                    "Each Hall agent stays strictly read-only on client project repos, runs scoped to one target project per invocation, and delivers findings, QA Feedback Packets, or verified artifacts via Packet Courier Bot to that project's Docking Pad.".into(),
                 ),
                 fields: vec![
-                    ("Scope".into(), "Global (`*`) — read-only".into()),
+                    ("Scope".into(), "Global (`*`) · Client-Repo Read-Only".into()),
                     ("Registered Bays".into(), agent_ids.join(", ")),
                 ],
             }),
@@ -10233,11 +10113,11 @@ impl IsoSceneEngine {
             id: "agent_hall_caption".into(),
             node_id: hall_node_id.clone(),
             at: hall_cell.add(floor_w * 0.5, floor_d + 1.15, 0.0),
-            title: "SHARED AGENT HALL · READ-ONLY".into(),
+            title: "SHARED AGENT HALL".into(),
             metric: Some(format!(
-                "{} mini LLM {}",
+                "{} reusable {}",
                 agent_ids.len(),
-                if agent_ids.len() == 1 { "factory" } else { "factories" }
+                if agent_ids.len() == 1 { "agent" } else { "agents" }
             )),
             color: floor_accent.into(),
         });
@@ -10284,14 +10164,19 @@ impl IsoSceneEngine {
             let sign_y = hall_cell.y + 0.40;
             let by = hall_cell.y + 2.15;
 
-            // Distinct visual personality & architectural archetype derived from the agent's role/name.
+            // Distinct visual personality & architectural archetype driven canonically by `agent_kind`
+            // (with specialist persona fallback from role/name).
             let lower_id_name = format!(
                 "{} {}",
                 profile_id.to_ascii_lowercase(),
                 agent.profile_name.to_ascii_lowercase()
             );
             let (persona_role, persona_icon, persona_pal, persona_accent, prop_kind) =
-                if lower_id_name.contains("grill")
+                if agent.agent_kind == "human_trier" {
+                    ("HUMAN TRIER", "🧪", IsoPalette::Cyan, "#0891b2", "loupe")
+                } else if agent.agent_kind == "artifact_producer" {
+                    ("PRODUCER", "🎬", IsoPalette::Purple, "#9333ea", "seal")
+                } else if lower_id_name.contains("grill")
                     || lower_id_name.contains("review")
                     || lower_id_name.contains("audit")
                     || lower_id_name.contains("critic")
@@ -10374,7 +10259,16 @@ impl IsoSceneEngine {
             let pc_auto_tools = anvil_tools::auto_tools_for_process_contexts(&agent.process_contexts);
             let mut bay_fields = vec![
                 ("Profile ID".into(), profile_id.clone()),
-                ("Scope".into(), "Global (`*`) · Read-Only".into()),
+                ("Archetype".into(), persona_role.into()),
+                (
+                    "Origin".into(),
+                    if agent.origin.is_empty() {
+                        "operator".into()
+                    } else {
+                        agent.origin.clone()
+                    },
+                ),
+                ("Scope".into(), "Global (`*`) · Client-Repo Read-Only".into()),
                 ("Trigger".into(), trigger_summary.clone()),
                 (
                     "Active / Last Project".into(),
@@ -10418,6 +10312,9 @@ impl IsoSceneEngine {
                 ),
                 ("Runs".into(), agent.run_count.to_string()),
             ];
+            if let Some(ref bp) = agent.backing_project_id {
+                bay_fields.push(("Backing Capability Repo".into(), bp.clone()));
+            }
             for (fidx, f) in agent.findings.iter().take(5).enumerate() {
                 bay_fields.push((format!("Finding #{}", fidx + 1), f.clone()));
             }

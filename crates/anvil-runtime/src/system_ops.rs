@@ -2407,7 +2407,16 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                 } else if raw_target_kind
                                     .is_some_and(|k| k.eq_ignore_ascii_case("run_human_trier"))
                                 {
-                                    ScheduleTarget::RunHumanTrier {
+                                    let pid_str = args
+                                        .get("profile_id")
+                                        .or_else(|| args.get("target_agent_id"))
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(anvil_projects::BUILTIN_HUMAN_TRIER_PROFILE_ID)
+                                        .to_string();
+                                    ScheduleTarget::RunAgent {
+                                        profile_id: pid_str,
                                         target_url: args
                                             .get("target_url")
                                             .and_then(Value::as_str)
@@ -2426,30 +2435,30 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                             .map(str::trim)
                                             .filter(|s| !s.is_empty())
                                             .map(ToString::to_string),
-                                        profile_id: args
-                                            .get("profile_id")
-                                            .and_then(Value::as_str)
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(ToString::to_string),
-                                        harness_override: args
-                                            .get("harness_override")
-                                            .and_then(Value::as_str)
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(ToString::to_string),
-                                        model_override: args
-                                            .get("model_override")
-                                            .and_then(Value::as_str)
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(ToString::to_string),
                                     }
                                 } else {
                                     match args.get("target_agent_id") {
                                         Some(Value::String(aid)) if !aid.trim().is_empty() => {
                                             ScheduleTarget::RunAgent {
                                                 profile_id: aid.trim().to_string(),
+                                                target_url: args
+                                                    .get("target_url")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(ToString::to_string),
+                                                launch_hint: args
+                                                    .get("launch_hint")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(ToString::to_string),
+                                                target_node: args
+                                                    .get("target_node")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(ToString::to_string),
                                             }
                                         }
                                         Some(Value::Null) => ScheduleTarget::PingProject,

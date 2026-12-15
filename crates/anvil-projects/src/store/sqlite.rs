@@ -10,13 +10,56 @@ use crate::error::{ProjectError, Result};
 use crate::ports::ProjectStore;
 use crate::store::memory::build_stack;
 use crate::types::{
-    AgentProfile, ContextPolicy, GLOBAL_AGENT_SCOPE, GlobalProjectContext, HarnessEventRecord,
-    HarnessKind, LeaseAccess, LeaseState, NewHarnessEvent, NewWorkItem, Project, ProjectArtifact,
-    ProjectId, ProjectProperties, ProjectSnapshot, ProjectStack, PropertyState, ScheduledTask,
-    StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkDeliveryKind, WorkItem,
-    WorkItemId, WorkItemStatus, WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence,
-    WorkerId, WorkspaceBinding, infer_work_delivery_kind,
+    AgentProfile, BUILTIN_HUMAN_TRIER_PROFILE_ID, ContextPolicy, GLOBAL_AGENT_SCOPE,
+    GlobalProjectContext, HarnessEventRecord, HarnessKind, LeaseAccess, LeaseState,
+    NewHarnessEvent, NewWorkItem, Project, ProjectArtifact, ProjectId, ProjectProperties,
+    ProjectSnapshot, ProjectStack, PropertyState, ScheduledTask, StackLease, ThreadOwnership,
+    ThreadStatus, TrackedThread, WorkDeliveryKind, WorkItem, WorkItemId, WorkItemStatus,
+    WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, WorkerId, WorkspaceBinding,
+    infer_work_delivery_kind,
 };
+
+/// Deserialize a persisted [`ScheduledTask`] JSON blob, transparently migrating any legacy
+/// `target.kind == "run_human_trier"` rows stored in existing SQLite DBs into the unified
+/// `target.kind == "run_agent"` representation (`profile_id = "human-trier"` by default).
+fn deserialize_scheduled_task_json(raw: &str) -> Result<ScheduledTask> {
+    if let Ok(task) = serde_json::from_str::<ScheduledTask>(raw) {
+        return Ok(task);
+    }
+    let mut val: serde_json::Value = serde_json::from_str(raw)?;
+    if let Some(target_obj) = val.get_mut("target").and_then(|t| t.as_object_mut())
+        && target_obj.get("kind").and_then(|k| k.as_str()) == Some("run_human_trier")
+    {
+        target_obj.insert("kind".into(), serde_json::Value::String("run_agent".into()));
+        let pid = target_obj
+            .get("profile_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(BUILTIN_HUMAN_TRIER_PROFILE_ID)
+            .to_string();
+        target_obj.insert("profile_id".into(), serde_json::Value::String(pid));
+        let legacy_harness = target_obj.remove("harness_override");
+        let legacy_model = target_obj.remove("model_override");
+        if let Some(root_obj) = val.as_object_mut() {
+            if root_obj
+                .get("required_harness")
+                .is_none_or(|v| v.is_null())
+                && let Some(h) = legacy_harness
+                && !h.is_null()
+            {
+                root_obj.insert("required_harness".into(), h);
+            }
+            if root_obj.get("required_model").is_none_or(|v| v.is_null())
+                && let Some(m) = legacy_model
+                && !m.is_null()
+            {
+                root_obj.insert("required_model".into(), m);
+            }
+        }
+    }
+    Ok(serde_json::from_value(val)?)
+}
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct WorkItemMetadata {
@@ -1112,7 +1155,7 @@ impl ProjectStore for SqliteProjectStore {
                 .optional()
                 .map_err(sqlite_err)?;
             match raw {
-                Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+                Some(j) => Ok(Some(deserialize_scheduled_task_json(&j)?)),
                 None => Ok(None),
             }
         })
@@ -1135,7 +1178,7 @@ impl ProjectStore for SqliteProjectStore {
                     .map_err(sqlite_err)?;
                 for row in rows {
                     let raw = row.map_err(sqlite_err)?;
-                    out.push(serde_json::from_str::<ScheduledTask>(&raw)?);
+                    out.push(deserialize_scheduled_task_json(&raw)?);
                 }
             } else {
                 let mut stmt = conn
@@ -1146,7 +1189,7 @@ impl ProjectStore for SqliteProjectStore {
                     .map_err(sqlite_err)?;
                 for row in rows {
                     let raw = row.map_err(sqlite_err)?;
-                    out.push(serde_json::from_str::<ScheduledTask>(&raw)?);
+                    out.push(deserialize_scheduled_task_json(&raw)?);
                 }
             }
             out.sort_by(|a, b| {

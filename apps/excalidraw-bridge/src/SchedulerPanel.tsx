@@ -32,10 +32,11 @@ interface ScheduleDraft {
   target_kind:
     | "ping_project"
     | "run_agent"
-    | "run_human_trier"
     | "ask_project_question"
     | "run_system_ops";
   target_agent_id: string;
+  target_url: string;
+  launch_hint: string;
   target_node: string;
   skip_if_unchanged: boolean;
   enabled: boolean;
@@ -85,6 +86,8 @@ const SCHEDULE_PRESETS: SchedulePreset[] = [
       duration_unit: "hours",
       target_kind: "run_system_ops",
       target_agent_id: "",
+      target_url: "",
+      launch_hint: "",
       target_node: "ubuntu-wsl",
       skip_if_unchanged: false,
       enabled: true,
@@ -109,6 +112,8 @@ const SCHEDULE_PRESETS: SchedulePreset[] = [
       duration_unit: "hours",
       target_kind: "ping_project",
       target_agent_id: "",
+      target_url: "",
+      launch_hint: "",
       target_node: "",
       skip_if_unchanged: false,
       enabled: true,
@@ -133,6 +138,8 @@ const SCHEDULE_PRESETS: SchedulePreset[] = [
       duration_unit: "hours",
       target_kind: "ping_project",
       target_agent_id: "",
+      target_url: "",
+      launch_hint: "",
       target_node: "",
       skip_if_unchanged: true,
       enabled: true,
@@ -157,6 +164,8 @@ const SCHEDULE_PRESETS: SchedulePreset[] = [
       duration_unit: "days",
       target_kind: "ping_project",
       target_agent_id: "",
+      target_url: "",
+      launch_hint: "",
       target_node: "",
       skip_if_unchanged: false,
       enabled: true,
@@ -177,6 +186,8 @@ const BLANK_DRAFT: ScheduleDraft = {
   duration_unit: "hours",
   target_kind: "ping_project",
   target_agent_id: "",
+  target_url: "",
+  launch_hint: "",
   target_node: "",
   skip_if_unchanged: false,
   enabled: true,
@@ -258,9 +269,13 @@ function draftToTaskPayload(
             target_node: draft.target_node.trim() || null,
           }
         : draft.target_kind === "run_agent" && draft.target_agent_id.trim()
-        ? { kind: "run_agent", profile_id: draft.target_agent_id.trim() }
-        : draft.target_kind === "run_human_trier"
-        ? { kind: "run_human_trier" }
+        ? {
+            kind: "run_agent",
+            profile_id: draft.target_agent_id.trim(),
+            target_url: draft.target_url.trim() || null,
+            launch_hint: draft.launch_hint.trim() || null,
+            target_node: draft.target_node.trim() || null,
+          }
         : draft.target_kind === "ask_project_question"
         ? { kind: "ask_project_question", question: draft.prompt.trim() || draft.title.trim() }
         : { kind: "ping_project" },
@@ -373,7 +388,12 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
       duration_unit: unit,
       target_kind: task.target.kind,
       target_agent_id: task.target.kind === "run_agent" ? task.target.profile_id : "",
-      target_node: task.target.kind === "run_system_ops" ? (task.target.target_node ?? "") : "",
+      target_url: task.target.kind === "run_agent" ? (task.target.target_url ?? "") : "",
+      launch_hint: task.target.kind === "run_agent" ? (task.target.launch_hint ?? "") : "",
+      target_node:
+        task.target.kind === "run_system_ops" || task.target.kind === "run_agent"
+          ? (task.target.target_node ?? "")
+          : "",
       skip_if_unchanged: Boolean(task.skip_if_unchanged),
       enabled: task.enabled,
       required_harness: task.required_harness ?? "",
@@ -628,10 +648,9 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
               >
                 <option value="ping_project">Ping Project Manager (local &amp; remote builders)</option>
                 <option value="run_system_ops">System Ops Agent (host / cluster maintenance)</option>
-                <option value="run_human_trier">Human Trier QA Harness (black-box test → PM packet)</option>
                 <option value="ask_project_question">PM Asking Question (user reply → deterministic PM)</option>
                 <option value="run_agent" disabled={globalAgents.length === 0}>
-                  Shared Read-Only Agent Hall{globalAgents.length === 0 ? " (none configured)" : ""}
+                  Shared Agent Hall (Specialist / Human Trier / Producer){globalAgents.length === 0 ? " (none configured)" : ""}
                 </option>
               </select>
             </label>
@@ -650,29 +669,64 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
           )}
 
           {draft.target_kind === "run_agent" && (
-            <label className="ctx-field">
-              <span>Shared Agent Hall Profile</span>
-              <select
-                value={draft.target_agent_id}
-                onChange={(e) => setDraft((d) => ({ ...d, target_agent_id: e.target.value }))}
-              >
-                <option value="">Select an Agent Hall profile…</option>
-                {globalAgents.map((a) => {
-                  const originTag =
-                    a.origin === "project_manager"
-                      ? `PM${a.created_by_project ? `·${a.created_by_project}` : ""}`
-                      : a.origin === "builtin"
-                        ? "BUILT-IN"
-                        : "YOU";
-                  const kindTag = a.agent_kind === "human_trier" ? "Trier" : "Specialist";
-                  return (
-                    <option key={a.id} value={a.id}>
-                      [{originTag} · {kindTag}] {a.name} ({a.id})
-                    </option>
-                  );
-                })}
-              </select>
-            </label>
+            <>
+              <label className="ctx-field">
+                <span>Shared Agent Hall Profile</span>
+                <select
+                  value={draft.target_agent_id}
+                  onChange={(e) => setDraft((d) => ({ ...d, target_agent_id: e.target.value }))}
+                >
+                  <option value="">Select an Agent Hall profile…</option>
+                  {globalAgents.map((a) => {
+                    const originTag =
+                      a.origin === "project_manager"
+                        ? `PM${a.created_by_project ? `·${a.created_by_project}` : ""}`
+                        : a.origin === "builtin"
+                          ? "BUILT-IN"
+                          : "YOU";
+                    const kindTag =
+                      a.agent_kind === "human_trier"
+                        ? "Trier"
+                        : a.agent_kind === "artifact_producer"
+                          ? "Producer"
+                          : "Specialist";
+                    return (
+                      <option key={a.id} value={a.id}>
+                        [{originTag} · {kindTag}] {a.name} ({a.id})
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
+              {(() => {
+                const chosen = globalAgents.find((a) => a.id === draft.target_agent_id);
+                if (chosen?.agent_kind !== "human_trier" && chosen?.agent_kind !== "artifact_producer") {
+                  return null;
+                }
+                return (
+                  <div className="ctx-form-grid">
+                    <label className="ctx-field">
+                      <span>Target URL Override (optional)</span>
+                      <input
+                        type="text"
+                        value={draft.target_url}
+                        onChange={(e) => setDraft((d) => ({ ...d, target_url: e.target.value }))}
+                        placeholder="http://127.0.0.1:8080/ (blank = profile default)"
+                      />
+                    </label>
+                    <label className="ctx-field">
+                      <span>Launch Hint Override (optional)</span>
+                      <input
+                        type="text"
+                        value={draft.launch_hint}
+                        onChange={(e) => setDraft((d) => ({ ...d, launch_hint: e.target.value }))}
+                        placeholder="./scripts/serve-dist.py --host 127.0.0.1 --port 8080"
+                      />
+                    </label>
+                  </div>
+                );
+              })()}
+            </>
           )}
 
           {draft.project_id === "*" && projects.length > 0 && (
@@ -912,9 +966,7 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
                       {t.target.kind === "run_system_ops"
                         ? `System Ops${t.target.target_node ? `: ${t.target.target_node}` : ""}`
                         : t.target.kind === "run_agent"
-                        ? `Agent: ${t.target.profile_id}`
-                        : t.target.kind === "run_human_trier"
-                        ? "Human Trier QA"
+                        ? `Agent Hall: ${t.target.profile_id}`
                         : t.target.kind === "ask_project_question"
                         ? "PM Asking Question"
                         : "Ping PM"}

@@ -10,10 +10,12 @@ pub mod work_item;
 pub mod worker;
 
 pub use agent_profile::{
-    AgentKind, AgentOrigin, AgentProfile, AgentTrigger, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE,
+    AgentKind, AgentOrigin, AgentProfile, AgentTrigger, BUILTIN_HUMAN_TRIER_PROFILE_ID,
+    BUILTIN_VIDEOGRAPHER_PROFILE_ID, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE,
     ProjectSignalPacket, ProjectSignalSourceKind, ProposedWorkItem, SYSTEM_OPS_SCHEDULE_SCOPE,
     ScheduleKind, ScheduleTarget, ScheduledTask, SpecialistAgentReport, SpecialistCommandOutcome,
-    default_specialist_model_for_harness, infer_specialist_harness_from_model, sanitize_profile_id,
+    builtin_agent_hall_profiles, default_specialist_model_for_harness,
+    infer_specialist_harness_from_model, sanitize_profile_id,
 };
 pub use artifact::{
     ArtifactKind, ArtifactPurgeSummary, ArtifactRetentionPolicy, ArtifactSourceKind,

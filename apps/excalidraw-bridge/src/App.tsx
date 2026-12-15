@@ -69,6 +69,7 @@ import { IsoMotionOverlay, useIsoMotion } from "./iso-motion";
 import { pickStoryboard } from "./showcase/storyboards";
 import { createStudioHost } from "./showcase/studioHost";
 import type {
+  AgentProfileSnapshot,
   BehaviorRule,
   BrowserHandoffSessionDto,
   BuildingModelTarget,
@@ -1969,6 +1970,7 @@ export default function App() {
   const [builderRefreshNonce, setBuilderRefreshNonce] = useState<number>(0);
   const [contextsRefreshNonce, setContextsRefreshNonce] = useState<number>(0);
   const [composableContexts, setComposableContexts] = useState<ComposableContext[]>([]);
+  const [agentProfiles, setAgentProfiles] = useState<AgentProfileSnapshot[]>([]);
   const [schedulesRefreshNonce, setSchedulesRefreshNonce] = useState<number>(0);
   const [scheduledTasks, setScheduledTasks] = useState<ScheduledTaskSnapshot[]>([]);
   const [highlightedContextId, setHighlightedContextId] = useState<string | null>(null);
@@ -2943,6 +2945,25 @@ export default function App() {
     }
   }, [wasmReady, activeRecording, composableContexts, globalContext.projects, applyBundleJson]);
 
+  // Sync live Shared Agent Hall profiles (built-in Human Trier & Videographer, operator, and PM
+  // agents) straight into the Rust WASM engine so `agent_hall` always renders the live roster.
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (
+      !wasmReady ||
+      !bridge ||
+      typeof bridge.set_agent_profiles_bundle_json !== "function"
+    ) {
+      return;
+    }
+    const payload = activeRecording ? [] : agentProfiles;
+    try {
+      applyBundleJson(bridge.set_agent_profiles_bundle_json(JSON.stringify(payload)));
+    } catch {
+      // Ignore transient bridge init timing
+    }
+  }, [wasmReady, activeRecording, agentProfiles, applyBundleJson]);
+
   // Sync live per-building LLM model overrides + control-plane default model into Rust WASM
   // so every AI building's floating ModelTag pill & interactive game menu reflect updates live.
   useEffect(() => {
@@ -3505,6 +3526,9 @@ export default function App() {
             if (Array.isArray(msg.scheduled_tasks)) {
               setScheduledTasks(msg.scheduled_tasks);
             }
+            if (Array.isArray(msg.agent_profiles)) {
+              setAgentProfiles(msg.agent_profiles);
+            }
             if (msg.building_models && typeof msg.building_models === "object") {
               setBuildingModels(msg.building_models);
             }
@@ -3553,6 +3577,13 @@ export default function App() {
                 .listSchedules()
                 .then((res) => {
                   if (Array.isArray(res?.tasks)) setScheduledTasks(res.tasks);
+                })
+                .catch(() => {});
+            } else if (msg.event.type === "agent_profile_changed") {
+              void bridgeApi
+                .listProjectAgents("*")
+                .then((res) => {
+                  if (Array.isArray(res?.profiles)) setAgentProfiles(res.profiles);
                 })
                 .catch(() => {});
             }
@@ -5606,7 +5637,8 @@ export default function App() {
       { id: "inbox_steward", label: "Inbox Steward AI" },
       { id: "goal_director", label: "Goal Director" },
       { id: "scheduler", label: "Scheduler" },
-      { id: "human_trier", label: "Human Trier" },
+      { id: "agent_hall", label: "Shared Agent Hall" },
+      { id: "human_trier", label: "Human Trier (Agent Hall)" },
       { id: "contexts_hub", label: "Contexts Hub" },
       { id: "cluster_mesh", label: "Cluster Mesh" },
     ];

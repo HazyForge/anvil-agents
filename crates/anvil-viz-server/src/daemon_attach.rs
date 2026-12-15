@@ -639,23 +639,55 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             process_contexts,
             allowed_tools,
             model,
-            ..
-        } => vec![VizEvent::AgentProfileChanged {
-            project_id: project_id.clone(),
-            profile_id: profile_id.clone(),
-            profile_name: profile_name.clone(),
-            enabled: *enabled,
-            action: action.clone(),
-            has_stack_drained_listener: *has_stack_drained_listener,
-            has_agent_settled_listener: *has_agent_settled_listener,
-            timer_interval_secs: *timer_interval_secs,
-            description: description.clone(),
-            access: access.clone(),
-            skills: skills.clone(),
-            process_contexts: process_contexts.clone(),
-            allowed_tools: allowed_tools.clone(),
-            model: model.clone(),
-        }],
+            agent_kind,
+            origin,
+            backing_project_id,
+            profile_json,
+        } => {
+            let resolved_kind = if !agent_kind.is_empty() {
+                agent_kind.clone()
+            } else {
+                profile_json
+                    .as_ref()
+                    .and_then(|v| v.get("agent_kind").and_then(|s| s.as_str()))
+                    .unwrap_or("specialist")
+                    .to_string()
+            };
+            let resolved_origin = if !origin.is_empty() {
+                origin.clone()
+            } else {
+                profile_json
+                    .as_ref()
+                    .and_then(|v| v.get("origin").and_then(|s| s.as_str()))
+                    .unwrap_or("operator")
+                    .to_string()
+            };
+            let resolved_backing = backing_project_id.clone().or_else(|| {
+                profile_json
+                    .as_ref()
+                    .and_then(|v| v.get("backing_project_id").and_then(|s| s.as_str()))
+                    .map(ToString::to_string)
+            });
+            vec![VizEvent::AgentProfileChanged {
+                project_id: project_id.clone(),
+                profile_id: profile_id.clone(),
+                profile_name: profile_name.clone(),
+                enabled: *enabled,
+                action: action.clone(),
+                has_stack_drained_listener: *has_stack_drained_listener,
+                has_agent_settled_listener: *has_agent_settled_listener,
+                timer_interval_secs: *timer_interval_secs,
+                description: description.clone(),
+                access: access.clone(),
+                skills: skills.clone(),
+                process_contexts: process_contexts.clone(),
+                allowed_tools: allowed_tools.clone(),
+                model: model.clone(),
+                agent_kind: resolved_kind,
+                origin: resolved_origin,
+                backing_project_id: resolved_backing,
+            }]
+        }
         DaemonEvent::ScheduledTaskChanged {
             task_id,
             project_id,

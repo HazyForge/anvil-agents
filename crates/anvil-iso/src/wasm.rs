@@ -6,8 +6,8 @@ use crate::parts::IsoPart;
 use crate::render_ir::RenderScene;
 use crate::rules::BehaviorRule;
 use crate::scene::{
-    BuildingModelsStateViz, ComposableContextsStateViz, DaemonTopologyViz, IsoSceneEngine,
-    SceneMode, SceneTelemetry,
+    AgentProfileSyncViz, BuildingModelsStateViz, ComposableContextsStateViz, DaemonTopologyViz,
+    IsoSceneEngine, SceneMode, SceneTelemetry,
 };
 use crate::{DEFAULT_LIBRARY_JSON, DEFAULT_REDRAW_JSON};
 
@@ -123,6 +123,19 @@ impl WasmIsoBridge {
         let state: ComposableContextsStateViz =
             serde_json::from_str(state_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.engine.set_composable_contexts_state(state);
+        self.render_bundle_json()
+    }
+
+    /// Synchronize the live Shared Agent Hall roster (`*`) directly into `agent_hall` bays
+    /// without mutating the event log (keeps seeded built-ins like `human-trier` and
+    /// `videographer` visible even on fresh or archived event logs).
+    pub fn set_agent_profiles_bundle_json(
+        &mut self,
+        profiles_json: &str,
+    ) -> Result<String, JsValue> {
+        let profiles: Vec<AgentProfileSyncViz> =
+            serde_json::from_str(profiles_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.engine.set_agent_profiles(profiles);
         self.render_bundle_json()
     }
 

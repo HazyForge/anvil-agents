@@ -357,6 +357,8 @@ pub enum ServerWireMsg {
         #[serde(default)]
         scheduled_tasks: Vec<anvil_projects::ScheduledTask>,
         #[serde(default)]
+        agent_profiles: Vec<anvil_projects::AgentProfile>,
+        #[serde(default)]
         building_models: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profiles_catalog: Option<anvil_protocol::ProfileCatalogDto>,
@@ -1454,6 +1456,25 @@ impl LiveBridge {
                             .unwrap_or_default(),
                             _ => Vec::new(),
                         };
+                        let agent_profiles = match cli
+                            .call(
+                                anvil_protocol::ClientRequest::ListAgentProfiles {
+                                    project_id: anvil_projects::GLOBAL_AGENT_SCOPE.to_string(),
+                                },
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(anvil_protocol::DaemonWireFrame::Response {
+                                ok: true,
+                                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
+                                ..
+                            }) => serde_json::from_value::<Vec<anvil_projects::AgentProfile>>(
+                                val["profiles"].clone(),
+                            )
+                            .unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
                         let building_models = match cli
                             .call(anvil_protocol::ClientRequest::GetBuildingModels, None)
                             .await
@@ -1492,6 +1513,7 @@ impl LiveBridge {
                             browser_handoffs: fresh_handoffs,
                             composable_contexts,
                             scheduled_tasks,
+                            agent_profiles,
                             building_models,
                             profiles_catalog,
                             workspace_sync_conflicts: fresh_conflicts,
@@ -1902,6 +1924,10 @@ impl LiveBridge {
             .and_then(|v| serde_json::from_value::<Vec<ComposableContext>>(v["contexts"].clone()).ok())
             .unwrap_or_default();
         let scheduled_tasks = self.list_scheduled_tasks(None).await.unwrap_or_default();
+        let agent_profiles = self
+            .list_agent_profiles(anvil_projects::GLOBAL_AGENT_SCOPE.to_string())
+            .await
+            .unwrap_or_default();
         let building_models = self
             .get_building_models()
             .await
@@ -1931,6 +1957,7 @@ impl LiveBridge {
             browser_handoffs,
             composable_contexts,
             scheduled_tasks,
+            agent_profiles,
             building_models,
             profiles_catalog,
             workspace_sync_conflicts,
@@ -7916,9 +7943,8 @@ impl LiveBridge {
             packet.profile_id = match &task.target {
                 anvil_projects::ScheduleTarget::PingProject
                 | anvil_projects::ScheduleTarget::AskProjectQuestion { .. } => None,
-                anvil_projects::ScheduleTarget::RunAgent { profile_id } => Some(profile_id.clone()),
-                anvil_projects::ScheduleTarget::RunHumanTrier { .. } => {
-                    Some("human_trier".to_string())
+                anvil_projects::ScheduleTarget::RunAgent { profile_id, .. } => {
+                    Some(profile_id.clone())
                 }
                 anvil_projects::ScheduleTarget::RunSystemOps { target_node } => {
                     target_node.clone().or_else(|| Some("system_ops".to_string()))
@@ -10979,6 +11005,9 @@ fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
                 process_contexts: profile.process_contexts,
                 allowed_tools: profile.allowed_tools,
                 model: profile.model,
+                agent_kind: profile.agent_kind.as_str().to_string(),
+                origin: profile.origin.as_str().to_string(),
+                backing_project_id: profile.backing_project_id,
             }
         }
         ProjectEvent::ScheduledTaskChanged { task, action } => {
@@ -10997,13 +11026,9 @@ fn map_project_event(ev: ProjectEvent) -> Option<VizEvent> {
             };
             let (target_kind, target_agent_id) = match task.target {
                 anvil_projects::ScheduleTarget::PingProject => ("ping_project".to_string(), None),
-                anvil_projects::ScheduleTarget::RunAgent { profile_id } => {
+                anvil_projects::ScheduleTarget::RunAgent { profile_id, .. } => {
                     ("run_agent".to_string(), Some(profile_id))
                 }
-                anvil_projects::ScheduleTarget::RunHumanTrier { .. } => (
-                    "run_human_trier".to_string(),
-                    Some("human_trier".to_string()),
-                ),
                 anvil_projects::ScheduleTarget::AskProjectQuestion { .. } => {
                     ("ask_question".to_string(), None)
                 }

@@ -88,6 +88,7 @@ interface AgentDraft {
   id: string;
   name: string;
   description: string;
+  pm_context: string;
   agent_kind: "human_trier" | "specialist" | "artifact_producer";
   bound_project: string;
   backing_project_id: string;
@@ -105,6 +106,7 @@ const emptyDraft = (defaultProject: string): AgentDraft => ({
   id: "",
   name: "",
   description: "",
+  pm_context: "",
   agent_kind: "human_trier",
   bound_project: defaultProject,
   backing_project_id: "",
@@ -180,11 +182,12 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
     void refresh();
   }, [refresh, refreshVersion]);
 
+  const builtinProfiles = useMemo(
+    () => profiles.filter((p) => p.origin === "builtin"),
+    [profiles],
+  );
   const operatorProfiles = useMemo(
-    () =>
-      profiles.filter(
-        (p) => !p.origin || p.origin === "operator" || p.origin === "builtin",
-      ),
+    () => profiles.filter((p) => !p.origin || p.origin === "operator"),
     [profiles],
   );
   const pmProfiles = useMemo(
@@ -203,6 +206,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         name: "Videographer",
         description:
           "Produces polished app walkthroughs, product demos, and motion videos for any project using Hazy Media Suite techniques and accumulated user taste feedback.",
+        pm_context:
+          "Use via `invoke_agent(profile_id=\"videographer\", task=..., work_id=..., target_url=..., launch_hint=..., requested_by_user=true)` whenever the user asks for a video, walkthrough, demo, or crafted media artifact. Never delegate creative recording to System Ops.",
         agent_kind: "artifact_producer",
         bound_project: "",
         backing_project_id: mediaProj,
@@ -222,6 +227,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         name: "Curious First-Time User (Human Trier)",
         description:
           "Tries the live app like a brand-new non-technical user to surface confusing UX, broken controls, or unclear labels — runnable on small or big models.",
+        pm_context:
+          "Invoke when evaluating first-impression onboarding, label clarity, or beginner UX flows on the live app without peeking at source code.",
         agent_kind: "human_trier",
         bound_project: firstProj,
         backing_project_id: "",
@@ -244,6 +251,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         name: "Power Analyst QA (Human Trier)",
         description:
           "Exercises deep data accuracy, edge-case filtering, simulations, console/network errors, and end-to-end workflows as an expert user.",
+        pm_context:
+          "Invoke for thorough expert QA passes checking edge cases, data integrity, state persistence, and console/network errors on the live app.",
         agent_kind: "human_trier",
         bound_project: firstProj,
         backing_project_id: "",
@@ -266,6 +275,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         name: "Public Web Researcher",
         description:
           "Read-only research specialist using public web search, web fetch, and BrowserOS neo MCP to feed verified findings to the Project Manager.",
+        pm_context:
+          "Invoke or schedule (`run_agent`) for ongoing public web research, dataset scouting, and license verification without tying up coding builders.",
         agent_kind: "specialist",
         bound_project: firstProj,
         backing_project_id: "",
@@ -290,6 +301,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
       id: p.id,
       name: p.name,
       description: p.description ?? "",
+      pm_context: p.pm_context ?? "",
       agent_kind:
         p.agent_kind === "human_trier"
           ? "human_trier"
@@ -330,6 +342,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         agent_kind: draft.agent_kind,
         name: draft.name.trim(),
         description: draft.description.trim() || draft.name.trim(),
+        pm_context: draft.pm_context.trim() || null,
         job_instructions: draft.job_instructions.trim(),
         target_url: draft.target_url.trim() || null,
         launch_hint: draft.launch_hint.trim() || null,
@@ -428,7 +441,9 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
   };
 
   const renderAgentCard = (p: AgentProfileSnapshot) => {
+    const isBuiltin = p.origin === "builtin";
     const isOperator = !p.origin || p.origin === "operator";
+    const isProtected = isBuiltin || isOperator;
     const isTrier = p.agent_kind === "human_trier";
     const isProducer = p.agent_kind === "artifact_producer";
     const selectedProj =
@@ -447,7 +462,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         key={p.id}
         className="ctx-card"
         style={{
-          borderLeft: `3px solid ${isOperator ? "#10b981" : "#38bdf8"}`,
+          borderLeft: `3px solid ${isBuiltin ? "#a855f7" : isOperator ? "#10b981" : "#38bdf8"}`,
           opacity: p.enabled ? 1 : 0.65,
         }}
       >
@@ -466,9 +481,11 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
               <code style={{ fontSize: 11, opacity: 0.75 }}>{p.id}</code>
               <span
                 title={
-                  isOperator
-                    ? "Hand-tailored by you (protected from silent Project Manager edits/deletions)"
-                    : `Created dynamically by Project Manager${p.created_by_project ? ` (${p.created_by_project})` : ""} from project context`
+                  isBuiltin
+                    ? "Seeded built-in Agent Hall default (editable/pausable by you, protected from silent PM edits/deletions)"
+                    : isOperator
+                      ? "Hand-tailored by you (protected from silent Project Manager edits/deletions)"
+                      : `Created dynamically by Project Manager${p.created_by_project ? ` (${p.created_by_project})` : ""} from project context`
                 }
                 style={{
                   fontSize: 10,
@@ -476,16 +493,26 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
                   letterSpacing: "0.04em",
                   padding: "2px 7px",
                   borderRadius: 999,
-                  background: isOperator
-                    ? "rgba(16, 185, 129, 0.16)"
-                    : "rgba(56, 189, 248, 0.16)",
-                  color: isOperator ? "#34d399" : "#7dd3fc",
-                  border: `1px solid ${isOperator ? "rgba(16,185,129,0.45)" : "rgba(56,189,248,0.45)"}`,
+                  background: isBuiltin
+                    ? "rgba(168, 85, 247, 0.16)"
+                    : isProtected
+                      ? "rgba(16, 185, 129, 0.16)"
+                      : "rgba(56, 189, 248, 0.16)",
+                  color: isBuiltin ? "#d8b4fe" : isProtected ? "#34d399" : "#7dd3fc",
+                  border: `1px solid ${
+                    isBuiltin
+                      ? "rgba(168,85,247,0.45)"
+                      : isProtected
+                        ? "rgba(16,185,129,0.45)"
+                        : "rgba(56,189,248,0.45)"
+                  }`,
                 }}
               >
-                {isOperator
-                  ? "BY YOU · PROTECTED"
-                  : `PM · ${p.created_by_project || "AUTO"}`}
+                {isBuiltin
+                  ? "BUILT-IN · PROTECTED"
+                  : isOperator
+                    ? "BY YOU · PROTECTED"
+                    : `PM · ${p.created_by_project || "AUTO"}`}
               </span>
               <span
                 style={{
@@ -532,6 +559,21 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             <p className="wb-muted" style={{ margin: "6px 0 4px", fontSize: 12.5 }}>
               {p.description}
             </p>
+            {p.pm_context && (
+              <p
+                style={{
+                  margin: "4px 0 6px",
+                  fontSize: 11.5,
+                  padding: "5px 8px",
+                  borderRadius: 6,
+                  background: "rgba(99, 102, 241, 0.08)",
+                  border: "1px solid rgba(99, 102, 241, 0.22)",
+                  color: "#cbd5e1",
+                }}
+              >
+                <strong style={{ color: "#a5b4fc" }}>PM Context:</strong> {p.pm_context}
+              </p>
+            )}
             <div style={{ fontSize: 11.5, opacity: 0.85, display: "flex", gap: 12, flexWrap: "wrap" }}>
               <span>
                 Scope:{" "}
@@ -679,11 +721,12 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         }}
       >
         <div>
-          <h3 style={{ margin: 0 }}>Agent Hall · Hand-Tailored vs PM-Created Agents</h3>
+          <h3 style={{ margin: 0 }}>Shared Agent Hall · Built-In, Hand-Tailored &amp; PM-Created</h3>
           <p className="wb-muted" style={{ margin: "4px 0 0", fontSize: 12.5 }}>
-            Your hand-tailored agents (including black-box <strong>Human Trier</strong> user
-            personas runnable across small/dumb or big/smart models) are cleanly separated and
-            protected from agents dynamically created by Project Manager LLMs.
+            One unified roster for all reusable cross-project agents (<strong>Human Triers</strong>,{" "}
+            <strong>Artifact Producers</strong> like Videographer, and{" "}
+            <strong>Read-Only Specialists</strong>). Each profile carries its own{" "}
+            <strong>PM Context</strong> so every Project Manager dynamically knows when and how to invoke it.
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -932,6 +975,16 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
           </label>
 
           <label className="ctx-field">
+            <span>PM Context (optional — dynamically injected into Project Managers so they know when &amp; how to use this agent)</span>
+            <textarea
+              rows={2}
+              value={draft.pm_context}
+              onChange={(e) => setDraft((d) => ({ ...d, pm_context: e.target.value }))}
+              placeholder="e.g. Use via invoke_agent when the user asks for a demo video or live UI QA; pass target_url and work_id; never delegate creative recording to System Ops."
+            />
+          </label>
+
+          <label className="ctx-field">
             <span>
               {draft.agent_kind === "human_trier"
                 ? "User Persona & Testing Mindset Instructions"
@@ -968,6 +1021,21 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             </button>
           </div>
         </form>
+      )}
+
+      {/* Section 0: Built-In Shared Agent Hall Defaults */}
+      {builtinProfiles.length > 0 && (
+        <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <h4 style={{ margin: 0, color: "#d8b4fe" }}>
+              Built-In Defaults ({builtinProfiles.length})
+            </h4>
+            <span className="wb-muted" style={{ fontSize: 12 }}>
+              Seeded automatically for all projects — edit or pause anytime; protected from silent PM overwrites.
+            </span>
+          </div>
+          {builtinProfiles.map(renderAgentCard)}
+        </section>
       )}
 
       {/* Section 1: Hand-Tailored by You (Operator-authored) */}

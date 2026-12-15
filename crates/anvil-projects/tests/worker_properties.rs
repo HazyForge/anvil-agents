@@ -892,3 +892,97 @@ async fn wi8_fenced_lease_settlement_blocks_stale_success_failure_and_reopen_in_
         assert_eq!(closed_b2.state, LeaseState::Released);
     }
 }
+
+#[tokio::test]
+async fn builtin_agent_hall_profiles_seed_idempotently_and_legacy_trier_schedule_migrates() {
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-projects-hall-seed-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let sql = Arc::new(SqliteProjectStore::open(&tmp).unwrap());
+    let reg = ProjectRegistry::new(
+        sql.clone(),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+
+    let seeded = reg.ensure_builtin_agent_profiles().await.unwrap();
+    assert_eq!(seeded.len(), 2);
+    assert!(seeded.iter().any(|p| p.id == "human-trier" && p.pm_context.is_some()));
+    assert!(seeded.iter().any(|p| p.id == "videographer" && p.pm_context.is_some()));
+
+    // Operator pause/edit on a builtin profile must survive subsequent startup seeding!
+    let mut ht = reg
+        .get_agent_profile(&ProjectId::new("*"), "human-trier")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ht.is_protected_from_pm());
+    ht.enabled = false;
+    ht.model = Some("gpt-6-luna".into());
+    reg.upsert_agent_profile(ht).await.unwrap();
+
+    let reseeded = reg.ensure_builtin_agent_profiles().await.unwrap();
+    assert!(reseeded.is_empty());
+    let after = reg
+        .get_agent_profile(&ProjectId::new("*"), "human-trier")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!after.enabled);
+    assert_eq!(after.model.as_deref(), Some("gpt-6-luna"));
+
+    // Legacy `run_human_trier` JSON persisted in SQLite transparently deserializes as `RunAgent`!
+    let legacy_json = serde_json::json!({
+        "id": "sched-legacy-trier",
+        "project_id": "hazy-chat",
+        "title": "Legacy Human Trier QA",
+        "prompt": "Test login flow",
+        "schedule": { "kind": "one_shot", "run_at": "2026-12-15T10:00:00Z" },
+        "target": {
+            "kind": "run_human_trier",
+            "target_url": "http://127.0.0.1:5173",
+            "launch_hint": "npm run dev",
+            "harness_override": "agy",
+            "model_override": "gemini-4-neon-high"
+        },
+        "enabled": true,
+        "skip_if_unchanged": false,
+        "fire_count": 0,
+        "created_at": "2026-12-14T10:00:00Z",
+        "updated_at": "2026-12-14T10:00:00Z"
+    })
+    .to_string();
+    {
+        let conn = rusqlite::Connection::open(&tmp).unwrap();
+        conn.execute(
+            "INSERT INTO scheduled_tasks (id, project_id, task_json, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                "sched-legacy-trier",
+                "hazy-chat",
+                legacy_json,
+                "2026-12-14T10:00:00Z"
+            ],
+        )
+        .unwrap();
+    }
+
+    let migrated = reg
+        .get_scheduled_task("sched-legacy-trier")
+        .await
+        .unwrap()
+        .expect("legacy row loads cleanly");
+    assert_eq!(
+        migrated.target,
+        anvil_projects::ScheduleTarget::RunAgent {
+            profile_id: "human-trier".into(),
+            target_url: Some("http://127.0.0.1:5173".into()),
+            launch_hint: Some("npm run dev".into()),
+            target_node: None,
+        }
+    );
+    assert_eq!(migrated.required_harness.as_deref(), Some("agy"));
+    assert_eq!(migrated.required_model.as_deref(), Some("gemini-4-neon-high"));
+
+    let _ = std::fs::remove_file(&tmp);
+}

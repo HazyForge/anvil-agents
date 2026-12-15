@@ -1257,7 +1257,7 @@ impl BurstPipeline {
                             work_ids: Vec::new(),
                             harness_override: None,
                             model_override: None,
-                            profile_id: None,
+                            profile_id: Some(anvil_projects::BUILTIN_HUMAN_TRIER_PROFILE_ID.to_string()),
                             persona_name: None,
                             persona_instructions: None,
                             origin: None,

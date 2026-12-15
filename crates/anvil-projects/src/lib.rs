@@ -24,7 +24,8 @@ pub use store::InMemoryProjectStore;
 pub use store::SqliteProjectStore;
 pub use types::{
     AgentKind, AgentOrigin, AgentProfile, AgentTrigger, ArtifactKind, ArtifactPurgeSummary,
-    ArtifactRetentionPolicy, ArtifactSourceKind, BUILTIN_MASTER_PAIR_PRESETS, ClusterNodeSummary,
+    ArtifactRetentionPolicy, ArtifactSourceKind, BUILTIN_HUMAN_TRIER_PROFILE_ID,
+    BUILTIN_MASTER_PAIR_PRESETS, BUILTIN_VIDEOGRAPHER_PROFILE_ID, ClusterNodeSummary,
     ContextPolicy, DEFAULT_BUILDER_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT,
     DEFAULT_EPHEMERAL_ARTIFACT_TTL_SECS, DEFAULT_MASTER_PAIR_SPEC,
     DEFAULT_MAX_ARTIFACT_BYTES_PER_PROJECT, DEFAULT_MAX_UNPINNED_ARTIFACTS_PER_PROJECT,
@@ -40,10 +41,10 @@ pub use types::{
     ScoredNodeCandidate, SpecialistAgentReport, SpecialistCommandOutcome, StackLease, SteeringNote,
     ThreadOwnership, ThreadStatus, TrackedThread, WorkDeliveryKind, WorkItem, WorkItemId,
     WorkItemStatus, WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, WorkerId,
-    WorkloadSizeClass, WorkspaceBinding, WorkspaceReplica, classify_workload_size,
-    default_specialist_model_for_harness, infer_artifact_mime, infer_required_capabilities,
-    infer_specialist_harness_from_model, infer_work_delivery_kind, is_human_trier_agent,
-    is_valid_reasoning_effort, lease_scope_paths_overlap, normalize_lease_scope_path,
-    resolve_node_placement, resolve_node_placement_detailed, sanitize_profile_id,
-    split_model_and_effort,
+    WorkloadSizeClass, WorkspaceBinding, WorkspaceReplica, builtin_agent_hall_profiles,
+    classify_workload_size, default_specialist_model_for_harness, infer_artifact_mime,
+    infer_required_capabilities, infer_specialist_harness_from_model, infer_work_delivery_kind,
+    is_human_trier_agent, is_valid_reasoning_effort, lease_scope_paths_overlap,
+    normalize_lease_scope_path, resolve_node_placement, resolve_node_placement_detailed,
+    sanitize_profile_id, split_model_and_effort,
 };

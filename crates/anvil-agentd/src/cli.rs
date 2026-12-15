@@ -2534,7 +2534,7 @@ async fn cmd_schedules(args: Vec<String>) -> Result<(), String> {
                 }
             } else {
                 match agent_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                    Some(profile_id) => anvil_projects::ScheduleTarget::RunAgent { profile_id },
+                    Some(profile_id) => anvil_projects::ScheduleTarget::run_agent(profile_id),
                     None => anvil_projects::ScheduleTarget::PingProject,
                 }
             };

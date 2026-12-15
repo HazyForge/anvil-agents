@@ -222,7 +222,8 @@ pub struct ConfiguredTriggerViz {
     pub model: Option<String>,
 }
 
-/// Shared reusable read-only Specialist Agent hosted on the Global Agent Hall (`agent_hall`).
+/// Shared reusable agent hosted on the Global Agent Hall (`agent_hall`: Specialist, Human Trier,
+/// or Repo-Backed Artifact Producer).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalAgentViz {
     pub profile_id: String,
@@ -235,6 +236,12 @@ pub struct GlobalAgentViz {
     pub description: String,
     #[serde(default = "default_read_only_access")]
     pub access: String,
+    #[serde(default)]
+    pub agent_kind: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub backing_project_id: Option<String>,
     #[serde(default)]
     pub skills: Vec<String>,
     #[serde(default)]
@@ -1032,7 +1039,6 @@ pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
         node "scheduler"       @ (100, -24, 0),
         node "agent_hall"      @ (132, -26, 0),
         node "goal_director"   @ (132, -68, 0),
-        node "human_trier"     @ (166, -68, 0),
         node "fluff_bin"       @ (-28,  26, 0),
         node "lane_unsure"     @ (-28,  54, 0),
         node "lane_q"          @ (  2,  36, 0),
@@ -1341,6 +1347,7 @@ pub struct IsoSceneEngine {
     pub(crate) last_event_kind: Option<VizEventKind>,
     pub(crate) daemon_topology: Option<DaemonTopologyViz>,
     pub(crate) composable_contexts: Vec<anvil_tools::ComposableContext>,
+    pub(crate) synced_agent_profiles: Vec<AgentProfileSyncViz>,
     pub(crate) historical_contexts: Vec<TimeTravelInstructionState>,
     pub(crate) project_context_overrides: BTreeMap<String, ProjectContextOverrideViz>,
     pub(crate) building_models: BTreeMap<String, String>,
@@ -1349,6 +1356,40 @@ pub struct IsoSceneEngine {
     pub(crate) placement_decisions: Vec<PlacementDecisionViz>,
     pub(crate) model_responses: Vec<ModelResponseViz>,
     pub(crate) run_tokens: RunTokenTracker,
+}
+
+/// Live Shared Agent Hall profile payload synced from `ServerWireMsg::Snapshot` into
+/// [`IsoSceneEngine`] so every seeded/operator/PM agent bay renders immediately even on a
+/// fresh or archived event log.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentProfileSyncViz {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true_sync")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub access: String,
+    #[serde(default)]
+    pub agent_kind: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub backing_project_id: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub process_contexts: Vec<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+fn default_true_sync() -> bool {
+    true
 }
 
 impl IsoSceneEngine {
@@ -1420,6 +1461,7 @@ impl IsoSceneEngine {
             last_event_kind: None,
             daemon_topology: None,
             composable_contexts: Vec::new(),
+            synced_agent_profiles: Vec::new(),
             historical_contexts: Vec::new(),
             project_context_overrides: BTreeMap::new(),
             building_models: BTreeMap::new(),
@@ -1730,6 +1772,98 @@ impl IsoSceneEngine {
     pub fn set_composable_contexts(&mut self, contexts: Vec<anvil_tools::ComposableContext>) {
         self.composable_contexts = contexts;
         self.reflow_auto_layout(false);
+    }
+
+    /// Synchronize the live Shared Agent Hall roster (`*`) from `ServerWireMsg::Snapshot` into
+    /// `self.global_agents` without polluting the replay event log, preserving any live run state
+    /// (`status`, `run_count`, `summary`, `findings`) already accumulated from events.
+    pub fn set_agent_profiles(&mut self, profiles: Vec<AgentProfileSyncViz>) {
+        self.synced_agent_profiles = profiles;
+        self.apply_synced_agent_profiles();
+        self.reflow_auto_layout(false);
+    }
+
+    fn apply_synced_agent_profiles(&mut self) {
+        let mut live_ids = std::collections::BTreeSet::new();
+        for p in self.synced_agent_profiles.clone() {
+            if p.id.trim().is_empty() {
+                continue;
+            }
+            live_ids.insert(p.id.clone());
+            let prev = self.global_agents.get(&p.id).cloned();
+            self.global_agents.insert(
+                p.id.clone(),
+                GlobalAgentViz {
+                    profile_id: p.id.clone(),
+                    profile_name: if p.name.trim().is_empty() {
+                        p.id.clone()
+                    } else {
+                        p.name
+                    },
+                    enabled: p.enabled,
+                    has_stack_drained_listener: prev
+                        .as_ref()
+                        .map(|x| x.has_stack_drained_listener)
+                        .unwrap_or(false),
+                    has_agent_settled_listener: prev
+                        .as_ref()
+                        .map(|x| x.has_agent_settled_listener)
+                        .unwrap_or(false),
+                    timer_interval_secs: prev.as_ref().and_then(|x| x.timer_interval_secs),
+                    description: p.description,
+                    access: if p.access.trim().is_empty() {
+                        "read_only".to_string()
+                    } else {
+                        p.access
+                    },
+                    agent_kind: if p.agent_kind.trim().is_empty() {
+                        prev.as_ref()
+                            .map(|x| x.agent_kind.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "specialist".to_string())
+                    } else {
+                        p.agent_kind
+                    },
+                    origin: if p.origin.trim().is_empty() {
+                        prev.as_ref().map(|x| x.origin.clone()).unwrap_or_default()
+                    } else {
+                        p.origin
+                    },
+                    backing_project_id: p
+                        .backing_project_id
+                        .or_else(|| prev.as_ref().and_then(|x| x.backing_project_id.clone())),
+                    skills: p.skills,
+                    process_contexts: p.process_contexts,
+                    allowed_tools: p.allowed_tools,
+                    model: p.model.or_else(|| prev.as_ref().and_then(|x| x.model.clone())),
+                    status: prev
+                        .as_ref()
+                        .map(|x| x.status.clone())
+                        .unwrap_or_else(|| "idle".to_string()),
+                    active_project_id: prev.as_ref().and_then(|x| x.active_project_id.clone()),
+                    last_trigger: prev
+                        .as_ref()
+                        .map(|x| x.last_trigger.clone())
+                        .unwrap_or_default(),
+                    summary: prev
+                        .as_ref()
+                        .map(|x| x.summary.clone())
+                        .unwrap_or_default(),
+                    findings: prev
+                        .as_ref()
+                        .map(|x| x.findings.clone())
+                        .unwrap_or_default(),
+                    run_count: prev.as_ref().map(|x| x.run_count).unwrap_or(0),
+                    last_updated_tick: prev
+                        .as_ref()
+                        .map(|x| x.last_updated_tick)
+                        .unwrap_or(self.event_count),
+                },
+            );
+        }
+        if !live_ids.is_empty() {
+            self.global_agents.retain(|id, _| live_ids.contains(id));
+        }
     }
 
     /// Read the active Composable Contexts currently synced into this scene engine.
@@ -2079,7 +2213,7 @@ impl IsoSceneEngine {
         placer: &mut crate::floor_layout::FloorPlacer,
         exclude_node_id: Option<&str>,
     ) {
-        const CORE_IDS: [&str; 12] = [
+        const CORE_IDS: [&str; 11] = [
             "history",
             "belt",
             "router_splitter",
@@ -2087,7 +2221,6 @@ impl IsoSceneEngine {
             "global",
             "scheduler",
             "goal_director",
-            "human_trier",
             "fluff_bin",
             "lane_q",
             "lane_unsure",
@@ -2377,21 +2510,6 @@ impl IsoSceneEngine {
             };
             self.node_anchors
                 .insert("goal_director".to_string(), IsoCoord::new(gd_x, def_gd.y, 0.0));
-        }
-        if !self.manually_dragged_nodes.contains("human_trier") {
-            let def_ht = crate::floor_layout::default_core_anchor("human_trier");
-            let gd_anchor = self
-                .node_anchors
-                .get("goal_director")
-                .copied()
-                .unwrap_or_else(|| crate::floor_layout::default_core_anchor("goal_director"));
-            let gd_bounds = crate::floor_layout::core_group_local_bounds("goal_director")
-                .at_anchor(gd_anchor);
-            let ht_x = def_ht.x.max(
-                ((gd_bounds.max_x + crate::floor_layout::CORE_OVERFLOW_GAP) / step).ceil() * step,
-            );
-            self.node_anchors
-                .insert("human_trier".to_string(), IsoCoord::new(ht_x, def_ht.y, 0.0));
         }
 
         // 2. Seed a clean `FloorPlacer` with all active core stations + all visible manually-dragged
@@ -2757,6 +2875,7 @@ impl IsoSceneEngine {
         self.pending_project_slots.clear();
         self.projects.clear();
         self.global_agents.clear();
+        self.apply_synced_agent_profiles();
         self.scheduled_tasks.clear();
         self.agent_wake_pings.clear();
         self.bin_entries.clear();
@@ -4628,35 +4747,44 @@ impl IsoSceneEngine {
                     .get(&profile_id)
                     .map(|s| s.run_count)
                     .unwrap_or(0);
-                let proj = self.ensure_project(&project_id, tick);
                 let run_count = if status == "running" {
                     prev_count + 1
                 } else {
                     prev_count.max(1)
                 };
-                proj.specialist_agents.insert(
-                    profile_id.clone(),
-                    SpecialistAgentViz {
-                        profile_id: profile_id.clone(),
-                        profile_name: profile_name.clone(),
-                        trigger: trigger.clone(),
-                        access: if access.trim().is_empty() {
-                            default_read_only_access()
-                        } else {
-                            access.clone()
+                if project_id != "*" && !project_id.trim().is_empty() {
+                    let proj = self.ensure_project(&project_id, tick);
+                    proj.specialist_agents.insert(
+                        profile_id.clone(),
+                        SpecialistAgentViz {
+                            profile_id: profile_id.clone(),
+                            profile_name: profile_name.clone(),
+                            trigger: trigger.clone(),
+                            access: if access.trim().is_empty() {
+                                default_read_only_access()
+                            } else {
+                                access.clone()
+                            },
+                            status: status.clone(),
+                            target_harness,
+                            skills: skills.clone(),
+                            summary: summary.clone(),
+                            findings: findings.clone(),
+                            run_count,
+                            last_updated_tick: tick,
                         },
-                        status: status.clone(),
-                        target_harness,
-                        skills: skills.clone(),
-                        summary: summary.clone(),
-                        findings: findings.clone(),
-                        run_count,
-                        last_updated_tick: tick,
-                    },
-                );
-                proj.last_event_note = Some(format!("agent {profile_id}: {status}"));
-                proj.last_touched_tick = tick;
+                    );
+                    proj.last_event_note = Some(format!("agent {profile_id}: {status}"));
+                    proj.last_touched_tick = tick;
+                }
 
+                let inferred_kind = if trigger.starts_with("human_trier") {
+                    "human_trier"
+                } else if trigger.starts_with("artifact_producer") {
+                    "artifact_producer"
+                } else {
+                    "specialist"
+                };
                 let entry = self
                     .global_agents
                     .entry(profile_id.clone())
@@ -4669,12 +4797,16 @@ impl IsoSceneEngine {
                         timer_interval_secs: None,
                         description: String::new(),
                         access: "read_only".to_string(),
+                        agent_kind: inferred_kind.to_string(),
+                        origin: String::new(),
+                        backing_project_id: None,
                         skills: skills.clone(),
                         process_contexts: Vec::new(),
                         allowed_tools: Vec::new(),
                         model: None,
                         status: status.clone(),
-                        active_project_id: Some(project_id.clone()),
+                        active_project_id: (project_id != "*" && !project_id.trim().is_empty())
+                            .then(|| project_id.clone()),
                         last_trigger: trigger.clone(),
                         summary: summary.clone(),
                         findings: findings.clone(),
@@ -4683,7 +4815,12 @@ impl IsoSceneEngine {
                     });
                 entry.profile_name = profile_name;
                 entry.status = status;
-                entry.active_project_id = Some(project_id);
+                if entry.agent_kind.is_empty() {
+                    entry.agent_kind = inferred_kind.to_string();
+                }
+                if project_id != "*" && !project_id.trim().is_empty() {
+                    entry.active_project_id = Some(project_id);
+                }
                 entry.last_trigger = trigger;
                 if !skills.is_empty() {
                     entry.skills = skills;
@@ -4742,6 +4879,9 @@ impl IsoSceneEngine {
                 process_contexts,
                 allowed_tools,
                 model,
+                agent_kind,
+                origin,
+                backing_project_id,
             } => {
                 if action == "deleted" {
                     self.global_agents.remove(&profile_id);
@@ -4767,6 +4907,21 @@ impl IsoSceneEngine {
                             } else {
                                 access.clone()
                             },
+                            agent_kind: if !agent_kind.is_empty() {
+                                agent_kind
+                            } else {
+                                prev.as_ref()
+                                    .map(|p| p.agent_kind.clone())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "specialist".to_string())
+                            },
+                            origin: if !origin.is_empty() {
+                                origin
+                            } else {
+                                prev.as_ref().map(|p| p.origin.clone()).unwrap_or_default()
+                            },
+                            backing_project_id: backing_project_id
+                                .or_else(|| prev.as_ref().and_then(|p| p.backing_project_id.clone())),
                             skills: skills.clone(),
                             process_contexts: process_contexts.clone(),
                             allowed_tools: allowed_tools.clone(),
@@ -4874,6 +5029,9 @@ impl IsoSceneEngine {
                         timer_interval_secs: None,
                         description: String::new(),
                         access: "read_only".to_string(),
+                        agent_kind: String::new(),
+                        origin: String::new(),
+                        backing_project_id: None,
                         skills: Vec::new(),
                         process_contexts: Vec::new(),
                         allowed_tools: Vec::new(),

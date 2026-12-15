@@ -524,7 +524,7 @@ pub enum ProjectManagerTool {
         row = 4,
         col = 0,
         mutates_stack = false,
-        desc = "Invoke a shared read-only Specialist Agent profile by `profile_id` (e.g. Lean verifier, spec enforcer, griller, or drift watcher) scoped strictly to this project; returns structured findings or work proposals directly to the Project Manager."
+        desc = "Invoke any Shared Agent Hall profile by `profile_id` — Read-Only Specialists, black-box Human Trier QA agents (`human-trier` or custom user personas), or repo-backed Artifact Producers (`videographer`, etc.) — scoped to this project; delivers structured findings, QA Feedback Packets, or verified artifacts back to the Project Manager."
     )]
     InvokeAgent,
     #[tool(
@@ -535,7 +535,7 @@ pub enum ProjectManagerTool {
         row = 4,
         col = 1,
         mutates_stack = true,
-        desc = "Create, list, or cancel durable one-shot (`after_secs`) or recurring (`interval_secs`) tasks on the Global Scheduler for this project — including pinging this project's Docking Pad, waking a shared read-only Specialist Agent, running the Human Trier QA harness (`run_human_trier`), or scheduling a user-facing Asking Question (`ask_question`) whose reply deterministically re-routes back to this Project Manager."
+        desc = "Create, list, or cancel durable one-shot (`after_secs`) or recurring (`interval_secs`) tasks on the Global Scheduler for this project — including pinging this project's Docking Pad (`ping_project`), waking any Shared Agent Hall profile (`run_agent`: Specialist, Human Trier, or Artifact Producer), or scheduling a user-facing Asking Question (`ask_question`) whose reply deterministically re-routes back to this Project Manager."
     )]
     ScheduleTask,
     #[tool(
@@ -561,23 +561,12 @@ pub enum ProjectManagerTool {
     )]
     SyncPathBetweenNodes,
     #[tool(
-        name = "dispatch_human_trier",
-        label = "trier",
-        group = Testing,
-        target = TrierSession,
-        row = 4,
-        col = 4,
-        mutates_stack = false,
-        desc = "Dispatch the Human Trier QA harness (`human_trier`) to test this project's running software like a real human (browser/GUI CUA, visual screenshots, console/network errors, CLI/HTTP flows — zero source editing) and deploy a full feedback packet straight back to this project's Docking Pad (`DOCK`) so you can decide whether changes are needed."
-    )]
-    DispatchHumanTrier,
-    #[tool(
         name = "resolve_builder_question",
         label = "ansQ",
         group = Control,
         target = BuilderWorkspace,
         row = 4,
-        col = 5,
+        col = 4,
         mutates_stack = false,
         desc = "Resolve a paused coding builder's mid-turn structured question (`request_id`): answer it directly from authoritative project KB/stack/user context (`action='answer'`), proxy the exact interactive multi-choice card to the user in Chat (`action='proxy_to_user'`), or cancel it (`action='cancel'`)."
     )]
@@ -612,7 +601,7 @@ pub enum ProjectManagerTool {
         row = 5,
         col = 2,
         mutates_stack = true,
-        desc = "Create, update, list, pause, resume, or delete a reusable read-only Specialist Agent profile on the Shared Agent Hall on ANY harness (`claude`, `agy`, `pi`, `codex`, `master`, or `native`) and ANY model, with opt-in public web & browser tools (`web_search`/`web_fetch`/`browseros`), repo inspection tools, process contexts (`project-stacks`/`schedule-self-tune`), and triggers (`on_stack_drained`). Pair with `schedule_task(target_kind='run_agent')` for continuous background research or monitoring across all quota pools."
+        desc = "Create, update, list, pause, resume, or delete a reusable Shared Agent Hall profile (`specialist`, `human_trier`, or `artifact_producer`) on ANY harness (`claude`, `agy`, `pi`, `codex`, `master`, or `native`) and ANY model, with optional `pm_context` guidance for PMs, opt-in public web & browser tools (`web_search`/`web_fetch`/`browseros`), repo inspection tools, process contexts (`project-stacks`/`schedule-self-tune`), and triggers (`on_stack_drained`). Pair with `schedule_task(target_kind='run_agent')` for continuous background research, QA, or monitoring across all quota pools."
     )]
     ManageAgentProfile,
     #[tool(
@@ -1209,7 +1198,7 @@ pub enum HumanTrierTool {
         row = 2,
         col = 2,
         mutates_stack = true,
-        desc = "Optionally schedule a follow-up check with the Project Manager (`ping_project`) or a follow-up Human Trier re-test (`run_human_trier`) on the Global Scheduler."
+        desc = "Optionally schedule a follow-up check with the Project Manager (`ping_project`) or a follow-up Human Trier re-test (`run_agent`) on the Global Scheduler."
     )]
     ScheduleWithPm,
 }
@@ -1326,7 +1315,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 34);
+        assert_eq!(ProjectManagerTool::ALL.len(), 33);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {

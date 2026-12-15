@@ -529,7 +529,7 @@ impl ProjectRegistry {
         self.store.list_leases(project_id, limit).await
     }
 
-    /// Upsert a shared global (or legacy project-scoped) read-only Specialist [`AgentProfile`] and broadcast `AgentProfileChanged`.
+    /// Upsert a shared global (or legacy project-scoped) Agent Hall [`AgentProfile`] and broadcast `AgentProfileChanged`.
     pub async fn upsert_agent_profile(&self, profile: AgentProfile) -> Result<AgentProfile> {
         self.store.upsert_agent_profile(&profile).await?;
         let _ = self.events.send(ProjectEvent::AgentProfileChanged {
@@ -537,6 +537,26 @@ impl ProjectRegistry {
             action: "upserted".to_string(),
         });
         Ok(profile)
+    }
+
+    /// Idempotently seed built-in Shared Agent Hall profiles (`human-trier`, `videographer`)
+    /// when absent from global scope (`"*"`), without overwriting operator edits or pause state.
+    /// Returns the profiles that were newly seeded.
+    pub async fn ensure_builtin_agent_profiles(&self) -> Result<Vec<AgentProfile>> {
+        let global_scope = ProjectId::new(GLOBAL_AGENT_SCOPE);
+        let mut seeded = Vec::new();
+        for profile in crate::builtin_agent_hall_profiles() {
+            if self
+                .store
+                .get_agent_profile(&global_scope, &profile.id)
+                .await?
+                .is_none()
+            {
+                let saved = self.upsert_agent_profile(profile).await?;
+                seeded.push(saved);
+            }
+        }
+        Ok(seeded)
     }
 
     /// Fetch a single [`AgentProfile`] by ID, checking `project_id` first and falling back to global `"*"` profiles.

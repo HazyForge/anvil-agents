@@ -4201,7 +4201,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                     pinnedNodeId === "lane_ops" ||
                     pinnedNodeId === "system_ops" ||
                     pinnedNodeId === "belt" ||
-                    pinnedNodeId === "human_trier" ||
+                    pinnedNodeId === "agent_hall" ||
                     pinnedNodeId === "goal_director" ||
                     pinnedNodeId === "scheduler") && (
                     <button

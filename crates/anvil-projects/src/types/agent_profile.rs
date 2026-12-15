@@ -9,8 +9,14 @@ use super::worker::{
     ContextPolicy, DEFAULT_MASTER_PAIR_SPEC, HarnessKind, LeaseAccess, lease_scope_paths_overlap,
 };
 
-/// Canonical `project_id` sentinel for shared reusable Specialist Agents hosted on the Global Agent Hall.
+/// Canonical `project_id` sentinel for shared reusable agents hosted on the Global Agent Hall.
 pub const GLOBAL_AGENT_SCOPE: &str = "*";
+
+/// Canonical built-in Agent Hall profile ID for the default black-box Human Trier QA agent.
+pub const BUILTIN_HUMAN_TRIER_PROFILE_ID: &str = "human-trier";
+
+/// Canonical built-in Agent Hall profile ID for the default repo-backed Videographer producer.
+pub const BUILTIN_VIDEOGRAPHER_PROFILE_ID: &str = "videographer";
 
 /// Canonical `project_id` sentinel for fleet-wide [`ScheduledTask`]s that fan out across all
 /// tracked projects (except any listed in `excluded_projects`).
@@ -111,30 +117,17 @@ pub enum ScheduleKind {
 pub enum ScheduleTarget {
     /// Send a Courier directly to the project's Docking Pad so the Project Manager evaluates the prompt.
     PingProject,
-    /// Wake a reusable read-only Specialist Agent scoped strictly to this `project_id`, then have
-    /// it deliver its message/proposal via Courier to the project's Docking Pad.
-    RunAgent { profile_id: String },
-    /// Wake the Human Trier QA harness scoped strictly to this `project_id` to test the running
-    /// software like a real human and deploy its feedback packet straight back to the project's
-    /// Docking Pad (`DOCK`) / PM Inbox Queue.
-    RunHumanTrier {
+    /// Wake any shared Agent Hall profile (`specialist`, `human_trier`, or `artifact_producer`)
+    /// scoped strictly to this `project_id`, then deliver its findings, Feedback Packet, or
+    /// artifact delivery packet back to the project's Docking Pad (`DOCK`).
+    RunAgent {
+        profile_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         launch_hint: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_node: Option<String>,
-        /// Optional Agent Hall Human Trier persona profile ID to run (supplies persona instructions,
-        /// origin provenance, and default harness/model/URL).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        profile_id: Option<String>,
-        /// Optional harness override (`native`, `codex`, `claude`, `agy`, `pi`, `master`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        harness_override: Option<String>,
-        /// Optional model override (any model big or small, e.g. `gpt-6-luna`, `claude-haiku-5-5`,
-        /// `gemini-3.5-flash-lite`, `gemini-4-neon-high`, `gpt-6.3-astra`, or `local/<model>`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model_override: Option<String>,
     },
     /// Deliver a scheduled asking question from this project's Project Manager into Chat
     /// (`requires_reply = true`) stamped with deterministic `asking_project_id` provenance so the
@@ -153,6 +146,18 @@ pub enum ScheduleTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_node: Option<String>,
     },
+}
+
+impl ScheduleTarget {
+    /// Construct a `RunAgent` target for an Agent Hall `profile_id` with no URL/launch overrides.
+    pub fn run_agent(profile_id: impl Into<String>) -> Self {
+        Self::RunAgent {
+            profile_id: profile_id.into(),
+            target_url: None,
+            launch_hint: None,
+            target_node: None,
+        }
+    }
 }
 
 /// Durable scheduled task managed by the Global Scheduler across one or all (`"*"`) tracked projects.
@@ -582,6 +587,11 @@ pub struct AgentProfile {
     pub name: String,
     /// Concise 1-2 line description of the agent's job so the PM knows when to invoke it.
     pub description: String,
+    /// Optional concise PM-facing usage context dynamically injected into Project Manager prompts
+    /// whenever this profile applies to that project — telling the PM when to invoke this agent,
+    /// what arguments (`target_url`, `launch_hint`, `work_id`, etc.) to pass, and what it returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pm_context: Option<String>,
     /// Focused system/job instructions defining this agent's opinionated standards, persona, and output criteria.
     pub job_instructions: String,
     /// Optional default URL when `agent_kind == HumanTrier` (e.g. `"http://127.0.0.1:8080/"`).
@@ -683,6 +693,7 @@ impl AgentProfile {
             agent_kind: AgentKind::Specialist,
             name: name.into().trim().to_string(),
             description: description.into().trim().to_string(),
+            pm_context: None,
             job_instructions: job_instructions.into().trim().to_string(),
             target_url: None,
             launch_hint: None,
@@ -870,6 +881,19 @@ impl AgentProfile {
 
     pub fn is_operator_authored(&self) -> bool {
         self.origin == AgentOrigin::Operator
+    }
+
+    /// Returns `true` when Project Manager LLMs must NOT silently overwrite, pause, or delete
+    /// this profile (covers both human-authored `Operator` and seeded `Builtin` Hall profiles).
+    pub fn is_protected_from_pm(&self) -> bool {
+        matches!(self.origin, AgentOrigin::Operator | AgentOrigin::Builtin)
+    }
+
+    pub fn with_pm_context(mut self, pm_context: impl Into<String>) -> Self {
+        let raw = pm_context.into();
+        let trimmed = raw.trim();
+        self.pm_context = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
     }
 
     /// Resolve which worker harness should execute this Specialist Agent (`None` = built-in
@@ -1147,4 +1171,37 @@ pub fn infer_specialist_harness_from_model(model: Option<&str>) -> Option<Harnes
         return Some(HarnessKind::Claude);
     }
     None
+}
+
+/// Built-in default Shared Agent Hall profiles seeded idempotently on daemon startup when absent.
+///
+/// Each built-in profile carries its own concise `pm_context` so Project Managers dynamically know
+/// when and how to invoke it without hardcoded agent-specific prompt paragraphs, and uses
+/// `AgentOrigin::Builtin` so operators can edit or pause it while PMs cannot silently overwrite it.
+pub fn builtin_agent_hall_profiles() -> Vec<AgentProfile> {
+    vec![
+        AgentProfile::new_global(
+            BUILTIN_HUMAN_TRIER_PROFILE_ID,
+            "Human Trier",
+            "Black-box exploratory QA tester — opens and uses the live app (browser/GUI CUA, multimodal vision, CLI/HTTP, zero code edits) and deploys a structured Feedback Packet to your Docking Pad.",
+            "Act as a thorough, authentic human software tester interacting strictly from the outside (never reading or editing source code). Open the live app or invoke the CLI/HTTP surface, exercise core user journeys plus messy real-world edge cases, inspect screenshots and console/network errors, log concrete reproducible observations, and deploy a full Feedback Packet to the Project Manager.",
+        )
+        .with_origin(AgentOrigin::Builtin, None)
+        .with_agent_kind(AgentKind::HumanTrier)
+        .with_pm_context(
+            "Use via `invoke_agent(profile_id=\"human-trier\", task=..., work_id=..., target_url=..., launch_hint=...)` (or schedule with `target_kind=\"run_agent\", target_agent_id=\"human-trier\"`) ONLY for live UI/UX, visual, or end-to-end user verification that automated tests cannot prove. Queue QA checkpoints with `add_todo(..., agent_name=\"human_trier\")` and NEVER pass them to `feed_builder`. Returns a structured Feedback Packet + `WorkVerificationEvidence` to `DOCK`; immediately queue & dispatch fixes for clear bugs.",
+        ),
+        AgentProfile::new_global(
+            BUILTIN_VIDEOGRAPHER_PROFILE_ID,
+            "Videographer",
+            "Produces polished app walkthroughs, product demos, and motion videos for any project using Hazy Media Suite techniques and accumulated user taste feedback.",
+            "Produce the best-looking video deliverable for the client project while strictly keeping the client repo read-only. Always read `taste-and-feedback.md` and `golden-paths.md` from `hazy-media-suite` first, rehearse interactions before capture, visually inspect key frames with `inspect_media_frame`, commit verified H.264 MP4 deliverables directly to the client project's Artifact Store, and debrief `hazy-media-suite` with what worked well and what can improve.",
+        )
+        .with_origin(AgentOrigin::Builtin, None)
+        .with_agent_kind(AgentKind::ArtifactProducer)
+        .with_backing_project(Some("hazy-media-suite".to_string()), true)
+        .with_pm_context(
+            "Use via `invoke_agent(profile_id=\"videographer\", task=..., work_id=..., target_url=..., launch_hint=..., requested_by_user=true)` whenever the user asks for a video, walkthrough, product demo, or crafted media artifact for this project. NEVER delegate creative recording to `consult_system_ops` — use System Ops ONLY to unblock missing host/env prerequisites (app server, Chromium, Playwright, FFmpeg, `hazy-media`), then hand recording back here. Delivers verified MP4s into this project's Artifact Store (shareable via `share_artifact`) and auto-debriefs `hazy-media-suite`.",
+        ),
+    ]
 }

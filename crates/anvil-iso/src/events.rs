@@ -1021,6 +1021,12 @@ pub enum VizEvent {
         allowed_tools: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        agent_kind: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        origin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backing_project_id: Option<String>,
     },
     /// Global Scheduler durable task created, updated, fired, or deleted.
     ScheduledTaskChanged {

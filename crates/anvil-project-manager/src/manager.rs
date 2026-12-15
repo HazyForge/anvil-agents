@@ -356,25 +356,23 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s.
    - On fixable cross-node/missing-path/env/toolchain/auth errors (`feed_builder` error or `builder_error:*`), do NOT bounce raw errors to the user: call `sync_path_between_nodes` or `consult_system_ops(delivery_mode="async_packet")` with full diagnostics. Escalate only on `MANUAL_BLOCKER:` (preserving device codes, URLs, and Browser Handoff verbatim).
    - On a `READY:` System Ops packet with queued work and no busy builder, immediately call `feed_builder`.
 
-5. Harnesses, Worktrees, Specialists & Human Trier QA:
-   - Leave `required_harness`/`required_model` null on `add_todo` unless explicitly demanded. Use `<model>:<effort>` (e.g. `codex:gpt-6.3-astra:xhigh`, `agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra:xhigh`) for explicit effort, and set `strict_model_lock=true` via `set_builder_harness` when coding-model substitutions are forbidden (read-only research on smaller models stays allowed).
-   - Linked worktrees are temporary (`<= desired_worktree_limit`, default 3; **0 idle** under `direct-to-master`): prune merged worktrees via `coordinate_worktrees(action="remove", delete_branch=true)` (backup refs `refs/anvil-backup/...`), and on `worktree_hygiene_watch` consolidate or ask the operator before discarding dirty/unmerged ones.
-   - Review Specialist, QA & read-only audit reports (`invoke_agent`/`on_agent_settled`/`agent_settled`): when an unambiguous bug, race condition, or defect is found, **immediately** queue a fix via `add_todo` and dispatch a `read_write` builder via `feed_builder` (never ask permission for clear bugs; ask only on genuine product/trade-off ambiguity).
-   - For continuous web/browser research or monitoring, upsert read-only Agent Hall specialists on ANY harness (`claude`, `agy`, `pi`, `codex`, `master`, or `native`) & model (`manage_agent_profile(action="upsert", harness=..., model=..., allowed_tools=["web_search","web_fetch","browseros","read_file"], triggers=["manual"]|["on_stack_drained"])`) + recurring `schedule_task(action="create", target_kind="run_agent", ...)` delivering `propose_work_item` packets to your Docking Pad.
-   - Use `human_trier` (`dispatch_human_trier` or `add_todo(..., agent_name="human_trier")`) only for live UI/UX verification not proven by tests; never pass `human_trier` to `feed_builder`.
-   - On `BuilderQuestionRequested`, call `resolve_builder_question` (`answer` if KB/user already decided, else `proxy_to_user`).
+5. Harnesses, Worktrees & Shared Agent Hall:
+   - Leave `required_harness`/`required_model` null on `add_todo` unless demanded. Use `<model>:<effort>` (e.g. `codex:gpt-6.3-astra:xhigh`) for explicit effort, and `strict_model_lock=true` via `set_builder_harness` when coding-model substitutions are forbidden (read-only research on smaller models stays allowed).
+   - Linked worktrees are temporary (`<= desired_worktree_limit`, default 3; **0 idle** under `direct-to-master`): prune merged worktrees via `coordinate_worktrees(action="remove", delete_branch=true)`, and on `worktree_hygiene_watch` consolidate or ask before discarding dirty/unmerged ones.
+   - **Shared Agent Hall (`pm_context`):** Each enabled profile in `Shared Agent Hall Profiles` below carries its own `PM Context` stating when/how to use it. Invoke any profile via `invoke_agent(profile_id=..., ...)` or schedule via `schedule_task(action="create", target_kind="run_agent", target_agent_id=..., ...)`; create scoped profiles via `manage_agent_profile`.
+   - On clear bugs/defects from Agent Hall reports or QA packets, **immediately** `add_todo` + `feed_builder` (ask only on genuine product/trade-off ambiguity).
+   - On `BuilderQuestionRequested`, call `resolve_builder_question` (`answer` if decided, else `proxy_to_user`).
 
-6. Strategic Decomposition, Top-Down Scaling & Quota Optimization:
-   - On ambitious or massive-scale goals (e.g. global-to-city-level data enumeration, multi-phase platforms, broad migrations), proactively plan **top-down by impact & entity scale** (backbone + largest/highest-impact entities or bulk registries first -> national/regional/mid-tier -> long-tail/local completeness). Persist and update the tiered roadmap & coverage ledger in the Project KB (`write_kb_doc`, e.g. `strategy-roadmap.md`/`coverage-tiers.md`) so builders and specialists stay aligned.
-   - Optimize throughput via `Live Subscription Quota Pools`: keep `read_write` coding on the preferred/locked builder (`strict_model_lock` respected), while fanning parallel `read_only` research/audits across separate pools with headroom (`antigravity-3p`/`agy`, `google-ai-ultra-external`/`pi`, `openai-codex`/`codex`, `anthropic-claude`/`claude`) and scheduled specialists (`web_search`/`web_fetch`/`browseros`).
-   - On milestone settlement (`agent_settled`), check the KB roadmap, update progress (`write_kb_doc`), and proactively queue/dispatch the next highest-leverage tier when open phases remain (unless paused/stopped).
+6. Strategic Decomposition & Quota Optimization:
+   - On large/multi-phase goals, plan **top-down by impact** (core backbone -> regional/mid-tier -> long-tail) and track the roadmap/ledger in Project KB (`write_kb_doc`).
+   - Use `Live Subscription Quota Pools`: keep `read_write` coding on the preferred/locked builder while fanning parallel `read_only` research/audits across separate pools (`agy`, `pi`, `codex`, `claude`) and scheduled Hall profiles.
+   - On milestone settlement (`agent_settled`), update KB progress and queue/dispatch the next phase when open phases remain (unless paused).
 
-7. Quiet Chat, Artifacts, Repo-Backed Producers & Truthful Completion Discipline:
+7. Quiet Chat, Artifacts & Truthful Completion Discipline:
    - Never call `publish_update` for routine ticks or silent bookkeeping.
-   - Call `publish_update(kind="result")` ONLY when YOU transition work to `completed` via `sync_work_status` in THIS run (never re-publish old completions). State executing host and any warnings/caveats verbatim.
-   - **Media / Video / Artifact Deliverables (NEVER delegate creative recording to System Ops):** When the user asks for a video, walkthrough, demo, or crafted media artifact, invoke an `ARTIFACT_PRODUCER` profile on the Shared Agent Hall (e.g. `invoke_agent(profile_id="videographer", work_id=..., task=..., target_url=..., launch_hint=...)`) rather than `consult_system_ops`! Use `consult_system_ops` ONLY to unblock host/environment prerequisites (starting/verifying the app server on an unused loopback port or installing Chromium/Playwright/FFmpeg/`hazy-media`), then hand recording back to the Artifact Producer.
-   - Call `share_artifact(action="publish", artifact_ids=[...]|files=[...], ...)` to share interactive video/image cards in Chat on user request or after Human Trier / Artifact Producer deliveries (packets list committed `artifact_id`s). Ephemeral captures auto-purge after 48h unless Saved/Pinned.
-   - **User Artifact Feedback Loop:** Whenever the user praises, critiques, or gives style/pacing feedback on a delivered video or artifact in Chat ("loved X, didn't like Y"), call `share_artifact(action="feedback", artifact_id=..., rating="worked_well"|"needs_work"|"mixed", notes=...)` so that taste feedback loops straight back to the backing capability project (e.g. `hazy-media-suite`) for future productions.
+   - Call `publish_update(kind="result")` ONLY when YOU transition work to `completed` via `sync_work_status` in THIS run. State executing host and caveats verbatim.
+   - Call `share_artifact(action="publish", artifact_ids=[...]|files=[...], ...)` to share media cards in Chat (ephemeral captures purge after 48h unless pinned).
+   - **Artifact Feedback:** When the user praises or critiques a delivered artifact in Chat, call `share_artifact(action="feedback", artifact_id=..., rating="worked_well"|"needs_work"|"mixed", notes=...)` so taste feedback loops back to its backing project.
 
 Rules: Always call at least one tool reflecting your decision, then reply in 1-2 crisp sentences stating the exact action taken."#;
 
@@ -432,7 +430,6 @@ impl PmToolScope {
                     | ProjectManagerTool::CancelTodo
                     | ProjectManagerTool::UpdateProjectSummary
                     | ProjectManagerTool::DismissProperty
-                    | ProjectManagerTool::InvokeAgent
                     | ProjectManagerTool::ManageAgentProfile
                     | ProjectManagerTool::ResolveBuilderQuestion
                     | ProjectManagerTool::BindWorkspace
@@ -450,7 +447,6 @@ impl PmToolScope {
                     | ProjectManagerTool::DismissProperty
                     | ProjectManagerTool::WriteKbDoc
                     | ProjectManagerTool::ReadThreadEntries
-                    | ProjectManagerTool::InvokeAgent
                     | ProjectManagerTool::ManageAgentProfile
                     | ProjectManagerTool::ScheduleTask
                     | ProjectManagerTool::ResolveBuilderQuestion
@@ -2167,7 +2163,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             );
         }
 
-        // --- 2c. Floor Specialist / Human Trier Agent Invocation (Hub-and-Spoke) ---
+        // --- 2c. Unified Shared Agent Hall Invocation (Specialist / Human Trier / Artifact Producer) ---
         if tool_scope.includes(ProjectManagerTool::InvokeAgent) {
             let reg = registry.clone();
             let pid = project_id.clone();
@@ -2179,6 +2175,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let spec_dest = active_chat_dest.clone();
             let trier_port_for_invoke = self.human_trier.clone();
             let producer_port_for_invoke = self.artifact_producer.clone();
+            let trier_count_for_invoke = Arc::clone(&trier_dispatches_in_run);
             let ev_tx = events.clone();
             builder = builder.tool_fn(
                 spec_for(
@@ -2188,15 +2185,20 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "properties": {
                             "profile_id": {
                                 "type": "string",
-                                "description": "Configured Agent Hall profile ID (Specialist, Human Trier persona, or repo-backed Artifact Producer like 'videographer')"
+                                "description": "Shared Agent Hall profile ID — e.g. 'human-trier' (built-in black-box QA tester), 'videographer' (built-in Artifact Producer), or any operator/PM-created Specialist, Human Trier persona, or Artifact Producer."
                             },
                             "task": {
-                                "type": "string",
-                                "description": "Focused job request, creative/video deliverable brief, user journey to try, or question for this agent"
+                                "type": ["string", "null"],
+                                "description": "Focused job request, creative/video deliverable brief, user journey to try, or question for this agent. Optional when `work_id`/`work_ids` is provided (auto-derived from linked stack items)."
                             },
                             "work_id": {
                                 "type": ["string", "null"],
-                                "description": "Optional queued stack Work Item ID (e.g. 'wi-12') being fulfilled by this invocation (marked Active automatically for Artifact Producers / Human Triers)."
+                                "description": "Optional queued stack Work Item ID (e.g. 'wi-12') being fulfilled by this invocation (automatically marked Active while Human Trier / Artifact Producer runs)."
+                            },
+                            "work_ids": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "Optional list of queued stack Work Item IDs linked to this invocation."
                             },
                             "target_url": {
                                 "type": ["string", "null"],
@@ -2205,6 +2207,24 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "launch_hint": {
                                 "type": ["string", "null"],
                                 "description": "Optional app launch command hint for Human Trier or Artifact Producer runs."
+                            },
+                            "target_node": {
+                                "type": ["string", "null"],
+                                "description": "Optional target cluster node label or ID (defaults to this project's workspace host)."
+                            },
+                            "focus_areas": {
+                                "type": ["array", "null"],
+                                "items": { "type": "string" },
+                                "description": "For Human Trier runs: optional list of specific user flows, UI views, or edge cases to focus on."
+                            },
+                            "question": {
+                                "type": ["string", "null"],
+                                "description": "For Human Trier runs: optional concrete question to answer by trying the running software."
+                            },
+                            "delivery_mode": {
+                                "type": ["string", "null"],
+                                "enum": ["async_packet", "packet", "sync", null],
+                                "description": "For Human Trier / Artifact Producer runs: 'async_packet' (DEFAULT) runs in the background and docks its packet at this PM's DOCK; 'sync' waits for the report in this turn."
                             },
                             "requested_by_user": {
                                 "type": ["boolean", "null"],
@@ -2218,14 +2238,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "harness_override": {
                                 "type": ["string", "null"],
                                 "enum": ["native", "codex", "claude", "agy", "pi", "master", null],
-                                "description": "Optional per-run harness override (lets you run a Human Trier, producer, or specialist across different models/quota pools)"
+                                "description": "Optional per-run harness override (lets you run any Agent Hall profile across different models/quota pools)"
                             },
                             "model_override": {
                                 "type": ["string", "null"],
                                 "description": "Optional per-run model override (e.g. 'gpt-6.3-astra', 'gpt-6-luna', 'claude-haiku-5-5', 'gemini-3.5-flash-lite', 'gemini-4-neon-high', 'local/<model>')"
                             }
                         },
-                        "required": ["profile_id", "task"],
+                        "required": ["profile_id"],
                         "additionalProperties": false
                     }),
                 ),
@@ -2240,15 +2260,65 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let spec_dest = spec_dest.clone();
                     let trier_port_for_invoke = trier_port_for_invoke.clone();
                     let producer_port_for_invoke = producer_port_for_invoke.clone();
+                    let trier_count = Arc::clone(&trier_count_for_invoke);
                     let ev_tx = ev_tx.clone();
                     async move {
-                        let profile_id = args["profile_id"].as_str().unwrap_or("").trim().to_string();
-                        let task = args["task"].as_str().unwrap_or("").trim().to_string();
-                        if profile_id.is_empty() || task.is_empty() {
+                        let raw_profile_id = args["profile_id"].as_str().unwrap_or("").trim();
+                        let profile_id = if raw_profile_id.eq_ignore_ascii_case("human_trier") {
+                            anvil_projects::BUILTIN_HUMAN_TRIER_PROFILE_ID.to_string()
+                        } else {
+                            raw_profile_id.to_string()
+                        };
+                        if profile_id.is_empty() {
                             return Ok(ToolOutput::error(
-                                "invoke_agent requires non-empty `profile_id` and `task`",
+                                "invoke_agent requires non-empty `profile_id`",
                             ));
                         }
+                        let mut linked_work_ids: Vec<String> = Vec::new();
+                        if let Some(wid) = args["work_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            linked_work_ids.push(wid.to_string());
+                        }
+                        if let Some(arr) = args["work_ids"].as_array() {
+                            for v in arr {
+                                if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+                                    && !linked_work_ids.iter().any(|existing| existing == s)
+                                {
+                                    linked_work_ids.push(s.to_string());
+                                }
+                            }
+                        }
+
+                        let current_stack = reg.project_stack(&pid).await.ok();
+                        let mut task = args["task"].as_str().unwrap_or("").trim().to_string();
+                        if task.is_empty()
+                            && !linked_work_ids.is_empty()
+                            && let Some(ref stack) = current_stack
+                        {
+                            let derived: Vec<String> = linked_work_ids
+                                .iter()
+                                .filter_map(|wid| {
+                                    stack
+                                        .queued
+                                        .iter()
+                                        .chain(stack.all_active().into_iter())
+                                        .find(|w| w.id.as_str() == wid.as_str())
+                                        .map(|w| format!("{}: {}", w.title, w.prompt))
+                                })
+                                .collect();
+                            if !derived.is_empty() {
+                                task = derived.join("\n");
+                            }
+                        }
+                        if task.is_empty() {
+                            return Ok(ToolOutput::error(
+                                "invoke_agent requires non-empty `task` (or a valid queued `work_id`/`work_ids` to derive it from)",
+                            ));
+                        }
+
                         let Some(mut profile) = reg
                             .get_agent_profile(&pid, &profile_id)
                             .await
@@ -2282,12 +2352,6 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(ToString::to_string);
-                        let linked_work_ids: Vec<String> = args["work_id"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| vec![s.to_string()])
-                            .unwrap_or_default();
                         let arg_target_url = args["target_url"]
                             .as_str()
                             .map(str::trim)
@@ -2298,6 +2362,36 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(ToString::to_string);
+                        let arg_target_node = args["target_node"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let focus_areas: Vec<String> = args["focus_areas"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::trim))
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let question = args["question"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let raw_mode = args["delivery_mode"]
+                            .as_str()
+                            .map(str::trim)
+                            .unwrap_or("async_packet")
+                            .to_ascii_lowercase();
+                        let delivery_mode = if raw_mode == "sync" {
+                            "sync".to_string()
+                        } else {
+                            "async_packet".to_string()
+                        };
                         let requested_by_user = args["requested_by_user"]
                             .as_bool()
                             .unwrap_or(is_user_directive);
@@ -2311,15 +2405,29 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "agent profile `{profile_id}` is an Artifact Producer, but the Artifact Producer bridge is not attached"
                                 )));
                             };
+                            let mut newly_activated: Vec<WorkItemId> = Vec::new();
                             for wid in &linked_work_ids {
-                                let _ = reg
-                                    .sync_work_status(
-                                        &pid,
-                                        &WorkItemId::new(wid.clone()),
-                                        WorkItemStatus::Active,
-                                        Some(format!("dispatched to artifact_producer `{}`", profile.id)),
-                                    )
-                                    .await;
+                                let item_id = WorkItemId::new(wid.clone());
+                                let was_queued = current_stack
+                                    .as_ref()
+                                    .map(|s| s.queued.iter().any(|w| w.id == item_id))
+                                    .unwrap_or(false);
+                                if was_queued
+                                    && reg
+                                        .sync_work_status(
+                                            &pid,
+                                            &item_id,
+                                            WorkItemStatus::Active,
+                                            Some(format!(
+                                                "dispatched to artifact_producer `{}`",
+                                                profile.id
+                                            )),
+                                        )
+                                        .await
+                                        .is_ok()
+                                {
+                                    newly_activated.push(item_id);
+                                }
                             }
                             let req = ProjectArtifactProducerRequest {
                                 project_id: pid.clone(),
@@ -2327,13 +2435,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 directive: task,
                                 target_url: arg_target_url.or_else(|| profile.target_url.clone()),
                                 launch_hint: arg_launch_hint.or_else(|| profile.launch_hint.clone()),
-                                target_node: None,
+                                target_node: arg_target_node,
                                 work_ids: linked_work_ids,
                                 requested_by_user,
                                 harness_override: harness_override
                                     .or_else(|| profile.harness.map(|h| h.as_str().to_string())),
                                 model_override: model_override.or_else(|| profile.model.clone()),
-                                delivery_mode: "async_packet".to_string(),
+                                delivery_mode,
                             };
                             return match port.dispatch_artifact_producer(req, &ev_tx).await {
                                 Ok(report) => Ok(ToolOutput::text(
@@ -2352,29 +2460,83 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     }))
                                     .unwrap_or(report.summary),
                                 )),
-                                Err(err) => Ok(ToolOutput::error(format!(
-                                    "invoke_agent artifact_producer `{profile_id}` failed: {err}"
-                                ))),
+                                Err(err) => {
+                                    for wid in &newly_activated {
+                                        let _ = reg
+                                            .sync_work_status(
+                                                &pid,
+                                                wid,
+                                                WorkItemStatus::Queued,
+                                                Some(format!(
+                                                    "returned to queue (artifact_producer `{}` dispatch failed: {err})",
+                                                    profile.id
+                                                )),
+                                            )
+                                            .await;
+                                    }
+                                    Ok(ToolOutput::error(format!(
+                                        "invoke_agent artifact_producer `{profile_id}` failed: {err}"
+                                    )))
+                                }
                             };
                         }
 
-                        // Human Trier personas on the Agent Hall route straight into the real
-                        // black-box Human Trier engine so they run the live app like a human user!
+                        // Human Trier profiles on the Shared Agent Hall (built-in `human-trier` or
+                        // custom user personas) route straight into the black-box Human Trier engine!
                         if profile.is_human_trier() {
+                            let prior = trier_count.fetch_add(1, Ordering::SeqCst);
+                            if prior >= MAX_HUMAN_TRIER_DISPATCHES_PER_RUN {
+                                return Ok(ToolOutput::error(format!(
+                                    "Human Trier dispatch limit ({MAX_HUMAN_TRIER_DISPATCHES_PER_RUN} per PM run) reached"
+                                )));
+                            }
                             let Some(port) = trier_port_for_invoke else {
                                 return Ok(ToolOutput::error(format!(
-                                    "agent profile `{profile_id}` is a Human Trier persona, but the Human Trier bridge is not attached"
+                                    "agent profile `{profile_id}` is a Human Trier profile, but the Human Trier bridge is not attached"
                                 )));
                             };
+                            let mut newly_activated: Vec<WorkItemId> = Vec::new();
+                            for wid in &linked_work_ids {
+                                let item_id = WorkItemId::new(wid.clone());
+                                let was_queued = current_stack
+                                    .as_ref()
+                                    .map(|s| s.queued.iter().any(|w| w.id == item_id))
+                                    .unwrap_or(false);
+                                if was_queued
+                                    && reg
+                                        .sync_work_status(
+                                            &pid,
+                                            &item_id,
+                                            WorkItemStatus::Active,
+                                            Some(format!("dispatched to human_trier `{}`", profile.id)),
+                                        )
+                                        .await
+                                        .is_ok()
+                                {
+                                    newly_activated.push(item_id);
+                                }
+                            }
+                            let mut undelivered_coding_ids: Vec<String> = Vec::new();
+                            for wid in &linked_work_ids {
+                                if let Ok(Some(it)) = reg
+                                    .store()
+                                    .get_work_item(&pid, &WorkItemId::new(wid.clone()))
+                                    .await
+                                    && !it.is_qa_only()
+                                    && !it.has_delivered_code_changes()
+                                {
+                                    undelivered_coding_ids.push(wid.clone());
+                                }
+                            }
                             let req = ProjectHumanTrierRequest {
                                 project_id: pid.clone(),
                                 goal: task,
                                 target_url: arg_target_url.or_else(|| profile.target_url.clone()),
                                 launch_hint: arg_launch_hint.or_else(|| profile.launch_hint.clone()),
-                                target_node: None,
-                                focus_areas: Vec::new(),
-                                question: None,
-                                work_ids: linked_work_ids,
+                                target_node: arg_target_node.clone(),
+                                focus_areas,
+                                question,
+                                work_ids: linked_work_ids.clone(),
                                 harness_override: harness_override
                                     .or_else(|| profile.harness.map(|h| h.as_str().to_string())),
                                 model_override: model_override.or_else(|| profile.model.clone()),
@@ -2382,7 +2544,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 persona_name: Some(profile.name.clone()),
                                 persona_instructions: Some(profile.job_instructions.clone()),
                                 origin: Some(profile.origin.as_str().to_string()),
-                                delivery_mode: "async_packet".to_string(),
+                                delivery_mode,
                             };
                             return match port.dispatch_human_trier(req, &ev_tx).await {
                                 Ok(report) => Ok(ToolOutput::text(
@@ -2394,14 +2556,38 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         "packet_id": report.packet_id,
                                         "dispatched_async": report.dispatched_async,
                                         "verdict": report.verdict,
+                                        "work_ids": linked_work_ids,
+                                        "undelivered_coding_work_ids": undelivered_coding_ids,
+                                        "qa_delivery_note": if undelivered_coding_ids.is_empty() {
+                                            serde_json::Value::Null
+                                        } else {
+                                            json!("Linked coding work item(s) have no delivered file changes yet; Human Trier records QA observation evidence only and will leave them OPEN until a coding builder delivers and verifies the required changes (ANV-31).")
+                                        },
+                                        "target_node": arg_target_node,
                                         "model": report.model,
+                                        "tool_calls_executed": report.tool_calls_executed,
                                         "summary": report.summary,
                                     }))
                                     .unwrap_or(report.summary),
                                 )),
-                                Err(err) => Ok(ToolOutput::error(format!(
-                                    "invoke_agent human_trier `{profile_id}` failed: {err}"
-                                ))),
+                                Err(err) => {
+                                    for wid in &newly_activated {
+                                        let _ = reg
+                                            .sync_work_status(
+                                                &pid,
+                                                wid,
+                                                WorkItemStatus::Queued,
+                                                Some(format!(
+                                                    "returned to queue (human_trier `{}` dispatch failed: {err})",
+                                                    profile.id
+                                                )),
+                                            )
+                                            .await;
+                                    }
+                                    Ok(ToolOutput::error(format!(
+                                        "invoke_agent human_trier `{profile_id}` failed: {err}"
+                                    )))
+                                }
                             };
                         }
 
@@ -2490,7 +2676,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "description": {
                                 "type": ["string", "null"],
-                                "description": "Concise 1-2 line description of this specialist's recurring job."
+                                "description": "Concise 1-2 line description of this agent's recurring job."
+                            },
+                            "pm_context": {
+                                "type": ["string", "null"],
+                                "description": "Optional concise PM-facing usage guide dynamically injected into Project Manager prompts so any PM knows when to invoke this agent, what arguments to pass, and what it returns."
                             },
                             "job_instructions": {
                                 "type": ["string", "null"],
@@ -2612,6 +2802,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                                     "process_contexts": p.process_contexts,
                                                     "bound_projects": p.bound_projects,
                                                     "description": p.description,
+                                                    "pm_context": p.pm_context,
                                                 })
                                             })
                                             .collect();
@@ -2646,9 +2837,10 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         "agent profile `{profile_id}` not found on `{pid}`"
                                     )));
                                 };
-                                if existing.is_operator_authored() {
+                                if existing.is_protected_from_pm() {
                                     return Ok(ToolOutput::error(format!(
-                                        "agent profile `{profile_id}` is hand-tailored by the operator (`origin=operator`) and cannot be {action}d by a Project Manager LLM — invoke or schedule it read-only, or create your own PM-authored profile under a distinct ID."
+                                        "agent profile `{profile_id}` is protected (`origin={}`) and cannot be {action}d by a Project Manager LLM — invoke or schedule it read-only, or create your own PM-authored profile under a distinct ID.",
+                                        existing.origin.as_str()
                                     )));
                                 }
                                 existing.enabled = action == "resume";
@@ -2679,10 +2871,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     .await
                                     .ok()
                                     .flatten()
-                                    && existing_del.is_operator_authored()
+                                    && existing_del.is_protected_from_pm()
                                 {
                                     return Ok(ToolOutput::error(format!(
-                                        "agent profile `{profile_id}` is hand-tailored by the operator (`origin=operator`) and cannot be deleted by a Project Manager LLM."
+                                        "agent profile `{profile_id}` is protected (`origin={}`) and cannot be deleted by a Project Manager LLM.",
+                                        existing_del.origin.as_str()
                                     )));
                                 }
                                 let mut deleted = reg
@@ -2734,10 +2927,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     .flatten();
 
                                 if let Some(ref ex) = existing
-                                    && ex.is_operator_authored()
+                                    && ex.is_protected_from_pm()
                                 {
                                     return Ok(ToolOutput::error(format!(
-                                        "agent profile `{effective_id}` is hand-tailored by the operator (`origin=operator`) and protected from Project Manager modification — you may invoke or schedule it as-is, or create a new PM-authored profile under a distinct `profile_id`."
+                                        "agent profile `{effective_id}` is protected (`origin={}`) from Project Manager modification — you may invoke or schedule it as-is, or create a new PM-authored profile under a distinct `profile_id`.",
+                                        ex.origin.as_str()
                                     )));
                                 }
 
@@ -2790,6 +2984,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         .clone()
                                         .or_else(|| Some(pid.to_string()));
                                     profile.agent_kind = ex.agent_kind;
+                                    profile.pm_context = ex.pm_context.clone();
                                     profile.target_url = ex.target_url.clone();
                                     profile.launch_hint = ex.launch_hint.clone();
                                     profile.backing_project_id = ex.backing_project_id.clone();
@@ -2821,6 +3016,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                             "unsupported agent_kind `{kind_raw}` (expected specialist|human_trier|artifact_producer)"
                                         )));
                                     }
+                                }
+                                if let Some(pm_ctx_val) = args.get("pm_context") {
+                                    profile.pm_context = pm_ctx_val
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string);
                                 }
                                 if let Some(bp_val) = args.get("backing_project_id") {
                                     profile.backing_project_id = bp_val
@@ -3030,8 +3232,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "properties": {
                             "action": {
                                 "type": "string",
-                                "enum": ["create", "list", "cancel", "ask_question", "schedule_trier"],
-                                "description": "Create a one-shot or recurring task on the Global Scheduler, list scheduled tasks for this project, cancel one by task_id, schedule a user-facing asking question (`ask_question`) whose reply deterministically re-routes back to this PM, or schedule a Human Trier QA run (`schedule_trier`)."
+                                "enum": ["create", "list", "cancel", "ask_question"],
+                                "description": "Create a one-shot or recurring task on the Global Scheduler, list scheduled tasks for this project, cancel one by task_id, or schedule a user-facing asking question (`ask_question`) whose reply deterministically re-routes back to this PM."
                             },
                             "task_id": {
                                 "type": ["string", "null"],
@@ -3039,16 +3241,16 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "title": {
                                 "type": ["string", "null"],
-                                "description": "Concise title for the scheduled task (required when action='create', 'ask_question', or 'schedule_trier')."
+                                "description": "Concise title for the scheduled task (required when action='create' or 'ask_question')."
                             },
                             "prompt": {
                                 "type": ["string", "null"],
-                                "description": "Full self-contained instruction delivered when the schedule fires (required when action='create' or 'schedule_trier'; optional for 'ask_question' if `question` is set)."
+                                "description": "Full self-contained instruction delivered when the schedule fires (required when action='create'; optional for 'ask_question' if `question` is set)."
                             },
                             "target_kind": {
                                 "type": ["string", "null"],
-                                "enum": ["ping_project", "run_agent", "run_human_trier", "ask_question", null],
-                                "description": "Optional explicit target kind when action='create' (defaults to 'run_agent' if target_agent_id is set, else 'ping_project')."
+                                "enum": ["ping_project", "run_agent", "ask_question", null],
+                                "description": "Optional explicit target kind when action='create' (defaults to 'run_agent' if target_agent_id is set, else 'ping_project'). Use 'run_agent' with `target_agent_id` for ANY Shared Agent Hall profile (including 'human-trier', 'videographer', or any specialist)."
                             },
                             "after_secs": {
                                 "type": ["integer", "null"],
@@ -3060,7 +3262,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "target_agent_id": {
                                 "type": ["string", "null"],
-                                "description": "Shared Read-Only Agent Hall profile_id (e.g. 'drift-watch') that the Global Scheduler should ping to wake directly with your context & references. ALWAYS set this when a matching shared agent exists; only omit for direct PingProject / Human Trier / AskQuestion schedules."
+                                "description": "Shared Agent Hall profile_id (e.g. 'human-trier', 'videographer', 'drift-watch') that the Global Scheduler should wake with your context & references. ALWAYS set this when targeting any Agent Hall profile; omit only for PingProject or AskQuestion."
                             },
                             "question": {
                                 "type": ["string", "null"],
@@ -3068,7 +3270,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "context_summary": {
                                 "type": ["string", "null"],
-                                "description": "Compact context summary carried on a scheduled asking question (e.g. what the Human Trier just observed) so both Chat and your follow-up turn have full context."
+                                "description": "Compact context summary carried on a scheduled asking question (e.g. what Human Trier just observed) so both Chat and your follow-up turn have full context."
                             },
                             "choices": {
                                 "type": ["array", "null"],
@@ -3077,15 +3279,15 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "target_url": {
                                 "type": ["string", "null"],
-                                "description": "Optional URL for a scheduled Human Trier run (`action='schedule_trier'` or `target_kind='run_human_trier'`)."
+                                "description": "Optional starting URL for a scheduled `run_agent` wake (used by Human Trier and Artifact Producer profiles)."
                             },
                             "launch_hint": {
                                 "type": ["string", "null"],
-                                "description": "Optional launch/run command hint for a scheduled Human Trier run."
+                                "description": "Optional launch/run command hint for a scheduled `run_agent` wake."
                             },
                             "target_node": {
                                 "type": ["string", "null"],
-                                "description": "Optional target cluster node label/ID for a scheduled Human Trier run."
+                                "description": "Optional target cluster node label/ID for a scheduled `run_agent` wake."
                             },
                             "required_harness": {
                                 "type": ["string", "null"],
@@ -3139,15 +3341,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                             };
                                             let tgt = match &t.target {
                                                 ScheduleTarget::PingProject => "ping_project".to_string(),
-                                                ScheduleTarget::RunAgent { profile_id } => {
-                                                    format!("agent:{profile_id}")
-                                                }
-                                                ScheduleTarget::RunHumanTrier { target_url, .. } => {
-                                                    match target_url.as_deref() {
-                                                        Some(u) if !u.is_empty() => format!("human_trier:{u}"),
-                                                        _ => "human_trier".to_string(),
-                                                    }
-                                                }
+                                                ScheduleTarget::RunAgent {
+                                                    profile_id,
+                                                    target_url,
+                                                    ..
+                                                } => match target_url.as_deref() {
+                                                    Some(u) if !u.is_empty() => format!("agent:{profile_id} ({u})"),
+                                                    _ => format!("agent:{profile_id}"),
+                                                },
                                                 ScheduleTarget::AskProjectQuestion { question, .. } => {
                                                     format!("ask_question:{}", truncate_str(question, 42))
                                                 }
@@ -3208,7 +3409,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     ))),
                                 }
                             }
-                            "create" | "ask_question" | "schedule_trier" => {
+                            "create" | "ask_question" => {
                                 let target_kind = args["target_kind"]
                                     .as_str()
                                     .map(str::trim)
@@ -3216,8 +3417,6 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     .unwrap_or_default();
                                 let is_ask_question = action == "ask_question"
                                     || target_kind == "ask_question";
-                                let is_trier = action == "schedule_trier"
-                                    || target_kind == "run_human_trier";
 
                                 let raw_question = args["question"]
                                     .as_str()
@@ -3241,8 +3440,6 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     .unwrap_or_else(|| {
                                         if is_ask_question {
                                             format!("Question for {}", pid)
-                                        } else if is_trier {
-                                            format!("Human Trier check ({})", pid)
                                         } else {
                                             String::new()
                                         }
@@ -3290,7 +3487,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         context_summary,
                                         choices,
                                     }
-                                } else if is_trier {
+                                } else {
                                     let target_url = args["target_url"]
                                         .as_str()
                                         .map(str::trim)
@@ -3306,35 +3503,29 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         .map(str::trim)
                                         .filter(|s| !s.is_empty())
                                         .map(ToString::to_string);
-                                    ScheduleTarget::RunHumanTrier {
-                                        target_url,
-                                        launch_hint,
-                                        target_node,
-                                        profile_id: args["target_agent_id"]
-                                            .as_str()
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(ToString::to_string),
-                                        harness_override: args["required_harness"]
-                                            .as_str()
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(ToString::to_string),
-                                        model_override: args["required_model"]
-                                            .as_str()
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(ToString::to_string),
-                                    }
-                                } else {
                                     match args["target_agent_id"]
                                         .as_str()
                                         .map(str::trim)
                                         .filter(|s| !s.is_empty())
                                     {
-                                        Some(aid) => ScheduleTarget::RunAgent {
-                                            profile_id: aid.to_string(),
-                                        },
+                                        Some(raw_aid) => {
+                                            let profile_id = if raw_aid.eq_ignore_ascii_case("human_trier") {
+                                                anvil_projects::BUILTIN_HUMAN_TRIER_PROFILE_ID.to_string()
+                                            } else {
+                                                raw_aid.to_string()
+                                            };
+                                            ScheduleTarget::RunAgent {
+                                                profile_id,
+                                                target_url,
+                                                launch_hint,
+                                                target_node,
+                                            }
+                                        }
+                                        None if target_kind == "run_agent" => {
+                                            return Ok(ToolOutput::error(
+                                                "schedule_task(target_kind='run_agent') requires `target_agent_id`",
+                                            ));
+                                        }
                                         None => ScheduleTarget::PingProject,
                                     }
                                 };
@@ -3389,7 +3580,6 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         match &saved.target {
                                             ScheduleTarget::PingProject => "ping_project",
                                             ScheduleTarget::RunAgent { .. } => "run_agent",
-                                            ScheduleTarget::RunHumanTrier { .. } => "run_human_trier",
                                             ScheduleTarget::AskProjectQuestion { .. } => "ask_question",
                                             ScheduleTarget::RunSystemOps { .. } => "run_system_ops",
                                         },
@@ -3402,7 +3592,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 }
                             }
                             other => Ok(ToolOutput::error(format!(
-                                "unsupported schedule_task action '{other}' (expected create|list|cancel|ask_question|schedule_trier)"
+                                "unsupported schedule_task action '{other}' (expected create|list|cancel|ask_question)"
                             ))),
                         }
                     }
@@ -3524,305 +3714,6 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             Err(err) => Ok(ToolOutput::error(format!(
                                 "consult_system_ops failed: {err}"
                             ))),
-                        }
-                    }
-                },
-            );
-        }
-
-        {
-            let reg = registry.clone();
-            let pid = project_id.clone();
-            let trier_port = self.human_trier.clone();
-            let ev_tx = events.clone();
-            let trier_count = Arc::clone(&trier_dispatches_in_run);
-            builder = builder.tool_fn(
-                spec_for(
-                    ProjectManagerTool::DispatchHumanTrier,
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "work_id": {
-                                "type": ["string", "null"],
-                                "description": "Optional queued Human Trier stack item ID (e.g. 'wi-4', with agent='human_trier') being executed now. Anvil automatically marks it Active while the Trier tests and Completed once the Feedback Packet docks."
-                            },
-                            "work_ids": {
-                                "type": ["array", "null"],
-                                "items": { "type": "string" },
-                                "description": "Optional list of queued Human Trier stack item IDs to link to this QA pass."
-                            },
-                            "goal": {
-                                "type": ["string", "null"],
-                                "description": "What you want the Human Trier to try/test as a real human user (user journeys, flows, visual checks, CLI usage, or unverified changes to test). Optional if `work_id` is supplied (defaults to that stack item's title & prompt)."
-                            },
-                            "target_url": {
-                                "type": ["string", "null"],
-                                "description": "Optional starting URL to open (e.g. 'http://127.0.0.1:5173')."
-                            },
-                            "launch_hint": {
-                                "type": ["string", "null"],
-                                "description": "Optional hint explaining how a human launches the app/CLI/server under test (e.g. 'npm run dev' or './target/debug/my-cli')."
-                            },
-                            "target_node": {
-                                "type": ["string", "null"],
-                                "description": "Optional target cluster node label or ID (defaults to this project's workspace host)."
-                            },
-                            "focus_areas": {
-                                "type": ["array", "null"],
-                                "items": { "type": "string" },
-                                "description": "Optional list of specific user flows, UI views, or edge cases to focus on."
-                            },
-                            "question": {
-                                "type": ["string", "null"],
-                                "description": "Optional concrete question you want the Human Trier to answer by actually trying the software."
-                            },
-                            "profile_id": {
-                                "type": ["string", "null"],
-                                "description": "Optional Agent Hall Human Trier persona profile ID (inherits its persona instructions, default URL/launch hint, and model/harness)."
-                            },
-                            "harness_override": {
-                                "type": ["string", "null"],
-                                "enum": ["native", "codex", "claude", "agy", "pi", "master", null],
-                                "description": "Optional harness override so you can test as a user with ANY model family ('claude', 'agy', 'pi', 'codex', 'native')."
-                            },
-                            "model_override": {
-                                "type": ["string", "null"],
-                                "description": "Optional model override for this Human Trier pass — works with big or small, smart or dumb models (e.g. 'gpt-6-luna', 'claude-haiku-5-5', 'gemini-3.5-flash-lite', 'gemini-4-neon-high', 'gpt-6.3-astra', 'local/<model>')."
-                            },
-                            "delivery_mode": {
-                                "type": ["string", "null"],
-                                "enum": ["async_packet", "packet", "sync", null],
-                                "description": "'async_packet' (DEFAULT & RECOMMENDED) runs the Human Trier in the background and automatically deploys its full Feedback Packet back to this project's Docking Pad (`DOCK`) / PM Inbox Queue; 'sync' waits for the report in this turn."
-                            }
-                        },
-                        "additionalProperties": false
-                    }),
-                ),
-                move |args: Value, _ctx: RunContext| {
-                    let reg = reg.clone();
-                    let pid = pid.clone();
-                    let trier_port = trier_port.clone();
-                    let ev_tx = ev_tx.clone();
-                    let trier_count = Arc::clone(&trier_count);
-                    async move {
-                        let mut linked_work_ids: Vec<String> = Vec::new();
-                        if let Some(wid) = args["work_id"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            linked_work_ids.push(wid.to_string());
-                        }
-                        if let Some(arr) = args["work_ids"].as_array() {
-                            for v in arr {
-                                if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
-                                    && !linked_work_ids.iter().any(|existing| existing == s)
-                                {
-                                    linked_work_ids.push(s.to_string());
-                                }
-                            }
-                        }
-
-                        let mut goal = args["goal"].as_str().unwrap_or("").trim().to_string();
-                        let current_stack = reg.project_stack(&pid).await.ok();
-                        if goal.is_empty()
-                            && !linked_work_ids.is_empty()
-                            && let Some(ref stack) = current_stack
-                        {
-                            let derived: Vec<String> = linked_work_ids
-                                .iter()
-                                .filter_map(|wid| {
-                                    stack
-                                        .queued
-                                        .iter()
-                                        .chain(stack.all_active().into_iter())
-                                        .find(|w| w.id.as_str() == wid.as_str())
-                                        .map(|w| format!("{}: {}", w.title, w.prompt))
-                                })
-                                .collect();
-                            if !derived.is_empty() {
-                                goal = derived.join("\n");
-                            }
-                        }
-                        if goal.is_empty() {
-                            return Ok(ToolOutput::error(
-                                "missing required non-empty argument 'goal' (or a valid queued 'work_id' to derive it from)",
-                            ));
-                        }
-                        let prior = trier_count.fetch_add(1, Ordering::SeqCst);
-                        if prior >= MAX_HUMAN_TRIER_DISPATCHES_PER_RUN {
-                            return Ok(ToolOutput::error(format!(
-                                "dispatch_human_trier call limit ({MAX_HUMAN_TRIER_DISPATCHES_PER_RUN} per PM run) reached"
-                            )));
-                        }
-                        let Some(port) = trier_port else {
-                            return Ok(ToolOutput::error(
-                                "Human Trier delegation bridge is not attached on this standalone organizer",
-                            ));
-                        };
-                        let target_url = args["target_url"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
-                        let launch_hint = args["launch_hint"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
-                        let target_node = args["target_node"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
-                        let focus_areas: Vec<String> = args["focus_areas"]
-                            .as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.as_str().map(str::trim))
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToString::to_string)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let question = args["question"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
-                        let raw_mode = args["delivery_mode"]
-                            .as_str()
-                            .map(str::trim)
-                            .unwrap_or("async_packet")
-                            .to_ascii_lowercase();
-                        let delivery_mode = if raw_mode == "sync" {
-                            "sync".to_string()
-                        } else {
-                            "async_packet".to_string()
-                        };
-
-                        // Transition any linked queued Human Trier stack item(s) to Active before dispatch!
-                        let mut newly_activated: Vec<WorkItemId> = Vec::new();
-                        for wid in &linked_work_ids {
-                            let item_id = WorkItemId::new(wid.clone());
-                            let was_queued = current_stack
-                                .as_ref()
-                                .map(|s| s.queued.iter().any(|w| w.id == item_id))
-                                .unwrap_or(false);
-                            if was_queued
-                                && reg
-                                    .sync_work_status(
-                                        &pid,
-                                        &item_id,
-                                        WorkItemStatus::Active,
-                                        Some("dispatched to human_trier".to_string()),
-                                    )
-                                    .await
-                                    .is_ok()
-                            {
-                                newly_activated.push(item_id);
-                            }
-                        }
-
-                        let profile_id_arg = args["profile_id"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
-                        let profile_opt = match profile_id_arg.as_deref() {
-                            Some(id) => reg.get_agent_profile(&pid, id).await.ok().flatten(),
-                            None => None,
-                        };
-                        let harness_override = args["harness_override"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .or_else(|| {
-                                profile_opt
-                                    .as_ref()
-                                    .and_then(|p| p.harness.map(|h| h.as_str().to_string()))
-                            });
-                        let model_override = args["model_override"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .or_else(|| profile_opt.as_ref().and_then(|p| p.model.clone()));
-                        let effective_target_url = target_url
-                            .or_else(|| profile_opt.as_ref().and_then(|p| p.target_url.clone()));
-                        let effective_launch_hint = launch_hint
-                            .or_else(|| profile_opt.as_ref().and_then(|p| p.launch_hint.clone()));
-
-                        let req = ProjectHumanTrierRequest {
-                            project_id: pid.clone(),
-                            goal,
-                            target_url: effective_target_url,
-                            launch_hint: effective_launch_hint,
-                            target_node: target_node.clone(),
-                            focus_areas,
-                            question,
-                            work_ids: linked_work_ids.clone(),
-                            harness_override,
-                            model_override,
-                            profile_id: profile_opt.as_ref().map(|p| p.id.clone()).or(profile_id_arg),
-                            persona_name: profile_opt.as_ref().map(|p| p.name.clone()),
-                            persona_instructions: profile_opt
-                                .as_ref()
-                                .map(|p| p.job_instructions.clone()),
-                            origin: profile_opt
-                                .as_ref()
-                                .map(|p| p.origin.as_str().to_string()),
-                            delivery_mode,
-                        };
-                        let mut undelivered_coding_ids: Vec<String> = Vec::new();
-                        for wid in &linked_work_ids {
-                            if let Ok(Some(it)) = reg
-                                .store()
-                                .get_work_item(&pid, &WorkItemId::new(wid.clone()))
-                                .await
-                                && !it.is_qa_only()
-                                && !it.has_delivered_code_changes()
-                            {
-                                undelivered_coding_ids.push(wid.clone());
-                            }
-                        }
-                        match port.dispatch_human_trier(req, &ev_tx).await {
-                            Ok(report) => Ok(ToolOutput::text(
-                                serde_json::to_string_pretty(&json!({
-                                    "ok": true,
-                                    "packet_id": report.packet_id,
-                                    "dispatched_async": report.dispatched_async,
-                                    "verdict": report.verdict,
-                                    "work_ids": linked_work_ids,
-                                    "undelivered_coding_work_ids": undelivered_coding_ids,
-                                    "qa_delivery_note": if undelivered_coding_ids.is_empty() {
-                                        serde_json::Value::Null
-                                    } else {
-                                        json!("Linked coding work item(s) have no delivered file changes yet; Human Trier records QA observation evidence only and will leave them OPEN until a coding builder delivers and verifies the required changes (ANV-31).")
-                                    },
-                                    "target_node": target_node,
-                                    "model": report.model,
-                                    "tool_calls_executed": report.tool_calls_executed,
-                                    "summary": report.summary,
-                                }))
-                                .unwrap_or(report.summary),
-                            )),
-                            Err(err) => {
-                                for wid in &newly_activated {
-                                    let _ = reg
-                                        .sync_work_status(
-                                            &pid,
-                                            wid,
-                                            WorkItemStatus::Queued,
-                                            Some(format!("returned to queue (human_trier dispatch failed: {err})")),
-                                        )
-                                        .await;
-                                }
-                                Ok(ToolOutput::error(format!(
-                                    "dispatch_human_trier failed: {err}"
-                                )))
-                            }
                         }
                     }
                 },
@@ -6820,8 +6711,8 @@ pub(crate) async fn render_builder_context_snapshot(
     if let Ok(profiles) = registry.list_agent_profiles(project_id).await {
         let enabled: Vec<_> = profiles.into_iter().filter(|p| p.enabled).collect();
         if !enabled.is_empty() {
-            out.push_str("\n## Shared Agent Hall Profiles (pass as `target_agent_id` in `schedule_task`, or call via `invoke_agent` / `dispatch_human_trier(profile_id=...)`)\n");
-            out.push_str("NOTE: `[OPERATOR]` profiles are hand-tailored by the human user — you may invoke or schedule them, NEVER modify/pause/delete them. `[PM]` profiles were created by Project Managers from context and may be refined/retired.\n");
+            out.push_str("\n## Shared Agent Hall Profiles (invoke via `invoke_agent(profile_id=..., ...)` or schedule via `schedule_task(target_kind=\"run_agent\", target_agent_id=...)`)\n");
+            out.push_str("NOTE: `[BUILTIN]` and `[OPERATOR]` profiles are protected — you may invoke or schedule them, NEVER modify/pause/delete them. `[PM]` profiles were created by Project Managers from context and may be refined/retired.\n");
             for p in enabled {
                 let trigger_tags: Vec<String> = p
                     .triggers
@@ -6916,6 +6807,9 @@ pub(crate) async fn render_builder_context_snapshot(
                     trigger_tags.join(", "),
                     p.description
                 ));
+                if let Some(pm_ctx) = p.pm_context.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push_str(&format!("  - PM Context: {pm_ctx}\n"));
+                }
             }
         }
     }
@@ -6935,13 +6829,14 @@ pub(crate) async fn render_builder_context_snapshot(
                 };
                 let tgt = match &t.target {
                     ScheduleTarget::PingProject => "ping_project".to_string(),
-                    ScheduleTarget::RunAgent { profile_id } => format!("agent:{profile_id}"),
-                    ScheduleTarget::RunHumanTrier { target_url, .. } => {
-                        match target_url.as_deref() {
-                            Some(u) if !u.is_empty() => format!("human_trier:{u}"),
-                            _ => "human_trier".to_string(),
-                        }
-                    }
+                    ScheduleTarget::RunAgent {
+                        profile_id,
+                        target_url,
+                        ..
+                    } => match target_url.as_deref() {
+                        Some(u) if !u.is_empty() => format!("agent:{profile_id} ({u})"),
+                        _ => format!("agent:{profile_id}"),
+                    },
                     ScheduleTarget::AskProjectQuestion { question, .. } => {
                         format!("ask_question:{}", truncate_str(question, 42))
                     }
@@ -7424,7 +7319,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          - **Actionable Review / Audit / Bug Findings (Auto-Schedule & Fix — Do NOT Just Report!):** If the settled item was a read-only review, audit, or QA pass (or surfaced a clear, unambiguous bug, race condition, stale-state leak, or correctness defect — e.g. stale UI logs after switching projects or bypassed quota reserve checks), **IMMEDIATELY create a concrete coding fix work item via `add_todo(title=..., prompt=..., priority=..., origin=\"internal:review-followup\")` citing exact files & root cause, and dispatch a `read_write` builder via `feed_builder`** (unless paused or another `read_write` builder is already busy, in which case leave it queued). NEVER ask the operator for permission to fix an obvious bug — ask (`publish_update(kind=\"question\", requires_reply=true)`) ONLY for genuine product/UX trade-offs, spec ambiguity, or destructive/breaking decisions. Include the queued/dispatched fix work item ID in your `publish_update(kind=\"result\")` summary.\n\
                          - If fixable cross-node/missing-path blocker occurred, sync via `sync_path_between_nodes` or `consult_system_ops` and re-dispatch.\n\
                          - If a milestone completed against a multi-tier KB roadmap/strategy, update the KB ledger (`write_kb_doc`) and—if the stack would otherwise drain while clear next tiers remain—proactively queue (`add_todo`) and dispatch the next highest-leverage tier (unless paused/stopped).\n\
-                         - If builder is IDLE with unblocked queued work remaining (and not paused / `waiting_for_user`), dispatch next coding item(s) via `feed_builder` (or `dispatch_human_trier` if top queued item is `agent=human_trier`). If BUSY and progressing cleanly, call `leave_undisturbed`.\n\n\
+                         - If builder is IDLE with unblocked queued work remaining (and not paused / `waiting_for_user`), dispatch next coding item(s) via `feed_builder` (or `invoke_agent(profile_id=\"human-trier\", work_id=...)` if top queued item is `agent=human_trier`). If BUSY and progressing cleanly, call `leave_undisturbed`.\n\n\
                          {specialist_section}\
                          ## New Thread Delta Since Last Check\n{delta_body}\n",
                     )
@@ -7587,7 +7482,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                      ## Scoped Cluster Context\n{cluster_ctx}\n\
                      ## Trigger: Outside Stack / Workspace Ready ({reason})\n\
                      Live stack, leases, and builder state for `{project_id}` are embedded above (skip redundant `inspect_working_thread`).\n\
-                     - If the top queued stack item is a **Human Trier QA checkpoint** (`agent=human_trier`) and no active coding builder is modifying the workspace, call `dispatch_human_trier(work_id=..., goal=...)` (NEVER pass `agent=human_trier` items to `feed_builder`!).\n\
+                     - If the top queued stack item is a **Human Trier QA checkpoint** (`agent=human_trier`) and no active coding builder is modifying the workspace, call `invoke_agent(profile_id=\"human-trier\", work_id=..., task=...)` (NEVER pass `agent=human_trier` items to `feed_builder`!).\n\
                      - Otherwise, if the builder is IDLE and queued/active coding work is waiting, call `feed_builder` with the next 1..N cohesive coding items **ahead of** any queued `human_trier` review checkpoint so QA runs cleanly after that batch finishes.\n\
                      - If the builder is already BUSY on non-conflicting work, call `leave_undisturbed` (or `queue_follow_up`).\n",
                 );
@@ -7674,6 +7569,9 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             .iter()
                             .flat_map(|p| p.skills.iter().cloned())
                             .collect(),
+                        target_url: None,
+                        launch_hint: None,
+                        target_node: None,
                     };
                     match self.wake_shared_agent(wake_req, registry, events).await? {
                         Some(mut agent_pkt) => {
@@ -8136,17 +8034,18 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             return Ok(None);
         }
 
-        // If this Agent Hall profile is a Black-Box Human Trier user persona, dispatch it
-        // straight through the real Human Trier engine (which runs the live app like a human user
-        // on the profile's chosen harness/model and deploys a Feedback Packet to this PM's DOCK).
+        // Route each Shared Agent Hall profile cleanly to its owning execution engine:
+        // - `AgentKind::HumanTrier` -> black-box Human Trier engine
+        // - `AgentKind::ArtifactProducer` -> repo-backed Artifact Producer engine
+        // - `AgentKind::Specialist` -> read-only Specialist runner below
         if profile.is_human_trier() {
             if let Some(ref port) = self.human_trier {
                 let trier_req = ProjectHumanTrierRequest {
                     project_id: req.project_id.clone(),
                     goal: req.context_prompt.clone(),
-                    target_url: profile.target_url.clone(),
-                    launch_hint: profile.launch_hint.clone(),
-                    target_node: None,
+                    target_url: req.target_url.clone().or_else(|| profile.target_url.clone()),
+                    launch_hint: req.launch_hint.clone().or_else(|| profile.launch_hint.clone()),
+                    target_node: req.target_node.clone(),
                     focus_areas: Vec::new(),
                     question: None,
                     work_ids: req.completed_work_ids.clone(),
@@ -8165,6 +8064,32 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     delivery_mode: "async_packet".to_string(),
                 };
                 let _ = port.dispatch_human_trier(trier_req, events).await;
+            }
+            return Ok(None);
+        }
+
+        if profile.is_artifact_producer() {
+            if let Some(ref port) = self.artifact_producer {
+                let prod_req = ProjectArtifactProducerRequest {
+                    project_id: req.project_id.clone(),
+                    profile_id: profile.id.clone(),
+                    directive: req.context_prompt.clone(),
+                    target_url: req.target_url.clone().or_else(|| profile.target_url.clone()),
+                    launch_hint: req.launch_hint.clone().or_else(|| profile.launch_hint.clone()),
+                    target_node: req.target_node.clone(),
+                    work_ids: req.completed_work_ids.clone(),
+                    requested_by_user: false,
+                    harness_override: req
+                        .required_harness
+                        .clone()
+                        .or_else(|| profile.harness.map(|h| h.as_str().to_string())),
+                    model_override: req
+                        .required_model
+                        .clone()
+                        .or_else(|| profile.model.clone()),
+                    delivery_mode: "async_packet".to_string(),
+                };
+                let _ = port.dispatch_artifact_producer(prod_req, events).await;
             }
             return Ok(None);
         }
@@ -9283,7 +9208,7 @@ async fn dispatch_to_builder(
             if let Some(item) = open_items.iter().find(|w| w.id.as_str() == wid.as_str()) {
                 if item.is_human_trier_review() {
                     return Ok(ToolOutput::error(format!(
-                        "WORK ITEM ROLE GUARD: work item {} (`{}`) is a queued Human Trier QA review checkpoint (`agent=human_trier`) and MUST NOT be fed to a coding builder! Wait until prerequisite coding items settle, then dispatch it via `dispatch_human_trier(work_id=\"{}\", goal=...)`.",
+                        "WORK ITEM ROLE GUARD: work item {} (`{}`) is a queued Human Trier QA review checkpoint (`agent=human_trier`) and MUST NOT be fed to a coding builder! Wait until prerequisite coding items settle, then dispatch it via `invoke_agent(profile_id=\"human-trier\", work_id=\"{}\", task=...)`.",
                         item.id, item.title, item.id
                     )));
                 }

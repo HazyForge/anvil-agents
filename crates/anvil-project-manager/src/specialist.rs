@@ -2513,7 +2513,7 @@ where
                             "scope violation: cannot tune a schedule belonging to another project",
                         ));
                     }
-                    if let ScheduleTarget::RunAgent { ref profile_id } = task.target
+                    if let ScheduleTarget::RunAgent { ref profile_id, .. } = task.target
                         && profile_id != &prof_id_check
                     {
                         return Ok(ToolOutput::error(

@@ -3016,6 +3016,9 @@ fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
             "propose_work_item".into(),
         ],
         model: Some("gpt-6.2-sol".into()),
+        agent_kind: "specialist".into(),
+        origin: "operator".into(),
+        backing_project_id: None,
     });
     // Phase 1: PM registers scheduled task in the Global Scheduler targeting `post-batch-griller`
     engine.apply(anvil_iso::VizEvent::ScheduledTaskChanged {
@@ -3216,6 +3219,9 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
             "propose_work_item".into(),
         ],
         model: Some("gpt-6.2-sol".into()),
+        agent_kind: "specialist".into(),
+        origin: "operator".into(),
+        backing_project_id: None,
     });
     engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
         project_id: "*".into(),
@@ -3232,6 +3238,9 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
         process_contexts: vec![],
         allowed_tools: vec!["git_diff".into(), "read_file".into()],
         model: Some("gpt-6.2-sol".into()),
+        agent_kind: "specialist".into(),
+        origin: "operator".into(),
+        backing_project_id: None,
     });
     engine.apply(anvil_iso::VizEvent::SpecialistAgentUpdated {
         project_id: "pulse-flags".into(),
@@ -3484,6 +3493,9 @@ fn shared_agent_hall_renders_distinct_personas_nameplates_wider_spacing_and_self
         process_contexts: vec![],
         allowed_tools: vec!["git_diff".into(), "read_file".into()],
         model: None,
+        agent_kind: "specialist".into(),
+        origin: "operator".into(),
+        backing_project_id: None,
     });
     engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
         project_id: "*".into(),
@@ -3500,6 +3512,9 @@ fn shared_agent_hall_renders_distinct_personas_nameplates_wider_spacing_and_self
         process_contexts: vec![],
         allowed_tools: vec!["git_diff".into(), "read_file".into()],
         model: None,
+        agent_kind: "specialist".into(),
+        origin: "operator".into(),
+        backing_project_id: None,
     });
     engine.apply(anvil_iso::VizEvent::ScheduledTaskChanged {
         task_id: "sched-tune-1".into(),
@@ -3630,6 +3645,9 @@ fn process_contexts_auto_expose_ask_pm_tool_and_nonblocking_ro_pm_side_thread_po
         process_contexts: vec!["project-stacks".into(), "pm-confer".into()],
         allowed_tools: vec!["git_diff".into(), "read_file".into()],
         model: None,
+        agent_kind: "specialist".into(),
+        origin: "operator".into(),
+        backing_project_id: None,
     });
     // Agent B attaches ONLY `project-stacks` (context-only, 0 auto tools!)
     engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
@@ -3647,6 +3665,9 @@ fn process_contexts_auto_expose_ask_pm_tool_and_nonblocking_ro_pm_side_thread_po
         process_contexts: vec!["project-stacks".into()],
         allowed_tools: vec!["git_diff".into(), "read_file".into()],
         model: None,
+        agent_kind: "specialist".into(),
+        origin: "operator".into(),
+        backing_project_id: None,
     });
     // Simultaneous non-blocking RO·PM side-thread consultation runs WHILE working PM inbox is busy!
     engine.apply(anvil_iso::VizEvent::PmInboxUpdated {
@@ -4588,6 +4609,9 @@ fn composable_contexts_hub_renders_slabs_truthful_wires_overrides_and_zero_overl
         process_contexts: vec![],
         allowed_tools: vec![],
         model: None,
+        agent_kind: "specialist".into(),
+        origin: "operator".into(),
+        backing_project_id: None,
     });
 
     // 1. With no composable contexts configured, contexts_hub stays absent (clean floor).
@@ -5144,7 +5168,7 @@ fn multi_node_project_renders_equivalent_platform_islands_with_mounted_workers_a
 }
 
 #[test]
-fn human_trier_station_renders_eleven_tool_board_pm_beam_and_feedback_dock_parcel() {
+fn unified_agent_hall_hosts_human_trier_and_videographer_with_no_standalone_trier_station() {
     let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
         .expect("parse embedded library and redraw");
 
@@ -5167,6 +5191,44 @@ fn human_trier_station_renders_eleven_tool_board_pm_beam_and_feedback_dock_parce
             agent_name: "human_trier".into(),
         }
     );
+    engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
+        project_id: "*".into(),
+        profile_id: "human-trier".into(),
+        profile_name: "Human Trier".into(),
+        enabled: true,
+        action: "upserted".into(),
+        has_stack_drained_listener: false,
+        has_agent_settled_listener: false,
+        timer_interval_secs: None,
+        description: "Black-box exploratory QA tester".into(),
+        access: "read_only".into(),
+        skills: vec![],
+        process_contexts: vec![],
+        allowed_tools: vec![],
+        model: None,
+        agent_kind: "human_trier".into(),
+        origin: "builtin".into(),
+        backing_project_id: None,
+    });
+    engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
+        project_id: "*".into(),
+        profile_id: "videographer".into(),
+        profile_name: "Videographer".into(),
+        enabled: true,
+        action: "upserted".into(),
+        has_stack_drained_listener: false,
+        has_agent_settled_listener: false,
+        timer_interval_secs: None,
+        description: "Produces polished app walkthrough videos".into(),
+        access: "read_only".into(),
+        skills: vec![],
+        process_contexts: vec![],
+        allowed_tools: vec![],
+        model: None,
+        agent_kind: "artifact_producer".into(),
+        origin: "builtin".into(),
+        backing_project_id: Some("hazy-media-suite".into()),
+    });
     iso_emit!(
         engine,
         ProjectToolCallStarted {
@@ -5174,8 +5236,8 @@ fn human_trier_station_renders_eleven_tool_board_pm_beam_and_feedback_dock_parce
             tool_call_id: "tc-trier-1".into(),
             burst_id: "b-trier".into(),
             project_id: "hazy-chat".into(),
-            tool_name: "dispatch_human_trier".into(),
-            arguments_summary: "{\"goal\":\"test mobile layout\"}".into(),
+            tool_name: "invoke_agent".into(),
+            arguments_summary: "{\"profile_id\":\"human-trier\",\"task\":\"test mobile layout\"}".into(),
         }
     );
     iso_emit!(
@@ -5184,7 +5246,7 @@ fn human_trier_station_renders_eleven_tool_board_pm_beam_and_feedback_dock_parce
             signal_id: "trier-pkt-iso1".into(),
             project_id: "hazy-chat".into(),
             source_kind: "human_trier".into(),
-            source_id: "trier-pkt-iso1".into(),
+            source_id: "human-trier".into(),
             source_label: "Human Trier (issues_found)".into(),
             trigger_reason: "human_trier:issues_found".into(),
             summary: "Found clipped Send button at 390px viewport".into(),
@@ -5195,59 +5257,62 @@ fn human_trier_station_renders_eleven_tool_board_pm_beam_and_feedback_dock_parce
 
     let scene = engine.render_scene();
 
-    // 1. Dedicated draggable `human_trier` station exists with non-overlapping bounds!
-    let trier_node = scene
+    // 1. Standalone `human_trier` station is consolidated into `agent_hall`!
+    assert!(
+        !scene.nodes.iter().any(|n| n.node_id == "human_trier"),
+        "standalone human_trier station must be removed once folded into Shared Agent Hall"
+    );
+    let hall_node = scene
         .nodes
         .iter()
-        .find(|n| n.node_id == "human_trier")
-        .expect("human_trier station must exist");
+        .find(|n| n.node_id == "agent_hall")
+        .expect("agent_hall must exist");
     for other in &scene.nodes {
-        if other.node_id == "human_trier" {
+        if other.node_id == "agent_hall" {
             continue;
         }
         assert!(
-            !trier_node.bounds.intersects_xy(&other.bounds, 0.2),
-            "human_trier ({:?}) must not overlap {} ({:?})",
-            trier_node.bounds,
+            !hall_node.bounds.intersects_xy(&other.bounds, 0.2),
+            "agent_hall ({:?}) must not overlap {} ({:?})",
+            hall_node.bounds,
             other.node_id,
             other.bounds
         );
     }
 
-    assert!(
-        scene
-            .building_models
-            .iter()
-            .any(|b| b.id == "human_trier" && b.target_id == "human_trier")
-    );
-
-    // 2. All 11 HumanTrierTool cubes render on `ftool_deck_human_trier`!
-    for tool in anvil_tools::HumanTrierTool::CATALOG {
-        let expected_id = format!("ftool_human_trier_{}", tool.name);
-        assert!(
-            scene.primitives.iter().any(|p| matches!(
-                p,
-                anvil_iso::RenderPrimitive::Box { id, .. } if id == &expected_id
-            )),
-            "expected Human Trier tool cube `{expected_id}` on station tool board"
-        );
-    }
-
-    // 3. PM `dispatch_human_trier` tool cube & Human Trier -> PM Docking Pad return arc render!
+    // 2. Both built-in bays (`human-trier` and `videographer`) render inside `agent_hall`!
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Box { id, .. } if id == "ptool_hazy-chat_dispatch_human_trier"
+        anvil_iso::RenderPrimitive::Box { id, .. } if id == "spec_bay_global_human-trier"
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
-        anvil_iso::RenderPrimitive::Connector { id, .. } if id == "conn_human_trier_to_dock_hazy-chat"
+        anvil_iso::RenderPrimitive::Box { id, .. } if id == "spec_bay_global_videographer"
+    )));
+
+    // 3. Human Trier feedback packet departs from `agent_hall` via Packet Courier Bot to `DOCK`!
+    assert!(
+        scene.courier_missions.iter().any(|m| {
+            m.project_id == "hazy-chat"
+                && m.source_kind == "human_trier"
+                && m.source_id == "human-trier"
+                && m.origin.x >= hall_node.bounds.min_x
+                && m.origin.x <= hall_node.bounds.max_x
+        }),
+        "expected Human Trier courier mission departing from agent_hall: {:?}",
+        scene.courier_missions
+    );
+
+    // 4. Unified PM `invoke_agent` cube & docked TRIER parcel & Orange QA work item render!
+    assert!(scene.primitives.iter().any(|p| matches!(
+        p,
+        anvil_iso::RenderPrimitive::Box { id, .. } if id == "ptool_hazy-chat_invoke_agent"
     )));
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box { id, face_label: Some(lbl), .. }
             if id == "pdock_pkt_hazy-chat" && lbl == "TRIER"
     )));
-    // 4. Queued Human Trier stack review item renders in distinct Orange palette with `wi-3 QA` label!
     assert!(scene.primitives.iter().any(|p| matches!(
         p,
         anvil_iso::RenderPrimitive::Box {
@@ -6016,6 +6081,9 @@ fn compound_spacing_engine_keeps_six_multi_node_multi_builder_projects_and_core_
             process_contexts: vec![],
             allowed_tools: vec![],
             model: None,
+            agent_kind: "specialist".into(),
+            origin: "operator".into(),
+            backing_project_id: None,
         });
     }
 

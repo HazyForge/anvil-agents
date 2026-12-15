@@ -1912,7 +1912,7 @@ async fn schedule_task_persists_one_shot_and_interval_and_hard_enforces_harness_
     ));
     assert!(matches!(
         &recurring.target,
-        anvil_projects::ScheduleTarget::RunAgent { profile_id } if profile_id == "drift-watch"
+        anvil_projects::ScheduleTarget::RunAgent { profile_id, .. } if profile_id == "drift-watch"
     ));
 
     // 2. Verify tool call results proved Rust hard-rejected wrong harness & wrong model, then accepted exact match!
@@ -2251,6 +2251,9 @@ async fn wake_shared_agent_returns_none_and_skips_pm_delivery_on_quiet_noop() {
                 required_harness: Some("agy".into()),
                 required_model: Some("gemini-4-neon-high".into()),
                 skills: vec!["grill-me".into()],
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
             },
             &registry,
             &ev_tx,
@@ -2340,9 +2343,7 @@ async fn shared_agent_self_tunes_overly_frequent_calling_schedule_via_tune_sched
         "Impatient 15s Grill-Me Check",
         "Check readiness for grill-me review.",
         15,
-        anvil_projects::ScheduleTarget::RunAgent {
-            profile_id: "grill-me-scout".into(),
-        },
+        anvil_projects::ScheduleTarget::run_agent("grill-me-scout"),
     );
     sched.fire_count = 2;
     sched.consecutive_noops = 1;
@@ -2404,6 +2405,9 @@ async fn shared_agent_self_tunes_overly_frequent_calling_schedule_via_tune_sched
                 required_harness: Some("agy".into()),
                 required_model: Some("gemini-4-neon-high".into()),
                 skills: vec!["grill-me".into()],
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
             },
             &registry,
             &ev_tx,
@@ -2849,6 +2853,9 @@ async fn ask_project_manager_runs_simultaneously_without_blocking_active_working
                 required_harness: None,
                 required_model: None,
                 skills: vec![],
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
             },
             &registry,
             &ev_tx,
@@ -3891,8 +3898,9 @@ async fn project_manager_dispatches_human_trier_receives_feedback_packet_and_sch
         .register_project(Project::new(pid.clone(), "Hazy Chat").with_summary("Private messaging app"))
         .await
         .unwrap();
+    registry.ensure_builtin_agent_profiles().await.unwrap();
 
-    // 1. PM dispatches Human Trier AND schedules an asking question + follow-up Trier schedule!
+    // 1. PM invokes built-in Agent Hall `human-trier` via unified `invoke_agent` AND schedules an asking question + follow-up `run_agent` schedule!
     let captured_dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pm_mock_1 = MockModel::new();
     pm_mock_1
@@ -3901,9 +3909,10 @@ async fn project_manager_dispatches_human_trier_receives_feedback_packet_and_sch
             vec![
                 ToolCall::new(
                     "tc_trier_1",
-                    "dispatch_human_trier",
+                    "invoke_agent",
                     json!({
-                        "goal": "Open the login page and test signing in and sending a message like a real user",
+                        "profile_id": "human-trier",
+                        "task": "Open the login page and test signing in and sending a message like a real user",
                         "target_url": "http://127.0.0.1:5173",
                         "launch_hint": "npm run dev",
                         "delivery_mode": "async_packet"
@@ -3925,7 +3934,9 @@ async fn project_manager_dispatches_human_trier_receives_feedback_packet_and_sch
                     "tc_sched_trier",
                     "schedule_task",
                     json!({
-                        "action": "schedule_trier",
+                        "action": "create",
+                        "target_kind": "run_agent",
+                        "target_agent_id": "human-trier",
                         "title": "Post-deploy Human Trier check",
                         "prompt": "Re-test message composer and theme toggle after fixes land",
                         "target_url": "http://127.0.0.1:5173",
@@ -3958,6 +3969,7 @@ async fn project_manager_dispatches_human_trier_receives_feedback_packet_and_sch
     let dispatches = captured_dispatches.lock().unwrap().clone();
     assert_eq!(dispatches.len(), 1);
     assert_eq!(dispatches[0].project_id, pid);
+    assert_eq!(dispatches[0].profile_id.as_deref(), Some("human-trier"));
     assert_eq!(dispatches[0].target_url.as_deref(), Some("http://127.0.0.1:5173"));
     assert_eq!(dispatches[0].delivery_mode, "async_packet");
 
@@ -3973,9 +3985,10 @@ async fn project_manager_dispatches_human_trier_receives_feedback_packet_and_sch
     assert!(
         tasks.iter().any(|t| matches!(
             &t.target,
-            ScheduleTarget::RunHumanTrier { target_url: Some(u), .. } if u == "http://127.0.0.1:5173"
+            ScheduleTarget::RunAgent { profile_id, target_url: Some(u), .. }
+                if profile_id == "human-trier" && u == "http://127.0.0.1:5173"
         )),
-        "expected RunHumanTrier scheduled task in registry: {tasks:?}"
+        "expected unified RunAgent(human-trier) scheduled task in registry: {tasks:?}"
     );
 
     // 2. Human Trier deploys its Feedback Packet back to the PM Docking Pad -> PM gets full
@@ -4086,6 +4099,7 @@ async fn project_manager_queues_batched_human_trier_review_among_stack_tasks_gua
         .register_project(Project::new(pid.clone(), "Hazy Chat").with_summary("Private chat app"))
         .await
         .unwrap();
+    registry.ensure_builtin_agent_profiles().await.unwrap();
     let scratch_path = workers.scratch_workspace_path(&pid);
     let binding = workers
         .init_git_workspace(&WorkerId::local(), HarnessKind::Pi, &scratch_path)
@@ -4170,7 +4184,7 @@ async fn project_manager_queues_batched_human_trier_review_among_stack_tasks_gua
     assert!(
         guard_msgs
             .iter()
-            .any(|m| m.content.contains("WORK ITEM ROLE GUARD") && m.content.contains("dispatch_human_trier")),
+            .any(|m| m.content.contains("WORK ITEM ROLE GUARD") && m.content.contains("invoke_agent")),
         "expected WORK ITEM ROLE GUARD tool error when feeding human_trier item to coding builder: {guard_msgs:?}"
     );
     let stack_after_guard = registry.project_stack(&pid).await.unwrap();
@@ -4199,8 +4213,9 @@ async fn project_manager_queues_batched_human_trier_review_among_stack_tasks_gua
     let pm_dispatch_mock = MockModel::new()
         .with_tool_call(
             "tc_trier_wi3",
-            "dispatch_human_trier",
+            "invoke_agent",
             json!({
+                "profile_id": "human-trier",
                 "work_id": wi3_qa.id.as_str(),
                 "target_url": "http://127.0.0.1:5173"
             }),
@@ -4353,7 +4368,7 @@ async fn cn8_and_anv31_pm_tool_scoping_tdd_filter_rw_suppression_incremental_del
         .iter()
         .filter(|&&t| PmToolScope::StackDispatch.includes(t))
         .count();
-    assert_eq!(full_count, 34);
+    assert_eq!(full_count, 33);
     assert!(checkpoint_count <= 22, "Checkpoint scope should cut unused tools, got {checkpoint_count}");
     assert!(stack_count <= 19, "StackDispatch scope should cut unused tools, got {stack_count}");
 
@@ -4613,9 +4628,7 @@ async fn project_manager_creates_scheduled_web_research_agent_profile_and_emits_
     assert_eq!(tasks.len(), 1);
     assert_eq!(
         tasks[0].target,
-        anvil_projects::ScheduleTarget::RunAgent {
-            profile_id: "global-source-scout".to_string()
-        }
+        anvil_projects::ScheduleTarget::run_agent("global-source-scout")
     );
 
     // 3. Verify ProjectEvent::AgentProfileChanged fired cleanly for downstream DaemonEvent & Iso sync!
@@ -6140,4 +6153,150 @@ async fn pm_invokes_repo_backed_artifact_producer_and_routes_user_feedback() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(prompt_text.contains("ARTIFACT_PRODUCER · backed by `hazy-media-suite`"));
+}
+
+#[tokio::test]
+async fn builtin_agent_hall_seeding_injects_pm_context_protects_builtins_and_wakes_producers() {
+    use std::sync::Mutex;
+    use anvil_project_manager::{
+        ProjectArtifactProducerPort, ProjectArtifactProducerReport, ProjectArtifactProducerRequest,
+    };
+
+    struct StubProducerPort {
+        dispatched: Arc<Mutex<Vec<ProjectArtifactProducerRequest>>>,
+    }
+    #[async_trait::async_trait]
+    impl ProjectArtifactProducerPort for StubProducerPort {
+        async fn dispatch_artifact_producer(
+            &self,
+            req: ProjectArtifactProducerRequest,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> std::result::Result<ProjectArtifactProducerReport, String> {
+            self.dispatched.lock().unwrap().push(req.clone());
+            Ok(ProjectArtifactProducerReport {
+                packet_id: "prod-wake-1".into(),
+                dispatched_async: true,
+                status: "running".into(),
+                summary: format!("Woke {}", req.profile_id),
+                tool_calls_executed: 0,
+                backing_project_id: Some("hazy-media-suite".into()),
+                artifact_ids: Vec::new(),
+                model: Some("stub-model".into()),
+                debrief_delivered: false,
+            })
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("world-economy");
+    registry
+        .register_project(Project::new(pid.clone(), "World Economy").with_summary("3D globe app"))
+        .await
+        .unwrap();
+
+    // 1. Idempotent seeding installs both built-in Hall profiles (`human-trier` and `videographer`).
+    let first_seeded = registry.ensure_builtin_agent_profiles().await.unwrap();
+    assert_eq!(first_seeded.len(), 2);
+    let second_seeded = registry.ensure_builtin_agent_profiles().await.unwrap();
+    assert!(second_seeded.is_empty(), "seeding must be idempotent");
+
+    // 2. PM prompt dynamically includes each profile's `PM Context:` AND blocks PM overwrites on `Builtin` profiles!
+    let mock = MockModel::new()
+        .with_tool_call(
+            "tc-block-builtin",
+            "manage_agent_profile",
+            json!({
+                "action": "delete",
+                "profile_id": "human-trier"
+            }),
+        )
+        .with_text("Built-in profile is protected.");
+    let producer_port = Arc::new(StubProducerPort {
+        dispatched: Arc::new(Mutex::new(Vec::new())),
+    });
+    let organizer = HarnessProjectOrganizer::new(mock.clone())
+        .with_artifact_producer(producer_port.clone());
+    let (ev_tx, _) = broadcast::channel(32);
+    let _ = organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-builtin-1".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::NewWork,
+                title: "Check Agent Hall".into(),
+                directive: "Inspect available Agent Hall profiles".into(),
+                priority: 0,
+                target_work_id: None,
+                source_message_ids: Vec::new(),
+                history_tail: Vec::new(),
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("organize succeeded");
+
+    let recorded = mock.recorded_requests();
+    let first_prompt: String = recorded[0]
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(first_prompt.contains("`human-trier` (Human Trier) [BUILTIN"));
+    assert!(first_prompt.contains("`videographer` (Videographer) [BUILTIN"));
+    assert!(first_prompt.contains("PM Context:"));
+
+    let tool_err_present = recorded[1]
+        .messages
+        .iter()
+        .any(|m| m.content.contains("protected (`origin=builtin`)"));
+    assert!(tool_err_present, "PM must not be allowed to delete Builtin Hall profiles");
+    assert!(
+        registry
+            .get_agent_profile(&pid, "human-trier")
+            .await
+            .unwrap()
+            .is_some(),
+        "human-trier must still exist after rejected PM delete"
+    );
+
+    // 3. Scheduled `wake_shared_agent` cleanly routes `ArtifactProducer` profiles too!
+    let pkt = organizer
+        .wake_shared_agent(
+            anvil_categorizer::AgentWakeRequest {
+                wake_id: "wake-vid-1".into(),
+                source_kind: "scheduler".into(),
+                source_id: "sched-vid".into(),
+                source_label: "Nightly Demo".into(),
+                project_id: pid.clone(),
+                profile_id: "videographer".into(),
+                trigger_reason: "scheduled_interval:86400s".into(),
+                context_prompt: "Capture a fresh 20s walkthrough".into(),
+                completed_work_ids: Vec::new(),
+                required_harness: None,
+                required_model: None,
+                skills: Vec::new(),
+                target_url: Some("http://127.0.0.1:8080/".into()),
+                launch_hint: Some("./scripts/serve-dist.py".into()),
+                target_node: None,
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("wake_shared_agent succeeds");
+    assert!(pkt.is_none());
+    let dispatched = producer_port.dispatched.lock().unwrap();
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(dispatched[0].profile_id, "videographer");
+    assert_eq!(dispatched[0].target_url.as_deref(), Some("http://127.0.0.1:8080/"));
+    assert_eq!(dispatched[0].launch_hint.as_deref(), Some("./scripts/serve-dist.py"));
 }

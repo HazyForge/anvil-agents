@@ -37,7 +37,7 @@ use anvil_protocol::{
     BrowserBackendKind, BrowserHandoffInput, OpsCallerPrincipal, OpsCodeExecRequest,
     OpsCodeLanguage, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
 };
-use anvil_tools::{CapabilityKind, CompositionRole, HarnessFactoryId, HumanTrierTool};
+use anvil_tools::{CapabilityKind, CompositionRole, HumanTrierTool};
 use anvil_workers::EphemeralHarnessRunSpec;
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -96,6 +96,7 @@ struct DeployedFeedbackState {
 /// `ftool_deck_human_trier` Tool Board lights up 1-to-1 AND every executed testing step is
 /// automatically captured into the Feedback Packet's chronological activity trace!
 struct HumanTrierCapabilityHook {
+    factory_id: String,
     call_id: String,
     events: Option<broadcast::Sender<CategorizerEvent>>,
     tool_calls_executed: Arc<AtomicUsize>,
@@ -120,7 +121,7 @@ impl Hook for HumanTrierCapabilityHook {
         }
         if let Some(ref tx) = self.events {
             let _ = tx.send(CategorizerEvent::FactoryCapabilityStarted {
-                factory_id: HarnessFactoryId::HumanTrier.as_str().to_string(),
+                factory_id: self.factory_id.clone(),
                 call_id: self.call_id.clone(),
                 invocation_id: call.id.clone(),
                 capability_name: call.name.clone(),
@@ -164,7 +165,7 @@ impl Hook for HumanTrierCapabilityHook {
 
         if let Some(ref tx) = self.events {
             let _ = tx.send(CategorizerEvent::FactoryCapabilityCompleted {
-                factory_id: HarnessFactoryId::HumanTrier.as_str().to_string(),
+                factory_id: self.factory_id.clone(),
                 call_id: self.call_id.clone(),
                 invocation_id: call.id.clone(),
                 capability_name: call.name.clone(),
@@ -436,14 +437,49 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         }
 
         if let Some(ev_tx) = events {
+            let active_profile_id = req
+                .profile_id
+                .clone()
+                .unwrap_or_else(|| anvil_projects::BUILTIN_HUMAN_TRIER_PROFILE_ID.to_string());
             let _ = ev_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
-                factory_id: HarnessFactoryId::HumanTrier.as_str().to_string(),
+                factory_id: format!("agent_hall:{active_profile_id}"),
                 call_id: req.call_id.clone(),
                 invocation_id: format!("ext-trier-{}", &Uuid::new_v4().simple().to_string()[..8]),
                 capability_name: format!("external_harness:{exec_harness}"),
                 capability_kind: "tool".to_string(),
                 success: true,
                 result_summary: truncate_chars(&summary_with_badge, 140),
+            });
+            let bay_status = if parsed.verdict == "issues_found" || parsed.verdict == "blocked" {
+                "findings"
+            } else {
+                "pass"
+            };
+            let _ = ev_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+                project_id: target_project
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "*".to_string()),
+                profile_id: active_profile_id,
+                profile_name: req
+                    .persona_name
+                    .clone()
+                    .unwrap_or_else(|| "Human Trier".to_string()),
+                trigger: format!("human_trier:{}", req.topic),
+                access: "read_only".to_string(),
+                status: bay_status.to_string(),
+                target_harness: Some(exec_harness.as_str().to_string()),
+                skills: Vec::new(),
+                summary: summary_with_badge.clone(),
+                findings: parsed
+                    .observations
+                    .iter()
+                    .filter(|o| o.category != "pass")
+                    .take(5)
+                    .map(|o| format!("[{}/{}] {}", o.category, o.severity, o.title))
+                    .collect(),
+                model: Some(resolved_model_str.clone()),
+                input_tokens: run_out.input_tokens,
+                output_tokens: run_out.output_tokens,
             });
         }
 
@@ -465,6 +501,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
     #[allow(clippy::too_many_arguments)]
     fn build_tools(
         &self,
+        active_profile_id: String,
+        active_persona_name: String,
         target_project: Option<ProjectId>,
         workspace_root: Option<PathBuf>,
         default_node: Option<String>,
@@ -1432,6 +1470,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         let t_deploy = {
             let rt = rt.clone();
             let pid_opt = target_project.clone();
+            let active_profile_id_deploy = active_profile_id.clone();
+            let active_persona_name_deploy = active_persona_name.clone();
             let obs_ref = Arc::clone(&observations);
             let steps_ref = Arc::clone(&steps_taken);
             let shots_ref = Arc::clone(&captured_screenshots);
@@ -1464,6 +1504,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                 move |args, _ctx| {
                     let rt = rt.clone();
                     let pid_opt = pid_opt.clone();
+                    let active_profile_id_deploy = active_profile_id_deploy.clone();
+                    let active_persona_name_deploy = active_persona_name_deploy.clone();
                     let linked_work_ids = linked_work_ids.clone();
                     let dispatch_directive = dispatch_directive.clone();
                     let obs_ref = Arc::clone(&obs_ref);
@@ -1569,8 +1611,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                 packet_id.clone(),
                                 pid.clone(),
                                 ProjectSignalSourceKind::HumanTrier,
-                                packet_id.clone(),
-                                format!("Human Trier ({verdict})"),
+                                active_profile_id_deploy.clone(),
+                                format!("{active_persona_name_deploy} ({verdict})"),
                                 format!("human_trier:{verdict}"),
                                 body,
                             );
@@ -1607,6 +1649,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             let rt = rt;
             let pid_opt = target_project;
             let default_node = default_node;
+            let active_profile_id_sched = active_profile_id;
             Arc::new(FnTool::new(
                 ToolSpec::new(
                     HumanTrierTool::ScheduleWithPm.name(),
@@ -1616,7 +1659,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                         "properties": {
                             "title": { "type": "string", "description": "Short title for the scheduled follow-up." },
                             "prompt": { "type": "string", "description": "What should be checked or re-tested when this schedule fires." },
-                            "target_kind": { "type": ["string", "null"], "enum": ["ping_project", "run_human_trier", null], "description": "'ping_project' pings the Project Manager directly; 'run_human_trier' schedules a follow-up Human Trier pass." },
+                            "target_kind": { "type": ["string", "null"], "enum": ["ping_project", "run_agent", null], "description": "'ping_project' pings the Project Manager directly; 'run_agent' schedules a follow-up Human Trier pass on this Agent Hall profile." },
                             "after_secs": { "type": ["integer", "null"], "description": "One-shot delay in seconds (mutually exclusive with interval_secs)." },
                             "interval_secs": { "type": ["integer", "null"], "description": "Recurring interval in seconds (mutually exclusive with after_secs)." },
                             "target_url": { "type": ["string", "null"] },
@@ -1631,6 +1674,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     let rt = rt.clone();
                     let pid_opt = pid_opt.clone();
                     let default_node = default_node.clone();
+                    let active_profile_id_sched = active_profile_id_sched.clone();
                     async move {
                         let pid = args["project_id"]
                             .as_str()
@@ -1662,8 +1706,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                             .map(str::trim)
                             .map(str::to_ascii_lowercase)
                             .unwrap_or_else(|| "ping_project".to_string());
-                        let target = if target_kind == "run_human_trier" {
-                            ScheduleTarget::RunHumanTrier {
+                        let target = if target_kind == "run_agent" || target_kind == "run_human_trier" {
+                            ScheduleTarget::RunAgent {
+                                profile_id: active_profile_id_sched,
                                 target_url: args["target_url"]
                                     .as_str()
                                     .map(str::trim)
@@ -1675,9 +1720,6 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                     .filter(|s| !s.is_empty())
                                     .map(ToString::to_string),
                                 target_node: default_node,
-                                profile_id: None,
-                                harness_override: None,
-                                model_override: None,
                             }
                         } else {
                             ScheduleTarget::PingProject
@@ -1754,16 +1796,24 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             .filter(|s| !s.is_empty())
             .map(ProjectId::new);
 
-        // If a Human Trier Agent Hall profile ID was provided, hydrate any unset persona,
-        // origin, URL, launch_hint, harness, and model defaults directly from the profile.
-        if let Some(ref prof_id) = req.profile_id.clone() {
+        // Normalize & default `profile_id` to the built-in Shared Agent Hall `human-trier` profile
+        // so ad-hoc runs inherit operator customizations and light up the unified Agent Hall bay!
+        let active_profile_id = match req.profile_id.as_deref().map(str::trim) {
+            Some(id) if !id.is_empty() && !id.eq_ignore_ascii_case("human_trier") => id.to_string(),
+            _ => anvil_projects::BUILTIN_HUMAN_TRIER_PROFILE_ID.to_string(),
+        };
+        req.profile_id = Some(active_profile_id.clone());
+
+        // Hydrate any unset persona, origin, URL, launch_hint, harness, and model defaults
+        // directly from the Shared Agent Hall profile.
+        {
             let lookup_pid = target_project
                 .clone()
                 .unwrap_or_else(|| ProjectId::new(anvil_projects::GLOBAL_AGENT_SCOPE));
             if let Ok(Some(profile)) = self
                 .runtime
                 .registry()
-                .get_agent_profile(&lookup_pid, prof_id)
+                .get_agent_profile(&lookup_pid, &active_profile_id)
                 .await
             {
                 if req.persona_name.is_none() {
@@ -1858,6 +1908,34 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
         )
         .map_err(CategorizerError::Other)?;
 
+        let active_persona_name = req
+            .persona_name
+            .clone()
+            .unwrap_or_else(|| "Human Trier".to_string());
+        let bay_project_id = target_project
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "*".to_string());
+        if let Some(ev_tx) = events {
+            let _ = ev_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+                project_id: bay_project_id.clone(),
+                profile_id: active_profile_id.clone(),
+                profile_name: active_persona_name.clone(),
+                trigger: format!("human_trier:{}", req.topic),
+                access: "read_only".to_string(),
+                status: "running".to_string(),
+                target_harness: external_harness.map(|h| h.as_str().to_string()),
+                skills: Vec::new(),
+                summary: format!("Testing {} ({})", bay_project_id, req.topic),
+                findings: Vec::new(),
+                model: effective_model_override
+                    .clone()
+                    .or_else(|| self.resolved_model_name()),
+                input_tokens: 0,
+                output_tokens: 0,
+            });
+        }
+
         if let Some(exec_harness) = external_harness {
             return self
                 .run_via_worker_harness(
@@ -1889,6 +1967,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
         let packet_sent = Arc::new(AtomicBool::new(false));
 
         let hook = HumanTrierCapabilityHook {
+            factory_id: format!("agent_hall:{active_profile_id}"),
             call_id: req.call_id.clone(),
             events: events.cloned(),
             tool_calls_executed: Arc::clone(&tool_calls_executed),
@@ -1922,6 +2001,8 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             .tool_timeout(Some(Duration::from_secs(180)));
 
         for tool in self.build_tools(
+            active_profile_id.clone(),
+            active_persona_name.clone(),
             target_project.clone(),
             workspace_root.clone(),
             default_node.clone(),
@@ -2158,6 +2239,34 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 trimmed.to_string()
             }
         };
+
+        if let Some(ev_tx) = events {
+            let bay_status = if verdict == "issues_found" || verdict == "blocked" {
+                "findings"
+            } else {
+                "pass"
+            };
+            let _ = ev_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+                project_id: bay_project_id,
+                profile_id: active_profile_id,
+                profile_name: active_persona_name,
+                trigger: format!("human_trier:{}", req.topic),
+                access: "read_only".to_string(),
+                status: bay_status.to_string(),
+                target_harness: None,
+                skills: Vec::new(),
+                summary: final_content.clone(),
+                findings: obs_snap
+                    .iter()
+                    .filter(|o| o.category != "pass")
+                    .take(5)
+                    .map(|o| format!("[{}/{}] {}", o.category, o.severity, o.title))
+                    .collect(),
+                model: model.clone(),
+                input_tokens: out.usage.input_tokens,
+                output_tokens: out.usage.output_tokens,
+            });
+        }
 
         Ok(HumanTrierOutput {
             content: final_content,
