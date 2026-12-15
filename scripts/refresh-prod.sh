@@ -4,18 +4,44 @@ set -euo pipefail
 # Canonical local "prod" (`master`) build, install, and refresh script.
 #
 # Builds optimized `--release` binaries (`anvil-agentd`, `anvil-viz-server`) and the Studio
-# WASM/UI bundle from `master`, atomically installs them OUTSIDE `target/` so dev work never
-# disrupts the running instance, pins persisted storage cleanly, and restarts the systemd services
-# WITHOUT wiping persisted state (unless `--fresh-start` is explicitly passed).
+# WASM/UI bundle from `master`, backs up the currently installed binaries & UI to `.prev`,
+# atomically installs the new artifacts OUTSIDE `target/` so dev work never disrupts the
+# running instance, pins persisted storage cleanly, restarts the systemd services WITHOUT
+# wiping persisted state (unless `--fresh-start` is explicitly passed), verifies health,
+# and automatically rolls back to `.prev` if health checks fail.
+#
+# Self-restart safety:
+#   When invoked from inside `anvil-agentd.service`'s systemd cgroup (e.g. by an Anvil
+#   builder developing `anvil-agents` itself), or when `--detached` is passed, steps 1-2
+#   (UI/WASM + cargo release build) run synchronously so build errors fail fast without
+#   touching prod, and steps 3-6 (backup, swap, restart, health-check/rollback, peer sync)
+#   are handed off to a transient `systemd-run --user` unit (`anvil-prod-refresh.service`)
+#   outside `anvil-agentd.service`'s cgroup after a short grace delay.
 #
 # Usage:
-#   ./scripts/refresh-prod.sh [--skip-ui] [--fresh-start] [--allow-branch] [--bind-host 0.0.0.0] [--loopback-only]
+#   ./scripts/refresh-prod.sh [options]
+#
+# Options:
+#   --skip-ui            Skip rebuilding/swapping the Studio WASM + UI bundle
+#   --fresh-start        Reset runtime state via Leader ResetRuntime RPC after startup
+#   --allow-branch       Allow refreshing from a non-`master` git branch
+#   --bind-host HOST     Bind host for HTTP/WS & Studio (default: 0.0.0.0)
+#   --loopback-only      Bind strictly to 127.0.0.1
+#   --detached           Hand off swap+restart to a transient systemd user unit
+#   --no-detach          Force inline swap+restart even inside anvil-agentd.service cgroup
+#   --delay SECS         Grace delay before detached swap+restart (default: 4 when detached)
+#   --apply-only         Internal: skip builds and apply already-built artifacts
+#   --rollback           Restore `.prev` binaries & UI, restart services, and verify health
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKIP_UI=0
 FRESH_START=0
 ALLOW_BRANCH=0
 BIND_HOST="0.0.0.0"
+DETACH_MODE="auto" # auto | force | never
+DETACH_DELAY=""
+APPLY_ONLY=0
+ROLLBACK_ONLY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -39,6 +65,26 @@ while [[ $# -gt 0 ]]; do
       BIND_HOST="127.0.0.1"
       shift
       ;;
+    --detached)
+      DETACH_MODE="force"
+      shift
+      ;;
+    --no-detach)
+      DETACH_MODE="never"
+      shift
+      ;;
+    --delay)
+      DETACH_DELAY="${2:-0}"
+      shift 2
+      ;;
+    --apply-only)
+      APPLY_ONLY=1
+      shift
+      ;;
+    --rollback)
+      ROLLBACK_ONLY=1
+      shift
+      ;;
     --leader-ip)
       # Legacy flag retained as no-op alias; local peer mesh uses loopback.
       shift 2
@@ -50,26 +96,251 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-cd "$REPO_ROOT"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 
-CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-if [[ "$CURRENT_BRANCH" != "master" && "$ALLOW_BRANCH" -ne 1 ]]; then
-  echo "Refusing to refresh prod from branch '$CURRENT_BRANCH' (expected 'master'). Pass --allow-branch to override." >&2
-  exit 1
-fi
+cd "$REPO_ROOT"
 
 BIN_DIR="$HOME/.local/bin"
 DATA_DIR="$HOME/.local/share/anvil-agentd"
 VIZ_DATA_DIR="$HOME/.local/share/anvil-viz"
 VIZ_RECORDINGS_DIR="$VIZ_DATA_DIR/recordings"
 PROD_UI_DIR="$HOME/.local/share/anvil-agents/prod/ui"
+PROD_UI_PREV="${PROD_UI_DIR}.prev"
 STAGE_DIR="/mnt/wsl/anvil-stage"
 SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
-
 SECRETS_DIR="$HOME/.config/anvil-agents"
 SECRETS_FILE="$SECRETS_DIR/secrets.env"
+REFRESH_LOG="$DATA_DIR/last-prod-refresh.log"
+REFRESH_UNIT="anvil-prod-refresh.service"
+
 mkdir -p "$BIN_DIR" "$DATA_DIR" "$VIZ_RECORDINGS_DIR" "$(dirname "$PROD_UI_DIR")" "$SYSTEMD_USER_DIR" "$SECRETS_DIR"
 chmod 700 "$SECRETS_DIR"
+
+in_anvil_agentd_cgroup() {
+  [[ -r /proc/self/cgroup ]] && grep -q 'anvil-agentd\.service' /proc/self/cgroup
+}
+
+should_detach() {
+  if [[ "$APPLY_ONLY" -eq 1 ]]; then
+    return 1
+  fi
+  if [[ "$DETACH_MODE" == "never" ]]; then
+    return 1
+  fi
+  if [[ "$DETACH_MODE" == "force" ]]; then
+    return 0
+  fi
+  in_anvil_agentd_cgroup
+}
+
+stage_binary_for_wsl_peers() {
+  if [[ -d "/mnt/wsl" && -w "/mnt/wsl" ]]; then
+    mkdir -p "$STAGE_DIR"
+    install -m 0755 "$BIN_DIR/anvil-agentd" "$STAGE_DIR/anvil-agentd.new"
+    mv -f "$STAGE_DIR/anvil-agentd.new" "$STAGE_DIR/anvil-agentd"
+    install -m 0755 "$REPO_ROOT/scripts/setup-archlinux-peer.sh" "$STAGE_DIR/setup-archlinux-peer.sh"
+  fi
+}
+
+stop_prod_services() {
+  systemctl --user stop anvil-viz-server.service anvil-agentd.service >/dev/null 2>&1 || true
+  if [[ -f "$DATA_DIR/anvil-agentd.pid" ]]; then
+    STRAY_PID="$(tr -d '[:space:]' < "$DATA_DIR/anvil-agentd.pid" || true)"
+    if [[ "$STRAY_PID" =~ ^[0-9]+$ ]] && (( STRAY_PID > 1 )) && kill -0 "$STRAY_PID" 2>/dev/null; then
+      kill -TERM "$STRAY_PID" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 "$STRAY_PID" 2>/dev/null || break
+        sleep 0.15
+      done
+    fi
+  fi
+  pkill -TERM -f "^$BIN_DIR/anvil-viz-server(\$| )" 2>/dev/null || true
+  pkill -TERM -f "^$BIN_DIR/anvil-agentd run " 2>/dev/null || true
+  sleep 0.4
+}
+
+restart_prod_services() {
+  stop_prod_services
+  systemctl --user daemon-reload
+  systemctl --user enable anvil-agentd.service anvil-viz-server.service >/dev/null 2>&1 || true
+  systemctl --user restart anvil-agentd.service anvil-viz-server.service
+}
+
+# Verify both services are active, /v1/health reports ok=true with an active cluster role
+# (leader or follower), /api/state is healthy, and both stay up past a brief stability check.
+verify_prod_health() {
+  local health_json=""
+  local ready=0
+  for _ in $(seq 1 80); do
+    if systemctl --user is-active --quiet anvil-agentd.service \
+       && systemctl --user is-active --quiet anvil-viz-server.service; then
+      health_json="$(curl -fsS --max-time 2 http://127.0.0.1:4180/v1/health 2>/dev/null || true)"
+      if [[ -n "$health_json" ]] \
+         && curl -fsS --max-time 2 http://127.0.0.1:4177/api/state >/dev/null 2>&1; then
+        if python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+role = (d.get("role") or {}).get("role")
+sys.exit(0 if d.get("ok") is True and role in ("leader", "follower") else 1)
+' "$health_json" 2>/dev/null; then
+          ready=1
+          break
+        fi
+      fi
+    fi
+    sleep 0.25
+  done
+
+  if [[ "$ready" -ne 1 ]]; then
+    return 1
+  fi
+
+  # Brief stability re-check to catch immediate post-startup crashes.
+  sleep 1
+  systemctl --user is-active --quiet anvil-agentd.service \
+    && systemctl --user is-active --quiet anvil-viz-server.service \
+    && curl -fsS --max-time 2 http://127.0.0.1:4180/v1/health >/dev/null 2>&1 \
+    && curl -fsS --max-time 2 http://127.0.0.1:4177/api/state >/dev/null 2>&1
+}
+
+restore_prev_artifacts() {
+  local restore_ui="${1:-1}"
+  if [[ ! -x "$BIN_DIR/anvil-agentd.prev" || ! -x "$BIN_DIR/anvil-viz-server.prev" ]]; then
+    echo "ERROR: Cannot roll back — missing .prev backup binaries in $BIN_DIR." >&2
+    return 1
+  fi
+
+  install -m 0755 "$BIN_DIR/anvil-agentd.prev" "$BIN_DIR/anvil-agentd.rollback.$$"
+  mv -f "$BIN_DIR/anvil-agentd.rollback.$$" "$BIN_DIR/anvil-agentd"
+
+  install -m 0755 "$BIN_DIR/anvil-viz-server.prev" "$BIN_DIR/anvil-viz-server.rollback.$$"
+  mv -f "$BIN_DIR/anvil-viz-server.rollback.$$" "$BIN_DIR/anvil-viz-server"
+
+  if [[ "$restore_ui" -eq 1 && -d "$PROD_UI_PREV" ]]; then
+    local ui_tmp="${PROD_UI_DIR}.rollback.$$"
+    local ui_bad="${PROD_UI_DIR}.bad.$$"
+    rm -rf "$ui_tmp" "$ui_bad"
+    cp -a "$PROD_UI_PREV" "$ui_tmp"
+    if [[ -d "$PROD_UI_DIR" ]]; then
+      mv "$PROD_UI_DIR" "$ui_bad"
+    fi
+    mv "$ui_tmp" "$PROD_UI_DIR"
+    rm -rf "$ui_bad"
+  fi
+
+  stage_binary_for_wsl_peers
+}
+
+ARCH_REFRESHED=0
+refresh_archlinux_peer() {
+  ARCH_REFRESHED=0
+  local cluster_token_val=""
+  cluster_token_val="$(grep '^ANVIL_CLUSTER_TOKEN=' "$SECRETS_FILE" | head -n1 | cut -d= -f2- || true)"
+  if [[ -n "$cluster_token_val" && -d "$STAGE_DIR" ]]; then
+    umask 077
+    printf 'ANVIL_CLUSTER_TOKEN=%s\n' "$cluster_token_val" > "$STAGE_DIR/cluster-secrets.env"
+  fi
+  if /mnt/c/Windows/System32/wsl.exe -l -q >/dev/null 2>&1; then
+    local arch_flags="--binary $STAGE_DIR/anvil-agentd --leader http://127.0.0.1:4180 --advertise http://127.0.0.1:4181"
+    if [[ "$FRESH_START" -eq 1 ]]; then
+      arch_flags="$arch_flags --fresh-start"
+    fi
+    if timeout 30 /mnt/c/Windows/System32/wsl.exe -d archlinux --cd /root -- bash "$STAGE_DIR/setup-archlinux-peer.sh" $arch_flags < /dev/null; then
+      ARCH_REFRESHED=1
+    fi
+  fi
+}
+
+spawn_detached_apply() {
+  local mode_label="$1"
+  local commit_short="$2"
+  local delay_secs="${DETACH_DELAY:-4}"
+
+  if ! [[ "$delay_secs" =~ ^[0-9]+$ ]]; then
+    echo "Invalid --delay value: $delay_secs (expected non-negative integer)" >&2
+    exit 2
+  fi
+
+  if systemctl --user is-active --quiet "$REFRESH_UNIT" 2>/dev/null; then
+    echo "Refusing to start detached refresh: $REFRESH_UNIT is already running. Check $REFRESH_LOG." >&2
+    exit 1
+  fi
+  systemctl --user reset-failed "$REFRESH_UNIT" >/dev/null 2>&1 || true
+
+  local passthrough=(--apply-only --delay "$delay_secs" --bind-host "$BIND_HOST")
+  [[ "$SKIP_UI" -eq 1 ]] && passthrough+=(--skip-ui)
+  [[ "$FRESH_START" -eq 1 ]] && passthrough+=(--fresh-start)
+  [[ "$ALLOW_BRANCH" -eq 1 ]] && passthrough+=(--allow-branch)
+  [[ "$ROLLBACK_ONLY" -eq 1 ]] && passthrough+=(--rollback)
+
+  {
+    echo "=== Anvil Agents Detached Prod Refresh ==="
+    echo "Timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "Mode:      $mode_label"
+    echo "Commit:    $commit_short"
+    echo "Delay:     ${delay_secs}s"
+    echo "Unit:      $REFRESH_UNIT"
+    echo ""
+  } > "$REFRESH_LOG"
+
+  systemd-run --user \
+    --unit="${REFRESH_UNIT%.service}" \
+    --collect \
+    --description="Anvil Agents Detached Prod Refresh ($mode_label · $commit_short)" \
+    --property="Type=simple" \
+    --property="StandardOutput=append:$REFRESH_LOG" \
+    --property="StandardError=append:$REFRESH_LOG" \
+    -- \
+    "$REPO_ROOT/scripts/refresh-prod.sh" "${passthrough[@]}" >/dev/null
+
+  echo ""
+  echo "=== DETACHED PROD REFRESH SCHEDULED ==="
+  echo "  Mode:        $mode_label"
+  echo "  Commit:      $commit_short"
+  echo "  Unit:        $REFRESH_UNIT (outside anvil-agentd.service cgroup)"
+  echo "  Grace delay: ${delay_secs}s (allows active builder turn to finish cleanly)"
+  echo "  Safety:      .prev backup + automatic health-check rollback enabled"
+  echo "  Log file:    $REFRESH_LOG"
+}
+
+COMMIT_SHORT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+
+# --- Manual rollback path (`--rollback`) ---
+if [[ "$ROLLBACK_ONLY" -eq 1 ]]; then
+  if should_detach; then
+    spawn_detached_apply "rollback" "$COMMIT_SHORT"
+    exit 0
+  fi
+
+  if [[ -n "$DETACH_DELAY" && "$DETACH_DELAY" =~ ^[0-9]+$ && "$DETACH_DELAY" -gt 0 ]]; then
+    echo "Waiting ${DETACH_DELAY}s grace delay before rollback..."
+    sleep "$DETACH_DELAY"
+  fi
+
+  echo "[1/3] Restoring .prev prod binaries and UI bundle..."
+  restore_prev_artifacts 1
+
+  echo "[2/3] Restarting prod systemd user services and verifying health..."
+  restart_prod_services
+  if ! verify_prod_health; then
+    echo "ERROR: Prod services failed health check even after rollback!" >&2
+    journalctl --user -u anvil-agentd.service -u anvil-viz-server.service -n 30 --no-pager >&2 || true
+    exit 1
+  fi
+
+  echo "[3/3] Refreshing archlinux peer with rolled-back binary..."
+  refresh_archlinux_peer
+  echo "Rollback succeeded and prod is healthy (archlinux_refreshed=$ARCH_REFRESHED)."
+  exit 0
+fi
+
+# --- Standard build + refresh path ---
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+if [[ "$CURRENT_BRANCH" != "master" && "$ALLOW_BRANCH" -ne 1 ]]; then
+  echo "Refusing to refresh prod from branch '$CURRENT_BRANCH' (expected 'master'). Pass --allow-branch to override." >&2
+  exit 1
+fi
 
 # ANV-04: Ensure strong cluster & admin tokens exist in 0600 secrets.env so remote administration
 # and peer-to-peer RPCs are always authenticated.
@@ -85,42 +356,68 @@ if ! grep -q '^ANVIL_ADMIN_TOKEN=' "$SECRETS_FILE"; then
 fi
 chmod 600 "$SECRETS_FILE"
 
-if [[ "$SKIP_UI" -eq 0 ]]; then
-  echo "[1/6] Building Studio WASM + production UI bundle..."
-  (cd "$REPO_ROOT/apps/excalidraw-bridge" && npm run build:wasm && npm run build)
-else
-  echo "[1/6] Skipping Studio UI/WASM build (--skip-ui)."
+if [[ "$APPLY_ONLY" -eq 0 ]]; then
+  if [[ "$SKIP_UI" -eq 0 ]]; then
+    echo "[1/6] Building Studio WASM + production UI bundle..."
+    (cd "$REPO_ROOT/apps/excalidraw-bridge" && npm run build:wasm && npm run build)
+  else
+    echo "[1/6] Skipping Studio UI/WASM build (--skip-ui)."
+  fi
+
+  echo "[2/6] Building optimized --release binaries (anvil-agentd, anvil-viz-server)..."
+  cargo build --release --bin anvil-agentd --bin anvil-viz-server
+
+  if should_detach; then
+    spawn_detached_apply "refresh" "$COMMIT_SHORT"
+    exit 0
+  fi
 fi
 
-echo "[2/6] Building optimized --release binaries (anvil-agentd, anvil-viz-server)..."
-cargo build --release --bin anvil-agentd --bin anvil-viz-server
+if [[ -n "$DETACH_DELAY" && "$DETACH_DELAY" =~ ^[0-9]+$ && "$DETACH_DELAY" -gt 0 ]]; then
+  echo "Waiting ${DETACH_DELAY}s grace delay before swapping & restarting prod..."
+  sleep "$DETACH_DELAY"
+fi
 
-echo "[3/6] Atomically installing release binaries & immutable UI bundle..."
+if [[ ! -x "$REPO_ROOT/target/release/anvil-agentd" || ! -x "$REPO_ROOT/target/release/anvil-viz-server" ]]; then
+  echo "ERROR: Release binaries missing under $REPO_ROOT/target/release — run without --apply-only first." >&2
+  exit 1
+fi
+
+echo "[3/6] Backing up .prev artifacts and atomically installing release binaries & UI bundle..."
+HAS_PREV_BINS=0
+if [[ -x "$BIN_DIR/anvil-agentd" && -x "$BIN_DIR/anvil-viz-server" ]]; then
+  install -m 0755 "$BIN_DIR/anvil-agentd" "$BIN_DIR/anvil-agentd.prev.new"
+  mv -f "$BIN_DIR/anvil-agentd.prev.new" "$BIN_DIR/anvil-agentd.prev"
+  install -m 0755 "$BIN_DIR/anvil-viz-server" "$BIN_DIR/anvil-viz-server.prev.new"
+  mv -f "$BIN_DIR/anvil-viz-server.prev.new" "$BIN_DIR/anvil-viz-server.prev"
+  HAS_PREV_BINS=1
+fi
+
 install -m 0755 "$REPO_ROOT/target/release/anvil-agentd" "$BIN_DIR/anvil-agentd.new"
 mv -f "$BIN_DIR/anvil-agentd.new" "$BIN_DIR/anvil-agentd"
 
 install -m 0755 "$REPO_ROOT/target/release/anvil-viz-server" "$BIN_DIR/anvil-viz-server.new"
 mv -f "$BIN_DIR/anvil-viz-server.new" "$BIN_DIR/anvil-viz-server"
 
-if [[ -d "$REPO_ROOT/apps/excalidraw-bridge/dist" ]]; then
+UI_SWAPPED=0
+if [[ "$SKIP_UI" -eq 0 && -d "$REPO_ROOT/apps/excalidraw-bridge/dist" ]]; then
   UI_TMP="${PROD_UI_DIR}.new.$$"
   UI_OLD="${PROD_UI_DIR}.old.$$"
-  rm -rf "$UI_TMP" "$UI_OLD"
+  UI_PREV_TMP="${PROD_UI_PREV}.new.$$"
+  rm -rf "$UI_TMP" "$UI_OLD" "$UI_PREV_TMP"
   cp -a "$REPO_ROOT/apps/excalidraw-bridge/dist" "$UI_TMP"
   if [[ -d "$PROD_UI_DIR" ]]; then
+    cp -a "$PROD_UI_DIR" "$UI_PREV_TMP"
+    rm -rf "$PROD_UI_PREV"
+    mv "$UI_PREV_TMP" "$PROD_UI_PREV"
     mv "$PROD_UI_DIR" "$UI_OLD"
   fi
   mv "$UI_TMP" "$PROD_UI_DIR"
   rm -rf "$UI_OLD"
+  UI_SWAPPED=1
 fi
 
-# Stage the release binary + Arch peer setup script in cross-distro /mnt/wsl/anvil-stage
-if [[ -d "/mnt/wsl" && -w "/mnt/wsl" ]]; then
-  mkdir -p "$STAGE_DIR"
-  install -m 0755 "$BIN_DIR/anvil-agentd" "$STAGE_DIR/anvil-agentd.new"
-  mv -f "$STAGE_DIR/anvil-agentd.new" "$STAGE_DIR/anvil-agentd"
-  install -m 0755 "$REPO_ROOT/scripts/setup-archlinux-peer.sh" "$STAGE_DIR/setup-archlinux-peer.sh"
-fi
+stage_binary_for_wsl_peers
 
 # Resolve reliable toolchain PATH for systemd so builder harnesses & build tools always resolve.
 NODE_BIN_DIR="$(dirname "$(command -v node 2>/dev/null || echo /usr/bin/node)")"
@@ -172,41 +469,24 @@ WantedBy=default.target
 EOF
 
 echo "[5/6] Reloading and restarting prod systemd user services (preserving persisted storage)..."
-# Stop any stray non-systemd daemon/viz instances holding ports 4180/4177 before starting systemd units.
-systemctl --user stop anvil-viz-server.service anvil-agentd.service >/dev/null 2>&1 || true
-if [[ -f "$DATA_DIR/anvil-agentd.pid" ]]; then
-  STRAY_PID="$(tr -d '[:space:]' < "$DATA_DIR/anvil-agentd.pid" || true)"
-  if [[ "$STRAY_PID" =~ ^[0-9]+$ ]] && (( STRAY_PID > 1 )) && kill -0 "$STRAY_PID" 2>/dev/null; then
-    kill -TERM "$STRAY_PID" 2>/dev/null || true
-    for _ in $(seq 1 20); do
-      kill -0 "$STRAY_PID" 2>/dev/null || break
-      sleep 0.15
-    done
+restart_prod_services
+
+if ! verify_prod_health; then
+  echo "ERROR: New prod build (commit $COMMIT_SHORT) failed health verification!" >&2
+  echo "--- Recent service journal ---" >&2
+  journalctl --user -u anvil-agentd.service -u anvil-viz-server.service -n 30 --no-pager >&2 || true
+  if [[ "$HAS_PREV_BINS" -eq 1 ]]; then
+    echo "AUTOMATIC ROLLBACK: Restoring previous known-good .prev binaries & UI..." >&2
+    restore_prev_artifacts "$UI_SWAPPED"
+    restart_prod_services
+    if verify_prod_health; then
+      echo "AUTOMATIC ROLLBACK SUCCEEDED: Prod recovered on .prev binaries." >&2
+    else
+      echo "CRITICAL: Prod still unhealthy after automatic rollback!" >&2
+    fi
   fi
+  exit 1
 fi
-pkill -TERM -f "^$BIN_DIR/anvil-viz-server(\$| )" 2>/dev/null || true
-pkill -TERM -f "^$BIN_DIR/anvil-agentd run " 2>/dev/null || true
-sleep 0.4
-
-systemctl --user daemon-reload
-systemctl --user enable anvil-agentd.service anvil-viz-server.service >/dev/null 2>&1 || true
-systemctl --user restart anvil-agentd.service anvil-viz-server.service
-
-for _ in $(seq 1 40); do
-  if curl -fsS http://127.0.0.1:4180/v1/health >/dev/null 2>&1 \
-     && curl -fsS http://127.0.0.1:4177/api/state >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.25
-done
-
-# Wait briefly for leader election if starting up in multi-peer mode
-for _ in $(seq 1 30); do
-  if curl -fsS http://127.0.0.1:4180/v1/health | grep -q '"role":"leader"'; then
-    break
-  fi
-  sleep 0.3
-done
 
 if [[ "$FRESH_START" -eq 1 ]]; then
   echo "Applying --fresh-start via Leader ResetRuntime RPC (preserving node.json, paired devices, and peers)..."
@@ -214,26 +494,12 @@ if [[ "$FRESH_START" -eq 1 ]]; then
 fi
 
 echo "[6/6] Checking archlinux peer refresh..."
-ARCH_REFRESHED=0
-CLUSTER_TOKEN_VAL="$(grep '^ANVIL_CLUSTER_TOKEN=' "$SECRETS_FILE" | head -n1 | cut -d= -f2- || true)"
-if [[ -n "$CLUSTER_TOKEN_VAL" && -d "$STAGE_DIR" ]]; then
-  umask 077
-  printf 'ANVIL_CLUSTER_TOKEN=%s\n' "$CLUSTER_TOKEN_VAL" > "$STAGE_DIR/cluster-secrets.env"
-fi
-if /mnt/c/Windows/System32/wsl.exe -l -q >/dev/null 2>&1; then
-  ARCH_FLAGS="--binary $STAGE_DIR/anvil-agentd --leader http://127.0.0.1:4180 --advertise http://127.0.0.1:4181"
-  if [[ "$FRESH_START" -eq 1 ]]; then
-    ARCH_FLAGS="$ARCH_FLAGS --fresh-start"
-  fi
-  if timeout 30 /mnt/c/Windows/System32/wsl.exe -d archlinux --cd /root -- bash "$STAGE_DIR/setup-archlinux-peer.sh" $ARCH_FLAGS < /dev/null; then
-    ARCH_REFRESHED=1
-  fi
-fi
+refresh_archlinux_peer
 
 echo ""
-echo "=== PROD INSTANCE STATUS (commit $(git rev-parse --short HEAD)) ==="
-echo "  Leader binary:  $BIN_DIR/anvil-agentd (release)"
-echo "  Viz binary:     $BIN_DIR/anvil-viz-server (release)"
+echo "=== PROD INSTANCE STATUS (commit $COMMIT_SHORT) ==="
+echo "  Leader binary:  $BIN_DIR/anvil-agentd (release, backup: .prev)"
+echo "  Viz binary:     $BIN_DIR/anvil-viz-server (release, backup: .prev)"
 echo "  Studio UI:      $PROD_UI_DIR"
 echo "  Leader data:    $DATA_DIR (persisted)"
 echo "  Recordings:     $VIZ_RECORDINGS_DIR (persisted)"
