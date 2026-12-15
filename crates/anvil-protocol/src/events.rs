@@ -17,7 +17,8 @@ use crate::node::{
 use crate::ops::{OpsCodeLanguage, OpsStreamKind};
 use crate::peer::{WorkspaceSyncConflictDto, WorkspaceSyncResolution};
 use crate::workbench::{
-    ExecutionCheckpointDto, ExecutionSpanDto, InterventionRecordDto, PlacementDecisionRecordDto,
+    ExecutionCheckpointDto, ExecutionSpanDto, InboxStewardConfigDto, InterventionRecordDto,
+    PlacementDecisionRecordDto,
 };
 
 /// Availability status of the host that owns a project's bound git workspace.
@@ -705,6 +706,17 @@ pub enum DaemonEvent {
     InboxEntryDismissed {
         entry_id: String,
     },
+    /// Inbox Steward updated curated inbox state (superseded duplicates, bundles, auto-resolutions, snoozes, or restores).
+    InboxCurationUpdated {
+        active_curations: usize,
+        last_run_at: DateTime<Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    /// Operator updated Inbox Steward configuration.
+    InboxStewardConfigUpdated {
+        config: InboxStewardConfigDto,
+    },
 }
 
 impl DaemonEvent {
@@ -747,7 +759,9 @@ impl DaemonEvent {
             | Self::GoalDirectorRunStatus { .. }
             | Self::ExecutionCheckpointUpdated { .. }
             | Self::InterventionUpdated { .. }
-            | Self::InboxEntryDismissed { .. } => SubscriptionTopic::Projects,
+            | Self::InboxEntryDismissed { .. }
+            | Self::InboxCurationUpdated { .. }
+            | Self::InboxStewardConfigUpdated { .. } => SubscriptionTopic::Projects,
 
             Self::BuilderThreadChanged { .. }
             | Self::BuilderToolActivity { .. }
@@ -825,6 +839,8 @@ impl DaemonEvent {
             | Self::ExecutionCheckpointUpdated { .. }
             | Self::InterventionUpdated { .. }
             | Self::InboxEntryDismissed { .. }
+            | Self::InboxCurationUpdated { .. }
+            | Self::InboxStewardConfigUpdated { .. }
             | Self::ProfilesCatalogChanged
             | Self::BurstConfigUpdated { .. }
             | Self::BuildingModelsUpdated { .. } => true,

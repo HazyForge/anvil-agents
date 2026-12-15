@@ -33,6 +33,7 @@ import type {
   HarnessCapabilitiesSnapshot,
   HarnessEventRecordSnapshot,
   HistoricalBranchResultDto,
+  InboxStewardConfigDto,
   InterventionActionDto,
   InterventionRecordDto,
   LocalDirBrowseListing,
@@ -856,6 +857,14 @@ export const bridgeApi = {
       ...(fingerprint ? { fingerprint } : {}),
       ...(typeof snooze_secs === "number" && snooze_secs > 0 ? { snooze_secs } : {}),
     }),
+  triggerInboxCuration: (force = true) =>
+    postJson<{ ok: boolean; inbox: ExecutionInboxDto }>("/api/inbox/curate", { force }),
+  restoreInboxCuration: (entry_id: string) =>
+    postJson<{ ok: boolean; inbox: ExecutionInboxDto }>("/api/inbox/restore", { entry_id }),
+  getInboxStewardConfig: () =>
+    getJson<{ ok: boolean; config: InboxStewardConfigDto }>("/api/inbox/steward/config"),
+  updateInboxStewardConfig: (config: InboxStewardConfigDto) =>
+    postJson<{ ok: boolean; config: InboxStewardConfigDto }>("/api/inbox/steward/config", config),
   resolvePendingReply: (messageId: string) =>
     postJson<{ ok: boolean; message_id: string }>(
       `/api/pending-replies/${encodeURIComponent(messageId)}/resolve`,

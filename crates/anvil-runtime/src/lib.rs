@@ -14,6 +14,8 @@ pub mod event_log;
 pub mod goal_director;
 pub mod human_trier;
 pub mod identity;
+pub mod inbox_ingress;
+pub mod inbox_steward;
 pub mod leadership;
 pub mod mesh;
 pub mod notifications;
@@ -52,6 +54,15 @@ pub use human_trier::{
     validate_trier_user_command,
 };
 pub use identity::{load_or_create_node_identity, resolve_workspace_worker_id};
+pub use inbox_ingress::{
+    QuestionAdmissionResult, admit_question_prompt, compute_inbox_state_fingerprint,
+    compute_question_fingerprint, derive_question_topic_key, format_project_question_memory,
+    format_prompt_answer_summary, normalize_topic_key, normalize_topic_slug,
+};
+pub use inbox_steward::{
+    InboxStewardCoordinator, InboxStewardPassOutput, InboxStewardTrigger, apply_inbox_curations,
+    is_protected_critical_entry, run_inbox_steward_pass, spawn_inbox_steward_loop,
+};
 pub use leadership::LeadershipController;
 pub use mesh::{
     AutoMeshAdapter, MeshNetworkAdapter, NetBirdMeshAdapter, StaticMeshAdapter,
@@ -82,5 +93,5 @@ pub use worktree_hygiene::{
     DEFAULT_WORKTREE_HYGIENE_COOLDOWN_SECS, DEFAULT_WORKTREE_HYGIENE_INTERVAL_SECS,
     ProjectWorktreeHygieneReport, StaleWorktreeCandidate, WorktreeHygieneCooldownTracker,
     format_worktree_hygiene_signal_markdown, project_has_worktree_hygiene_law,
-    sweep_project_worktrees,
+    sweep_project_worktrees, triage_fingerprint,
 };

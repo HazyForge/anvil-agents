@@ -327,6 +327,12 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/traces/messages/{message_id}", get(get_message_trace_api))
         .route("/api/inbox", get(get_execution_inbox_api))
         .route("/api/inbox/dismiss", post(dismiss_inbox_entry_api))
+        .route("/api/inbox/curate", post(trigger_inbox_curation_api))
+        .route("/api/inbox/restore", post(restore_inbox_curation_api))
+        .route(
+            "/api/inbox/steward/config",
+            get(get_inbox_steward_config_api).post(update_inbox_steward_config_api),
+        )
         .route(
             "/api/pending-replies/{message_id}/resolve",
             post(resolve_pending_reply_api),
@@ -3178,6 +3184,75 @@ async fn dismiss_inbox_entry_api(
         .await
     {
         Ok(message) => (StatusCode::OK, Json(json!({ "ok": true, "message": message }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct TriggerInboxCurationBody {
+    #[serde(default = "default_true_curate")]
+    force: bool,
+}
+
+fn default_true_curate() -> bool {
+    true
+}
+
+async fn trigger_inbox_curation_api(
+    State(bridge): State<LiveBridge>,
+    body: Option<Json<TriggerInboxCurationBody>>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let force = body.map(|b| b.0.force).unwrap_or(true);
+    match cli.trigger_inbox_curation(force).await {
+        Ok(inbox) => (StatusCode::OK, Json(json!({ "ok": true, "inbox": inbox }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct RestoreInboxCurationBody {
+    entry_id: String,
+}
+
+async fn restore_inbox_curation_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<RestoreInboxCurationBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.restore_inbox_curation(&body.entry_id).await {
+        Ok(inbox) => (StatusCode::OK, Json(json!({ "ok": true, "inbox": inbox }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn get_inbox_steward_config_api(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.get_inbox_steward_config().await {
+        Ok(config) => (StatusCode::OK, Json(json!({ "ok": true, "config": config }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn update_inbox_steward_config_api(
+    State(bridge): State<LiveBridge>,
+    Json(config): Json<anvil_protocol::InboxStewardConfigDto>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.update_inbox_steward_config(config).await {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "config": saved }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
     }
 }

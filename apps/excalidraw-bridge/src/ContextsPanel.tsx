@@ -38,6 +38,11 @@ const TARGET_OPTIONS: { value: ContextTarget; label: string; hint: string }[] = 
   },
   { value: "specialists", label: "Specialists", hint: "Read-only auditor/verifier agents" },
   { value: "system_ops", label: "System Ops", hint: "Cluster & host ops agent" },
+  {
+    value: "inbox_steward",
+    label: "Inbox Steward",
+    hint: "Event-driven Execution Inbox curator (Inbox Laws)",
+  },
 ];
 
 const RESPONSIBILITY_OPTIONS: { value: ContextResponsibility; label: string }[] = [
@@ -48,6 +53,7 @@ const RESPONSIBILITY_OPTIONS: { value: ContextResponsibility; label: string }[] 
   { value: "verification_and_review", label: "Verification & Review (PM + Builders + Specialists)" },
   { value: "ops_and_cluster", label: "Ops & Cluster (System Ops + PM)" },
   { value: "harness_driving", label: "Harness Driving (Master → Subordinate)" },
+  { value: "inbox_triage", label: "Inbox Triage (Inbox Steward)" },
 ];
 
 const BLANK_DRAFT: ComposableContext = {
@@ -1312,6 +1318,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
             <option value="project_manager">Project Manager</option>
             <option value="specialists">Specialists</option>
             <option value="system_ops">System Ops</option>
+            <option value="inbox_steward">Inbox Steward (Inbox Laws)</option>
           </select>
           {(previewTarget === "builders" || previewTarget === "master_driver") && (
             <select

@@ -501,8 +501,14 @@ pub struct QuestionPromptWidget {
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     pub questions: Vec<StructuredQuestionWidget>,
-    /// `"pending"`, `"answered"`, `"answered_by_pm"`, `"dismissed"`, or `"expired"`.
+    /// `"pending"`, `"answered"`, `"answered_by_pm"`, `"dismissed"`, `"expired"`, or `"superseded"`.
     pub status: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<QuestionAnswerWidget>,

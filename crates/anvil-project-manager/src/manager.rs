@@ -164,8 +164,26 @@ pub enum ProjectBuilderQuestionAction {
     },
 }
 
+/// Outcome of admitting a PM-authored interactive [`QuestionPromptWidget`] through Anvil's
+/// unified `InboxIngress` gateway before publishing onto `OutboundChatBus`.
+#[derive(Debug, Clone)]
+pub enum AgentQuestionAdmission {
+    /// Brand-new prompt stamped with canonical `topic_key` and `fingerprint` — proceed to Chat & Inbox.
+    PublishNew(QuestionPromptWidget),
+    /// An open prompt already exists for `(project_id, topic_key)` and was refreshed in-place;
+    /// do NOT publish a duplicate chat bubble.
+    UpdatedExisting { prompt_id: String, title: String },
+    /// An identical `(project_id, topic_key, fingerprint)` was recently answered/dismissed by the
+    /// operator; do NOT re-ask — obey the operator's prior decision.
+    AlreadyResolved {
+        prompt_id: String,
+        status: String,
+        answer_summary: String,
+    },
+}
+
 /// Pluggable bridge connecting a Project Manager (`anvil-project-manager`) to `AnvilRuntime`'s
-/// live pending builder-question coordinator (allowing PM to answer directly or proxy to Chat).
+/// live pending builder-question coordinator and unified Inbox Ingress gateway.
 #[async_trait]
 pub trait ProjectBuilderQuestionPort: Send + Sync {
     async fn resolve_builder_question(
@@ -174,6 +192,22 @@ pub trait ProjectBuilderQuestionPort: Send + Sync {
         request_id: &str,
         action: ProjectBuilderQuestionAction,
     ) -> std::result::Result<String, String>;
+
+    /// Admit a candidate agent `QuestionPromptWidget` through Anvil's unified `InboxIngress`
+    /// idempotency gateway before publishing onto `OutboundChatBus`.
+    async fn admit_agent_question(
+        &self,
+        _project_id: &ProjectId,
+        widget: QuestionPromptWidget,
+    ) -> AgentQuestionAdmission {
+        AgentQuestionAdmission::PublishNew(widget)
+    }
+
+    /// Compact markdown summary of open & recently answered operator questions for `project_id`
+    /// so the PM never re-asks a question that is already waiting or recently settled.
+    async fn format_project_question_memory(&self, _project_id: &ProjectId) -> Option<String> {
+        None
+    }
 }
 
 /// Request from a Project Manager to ingest a local media/document file into this project's
@@ -5346,6 +5380,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         // --- 4. Outbound Chat Bus Tool (when OutboundPublisher is wired) ---
         if let Some(outbound) = self.outbound.clone() {
             let outbound_pub = Arc::clone(&outbound);
+            let bq_pub = self.builder_questions.clone();
             let pid = project_id.clone();
             let bid = burst_id.to_string();
             let src_msg_ids = source_message_ids.clone();
@@ -5363,6 +5398,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "content": { "type": "string", "description": "Concise user-facing message" },
                             "requires_reply": { "type": "boolean" },
                             "title": { "type": ["string", "null"], "description": "Optional short card heading when asking a structured question" },
+                            "topic_key": { "type": ["string", "null"], "description": "Optional canonical idempotency key for recurring topics (e.g. 'worktree_hygiene:<project_id>') so updates deduplicate in-place" },
                             "choices": {
                                 "type": ["array", "null"],
                                 "items": { "type": "string" },
@@ -5405,6 +5441,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 ),
                 move |args: Value, _ctx: RunContext| {
                     let outbound = Arc::clone(&outbound_pub);
+                    let bq_port = bq_pub.clone();
                     let pid = pid.clone();
                     let bid = bid.clone();
                     let src_msg_ids = src_msg_ids.clone();
@@ -5486,6 +5523,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
+                        let explicit_topic_key = args["topic_key"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
                         let mut question_widget: Option<QuestionPromptWidget> = None;
                         if !structured_questions.is_empty() {
                             let prompt_id = format!(
@@ -5496,9 +5538,6 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 .first()
                                 .map(|q| q.options.iter().map(|o| o.label.clone()).collect())
                                 .unwrap_or_default();
-                            facts = facts
-                                .with_question_id(prompt_id.clone())
-                                .with_choices(derived_choices);
                             let card_title = custom_title
                                 .clone()
                                 .or_else(|| {
@@ -5507,8 +5546,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         .and_then(|q| q.header.clone())
                                 })
                                 .unwrap_or_else(|| format!("Decision needed ({pid})"));
-                            question_widget = Some(QuestionPromptWidget {
-                                prompt_id,
+                            let candidate_widget = QuestionPromptWidget {
+                                prompt_id: prompt_id.clone(),
                                 source: "anvil_agent".to_string(),
                                 title: card_title,
                                 summary: Some(content.clone()),
@@ -5517,13 +5556,43 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 worker_id: None,
                                 thread_id: None,
                                 destination: Some(pub_dest.key()),
+                                topic_key: explicit_topic_key,
+                                fingerprint: None,
+                                superseded_by: None,
                                 questions: structured_questions,
                                 status: "pending".to_string(),
                                 answers: Vec::new(),
                                 resolved_by: None,
                                 created_at: chrono::Utc::now(),
                                 resolved_at: None,
-                            });
+                            };
+                            let admitted = if let Some(ref bq) = bq_port {
+                                bq.admit_agent_question(&pid, candidate_widget).await
+                            } else {
+                                AgentQuestionAdmission::PublishNew(candidate_widget)
+                            };
+                            match admitted {
+                                AgentQuestionAdmission::PublishNew(w) => {
+                                    facts = facts
+                                        .with_question_id(w.prompt_id.clone())
+                                        .with_choices(derived_choices);
+                                    question_widget = Some(w);
+                                }
+                                AgentQuestionAdmission::UpdatedExisting { prompt_id, title } => {
+                                    return Ok(ToolOutput::text(format!(
+                                        "DEDUPED OPEN QUESTION: Updated existing open operator prompt '{title}' ({prompt_id}) in-place without posting a duplicate chat bubble. Wait for the operator's answer."
+                                    )));
+                                }
+                                AgentQuestionAdmission::AlreadyResolved {
+                                    prompt_id,
+                                    status,
+                                    answer_summary,
+                                } => {
+                                    return Ok(ToolOutput::text(format!(
+                                        "SUPPRESSED DUPLICATE QUESTION: Operator already resolved this topic ({prompt_id}, status={status}): {answer_summary}. Do not re-ask; follow that prior decision."
+                                    )));
+                                }
+                            }
                         }
                         let mut item = match kind {
                             "blocker" => OutboundItem::blocker(source, content),
@@ -6320,6 +6389,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             "generated_at": chrono::Utc::now().to_rfc3339(),
         }));
 
+        let user_prompt = if let Some(ref bq) = self.builder_questions
+            && let Some(q_mem) = bq.format_project_question_memory(&project_id).await
+        {
+            format!("{user_prompt}\n\n{q_mem}")
+        } else {
+            user_prompt
+        };
         let h = builder.build()?;
         let out = match h.run(user_prompt).await {
             Ok(out) => out,

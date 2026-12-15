@@ -34,8 +34,9 @@ use crate::profiles::{ProfileCatalogDto, ProfileSeedMode, RuntimeProfileDto, Run
 use crate::workbench::{
     BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto, CheckpointResumeResultDto,
     ClusterCapacityReportDto, ContextCompositionReportDto, ExecutionCheckpointDto,
-    ExecutionInboxDto, HistoricalBranchResultDto, InterventionActionDto, InterventionRecordDto,
-    MessageTraceDto, MessageTraceSummaryDto, WorkItemDetailDto, WorkVerificationEvidenceDto,
+    ExecutionInboxDto, HistoricalBranchResultDto, InboxStewardConfigDto, InterventionActionDto,
+    InterventionRecordDto, MessageTraceDto, MessageTraceSummaryDto, WorkItemDetailDto,
+    WorkVerificationEvidenceDto,
 };
 
 /// Structured wire error returned on failed `ClientRequestFrame` execution.
@@ -937,6 +938,21 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snooze_secs: Option<u64>,
     },
+    /// Trigger an immediate Inbox Steward curation pass (bypassing rate limit when `force == true`).
+    TriggerInboxCuration {
+        #[serde(default)]
+        force: bool,
+    },
+    /// Restore a Steward-curated (superseded/snoozed/bundled) entry back into the operator's inbox and pin it against re-suppression.
+    RestoreInboxCuration {
+        entry_id: String,
+    },
+    /// Fetch the active Inbox Steward configuration.
+    GetInboxStewardConfig,
+    /// Update the Inbox Steward configuration.
+    UpdateInboxStewardConfig {
+        config: InboxStewardConfigDto,
+    },
     /// Open one work item as a complete inspectable lifecycle object (`ANV-18`, `ANV-23`).
     GetWorkItemDetail {
         project_id: String,
@@ -1181,6 +1197,7 @@ pub enum ClientResponsePayload {
         traces: Vec<MessageTraceSummaryDto>,
     },
     ExecutionInbox(ExecutionInboxDto),
+    InboxStewardConfig(InboxStewardConfigDto),
     WorkItemDetail(WorkItemDetailDto),
     ExecutionCheckpoint(ExecutionCheckpointDto),
     ExecutionCheckpoints {

@@ -17,8 +17,8 @@ pub use loop_guard::{
     is_agent_settled_reason, is_external_wave_signal,
 };
 pub use manager::{
-    FastDispatchOutcome, HarnessProjectOrganizer, PROJECT_FLOOR_SYSTEM_PROMPT_CHARS, PmToolScope,
-    ProjectArtifactFeedbackRequest, ProjectArtifactIngestRequest, ProjectArtifactPort,
+    AgentQuestionAdmission, FastDispatchOutcome, HarnessProjectOrganizer,
+    PROJECT_FLOOR_SYSTEM_PROMPT_CHARS, PmToolScope, ProjectArtifactFeedbackRequest, ProjectArtifactIngestRequest, ProjectArtifactPort,
     ProjectArtifactProducerPort, ProjectArtifactProducerReport, ProjectArtifactProducerRequest,
     ProjectBuilderQuestionAction, ProjectBuilderQuestionAnswer, ProjectBuilderQuestionPort,
     ProjectHumanTrierPort, ProjectHumanTrierReport, ProjectHumanTrierRequest,

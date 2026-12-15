@@ -341,10 +341,10 @@ async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
         .await
         .expect("attach LiveBridge to daemon");
 
-    // 1. Clean by default: zero custom contexts, 4 editable starter templates, 4 built-in capabilities.
+    // 1. Clean by default: zero custom contexts, 6 editable starter templates (including 2 Inbox Law templates), 4 built-in capabilities.
     let initial = bridge.list_composable_contexts().await.unwrap();
     assert_eq!(initial["contexts"].as_array().unwrap().len(), 0);
-    assert_eq!(initial["templates"].as_array().unwrap().len(), 4);
+    assert_eq!(initial["templates"].as_array().unwrap().len(), 6);
     assert_eq!(initial["process_contexts"].as_array().unwrap().len(), 4);
 
     // 2. Register a project + upsert a Law and a Guardrail over LiveBridge -> UDS -> anvil-agentd.

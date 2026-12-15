@@ -8737,3 +8737,141 @@ label.field-label {
   white-space: nowrap;
   flex: 1;
 }
+
+/* Inbox Steward AI curation pills, bundle drawer & reversible audit log */
+.wb-pill-steward {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+}
+
+.wb-steward-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 14px;
+  background: #fffbeb;
+  border-bottom: 1px solid #fde68a;
+}
+
+.wb-steward-summary {
+  max-width: 520px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-steward-note {
+  font-size: 12px;
+  color: #78350f;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+
+.wb-steward-note span {
+  font-weight: 700;
+}
+
+.wb-bundle-box {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  padding: 6px 9px;
+}
+
+.wb-bundle-toggle {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+  cursor: pointer;
+}
+
+.wb-bundle-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 6px 0 0;
+  border-top: 1px solid #e2e8f0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wb-bundle-member {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.wb-bundle-member-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.wb-curated-drawer {
+  margin-top: 18px;
+  border: 1px solid #fde68a;
+  border-radius: 10px;
+  background: #fffdf7;
+  overflow: hidden;
+}
+
+.wb-curated-drawer-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  border: none;
+  background: #fffbeb;
+  padding: 10px 14px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #92400e;
+  cursor: pointer;
+  text-align: left;
+}
+
+.wb-curated-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.wb-curated-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-top: 1px solid #fef3c7;
+}
+
+.wb-curated-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.wb-curated-title {
+  font-size: 12.5px;
+  color: #0f172a;
+}

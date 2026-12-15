@@ -1175,6 +1175,9 @@ async fn question_prompt_widget_passes_through_outbound_bus_and_preserves_requir
         worker_id: None,
         thread_id: None,
         destination: Some("local_chat".into()),
+        topic_key: None,
+        fingerprint: None,
+        superseded_by: None,
         questions: vec![StructuredQuestionWidget {
             id: "q_env".into(),
             header: Some("Target".into()),

@@ -214,7 +214,8 @@ async fn is_verified_clean_and_merged(
     .is_some()
 }
 
-fn triage_fingerprint(items: &[StaleWorktreeCandidate]) -> String {
+/// Compute a deterministic fingerprint of the leftover worktrees awaiting triage.
+pub fn triage_fingerprint(items: &[StaleWorktreeCandidate]) -> String {
     let mut parts: Vec<String> = items
         .iter()
         .map(|it| {
@@ -264,13 +265,15 @@ pub fn format_worktree_hygiene_signal_markdown(report: &ProjectWorktreeHygieneRe
                 item.path, item.ahead_of_target, item.dirty_count, item.reason
             ));
         }
-        out.push_str(
+        out.push_str(&format!(
             "\n**Requested PM action:** Respect `direct-to-master` and `pause-when-unsure` Laws. \
              Inspect whether these leftover (possibly pre-Anvil) linked worktrees contain work that \
              should be consolidated onto the main branch, or summarize them concisely and ask the \
-             operator in Chat (`publish_update(kind=\"question\", requires_reply=true)`) before \
-             force-removing any dirty or unmerged worktree via `coordinate_worktrees`.\n",
-        );
+             operator in Chat (`publish_update(kind=\"question\", requires_reply=true, topic_key=\"worktree_hygiene:{}\")`) before \
+             force-removing any dirty or unmerged worktree via `coordinate_worktrees`. \
+             If an open or recently-answered prompt for `worktree_hygiene:{}` already exists, DO NOT re-ask.\n",
+            report.project_id, report.project_id
+        ));
     }
     out
 }

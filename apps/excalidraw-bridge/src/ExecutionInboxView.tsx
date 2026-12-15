@@ -87,6 +87,45 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   const [reopenDrafts, setReopenDrafts] = useState<Record<string, string>>({});
   const [reopenOpenId, setReopenOpenId] = useState<string | null>(null);
   const [pendingReplyDrafts, setPendingReplyDrafts] = useState<Record<string, string>>({});
+  const [curating, setCurating] = useState(false);
+  const [curatedDrawerOpen, setCuratedDrawerOpen] = useState(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [expandedBundles, setExpandedBundles] = useState<Record<string, boolean>>({});
+
+  const runStewardCuration = async () => {
+    if (curating) return;
+    setCurating(true);
+    try {
+      const res = await bridgeApi.triggerInboxCuration(true);
+      const summary = res.inbox.steward_status?.last_summary;
+      onNotify(summary || "Inbox Steward curation pass complete.");
+      onRefresh();
+    } catch (err) {
+      onNotify(
+        `Steward curation failed: ${err instanceof Error ? err.message : String(err)}`,
+        true
+      );
+    } finally {
+      setCurating(false);
+    }
+  };
+
+  const restoreCuratedEntry = async (entryId: string) => {
+    if (restoringId) return;
+    setRestoringId(entryId);
+    try {
+      await bridgeApi.restoreInboxCuration(entryId);
+      onNotify("Restored entry to Execution Inbox (pinned against Steward auto-hiding).");
+      onRefresh();
+    } catch (err) {
+      onNotify(
+        `Restore failed: ${err instanceof Error ? err.message : String(err)}`,
+        true
+      );
+    } finally {
+      setRestoringId(null);
+    }
+  };
 
   const buildPendingReplyContext = (entry: InboxEntryDto, payload?: Record<string, unknown>): ReplyContextDto => {
     const md = (entry.metadata ?? {}) as Record<string, unknown>;
@@ -498,6 +537,44 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           onNotify(`Approved ${wid}.`);
           break;
         }
+        case "approve_bundle": {
+          const items = Array.isArray(p.items)
+            ? (p.items as Array<{ project_id?: string; work_item_id?: string }>)
+            : [];
+          let approved = 0;
+          for (const item of items) {
+            if (!item?.project_id || !item?.work_item_id) continue;
+            await bridgeApi.acknowledgeWorkReview(
+              String(item.project_id),
+              String(item.work_item_id),
+              true,
+              "Bundle approved from Execution Inbox"
+            );
+            approved += 1;
+          }
+          onNotify(`Approved ${approved} bundled work item${approved === 1 ? "" : "s"}.`);
+          break;
+        }
+        case "dismiss_bundle": {
+          const ids = Array.isArray(p.entry_ids)
+            ? (p.entry_ids as unknown[]).map(String).filter(Boolean)
+            : [];
+          for (const eid of ids) {
+            await bridgeApi.dismissInboxEntry(eid, undefined, undefined);
+          }
+          onNotify(`Dismissed ${ids.length} bundled item${ids.length === 1 ? "" : "s"}.`);
+          break;
+        }
+        case "unbundle_entries": {
+          const ids = Array.isArray(p.entry_ids)
+            ? (p.entry_ids as unknown[]).map(String).filter(Boolean)
+            : [];
+          for (const eid of ids) {
+            await bridgeApi.restoreInboxCuration(eid);
+          }
+          onNotify(`Expanded ${ids.length} bundled item${ids.length === 1 ? "" : "s"}.`);
+          break;
+        }
         case "reopen_work": {
           if (reopenOpenId !== entry.id) {
             setReopenOpenId(entry.id);
@@ -557,6 +634,16 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     const parsedQuestions = isQuestion ? parseEntryQuestions(entry) : [];
     const entryDraft = questionDrafts[entry.id] ?? {};
     const answerAction = entry.actions.find((a) => a.kind === "answer_question");
+    const bundledIds = entry.bundled_entry_ids ?? [];
+    const supersededIds = entry.superseded_entry_ids ?? [];
+    const bundleMembers = Array.isArray(
+      (entry.metadata as Record<string, unknown> | undefined)?.bundle_members
+    )
+      ? ((entry.metadata as Record<string, unknown>).bundle_members as Array<
+          Record<string, unknown>
+        >)
+      : [];
+    const bundleExpanded = Boolean(expandedBundles[entry.id]);
 
     return (
       <article
@@ -568,12 +655,72 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
             <span className={`wb-sev-badge sev-${entry.severity}`}>{entry.severity}</span>
             <span className="wb-pill-muted">{entry.category.replace(/_/g, " ")}</span>
             {entry.project_id && <span className="wb-pill-blue">{entry.project_id}</span>}
+            {bundledIds.length > 0 && (
+              <span className="wb-pill-steward">Bundle · {bundledIds.length} items</span>
+            )}
+            {supersededIds.length > 0 && (
+              <span className="wb-pill-steward">
+                Merged +{supersededIds.length} dup{supersededIds.length === 1 ? "" : "s"}
+              </span>
+            )}
           </div>
           <span className="wb-meta-xs">{fmtTime(entry.created_at)}</span>
         </div>
 
         <h3 className="wb-inbox-title">{entry.title}</h3>
         <p className="wb-inbox-summary">{entry.summary}</p>
+        {entry.curation_note && (
+          <div className="wb-steward-note">
+            <span>✦ Steward:</span> {entry.curation_note}
+          </div>
+        )}
+        {bundledIds.length > 0 && (
+          <div className="wb-bundle-box">
+            <button
+              type="button"
+              className="wb-bundle-toggle"
+              onClick={() =>
+                setExpandedBundles((prev) => ({ ...prev, [entry.id]: !prev[entry.id] }))
+              }
+            >
+              {bundleExpanded ? "▾" : "▸"} Included items ({bundledIds.length})
+            </button>
+            {bundleExpanded && (
+              <ul className="wb-bundle-list">
+                {bundleMembers.length > 0
+                  ? bundleMembers.map((m, mIdx) => {
+                      const mid = String(m.id ?? bundledIds[mIdx] ?? mIdx);
+                      const mTitle = String(m.title ?? mid);
+                      const mSummary = typeof m.summary === "string" ? m.summary : "";
+                      const mProj = typeof m.project_id === "string" ? m.project_id : null;
+                      const mWid = typeof m.work_item_id === "string" ? m.work_item_id : null;
+                      return (
+                        <li key={mid} className="wb-bundle-member">
+                          <div className="wb-bundle-member-text">
+                            <strong>{mTitle}</strong>
+                            {mSummary && <span className="wb-meta-xs">{mSummary}</span>}
+                          </div>
+                          {mProj && mWid && (
+                            <button
+                              type="button"
+                              className="btn-ghost-xs"
+                              onClick={() => onOpenWorkItem(mProj, mWid)}
+                            >
+                              Inspect
+                            </button>
+                          )}
+                        </li>
+                      );
+                    })
+                  : bundledIds.map((bid) => (
+                      <li key={bid} className="wb-bundle-member">
+                        <span className="wb-meta-xs">{bid}</span>
+                      </li>
+                    ))}
+              </ul>
+            )}
+          </div>
+        )}
         {entry.detail && (
           <div className="wb-meta-xs" style={{ overflowWrap: "anywhere" }}>
             {entry.detail.replace(/https?:\/\/\S+/g, (raw) => {
@@ -836,6 +983,15 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           <button
             type="button"
             className="btn-secondary-sm"
+            onClick={() => void runStewardCuration()}
+            disabled={curating || Boolean(inbox?.steward_status?.running)}
+            title="Run the LLM Inbox Steward right now to deduplicate, clean up answered siblings, and bundle reviews"
+          >
+            {curating || inbox?.steward_status?.running ? "Curating…" : "✦ Curate Now"}
+          </button>
+          <button
+            type="button"
+            className="btn-secondary-sm"
             onClick={onRefresh}
             disabled={loading}
           >
@@ -843,6 +999,40 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           </button>
         </div>
       </header>
+
+      {inbox?.steward_status && (
+        <div className="wb-steward-strip">
+          <div className="wb-chip-wrap">
+            <span className="wb-pill-steward">
+              ✦ Inbox Steward · {inbox.steward_status.active_model || "default"}
+            </span>
+            <span className="wb-meta-xs">
+              {inbox.steward_status.total_passes} pass
+              {inbox.steward_status.total_passes === 1 ? "" : "es"} ·{" "}
+              {inbox.steward_status.total_zero_llm_skips} zero-LLM skip
+              {inbox.steward_status.total_zero_llm_skips === 1 ? "" : "s"} ·{" "}
+              {inbox.steward_status.active_curations_count} curated
+            </span>
+            {inbox.steward_status.last_summary && (
+              <span className="wb-meta-xs wb-steward-summary">
+                — {inbox.steward_status.last_summary}
+              </span>
+            )}
+            {inbox.steward_status.last_error && (
+              <span className="wb-pill-danger" title={inbox.steward_status.last_error}>
+                Steward error
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn-ghost-xs"
+            onClick={() => onInspectBuilding("inbox_steward", "debug")}
+          >
+            Inspect Steward
+          </button>
+        </div>
+      )}
 
       <div className="wb-filter-bar">
         {CATEGORY_META.map((cat) => {
@@ -953,6 +1143,56 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           <div className="wb-inbox-grid">
             {filteredEntries.map((entry) => renderEntryCard(entry, false))}
           </div>
+        )}
+
+        {(inbox?.curated_entries?.length ?? 0) > 0 && (
+          <section className="wb-curated-drawer">
+            <button
+              type="button"
+              className="wb-curated-drawer-toggle"
+              onClick={() => setCuratedDrawerOpen((open) => !open)}
+            >
+              <span>
+                {curatedDrawerOpen ? "▾" : "▸"} Curated by Steward (
+                {inbox!.curated_entries!.length})
+              </span>
+              <span className="wb-meta-xs">
+                Reversible — click Restore on any item to pin it back into your Inbox
+              </span>
+            </button>
+            {curatedDrawerOpen && (
+              <div className="wb-curated-list">
+                {inbox!.curated_entries!.map((rec) => (
+                  <div key={rec.entry_id} className="wb-curated-row">
+                    <div className="wb-curated-row-main">
+                      <div className="wb-chip-wrap">
+                        <span className="wb-pill-steward">
+                          {rec.decision_kind.replace(/_/g, " ")}
+                        </span>
+                        {rec.law_id && (
+                          <span className="wb-pill-muted">Law: {rec.law_id}</span>
+                        )}
+                        <strong className="wb-curated-title">
+                          {rec.original_title || rec.entry_id}
+                        </strong>
+                      </div>
+                      <div className="wb-meta-xs">
+                        {rec.reason} · {fmtTime(rec.updated_at)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-secondary-sm"
+                      disabled={restoringId === rec.entry_id}
+                      onClick={() => void restoreCuratedEntry(rec.entry_id)}
+                    >
+                      {restoringId === rec.entry_id ? "Restoring…" : "↩ Restore"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         )}
       </div>
     </div>

@@ -695,7 +695,8 @@ export type ContextResponsibility =
   | "architecture_and_code"
   | "verification_and_review"
   | "ops_and_cluster"
-  | "harness_driving";
+  | "harness_driving"
+  | "inbox_triage";
 
 export type ContextScope = "global" | "projects" | "attached_only";
 
@@ -709,7 +710,8 @@ export type ContextTarget =
   | "agy"
   | "master_driver"
   | "specialists"
-  | "system_ops";
+  | "system_ops"
+  | "inbox_steward";
 
 export interface BuiltinProcessContextSpec {
   id: string;
@@ -1077,7 +1079,8 @@ export type QuestionPromptStatus =
   | "answered"
   | "answered_by_pm"
   | "dismissed"
-  | "expired";
+  | "expired"
+  | "superseded";
 
 export interface QuestionOption {
   label: string;
@@ -2450,6 +2453,62 @@ export interface InboxEntryDto {
   created_at: string;
   metadata: Record<string, unknown>;
   actions: InboxActionDto[];
+  topic_key?: string | null;
+  fingerprint?: string | null;
+  bundled_entry_ids?: string[];
+  superseded_entry_ids?: string[];
+  curation_note?: string | null;
+}
+
+export type InboxCurationDecisionKind =
+  | "supersede"
+  | "auto_resolve"
+  | "bundle"
+  | "reprioritize"
+  | "snooze";
+
+export interface InboxCurationRecordDto {
+  entry_id: string;
+  fingerprint: string;
+  decision_kind: InboxCurationDecisionKind;
+  canonical_entry_id?: string | null;
+  group_key?: string | null;
+  override_title?: string | null;
+  override_summary?: string | null;
+  override_severity?: InboxSeverity | null;
+  original_title?: string | null;
+  original_category?: InboxCategory | null;
+  project_id?: string | null;
+  reason: string;
+  law_id?: string | null;
+  curated_by: string;
+  expires_at?: string | null;
+  user_restored?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InboxStewardConfigDto {
+  enabled: boolean;
+  min_sweep_interval_secs: number;
+  coalesce_window_ms: number;
+  max_entries_per_pass: number;
+  allow_auto_approve_reviews: boolean;
+  topic_reask_cooldown_hours: number;
+}
+
+export interface InboxStewardStatusDto {
+  enabled: boolean;
+  running: boolean;
+  active_model?: string | null;
+  last_run_at?: string | null;
+  last_summary?: string | null;
+  last_error?: string | null;
+  active_curations_count: number;
+  total_passes: number;
+  total_zero_llm_skips: number;
+  last_input_tokens: number;
+  last_output_tokens: number;
 }
 
 export interface ExecutionInboxDto {
@@ -2457,6 +2516,8 @@ export interface ExecutionInboxDto {
   critical_count: number;
   counts_by_category: Record<string, number>;
   entries: InboxEntryDto[];
+  curated_entries?: InboxCurationRecordDto[];
+  steward_status?: InboxStewardStatusDto | null;
   generated_at: string;
 }
 

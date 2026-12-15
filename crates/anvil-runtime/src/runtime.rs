@@ -38,10 +38,10 @@ use anvil_messages::{
     IngressEvent, MessageIngress, Sender, SqliteHistoryStore, StoredMessage,
 };
 use anvil_project_manager::{
-    HarnessProjectOrganizer, ProjectArtifactFeedbackRequest, ProjectArtifactIngestRequest,
-    ProjectArtifactPort, ProjectArtifactProducerPort, ProjectArtifactProducerRequest,
-    ProjectBuilderQuestionAction, ProjectBuilderQuestionPort, ProjectHumanTrierPort,
-    ProjectSystemOpsPort, ProjectSystemOpsReport, ProjectSystemOpsRequest,
+    AgentQuestionAdmission, HarnessProjectOrganizer, ProjectArtifactFeedbackRequest,
+    ProjectArtifactIngestRequest, ProjectArtifactPort, ProjectArtifactProducerPort,
+    ProjectArtifactProducerRequest, ProjectBuilderQuestionAction, ProjectBuilderQuestionPort,
+    ProjectHumanTrierPort, ProjectSystemOpsPort, ProjectSystemOpsReport, ProjectSystemOpsRequest,
     compose_project_contexts_with_model, sync_all_projects_stack_contracts,
 };
 use anvil_projects::{
@@ -67,7 +67,8 @@ use anvil_protocol::{
     DailyUsageAnalyticsDto, DiscoveredMeshPeer, EventCursor, ExecutionSpanDto, FailoverPolicy, GlobalGoalDto,
     GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto, GoalDirectorOverviewDto,
     GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchStatus, GoalProgressNoteDto,
-    MeshProviderKind, NodeActiveBuilderDto, NodeId, NodeIdentity, NodePlatform,
+    InboxStewardConfigDto, MeshProviderKind, NodeActiveBuilderDto, NodeId, NodeIdentity,
+    NodePlatform,
     NodeResourceSnapshot, OperationalProjectDigest, OperationalStateSummaryDto, OpsCallerPrincipal,
     OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeLanguage, OpsCodeNodeResult, OpsPolicySummary,
     PROTOCOL_VERSION, PeerBrowserRpcRequest, PeerBrowserRpcResponse, PeerChatActivity,
@@ -274,6 +275,7 @@ pub struct AnvilRuntime {
     resource_cache: Arc<tokio::sync::RwLock<Option<(std::time::Instant, ClusterResourcesSnapshot)>>>,
     telemetry_watch_config: Arc<std::sync::RwLock<TelemetryWatchConfig>>,
     goal_director_config: Arc<std::sync::RwLock<GoalDirectorConfigDto>>,
+    inbox_steward: crate::inbox_steward::InboxStewardCoordinator,
     last_user_activity_at: Arc<std::sync::RwLock<chrono::DateTime<Utc>>>,
     goal_sweep_lock: Arc<Mutex<()>>,
     pending_builder_questions: Arc<Mutex<HashMap<String, PendingBuilderQuestion>>>,
@@ -468,6 +470,13 @@ impl AnvilRuntime {
             .and_then(|raw| serde_json::from_str::<GoalDirectorConfigDto>(&raw).ok())
             .map(GoalDirectorConfigDto::clamped)
             .unwrap_or_default();
+        let persisted_inbox_steward = daemon_store
+            .get_meta("runtime:inbox_steward_config_json")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<InboxStewardConfigDto>(&raw).ok())
+            .map(InboxStewardConfigDto::clamped)
+            .unwrap_or_default();
 
         // Resolve live LLM components or injected test overrides once (reused across fast resets).
         let ai_components = resolve_ai_components(
@@ -580,7 +589,7 @@ impl AnvilRuntime {
             browser,
             artifact_store,
             events_tx,
-            llm_status,
+            llm_status: llm_status.clone(),
             building_models_fallback,
             tasks: Arc::new(Mutex::new(Vec::new())),
             host_status_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -592,6 +601,20 @@ impl AnvilRuntime {
             resource_cache: Arc::new(tokio::sync::RwLock::new(None)),
             telemetry_watch_config: Arc::new(std::sync::RwLock::new(persisted_telemetry_watch)),
             goal_director_config: Arc::new(std::sync::RwLock::new(persisted_goal_director)),
+            inbox_steward: crate::inbox_steward::InboxStewardCoordinator::new(
+                persisted_inbox_steward,
+                if config.enable_live_llm {
+                    Some(
+                        ai_components
+                            .building_models
+                            .as_ref()
+                            .map(|bm| bm.effective_model_name(anvil_categorizer::SLOT_INBOX_STEWARD))
+                            .unwrap_or_else(|| llm_status.model.clone()),
+                    )
+                } else {
+                    None
+                },
+            ),
             last_user_activity_at: Arc::new(std::sync::RwLock::new(Utc::now())),
             goal_sweep_lock: Arc::new(Mutex::new(())),
             pending_builder_questions: Arc::new(Mutex::new(HashMap::new())),
@@ -674,6 +697,89 @@ impl AnvilRuntime {
                 .map(|g| g.clone())
                 .unwrap_or_default()
         }
+    }
+
+    pub fn building_models_registry(&self) -> Option<BuildingModelRegistry> {
+        self.ai_components.building_models.clone()
+    }
+
+    pub fn effective_building_model_name(&self, slot: &str) -> Option<String> {
+        if let Some(ref bm) = self.ai_components.building_models {
+            let name = bm.effective_model_name(slot);
+            if !name.trim().is_empty() {
+                return Some(name);
+            }
+        }
+        let fallback = self.building_models_snapshot();
+        if let Some(ov) = fallback.get(slot)
+            && !ov.trim().is_empty()
+        {
+            return Some(ov.clone());
+        }
+        if !self.llm_status.model.trim().is_empty() {
+            Some(self.llm_status.model.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn inbox_steward(&self) -> &crate::inbox_steward::InboxStewardCoordinator {
+        &self.inbox_steward
+    }
+
+    pub fn inbox_steward_config(&self) -> InboxStewardConfigDto {
+        self.inbox_steward.config()
+    }
+
+    pub fn update_inbox_steward_config(
+        &self,
+        config: InboxStewardConfigDto,
+    ) -> InboxStewardConfigDto {
+        let saved = self.inbox_steward.set_config(config);
+        if let Ok(raw) = serde_json::to_string(&saved) {
+            let _ = self
+                .daemon_store
+                .set_meta("runtime:inbox_steward_config_json", &raw);
+        }
+        let _ = self.emit_event(DaemonEvent::InboxStewardConfigUpdated {
+            config: saved.clone(),
+        });
+        saved
+    }
+
+    /// Resolve a chat `pending_reply` AND atomically transition any linked open `question_prompts`
+    /// rows so `/v1/chat/pending` and `question_prompts` never drift apart.
+    pub(crate) fn resolve_pending_reply_with_linked_prompts(
+        &self,
+        message_id: &str,
+        prompt_status: QuestionPromptStatus,
+        resolved_by_actor: &str,
+    ) -> Option<String> {
+        let now = Utc::now();
+        let dest = self
+            .daemon_store
+            .resolve_pending_reply(message_id)
+            .ok()
+            .flatten();
+        if let Ok(linked) = self.daemon_store.resolve_question_prompts_for_message(
+            message_id,
+            prompt_status,
+            resolved_by_actor,
+            now,
+        ) {
+            for qp in linked {
+                let d = qp
+                    .destination
+                    .clone()
+                    .or_else(|| dest.clone())
+                    .unwrap_or_else(|| "local_chat".to_string());
+                let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                    destination: d,
+                    prompt: qp,
+                });
+            }
+        }
+        dest
     }
 
     pub fn set_building_model(
@@ -7201,6 +7307,43 @@ impl AnvilRuntime {
             }
         };
         let _ = self.events_tx.send(env.clone());
+        // Notify the coalescing Inbox Steward on inbox-mutating events (Leader only; 0-LLM pre-gate
+        // skips trivially unchanged or single-item inboxes).
+        if self.leadership.is_writable_leader() {
+            match &env.event {
+                DaemonEvent::QuestionPromptUpdated { prompt, .. } => {
+                    let urgent = !prompt.status.is_open();
+                    self.inbox_steward.notify_event(
+                        if urgent {
+                            "question_prompt_resolved"
+                        } else {
+                            "question_prompt_opened"
+                        },
+                        urgent,
+                    );
+                }
+                DaemonEvent::OutboundDelivered {
+                    requires_reply: true,
+                    ..
+                } => {
+                    self.inbox_steward.notify_event("outbound_requires_reply", false);
+                }
+                DaemonEvent::PendingReplyResolved { .. } => {
+                    self.inbox_steward.notify_event("pending_reply_resolved", true);
+                }
+                DaemonEvent::WorkItemChanged { status, .. }
+                    if matches!(status.as_str(), "completed" | "failed") =>
+                {
+                    self.inbox_steward.notify_event("work_item_terminal", false);
+                }
+                DaemonEvent::GoalDispatchUpdated { .. }
+                | DaemonEvent::WorkspaceSyncConflictDetected { .. }
+                | DaemonEvent::ComposableContextChanged { .. } => {
+                    self.inbox_steward.notify_event("inbox_signal_changed", false);
+                }
+                _ => {}
+            }
+        }
         Ok(env)
     }
 
@@ -8190,13 +8333,17 @@ impl AnvilRuntime {
                             bypasses_burst_crate: false,
                             reply_context: enriched_reply_ctx.clone(),
                         });
-                        // Automatically mark the targeted pending reply resolved so every client
-                        // clears the prompt immediately and atomically on explicit reply.
+                        // Automatically mark the targeted pending reply AND any linked open
+                        // question_prompt resolved so every client clears the prompt atomically.
                         if let Some(target_mid) = enriched_reply_ctx
                             .as_ref()
                             .and_then(|rc| rc.reply_to_message_id.as_deref())
-                            && let Ok(Some(pending_dest)) =
-                                self.daemon_store.resolve_pending_reply(target_mid)
+                            && let Some(pending_dest) = self
+                                .resolve_pending_reply_with_linked_prompts(
+                                    target_mid,
+                                    QuestionPromptStatus::Answered,
+                                    "user_chat_reply",
+                                )
                         {
                             let resolved_by = self.head_cursor().seq + 1;
                             let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
@@ -8573,8 +8720,12 @@ impl AnvilRuntime {
                 }
             }
             ClientRequest::ResolvePendingReply { message_id } => {
-                match self.daemon_store.resolve_pending_reply(&message_id) {
-                    Ok(Some(dest)) => {
+                match self.resolve_pending_reply_with_linked_prompts(
+                    &message_id,
+                    QuestionPromptStatus::Dismissed,
+                    "user_resolve_pending",
+                ) {
+                    Some(dest) => {
                         let resolved_by = self.head_cursor().seq + 1;
                         let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
                             message_id: message_id.clone(),
@@ -8588,16 +8739,12 @@ impl AnvilRuntime {
                             },
                         )
                     }
-                    Ok(None) => DaemonWireFrame::err(
+                    None => DaemonWireFrame::err(
                         req_id,
                         WireError::new(
                             WireErrorCode::NotFound,
                             format!("pending reply '{message_id}' not found or already resolved"),
                         ),
-                    ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::Internal, err.to_string()),
                     ),
                 }
             }
@@ -11216,6 +11363,10 @@ impl AnvilRuntime {
             | ClientRequest::ListRecentMessageTraces { .. }
             | ClientRequest::GetExecutionInbox
             | ClientRequest::DismissInboxEntry { .. }
+            | ClientRequest::TriggerInboxCuration { .. }
+            | ClientRequest::RestoreInboxCuration { .. }
+            | ClientRequest::GetInboxStewardConfig
+            | ClientRequest::UpdateInboxStewardConfig { .. }
             | ClientRequest::GetWorkItemDetail { .. }
             | ClientRequest::ListAllWorkItems { .. }
             | ClientRequest::RecordWorkEvidence { .. }
@@ -11338,6 +11489,68 @@ impl AnvilRuntime {
                         WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
                     ),
                 }
+            }
+            ClientRequest::TriggerInboxCuration { force } => {
+                match self
+                    .inbox_steward
+                    .request_manual_curation(self, force)
+                    .await
+                {
+                    Ok(_) => match Box::pin(self.get_execution_inbox()).await {
+                        Ok(inbox) => DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::ExecutionInbox(inbox),
+                        ),
+                        Err(err) => DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(WireErrorCode::Internal, err.to_string()),
+                        ),
+                    },
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::RestoreInboxCuration { entry_id } => {
+                let eid = entry_id.trim().to_string();
+                match self.daemon_store.restore_inbox_curation(&eid, Utc::now()) {
+                    Ok(_) => {
+                        self.inbox_steward.invalidate_fingerprint();
+                        let active_count = self
+                            .daemon_store
+                            .list_active_inbox_curations(Utc::now())
+                            .map(|v| v.len())
+                            .unwrap_or(0);
+                        let _ = self.emit_event(DaemonEvent::InboxCurationUpdated {
+                            active_curations: active_count,
+                            last_run_at: Utc::now(),
+                            summary: Some(format!("Restored '{eid}' by operator")),
+                        });
+                        match Box::pin(self.get_execution_inbox()).await {
+                            Ok(inbox) => DaemonWireFrame::ok(
+                                req_id,
+                                ClientResponsePayload::ExecutionInbox(inbox),
+                            ),
+                            Err(err) => DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(WireErrorCode::Internal, err.to_string()),
+                            ),
+                        }
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::GetInboxStewardConfig => DaemonWireFrame::ok(
+                req_id,
+                ClientResponsePayload::InboxStewardConfig(self.inbox_steward_config()),
+            ),
+            ClientRequest::UpdateInboxStewardConfig { config } => {
+                let saved = self.update_inbox_steward_config(config);
+                DaemonWireFrame::ok(req_id, ClientResponsePayload::InboxStewardConfig(saved))
             }
             ClientRequest::GetWorkItemDetail {
                 project_id,
@@ -15128,23 +15341,22 @@ impl AnvilRuntime {
             }));
         }
 
-        // 5e. Zero-LLM Continuous Worktree Hygiene Watcher:
+        // 5e. Zero-LLM Continuous Worktree Hygiene Watcher (Durable SQLite Cooldowns):
         //     Periodically audits locally-hosted tracked git workspaces (0 LLM tokens when clean):
         //     1) Losslessly prunes dead/missing `prunable` worktrees (`git worktree prune`) and
         //        removes unleased linked worktrees that are 100% clean AND 100% merged into main
         //        whenever a `direct-to-master` / worktree-hygiene Law applies or count > limit.
-        //     2) On the writable leader, docks a rate-limited `worktree_hygiene_watch` signal onto
-        //        the project's PM Docking Pad when unmerged/dirty/over-limit worktrees remain.
+        //     2) On the writable leader, checks durable SQLite `watcher_cooldowns` AND open
+        //        `worktree_hygiene:<pid>` question prompts before docking onto the PM Docking Pad
+        //        so daemon restarts NEVER re-trigger duplicate worktree cleanup prompts.
         {
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
-                let mut tracker = crate::worktree_hygiene::WorktreeHygieneCooldownTracker::default();
                 let interval_dur = Duration::from_secs(
                     crate::worktree_hygiene::DEFAULT_WORKTREE_HYGIENE_INTERVAL_SECS,
                 );
-                let cooldown_dur = Duration::from_secs(
-                    crate::worktree_hygiene::DEFAULT_WORKTREE_HYGIENE_COOLDOWN_SECS,
-                );
+                let cooldown_secs = crate::worktree_hygiene::DEFAULT_WORKTREE_HYGIENE_COOLDOWN_SECS;
+                let cooldown_dur = Duration::from_secs(cooldown_secs);
                 // Initial pass 45s after startup so peer heartbeats & leases settle first.
                 tokio::time::sleep(Duration::from_secs(45)).await;
                 let mut ticker = tokio::time::interval(interval_dur);
@@ -15155,7 +15367,8 @@ impl AnvilRuntime {
                     let reg = rt.registry();
                     let projects = reg.list_projects().await.unwrap_or_default();
                     let contexts = reg.list_composable_contexts().await.unwrap_or_default();
-                    let now = std::time::Instant::now();
+                    let now_inst = std::time::Instant::now();
+                    let now_utc = Utc::now();
 
                     for proj in projects {
                         let Some(binding) = proj.properties.git_repo.as_acquired() else {
@@ -15171,8 +15384,8 @@ impl AnvilRuntime {
                                 &reg,
                                 &proj,
                                 &contexts,
-                                if is_leader { Some(&mut tracker) } else { None },
-                                now,
+                                None,
+                                now_inst,
                                 cooldown_dur,
                             )
                             .await
@@ -15192,10 +15405,42 @@ impl AnvilRuntime {
                                 && rt.enable_live_llm
                                 && let Some(signal) = maybe_signal
                             {
-                                let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                                    project_id: proj.id.clone(),
-                                    signal: Box::new(signal),
-                                });
+                                let fp = crate::worktree_hygiene::triage_fingerprint(
+                                    &report.leftover_for_triage,
+                                );
+                                let topic_key = format!(
+                                    "worktree_hygiene:{}",
+                                    proj.id.as_str().to_ascii_lowercase()
+                                );
+                                let on_cooldown = rt
+                                    .daemon_store
+                                    .is_watcher_on_cooldown(
+                                        "worktree_hygiene",
+                                        proj.id.as_str(),
+                                        &fp,
+                                        now_utc,
+                                    )
+                                    .unwrap_or(false);
+                                let has_open_prompt = rt
+                                    .daemon_store
+                                    .find_open_question_by_topic(Some(proj.id.as_str()), &topic_key)
+                                    .ok()
+                                    .flatten()
+                                    .is_some();
+                                if !on_cooldown && !has_open_prompt {
+                                    let _ = rt.daemon_store.record_watcher_cooldown(
+                                        "worktree_hygiene",
+                                        proj.id.as_str(),
+                                        &fp,
+                                        cooldown_secs,
+                                        now_utc,
+                                    );
+                                    let _ =
+                                        rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                            project_id: proj.id.clone(),
+                                            signal: Box::new(signal),
+                                        });
+                                }
                             }
                         }
                     }
@@ -15203,6 +15448,9 @@ impl AnvilRuntime {
                 }
             }));
         }
+
+        // 5f. Event-Driven Inbox Steward Coalescing Loop (Leader-only, 0-LLM pre-gated):
+        tasks.push(crate::inbox_steward::spawn_inbox_steward_loop(self.clone()));
 
         // 5e. Dynamic Quota-Aware Goal Director Evaluation Loop (Leader-only):
         //     Runs a lightweight 0-LLM pre-gate (enabled, active Global Goals, idle cluster,
@@ -15811,8 +16059,11 @@ impl AnvilRuntime {
                             .project_id
                             .as_deref()
                             .is_some_and(|p| p.eq_ignore_ascii_case(pid_str))
-                            && let Ok(Some(dest)) =
-                                self.daemon_store.resolve_pending_reply(&item.message_id)
+                            && let Some(dest) = self.resolve_pending_reply_with_linked_prompts(
+                                &item.message_id,
+                                QuestionPromptStatus::Answered,
+                                "pm_continuation",
+                            )
                         {
                             let resolved_by = self.head_cursor().seq + 1;
                             let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
@@ -16979,9 +17230,9 @@ impl AnvilRuntime {
                 .with_facts(facts)
                 .with_title(task.title.clone());
                 if !choices.is_empty() {
-                    let widget = QuestionPromptWidget {
+                    let candidate_dto = QuestionPromptDto {
                         prompt_id: q_id.clone(),
-                        source: "anvil_agent".to_string(),
+                        source: QuestionPromptSource::AnvilAgent,
                         title: task.title.clone(),
                         summary: context_summary.clone(),
                         project_id: Some(target_pid.to_string()),
@@ -16989,13 +17240,16 @@ impl AnvilRuntime {
                         worker_id: None,
                         thread_id: None,
                         destination: Some("local_chat".to_string()),
-                        questions: vec![StructuredQuestionWidget {
+                        topic_key: Some(format!("schedule_question:{}", task.id)),
+                        fingerprint: None,
+                        superseded_by: None,
+                        questions: vec![StructuredQuestionDto {
                             id: "q1".to_string(),
                             header: Some(task.title.clone()),
                             question: question.clone(),
                             options: choices
                                 .iter()
-                                .map(|c| QuestionOptionWidget {
+                                .map(|c| QuestionOptionDto {
                                     label: c.clone(),
                                     description: None,
                                     recommended: c.to_ascii_lowercase().contains("(recommended)"),
@@ -17005,13 +17259,41 @@ impl AnvilRuntime {
                             allow_other: true,
                             is_secret: false,
                         }],
-                        status: "pending".to_string(),
+                        status: QuestionPromptStatus::Pending,
                         answers: Vec::new(),
                         resolved_by: None,
                         created_at: Utc::now(),
                         resolved_at: None,
                     };
-                    item = item.with_widget(ChatWidget::QuestionPrompt(widget));
+                    let cooldown_h = self.inbox_steward.config().topic_reask_cooldown_hours;
+                    match crate::inbox_ingress::admit_question_prompt(
+                        &self.daemon_store,
+                        candidate_dto,
+                        cooldown_h,
+                        Utc::now(),
+                    ) {
+                        Ok(crate::inbox_ingress::QuestionAdmissionResult::AdmittedNew(dto)) => {
+                            let widget = question_prompt_dto_to_widget(&dto);
+                            item = item.with_widget(ChatWidget::QuestionPrompt(widget));
+                        }
+                        Ok(crate::inbox_ingress::QuestionAdmissionResult::UpdatedExisting(dto)) => {
+                            let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                                destination: dto
+                                    .destination
+                                    .clone()
+                                    .unwrap_or_else(|| "local_chat".to_string()),
+                                prompt: dto.clone(),
+                            });
+                            return dto.prompt_id;
+                        }
+                        Ok(crate::inbox_ingress::QuestionAdmissionResult::AlreadyResolved {
+                            prompt,
+                            ..
+                        }) => {
+                            return prompt.prompt_id;
+                        }
+                        Err(_) => {}
+                    }
                 }
                 let _ = self.outbound_bus().publish(item).await;
                 q_id
@@ -18004,6 +18286,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::GetMessageTrace { .. }
         | ClientRequest::ListRecentMessageTraces { .. }
         | ClientRequest::GetExecutionInbox
+        | ClientRequest::GetInboxStewardConfig
         | ClientRequest::GetWorkItemDetail { .. }
         | ClientRequest::ListAllWorkItems { .. }
         | ClientRequest::ListExecutionCheckpoints { .. }
@@ -18019,6 +18302,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::FlushOutbound
         | ClientRequest::ResolvePendingReply { .. }
         | ClientRequest::DismissInboxEntry { .. }
+        | ClientRequest::TriggerInboxCuration { .. }
+        | ClientRequest::RestoreInboxCuration { .. }
         | ClientRequest::AnswerQuestion { .. }
         | ClientRequest::DismissQuestion { .. }
         | ClientRequest::CreateChat { .. }
@@ -18094,6 +18379,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::UpsertGlobalGoal { .. }
         | ClientRequest::DeleteGlobalGoal { .. }
         | ClientRequest::UpdateGoalDirectorConfig { .. }
+        | ClientRequest::UpdateInboxStewardConfig { .. }
         | ClientRequest::CreatePairingCode { .. }
         | ClientRequest::ListDevices
         | ClientRequest::UpdateDeviceScopes { .. }
@@ -18143,6 +18429,9 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::FlushOutbound
             | ClientRequest::ResolvePendingReply { .. }
         | ClientRequest::DismissInboxEntry { .. }
+            | ClientRequest::TriggerInboxCuration { .. }
+            | ClientRequest::RestoreInboxCuration { .. }
+            | ClientRequest::UpdateInboxStewardConfig { .. }
             | ClientRequest::AnswerQuestion { .. }
             | ClientRequest::DismissQuestion { .. }
             | ClientRequest::RegisterProject { .. }
@@ -18711,6 +19000,54 @@ impl ProjectBuilderQuestionPort for RuntimeBuilderQuestionBridge {
             .await
             .map_err(|e| e.to_string())
     }
+
+    async fn admit_agent_question(
+        &self,
+        _project_id: &ProjectId,
+        widget: QuestionPromptWidget,
+    ) -> AgentQuestionAdmission {
+        let dto = question_prompt_widget_to_dto(widget.clone());
+        let cooldown_h = self.runtime.inbox_steward_config().topic_reask_cooldown_hours;
+        match crate::inbox_ingress::admit_question_prompt(
+            &self.runtime.daemon_store,
+            dto,
+            cooldown_h,
+            Utc::now(),
+        ) {
+            Ok(crate::inbox_ingress::QuestionAdmissionResult::AdmittedNew(admitted)) => {
+                AgentQuestionAdmission::PublishNew(question_prompt_dto_to_widget(&admitted))
+            }
+            Ok(crate::inbox_ingress::QuestionAdmissionResult::UpdatedExisting(existing)) => {
+                let _ = self.runtime.emit_event(DaemonEvent::QuestionPromptUpdated {
+                    destination: existing
+                        .destination
+                        .clone()
+                        .unwrap_or_else(|| "local_chat".to_string()),
+                    prompt: existing.clone(),
+                });
+                AgentQuestionAdmission::UpdatedExisting {
+                    prompt_id: existing.prompt_id,
+                    title: existing.title,
+                }
+            }
+            Ok(crate::inbox_ingress::QuestionAdmissionResult::AlreadyResolved {
+                prompt,
+                answer_summary,
+            }) => AgentQuestionAdmission::AlreadyResolved {
+                prompt_id: prompt.prompt_id,
+                status: prompt.status.as_str().to_string(),
+                answer_summary,
+            },
+            Err(_) => AgentQuestionAdmission::PublishNew(widget),
+        }
+    }
+
+    async fn format_project_question_memory(&self, project_id: &ProjectId) -> Option<String> {
+        crate::inbox_ingress::format_project_question_memory(
+            &self.runtime.daemon_store,
+            project_id.as_str(),
+        )
+    }
 }
 
 struct RuntimeProjectArtifactBridge {
@@ -18960,6 +19297,15 @@ impl AnvilRuntime {
                     worker_id: Some(pending.worker_id.to_string()),
                     thread_id: Some(pending.thread_id.clone()),
                     destination: Some(pending.destination.clone()),
+                    topic_key: Some(format!(
+                        "builder_question:{}:{}:{}",
+                        pending.project_id, pending.thread_id, request_id
+                    )),
+                    fingerprint: Some(crate::inbox_ingress::compute_question_fingerprint(
+                        &pending.title,
+                        &pending.questions,
+                    )),
+                    superseded_by: None,
                     questions: pending.questions.clone(),
                     status: QuestionPromptStatus::AnsweredByPm,
                     answers: dto_answers,
@@ -19018,6 +19364,15 @@ impl AnvilRuntime {
                     worker_id: Some(pending.worker_id.to_string()),
                     thread_id: Some(pending.thread_id.clone()),
                     destination: Some(pending.destination.clone()),
+                    topic_key: Some(format!(
+                        "builder_question:{}:{}:{}",
+                        pending.project_id, pending.thread_id, request_id
+                    )),
+                    fingerprint: Some(crate::inbox_ingress::compute_question_fingerprint(
+                        &pending.title,
+                        &pending.questions,
+                    )),
+                    superseded_by: None,
                     questions: pending.questions.clone(),
                     status: QuestionPromptStatus::Dismissed,
                     answers: Vec::new(),
@@ -19098,6 +19453,15 @@ impl AnvilRuntime {
             worker_id: Some(pending.worker_id.to_string()),
             thread_id: Some(pending.thread_id.clone()),
             destination: Some(pending.destination.clone()),
+            topic_key: Some(format!(
+                "builder_question:{}:{}:{}",
+                pending.project_id, pending.thread_id, pending.request_id
+            )),
+            fingerprint: Some(crate::inbox_ingress::compute_question_fingerprint(
+                &pending.title,
+                &pending.questions,
+            )),
+            superseded_by: None,
             questions: pending.questions.clone(),
             status: QuestionPromptStatus::Pending,
             answers: Vec::new(),
@@ -19270,6 +19634,66 @@ impl AnvilRuntime {
             destination: dest.clone(),
             prompt: prompt.clone(),
         });
+
+        // Layer 1 sibling topic cleanup: if any legacy duplicate open prompts share the exact
+        // same `(project_id, canonical topic_key)`, mark them superseded immediately so the user
+        // never has to answer the same topic twice.
+        let answered_topic = crate::inbox_ingress::derive_question_topic_key(
+            prompt.topic_key.as_deref(),
+            prompt.project_id.as_deref(),
+            &prompt.title,
+            prompt.questions.first().map(|q| q.question.as_str()),
+        );
+        if let Ok(other_open) = self.daemon_store.list_question_prompts(None, false) {
+            let now_clean = Utc::now();
+            for mut sib in other_open {
+                if sib.prompt_id == prompt.prompt_id || !sib.status.is_open() {
+                    continue;
+                }
+                let same_proj = match (
+                    prompt.project_id.as_deref().map(str::trim),
+                    sib.project_id.as_deref().map(str::trim),
+                ) {
+                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a.eq_ignore_ascii_case(b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same_proj {
+                    continue;
+                }
+                let sib_topic = crate::inbox_ingress::derive_question_topic_key(
+                    sib.topic_key.as_deref(),
+                    sib.project_id.as_deref(),
+                    &sib.title,
+                    sib.questions.first().map(|q| q.question.as_str()),
+                );
+                if sib_topic == answered_topic {
+                    sib.status = QuestionPromptStatus::Superseded;
+                    sib.superseded_by = Some(prompt.prompt_id.clone());
+                    sib.resolved_by = Some("inbox_ingress_dedup".to_string());
+                    sib.resolved_at = Some(now_clean);
+                    let _ = self.daemon_store.upsert_question_prompt(&sib, None);
+                    if let Ok(Some(sib_mid)) =
+                        self.daemon_store.find_message_id_for_prompt(&sib.prompt_id)
+                        && let Ok(Some(sib_dest)) =
+                            self.daemon_store.resolve_pending_reply(&sib_mid)
+                    {
+                        let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
+                            message_id: sib_mid,
+                            destination: sib_dest,
+                            resolved_by_seq: self.head_cursor().seq + 1,
+                        });
+                    }
+                    let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                        destination: sib
+                            .destination
+                            .clone()
+                            .unwrap_or_else(|| dest.clone()),
+                        prompt: sib,
+                    });
+                }
+            }
+        }
 
         self.mark_user_activity();
         if prompt.source == QuestionPromptSource::BuilderHarness {
@@ -19452,9 +19876,65 @@ impl AnvilRuntime {
             });
         }
         let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
-            destination: dest,
+            destination: dest.clone(),
             prompt: prompt.clone(),
         });
+
+        // Layer 1 sibling cleanup: dismiss any remaining legacy open prompts sharing the same
+        // (project_id, derived topic_key) so dismissing a collapsed card clears all duplicates.
+        let dismissed_topic = crate::inbox_ingress::derive_question_topic_key(
+            prompt.topic_key.as_deref(),
+            prompt.project_id.as_deref(),
+            &prompt.title,
+            prompt.questions.first().map(|q| q.question.as_str()),
+        );
+        let now_clean = Utc::now();
+        if let Ok(remaining_open) = self.daemon_store.list_question_prompts(None, false) {
+            for mut sib in remaining_open {
+                if sib.prompt_id == prompt.prompt_id {
+                    continue;
+                }
+                let same_proj = match (prompt.project_id.as_deref(), sib.project_id.as_deref()) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same_proj {
+                    continue;
+                }
+                let sib_topic = crate::inbox_ingress::derive_question_topic_key(
+                    sib.topic_key.as_deref(),
+                    sib.project_id.as_deref(),
+                    &sib.title,
+                    sib.questions.first().map(|q| q.question.as_str()),
+                );
+                if sib_topic == dismissed_topic {
+                    sib.status = QuestionPromptStatus::Superseded;
+                    sib.superseded_by = Some(prompt.prompt_id.clone());
+                    sib.resolved_by = Some("inbox_ingress_dedup".to_string());
+                    sib.resolved_at = Some(now_clean);
+                    let _ = self.daemon_store.upsert_question_prompt(&sib, None);
+                    if let Ok(Some(sib_mid)) =
+                        self.daemon_store.find_message_id_for_prompt(&sib.prompt_id)
+                        && let Ok(Some(sib_dest)) =
+                            self.daemon_store.resolve_pending_reply(&sib_mid)
+                    {
+                        let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
+                            message_id: sib_mid,
+                            destination: sib_dest,
+                            resolved_by_seq: self.head_cursor().seq + 1,
+                        });
+                    }
+                    let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                        destination: sib
+                            .destination
+                            .clone()
+                            .unwrap_or_else(|| dest.clone()),
+                        prompt: sib,
+                    });
+                }
+            }
+        }
         Ok(prompt)
     }
 
@@ -19600,6 +20080,9 @@ fn question_prompt_dto_to_widget(dto: &QuestionPromptDto) -> QuestionPromptWidge
         worker_id: dto.worker_id.clone(),
         thread_id: dto.thread_id.clone(),
         destination: dto.destination.clone(),
+        topic_key: dto.topic_key.clone(),
+        fingerprint: dto.fingerprint.clone(),
+        superseded_by: dto.superseded_by.clone(),
         questions: dto
             .questions
             .iter()
@@ -19631,6 +20114,7 @@ fn question_prompt_widget_to_dto(w: QuestionPromptWidget) -> QuestionPromptDto {
         "answered_by_pm" => QuestionPromptStatus::AnsweredByPm,
         "dismissed" => QuestionPromptStatus::Dismissed,
         "expired" => QuestionPromptStatus::Expired,
+        "superseded" => QuestionPromptStatus::Superseded,
         _ => QuestionPromptStatus::Pending,
     };
     QuestionPromptDto {
@@ -19643,6 +20127,9 @@ fn question_prompt_widget_to_dto(w: QuestionPromptWidget) -> QuestionPromptDto {
         worker_id: w.worker_id,
         thread_id: w.thread_id,
         destination: w.destination,
+        topic_key: w.topic_key,
+        fingerprint: w.fingerprint,
+        superseded_by: w.superseded_by,
         questions: w
             .questions
             .into_iter()

@@ -532,6 +532,9 @@ fn structured_question_prompt_protocol_roundtrip() {
         worker_id: Some("local".into()),
         thread_id: Some("thr-123".into()),
         destination: Some("local_chat".into()),
+        topic_key: Some("auth_provider:hazy-auth".into()),
+        fingerprint: Some("fp-auth-1".into()),
+        superseded_by: None,
         questions: vec![
             StructuredQuestionDto {
                 id: "q_provider".into(),

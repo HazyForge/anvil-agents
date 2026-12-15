@@ -39,6 +39,7 @@ const ALLOWED_QUESTION_STATUSES: ReadonlySet<QuestionPromptStatus> = new Set([
   "answered_by_pm",
   "dismissed",
   "expired",
+  "superseded",
 ]);
 
 const ALLOWED_STATUSES: ReadonlySet<QueueReceiptStatus> = new Set([
@@ -742,6 +743,8 @@ function questionStatusLabel(status: QuestionPromptStatus): string {
       return "Dismissed";
     case "expired":
       return "Expired";
+    case "superseded":
+      return "Superseded";
   }
 }
 
@@ -1010,6 +1013,10 @@ const QuestionPromptCard: React.FC<QuestionPromptCardProps> = React.memo(
                   <div className="question-prompt-resolved-ans">
                     {active.status === "dismissed" || active.status === "expired" ? (
                       <span className="question-resolved-muted">No answer submitted</span>
+                    ) : active.status === "superseded" ? (
+                      <span className="question-resolved-muted">
+                        Superseded by newer or answered prompt
+                      </span>
                     ) : resolvedValues.length > 0 ? (
                       resolvedValues.map((val, vIdx) => (
                         <span key={`${q.id}-ans-${vIdx}`} className="question-resolved-chip">

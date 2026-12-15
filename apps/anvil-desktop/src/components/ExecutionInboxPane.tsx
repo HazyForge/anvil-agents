@@ -225,6 +225,10 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
   const [reopenDrafts, setReopenDrafts] = useState<Record<string, string>>({});
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [expandedDetails, setExpandedDetails] = useState<Record<string, boolean>>({});
+  const [expandedBundles, setExpandedBundles] = useState<Record<string, boolean>>({});
+  const [curating, setCurating] = useState(false);
+  const [curatedOpen, setCuratedOpen] = useState(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; isError?: boolean } | null>(null);
 
   const entries = inbox?.entries ?? [];
@@ -289,6 +293,41 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
       });
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  const runStewardCuration = async () => {
+    if (curating) return;
+    setCurating(true);
+    try {
+      const next = await desktopApi.triggerInboxCuration(true);
+      onSnapshot(next);
+      const summary = next.execution_inbox?.steward_status?.last_summary;
+      setNotice({ text: summary || "Inbox Steward curation pass complete." });
+    } catch (err) {
+      setNotice({
+        text: `Steward curation failed: ${err instanceof Error ? err.message : String(err)}`,
+        isError: true,
+      });
+    } finally {
+      setCurating(false);
+    }
+  };
+
+  const restoreCuratedEntry = async (entryId: string) => {
+    if (restoringId) return;
+    setRestoringId(entryId);
+    try {
+      const next = await desktopApi.restoreInboxCuration(entryId);
+      onSnapshot(next);
+      setNotice({ text: "Restored entry to Inbox (pinned against Steward auto-hiding)." });
+    } catch (err) {
+      setNotice({
+        text: `Restore failed: ${err instanceof Error ? err.message : String(err)}`,
+        isError: true,
+      });
+    } finally {
+      setRestoringId(null);
     }
   };
 
@@ -416,6 +455,50 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
             "Approved from Desktop Inbox"
           );
           setNotice({ text: `Approved ${wid}.` });
+          break;
+        }
+        case "approve_bundle": {
+          const items = Array.isArray(p.items)
+            ? (p.items as Array<{ project_id?: string; work_item_id?: string }>)
+            : [];
+          let approved = 0;
+          for (const item of items) {
+            if (!item?.project_id || !item?.work_item_id) continue;
+            updatedSnap = await desktopApi.acknowledgeWorkReview(
+              String(item.project_id),
+              String(item.work_item_id),
+              true,
+              "Bundle approved from Desktop Inbox"
+            );
+            approved += 1;
+          }
+          setNotice({
+            text: `Approved ${approved} bundled work item${approved === 1 ? "" : "s"}.`,
+          });
+          break;
+        }
+        case "dismiss_bundle": {
+          const ids = Array.isArray(p.entry_ids)
+            ? (p.entry_ids as unknown[]).map(String).filter(Boolean)
+            : [];
+          for (const eid of ids) {
+            updatedSnap = await desktopApi.dismissInboxEntry(eid, null, null);
+          }
+          setNotice({
+            text: `Dismissed ${ids.length} bundled item${ids.length === 1 ? "" : "s"}.`,
+          });
+          break;
+        }
+        case "unbundle_entries": {
+          const ids = Array.isArray(p.entry_ids)
+            ? (p.entry_ids as unknown[]).map(String).filter(Boolean)
+            : [];
+          for (const eid of ids) {
+            updatedSnap = await desktopApi.restoreInboxCuration(eid);
+          }
+          setNotice({
+            text: `Expanded ${ids.length} bundled item${ids.length === 1 ? "" : "s"}.`,
+          });
           break;
         }
         case "reopen_work": {
@@ -586,6 +669,11 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
                   {entry.severity}
                 </span>
                 <span className="inbox-kind-pill">Question</span>
+                {(entry.superseded_entry_ids?.length ?? 0) > 0 && (
+                  <span className="inbox-steward-pill">
+                    Merged +{entry.superseded_entry_ids!.length}
+                  </span>
+                )}
               </div>
               {prompt.destination && (
                 <button
@@ -600,6 +688,9 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
                 </button>
               )}
             </div>
+            {entry.curation_note && (
+              <div className="inbox-steward-note">✦ {entry.curation_note}</div>
+            )}
             <QuestionPromptCard
               prompt={prompt}
               onAnswer={handleAnswerQuestion}
@@ -777,6 +868,16 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
     const projectObj = entry.project_id
       ? snapshot.projects.find((p) => p.project_id === entry.project_id)
       : undefined;
+    const bundledIds = entry.bundled_entry_ids ?? [];
+    const supersededIds = entry.superseded_entry_ids ?? [];
+    const bundleMembers = Array.isArray(
+      (entry.metadata as Record<string, unknown> | undefined)?.bundle_members
+    )
+      ? ((entry.metadata as Record<string, unknown>).bundle_members as Array<
+          Record<string, unknown>
+        >)
+      : [];
+    const isBundleOpen = Boolean(expandedBundles[entry.id]);
 
     return (
       <article
@@ -789,6 +890,12 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
               {entry.severity}
             </span>
             <span className="inbox-cat-pill">{categoryLabel(entry.category)}</span>
+            {bundledIds.length > 0 && (
+              <span className="inbox-steward-pill">Bundle · {bundledIds.length}</span>
+            )}
+            {supersededIds.length > 0 && (
+              <span className="inbox-steward-pill">Merged +{supersededIds.length}</span>
+            )}
             {entry.project_id && (
               <button
                 type="button"
@@ -807,6 +914,43 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
 
         <div className="inbox-card-title">{entry.title}</div>
         <p className="inbox-card-body">{entry.summary}</p>
+        {entry.curation_note && (
+          <div className="inbox-steward-note">✦ {entry.curation_note}</div>
+        )}
+        {bundledIds.length > 0 && (
+          <div className="inbox-bundle-box">
+            <button
+              type="button"
+              className="inbox-bundle-toggle"
+              onClick={() =>
+                setExpandedBundles((prev) => ({ ...prev, [entry.id]: !prev[entry.id] }))
+              }
+            >
+              {isBundleOpen ? "▾" : "▸"} Included items ({bundledIds.length})
+            </button>
+            {isBundleOpen && (
+              <ul className="inbox-bundle-list">
+                {bundleMembers.length > 0
+                  ? bundleMembers.map((m, idx) => {
+                      const mid = String(m.id ?? bundledIds[idx] ?? idx);
+                      const mTitle = String(m.title ?? mid);
+                      const mSummary = typeof m.summary === "string" ? m.summary : "";
+                      return (
+                        <li key={mid} className="inbox-bundle-member">
+                          <strong>{mTitle}</strong>
+                          {mSummary && <span>{mSummary}</span>}
+                        </li>
+                      );
+                    })
+                  : bundledIds.map((bid) => (
+                      <li key={bid} className="inbox-bundle-member">
+                        <span>{bid}</span>
+                      </li>
+                    ))}
+              </ul>
+            )}
+          </div>
+        )}
         {entry.detail && (
           <p className="inbox-card-detail">{entry.detail}</p>
         )}
@@ -911,6 +1055,15 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
           <button
             type="button"
             className="btn-ghost-xs"
+            disabled={curating || Boolean(inbox?.steward_status?.running)}
+            onClick={() => void runStewardCuration()}
+            title="Run LLM Inbox Steward now to deduplicate, clean up answered siblings, and bundle reviews"
+          >
+            {curating || inbox?.steward_status?.running ? "Curating…" : "✦ Curate"}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost-xs"
             disabled={refreshing}
             onClick={() => void refreshInbox()}
             title="Refresh Execution Inbox"
@@ -959,6 +1112,24 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
       {notice && (
         <div className={`inbox-notice-bar ${notice.isError ? "is-error" : ""}`}>
           {notice.text}
+        </div>
+      )}
+
+      {inbox?.steward_status && (
+        <div className="inbox-steward-strip">
+          <span className="inbox-steward-pill">
+            ✦ Steward · {inbox.steward_status.active_model || "default"}
+          </span>
+          <span className="inbox-steward-meta">
+            {inbox.steward_status.total_passes} passes ·{" "}
+            {inbox.steward_status.total_zero_llm_skips} 0-LLM skips ·{" "}
+            {inbox.steward_status.active_curations_count} curated
+          </span>
+          {inbox.steward_status.last_summary && (
+            <span className="inbox-steward-summary" title={inbox.steward_status.last_summary}>
+              {inbox.steward_status.last_summary}
+            </span>
+          )}
         </div>
       )}
 
@@ -1082,6 +1253,51 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
       ) : (
         <div className="drawer-section-stack">
           {filteredEntries.map((entry) => renderEntryCard(entry, false))}
+        </div>
+      )}
+
+      {(inbox?.curated_entries?.length ?? 0) > 0 && (
+        <div className="inbox-curated-drawer">
+          <button
+            type="button"
+            className="inbox-curated-toggle"
+            onClick={() => setCuratedOpen((v) => !v)}
+          >
+            <span>
+              {curatedOpen ? "▾" : "▸"} Curated by Steward ({inbox!.curated_entries!.length})
+            </span>
+            <span className="inbox-steward-meta">1-click Restore</span>
+          </button>
+          {curatedOpen && (
+            <div className="inbox-curated-list">
+              {inbox!.curated_entries!.map((rec) => (
+                <div key={rec.entry_id} className="inbox-curated-row">
+                  <div className="inbox-curated-main">
+                    <div className="inbox-card-title-group">
+                      <span className="inbox-steward-pill">
+                        {rec.decision_kind.replace(/_/g, " ")}
+                      </span>
+                      <span className="inbox-curated-title">
+                        {rec.original_title || rec.entry_id}
+                      </span>
+                    </div>
+                    <div className="inbox-curated-reason">
+                      {rec.reason}
+                      {rec.law_id ? ` · Law: ${rec.law_id}` : ""}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    disabled={restoringId === rec.entry_id}
+                    onClick={() => void restoreCuratedEntry(rec.entry_id)}
+                  >
+                    {restoringId === rec.entry_id ? "…" : "↩ Restore"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>

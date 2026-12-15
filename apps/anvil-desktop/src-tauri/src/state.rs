@@ -2537,6 +2537,8 @@ mod tests {
                 ("completed_awaiting_inspection".into(), 2),
             ]),
             entries: vec![],
+            curated_entries: vec![],
+            steward_status: None,
             generated_at: Utc::now(),
         });
 
@@ -2556,6 +2558,8 @@ mod tests {
             critical_count: 0,
             counts_by_category: BTreeMap::new(),
             entries: vec![],
+            curated_entries: vec![],
+            steward_status: None,
             generated_at: Utc::now(),
         });
         let zero_summary = store.attention_summary();

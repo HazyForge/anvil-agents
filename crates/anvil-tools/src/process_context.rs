@@ -249,6 +249,8 @@ pub enum ContextResponsibility {
     OpsAndCluster,
     /// Master-over-subordinate harness driving rules & model-specific driving playbooks -> MasterDriver.
     HarnessDriving,
+    /// Operator Execution Inbox curation, deduplication, bundling, and signal-to-noise rules -> InboxSteward.
+    InboxTriage,
 }
 
 impl ContextResponsibility {
@@ -261,6 +263,7 @@ impl ContextResponsibility {
             Self::VerificationAndReview => "verification_and_review",
             Self::OpsAndCluster => "ops_and_cluster",
             Self::HarnessDriving => "harness_driving",
+            Self::InboxTriage => "inbox_triage",
         }
     }
 
@@ -282,6 +285,9 @@ impl ContextResponsibility {
             "ops_and_cluster" | "ops" | "cluster" | "infra" | "host" => Some(Self::OpsAndCluster),
             "harness_driving" | "model_driving" | "master_driver" | "driving" | "playbook" => {
                 Some(Self::HarnessDriving)
+            }
+            "inbox_triage" | "inbox" | "triage" | "attention" | "curation" | "steward" => {
+                Some(Self::InboxTriage)
             }
             _ => None,
         }
@@ -343,6 +349,8 @@ pub enum ContextTarget {
     HumanTrier,
     /// Master coding harness driving a subordinate coding harness (`HarnessKind::Master`).
     MasterDriver,
+    /// Execution Inbox Steward AI (`inbox_steward`).
+    InboxSteward,
 }
 
 impl ContextTarget {
@@ -359,6 +367,7 @@ impl ContextTarget {
             Self::SystemOps => "system_ops",
             Self::HumanTrier => "human_trier",
             Self::MasterDriver => "master_driver",
+            Self::InboxSteward => "inbox_steward",
         }
     }
 
@@ -377,6 +386,9 @@ impl ContextTarget {
             "master_driver" | "master-driver" | "master" | "driver" | "paired" => {
                 Some(Self::MasterDriver)
             }
+            "inbox_steward" | "inbox-steward" | "inbox_curator" | "inbox" | "steward" => {
+                Some(Self::InboxSteward)
+            }
             _ => None,
         }
     }
@@ -392,6 +404,7 @@ pub enum CompositionRole {
     Specialist,
     SystemOps,
     HumanTrier,
+    InboxSteward,
 }
 
 impl CompositionRole {
@@ -404,6 +417,7 @@ impl CompositionRole {
             Self::Specialist => "specialists",
             Self::SystemOps => "system_ops",
             Self::HumanTrier => "human_trier",
+            Self::InboxSteward => "inbox_steward",
         }
     }
 
@@ -420,6 +434,9 @@ impl CompositionRole {
             "specialist" | "specialists" | "agent" => Some(Self::Specialist),
             "system_ops" | "system-ops" | "ops" => Some(Self::SystemOps),
             "human_trier" | "human-trier" | "trier" | "qa" | "tester" => Some(Self::HumanTrier),
+            "inbox_steward" | "inbox-steward" | "inbox_curator" | "inbox" | "steward" => {
+                Some(Self::InboxSteward)
+            }
             _ => None,
         }
     }
@@ -766,6 +783,7 @@ impl ComposableContext {
             CompositionRole::Specialist => resolved.contains(&ContextTarget::Specialists),
             CompositionRole::SystemOps => resolved.contains(&ContextTarget::SystemOps),
             CompositionRole::HumanTrier => resolved.contains(&ContextTarget::HumanTrier),
+            CompositionRole::InboxSteward => resolved.contains(&ContextTarget::InboxSteward),
         }
     }
 
@@ -885,6 +903,7 @@ fn infer_responsible_targets(ctx: &ComposableContext) -> Vec<ContextTarget> {
             vec![ContextTarget::SystemOps, ContextTarget::ProjectManager]
         }
         ContextResponsibility::HarnessDriving => vec![ContextTarget::MasterDriver],
+        ContextResponsibility::InboxTriage => vec![ContextTarget::InboxSteward],
         ContextResponsibility::General => {
             let text = format!(
                 "{} {} {}",
@@ -1077,6 +1096,34 @@ pub fn starter_context_templates() -> Vec<ComposableContext> {
         .with_responsibility(ContextResponsibility::VerificationAndReview)
         .with_scope(ContextScope::Global)
         .with_targets([ContextTarget::Auto])
+        .with_priority(65),
+        ComposableContext::new(
+            "inbox-signal-hygiene",
+            "Inbox Signal Hygiene & Deduplication",
+            ContextKind::Law,
+            "Keep the Execution Inbox razor-sharp and free of duplicate or stale questions. Collapse semantic duplicate prompts for the same project/topic into one canonical up-to-date card (`supersede_entries`), auto-resolve sibling prompts already settled by a recent operator answer (`resolve_from_answer`), and fold repeated failures from the same goal or subsystem into a single grouped card (`bundle_entries`). Never suppress critical browser handoffs, workspace sync conflicts, or cluster reconciliation alerts.",
+        )
+        .with_short_label("INBOX·LAW")
+        .with_description(
+            "Enforce aggressive duplicate collapsing, answer-triggered sibling cleanup, and clean failure grouping in the Execution Inbox.",
+        )
+        .with_responsibility(ContextResponsibility::InboxTriage)
+        .with_scope(ContextScope::Global)
+        .with_targets([ContextTarget::InboxSteward])
+        .with_priority(75),
+        ComposableContext::new(
+            "inbox-bundle-reviews",
+            "Bundle Routine Project Reviews",
+            ContextKind::Guidance,
+            "When 2 or more `completed_awaiting_inspection` work items accumulate for the same project, bundle them into a single per-project review card (`bundle_entries`) with a concise rollup summary so the operator can inspect or batch-approve them in one click without drowning out questions, conflicts, or blockers.",
+        )
+        .with_short_label("REV·BUNDL")
+        .with_description(
+            "Roll up multi-item completed review queues per project into one compact bundle card.",
+        )
+        .with_responsibility(ContextResponsibility::InboxTriage)
+        .with_scope(ContextScope::Global)
+        .with_targets([ContextTarget::InboxSteward])
         .with_priority(65),
     ]
 }
@@ -1462,6 +1509,9 @@ fn render_composed_prompt_markdown(
         }
         CompositionRole::HumanTrier => {
             "Role mandate (`human_trier`): Test the running software from an authentic human user perspective while respecting these operator-composed guardrails and verification criteria, then deploy your full feedback packet back to the Project Manager."
+        }
+        CompositionRole::InboxSteward => {
+            "Role mandate (`inbox_steward`): Curate the operator's Execution Inbox according to these standing Inbox Laws and Guardrails—collapsing semantic duplicates, auto-resolving redundant questions already settled by recent operator answers, bundling repetitive noise, and never silently suppressing critical blockers, sync conflicts, or browser handoffs."
         }
     };
     out.push_str("- ");

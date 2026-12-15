@@ -28,6 +28,7 @@ pub const SLOT_LANE_UNSURE: &str = "lane_unsure";
 pub const SLOT_SYSTEM_OPS: &str = "system_ops";
 pub const SLOT_GOAL_DIRECTOR: &str = "goal_director";
 pub const SLOT_HUMAN_TRIER: &str = "human_trier";
+pub const SLOT_INBOX_STEWARD: &str = "inbox_steward";
 pub const SLOT_PROJECT_MANAGER: &str = "project_manager";
 
 /// Canonical per-project slot key for a Project AI Building (`"project_manager:<project_id>"`).
@@ -67,6 +68,9 @@ pub fn normalize_building_model_slot(raw: &str) -> Option<String> {
         }
         "human_trier" | "human-trier" | "trier" | "lane_trier" | "human_trier_ai" => {
             Some(SLOT_HUMAN_TRIER.to_string())
+        }
+        "inbox_steward" | "inbox-steward" | "inbox_curator" | "inbox" | "steward" => {
+            Some(SLOT_INBOX_STEWARD.to_string())
         }
         "project_manager" | "pm" => Some(SLOT_PROJECT_MANAGER.to_string()),
         _ => Some(lower),
@@ -233,6 +237,10 @@ pub struct DynamicModel(Arc<dyn Model>);
 impl DynamicModel {
     pub fn from_model<M: Model + 'static>(model: M) -> Self {
         Self(Arc::new(model))
+    }
+
+    pub fn from_arc(model: Arc<dyn Model>) -> Self {
+        Self(model)
     }
 }
 

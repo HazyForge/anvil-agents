@@ -2342,6 +2342,91 @@ impl DaemonClient {
         }
     }
 
+    pub async fn trigger_inbox_curation(
+        &self,
+        force: bool,
+    ) -> Result<anvil_protocol::ExecutionInboxDto, String> {
+        match self
+            .call(ClientRequest::TriggerInboxCuration { force }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ExecutionInbox(inbox)),
+                ..
+            } => Ok(inbox),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected trigger_inbox_curation response: {other:?}")),
+        }
+    }
+
+    pub async fn restore_inbox_curation(
+        &self,
+        entry_id: &str,
+    ) -> Result<anvil_protocol::ExecutionInboxDto, String> {
+        match self
+            .call(
+                ClientRequest::RestoreInboxCuration {
+                    entry_id: entry_id.to_string(),
+                },
+                None,
+            )
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ExecutionInbox(inbox)),
+                ..
+            } => Ok(inbox),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected restore_inbox_curation response: {other:?}")),
+        }
+    }
+
+    pub async fn get_inbox_steward_config(
+        &self,
+    ) -> Result<anvil_protocol::InboxStewardConfigDto, String> {
+        match self.call(ClientRequest::GetInboxStewardConfig, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::InboxStewardConfig(cfg)),
+                ..
+            } => Ok(cfg),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!(
+                "unexpected get_inbox_steward_config response: {other:?}"
+            )),
+        }
+    }
+
+    pub async fn update_inbox_steward_config(
+        &self,
+        config: anvil_protocol::InboxStewardConfigDto,
+    ) -> Result<anvil_protocol::InboxStewardConfigDto, String> {
+        match self
+            .call(ClientRequest::UpdateInboxStewardConfig { config }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::InboxStewardConfig(cfg)),
+                ..
+            } => Ok(cfg),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!(
+                "unexpected update_inbox_steward_config response: {other:?}"
+            )),
+        }
+    }
+
     pub async fn get_work_item_detail(
         &self,
         project_id: &str,

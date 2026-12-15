@@ -29,6 +29,8 @@ function statusBadgeLabel(status: QuestionPromptStatus): string {
       return "Dismissed";
     case "expired":
       return "Expired";
+    case "superseded":
+      return "Superseded";
   }
 }
 
@@ -309,6 +311,10 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
                 <div className="qp-resolved-row">
                   {prompt.status === "dismissed" || prompt.status === "expired" ? (
                     <span className="qp-resolved-muted">No answer submitted</span>
+                  ) : prompt.status === "superseded" ? (
+                    <span className="qp-resolved-muted">
+                      Superseded by newer or answered prompt
+                    </span>
                   ) : resolvedVals.length > 0 ? (
                     resolvedVals.map((val, idx) => (
                       <span key={`${q.id}-res-${idx}`} className="qp-resolved-chip">

@@ -456,6 +456,175 @@ pub struct InboxEntryDto {
     pub metadata: Value,
     #[serde(default)]
     pub actions: Vec<InboxActionDto>,
+    /// Canonical topic/idempotency key used for deterministic deduplication across producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_key: Option<String>,
+    /// Normalized content/state fingerprint for idempotency & stale-curation invalidation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// Underlying raw entry IDs rolled into this card when curated as a bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundled_entry_ids: Vec<String>,
+    /// Duplicate raw entry IDs superseded into this canonical card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_entry_ids: Vec<String>,
+    /// Concise human-readable curation note explaining how the Inbox Steward shaped this entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curation_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxCurationDecisionKind {
+    Supersede,
+    AutoResolve,
+    Bundle,
+    Reprioritize,
+    Snooze,
+}
+
+impl InboxCurationDecisionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Supersede => "supersede",
+            Self::AutoResolve => "auto_resolve",
+            Self::Bundle => "bundle",
+            Self::Reprioritize => "reprioritize",
+            Self::Snooze => "snooze",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "supersede" => Some(Self::Supersede),
+            "auto_resolve" => Some(Self::AutoResolve),
+            "bundle" => Some(Self::Bundle),
+            "reprioritize" => Some(Self::Reprioritize),
+            "snooze" | "suppress" => Some(Self::Snooze),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxCurationRecordDto {
+    pub entry_id: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    pub decision_kind: InboxCurationDecisionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_severity: Option<InboxSeverity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_category: Option<InboxCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub law_id: Option<String>,
+    pub curated_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub user_restored: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_steward_enabled() -> bool {
+    true
+}
+
+fn default_steward_min_interval_secs() -> u64 {
+    15
+}
+
+fn default_steward_coalesce_ms() -> u64 {
+    1500
+}
+
+fn default_steward_max_entries() -> usize {
+    60
+}
+
+fn default_topic_reask_cooldown_hours() -> u64 {
+    12
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxStewardConfigDto {
+    #[serde(default = "default_steward_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_steward_min_interval_secs")]
+    pub min_sweep_interval_secs: u64,
+    #[serde(default = "default_steward_coalesce_ms")]
+    pub coalesce_window_ms: u64,
+    #[serde(default = "default_steward_max_entries")]
+    pub max_entries_per_pass: usize,
+    /// Opt-in flag allowing the Steward to auto-approve verified completed review items.
+    /// Defaults to `false` (bundle instead of auto-approve unless opted in or authorized by an Inbox Law).
+    #[serde(default)]
+    pub allow_auto_approve_reviews: bool,
+    /// Hours during which an identical answered/dismissed `(project_id, topic_key, fingerprint)` is suppressed from re-asking.
+    #[serde(default = "default_topic_reask_cooldown_hours")]
+    pub topic_reask_cooldown_hours: u64,
+}
+
+impl Default for InboxStewardConfigDto {
+    fn default() -> Self {
+        Self {
+            enabled: default_steward_enabled(),
+            min_sweep_interval_secs: default_steward_min_interval_secs(),
+            coalesce_window_ms: default_steward_coalesce_ms(),
+            max_entries_per_pass: default_steward_max_entries(),
+            allow_auto_approve_reviews: false,
+            topic_reask_cooldown_hours: default_topic_reask_cooldown_hours(),
+        }
+    }
+}
+
+impl InboxStewardConfigDto {
+    pub fn clamped(mut self) -> Self {
+        self.min_sweep_interval_secs = self.min_sweep_interval_secs.clamp(5, 3600);
+        self.coalesce_window_ms = self.coalesce_window_ms.clamp(250, 15_000);
+        self.max_entries_per_pass = self.max_entries_per_pass.clamp(10, 120);
+        self.topic_reask_cooldown_hours = self.topic_reask_cooldown_hours.clamp(1, 168);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxStewardStatusDto {
+    pub enabled: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub active_curations_count: usize,
+    #[serde(default)]
+    pub total_passes: u64,
+    #[serde(default)]
+    pub total_zero_llm_skips: u64,
+    #[serde(default)]
+    pub last_input_tokens: u64,
+    #[serde(default)]
+    pub last_output_tokens: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -464,6 +633,11 @@ pub struct ExecutionInboxDto {
     pub critical_count: usize,
     pub counts_by_category: std::collections::BTreeMap<String, usize>,
     pub entries: Vec<InboxEntryDto>,
+    /// Auditable, reversible Steward decisions hiding/merging/snoozing raw entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curated_entries: Vec<InboxCurationRecordDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steward_status: Option<InboxStewardStatusDto>,
     pub generated_at: DateTime<Utc>,
 }
 

@@ -178,6 +178,8 @@ function formatTokenLaneLabel(lane: string): string {
       return "Discovery";
     case "outbound_composer":
       return "Outbound Composer";
+    case "inbox_steward":
+      return "Inbox Steward";
     default:
       if (lane.startsWith("builder:")) {
         const harness = lane.slice("builder:".length);
@@ -5601,6 +5603,7 @@ export default function App() {
       { id: "lane_unsure", label: "Lookback ? Clarify" },
       { id: "lane_ops", label: "System Ops" },
       { id: "outbound_bus", label: "Outbound Bus Composer" },
+      { id: "inbox_steward", label: "Inbox Steward AI" },
       { id: "goal_director", label: "Goal Director" },
       { id: "scheduler", label: "Scheduler" },
       { id: "human_trier", label: "Human Trier" },

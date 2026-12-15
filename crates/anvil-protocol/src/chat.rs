@@ -151,6 +151,7 @@ pub enum QuestionPromptStatus {
     AnsweredByPm,
     Dismissed,
     Expired,
+    Superseded,
 }
 
 impl QuestionPromptStatus {
@@ -165,6 +166,7 @@ impl QuestionPromptStatus {
             Self::AnsweredByPm => "answered_by_pm",
             Self::Dismissed => "dismissed",
             Self::Expired => "expired",
+            Self::Superseded => "superseded",
         }
     }
 }
@@ -189,6 +191,15 @@ pub struct QuestionPromptDto {
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// Canonical idempotency / topic key (e.g. `"worktree_hygiene:hazy-trade"` or `"schedule_question:sch-1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_key: Option<String>,
+    /// Normalized content fingerprint used to suppress duplicate re-asks after a recent answer/dismissal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// Canonical `prompt_id` that superseded this duplicate prompt, when `status == Superseded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     pub questions: Vec<StructuredQuestionDto>,
     pub status: QuestionPromptStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

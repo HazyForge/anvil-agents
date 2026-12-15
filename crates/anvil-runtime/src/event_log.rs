@@ -14,9 +14,10 @@ use anvil_protocol::{
     ClientSurface, DaemonEvent, DaemonEventEnvelope, DaemonWireFrame, DailyModelUsageDto,
     DailyProviderUsageDto, DailyUsageAnalyticsDto, EventCursor, ExecutionCheckpointDto,
     ExecutionSpanDto, GlobalGoalDto, GlobalGoalStatus, GoalDispatchDto, GoalDispatchStatus,
+    InboxCategory, InboxCurationDecisionKind, InboxCurationRecordDto, InboxSeverity,
     InterventionRecordDto, NodeId, NotificationHookDto, NotificationHookTarget, PairedDeviceDto,
     PairingCodeDto, PendingReplyItem, PlacementDecisionRecordDto, ProviderPaceInsightDto,
-    QuestionPromptDto, SubscriptionQuotasSnapshot, SubscriptionTopic,
+    QuestionPromptDto, QuestionPromptStatus, SubscriptionQuotasSnapshot, SubscriptionTopic,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -391,7 +392,39 @@ impl DaemonStore {
                 fingerprint TEXT NOT NULL DEFAULT '',
                 expires_at TEXT,
                 dismissed_at TEXT NOT NULL
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS watcher_cooldowns (
+                watcher_id TEXT NOT NULL,
+                scope_key TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                notified_at TEXT NOT NULL,
+                cooldown_until TEXT NOT NULL,
+                PRIMARY KEY (watcher_id, scope_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS inbox_curation_decisions (
+                entry_id TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL DEFAULT '',
+                decision_kind TEXT NOT NULL,
+                canonical_entry_id TEXT,
+                group_key TEXT,
+                override_title TEXT,
+                override_summary TEXT,
+                override_severity TEXT,
+                original_title TEXT,
+                original_category TEXT,
+                project_id TEXT,
+                reason TEXT NOT NULL,
+                law_id TEXT,
+                curated_by TEXT NOT NULL,
+                expires_at TEXT,
+                user_restored INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_inbox_curation_kind
+                ON inbox_curation_decisions(decision_kind, user_restored);",
         )
         .map_err(sqlite_err)?;
 
@@ -403,6 +436,13 @@ impl DaemonStore {
         let _ = conn.execute("ALTER TABLE paired_devices ADD COLUMN expires_at TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE pairing_codes ADD COLUMN scopes_json TEXT NOT NULL DEFAULT '[\"view\",\"execute\"]'",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE question_prompts ADD COLUMN topic_key TEXT", []);
+        let _ = conn.execute("ALTER TABLE question_prompts ADD COLUMN fingerprint TEXT", []);
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_question_prompts_topic
+             ON question_prompts(project_id, topic_key, status)",
             [],
         );
 
@@ -487,7 +527,9 @@ impl DaemonStore {
                  DELETE FROM burst_traces;
                  DELETE FROM workspace_sync_conflicts;
                  DELETE FROM completion_notifications;
-                 DELETE FROM inbox_dismissals;",
+                 DELETE FROM inbox_dismissals;
+                 DELETE FROM watcher_cooldowns;
+                 DELETE FROM inbox_curation_decisions;",
             )
             .map_err(sqlite_err)?;
             Ok(())
@@ -3382,7 +3424,491 @@ impl DaemonStore {
         })
     }
 
-    /// Query recent unresolved `MessageProcessingFailed` user messages (failures that have NOT
+    /// Atomically transition any open `question_prompts` linked to `message_id` when the
+    /// corresponding chat `pending_reply` is resolved so `/v1/chat/pending` and `question_prompts`
+    /// never drift out of sync.
+    pub fn resolve_question_prompts_for_message(
+        &self,
+        message_id: &str,
+        new_status: QuestionPromptStatus,
+        resolved_by: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<QuestionPromptDto>> {
+        let mid = message_id.trim();
+        if mid.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT prompt_json FROM question_prompts
+                     WHERE message_id = ?1 AND status = 'pending'",
+                )
+                .map_err(sqlite_err)?;
+            let raws: Vec<String> = stmt
+                .query_map(params![mid], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt);
+
+            let mut updated = Vec::new();
+            for raw in raws {
+                let Ok(mut qp) = serde_json::from_str::<QuestionPromptDto>(&raw) else {
+                    continue;
+                };
+                if !qp.status.is_open() {
+                    continue;
+                }
+                qp.status = new_status;
+                if qp.resolved_by.is_none() {
+                    qp.resolved_by = Some(resolved_by.to_string());
+                }
+                qp.resolved_at = Some(now);
+                upsert_question_prompt_conn(conn, &qp, Some(mid))?;
+                updated.push(qp);
+            }
+            Ok(updated)
+        })
+    }
+
+    /// Find an already-open (`status = 'pending'`) question prompt matching `(project_id, topic_key)`.
+    pub fn find_open_question_by_topic(
+        &self,
+        project_id: Option<&str>,
+        topic_key: &str,
+    ) -> Result<Option<QuestionPromptDto>> {
+        let tk = topic_key.trim();
+        if tk.is_empty() {
+            return Ok(None);
+        }
+        let norm_pid = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT prompt_json FROM question_prompts
+                     WHERE status = 'pending' AND topic_key = ?1
+                     ORDER BY updated_at DESC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![tk], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            for raw in rows.flatten() {
+                if let Ok(qp) = serde_json::from_str::<QuestionPromptDto>(&raw) {
+                    let same_proj = match (norm_pid, qp.project_id.as_deref()) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b.trim()),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if same_proj && qp.status.is_open() {
+                        return Ok(Some(qp));
+                    }
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// Find a recently answered/dismissed question prompt matching `(project_id, topic_key, fingerprint)`
+    /// since `since` so duplicate producers do not re-ask the operator after a decision was already made.
+    pub fn find_recent_resolved_question_by_topic(
+        &self,
+        project_id: Option<&str>,
+        topic_key: &str,
+        fingerprint: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Option<QuestionPromptDto>> {
+        let tk = topic_key.trim();
+        let fp = fingerprint.trim();
+        if tk.is_empty() {
+            return Ok(None);
+        }
+        let norm_pid = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let since_s = format_ts(&since);
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT prompt_json FROM question_prompts
+                     WHERE status IN ('answered', 'answered_by_pm', 'dismissed')
+                       AND topic_key = ?1
+                       AND updated_at >= ?2
+                     ORDER BY updated_at DESC
+                     LIMIT 20",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![tk, since_s], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            for raw in rows.flatten() {
+                if let Ok(qp) = serde_json::from_str::<QuestionPromptDto>(&raw) {
+                    let same_proj = match (norm_pid, qp.project_id.as_deref()) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b.trim()),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    let same_fp = fp.is_empty()
+                        || qp
+                            .fingerprint
+                            .as_deref()
+                            .is_some_and(|saved| saved == fp);
+                    if same_proj && same_fp {
+                        return Ok(Some(qp));
+                    }
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// List open + recently resolved question prompts for one project (used to ground PM context
+    /// so PMs do not re-ask already-open or recently-answered questions).
+    pub fn list_recent_question_prompts_for_project(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<QuestionPromptDto>> {
+        let pid = project_id.trim();
+        if pid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lim = limit.clamp(1, 50) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT prompt_json FROM question_prompts
+                     WHERE lower(project_id) = lower(?1)
+                     ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, updated_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![pid, lim], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for raw in rows.flatten() {
+                if let Ok(qp) = serde_json::from_str::<QuestionPromptDto>(&raw) {
+                    out.push(qp);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// List recently resolved (answered/dismissed) question prompts across all projects since `since`
+    /// so the Inbox Steward can detect and auto-resolve redundant sibling questions.
+    pub fn list_recent_resolved_question_prompts(
+        &self,
+        since: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<QuestionPromptDto>> {
+        let since_s = format_ts(&since);
+        let lim = limit.clamp(1, 50) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT prompt_json FROM question_prompts
+                     WHERE status IN ('answered', 'answered_by_pm', 'dismissed')
+                       AND updated_at >= ?1
+                     ORDER BY updated_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![since_s, lim], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for raw in rows.flatten() {
+                if let Ok(qp) = serde_json::from_str::<QuestionPromptDto>(&raw) {
+                    out.push(qp);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Durable restart-safe cooldown check for background watchers (`worktree_hygiene`, etc.).
+    pub fn is_watcher_on_cooldown(
+        &self,
+        watcher_id: &str,
+        scope_key: &str,
+        fingerprint: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.with_conn(|conn| {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT fingerprint, cooldown_until FROM watcher_cooldowns
+                     WHERE watcher_id = ?1 AND scope_key = ?2",
+                    params![watcher_id.trim(), scope_key.trim()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Ok(row.is_some_and(|(saved_fp, until_s)| {
+                saved_fp == fingerprint.trim() && parse_ts(&until_s) > now
+            }))
+        })
+    }
+
+    /// Persist a watcher cooldown watermark in SQLite so daemon restarts never re-fire identical signals.
+    pub fn record_watcher_cooldown(
+        &self,
+        watcher_id: &str,
+        scope_key: &str,
+        fingerprint: &str,
+        cooldown_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let until = now + Duration::seconds(cooldown_secs.clamp(60, 86_400 * 30) as i64);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO watcher_cooldowns (
+                    watcher_id, scope_key, fingerprint, notified_at, cooldown_until
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(watcher_id, scope_key) DO UPDATE SET
+                    fingerprint = excluded.fingerprint,
+                    notified_at = excluded.notified_at,
+                    cooldown_until = excluded.cooldown_until",
+                params![
+                    watcher_id.trim(),
+                    scope_key.trim(),
+                    fingerprint.trim(),
+                    format_ts(&now),
+                    format_ts(&until),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    /// Persist an Inbox Steward curation decision (`supersede`, `auto_resolve`, `bundle`, `reprioritize`, `snooze`).
+    pub fn upsert_inbox_curation(&self, record: &InboxCurationRecordDto) -> Result<()> {
+        let eid = record.entry_id.trim();
+        if eid.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "entry_id cannot be empty".to_string(),
+            ));
+        }
+        let sev_s = record
+            .override_severity
+            .and_then(|s| serde_json::to_value(s).ok())
+            .and_then(|v| v.as_str().map(str::to_string));
+        let cat_s = record
+            .original_category
+            .and_then(|c| serde_json::to_value(c).ok())
+            .and_then(|v| v.as_str().map(str::to_string));
+        let exp_s = record.expires_at.map(|ts| format_ts(&ts));
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO inbox_curation_decisions (
+                    entry_id, fingerprint, decision_kind, canonical_entry_id, group_key,
+                    override_title, override_summary, override_severity,
+                    original_title, original_category, project_id,
+                    reason, law_id, curated_by, expires_at, user_restored, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 ON CONFLICT(entry_id) DO UPDATE SET
+                    fingerprint = excluded.fingerprint,
+                    decision_kind = excluded.decision_kind,
+                    canonical_entry_id = excluded.canonical_entry_id,
+                    group_key = excluded.group_key,
+                    override_title = excluded.override_title,
+                    override_summary = excluded.override_summary,
+                    override_severity = excluded.override_severity,
+                    original_title = COALESCE(excluded.original_title, inbox_curation_decisions.original_title),
+                    original_category = COALESCE(excluded.original_category, inbox_curation_decisions.original_category),
+                    project_id = COALESCE(excluded.project_id, inbox_curation_decisions.project_id),
+                    reason = excluded.reason,
+                    law_id = excluded.law_id,
+                    curated_by = excluded.curated_by,
+                    expires_at = excluded.expires_at,
+                    user_restored = excluded.user_restored,
+                    updated_at = excluded.updated_at",
+                params![
+                    eid,
+                    record.fingerprint.trim(),
+                    record.decision_kind.as_str(),
+                    record.canonical_entry_id.as_deref(),
+                    record.group_key.as_deref(),
+                    record.override_title.as_deref(),
+                    record.override_summary.as_deref(),
+                    sev_s.as_deref(),
+                    record.original_title.as_deref(),
+                    cat_s.as_deref(),
+                    record.project_id.as_deref(),
+                    record.reason.trim(),
+                    record.law_id.as_deref(),
+                    record.curated_by.trim(),
+                    exp_s.as_deref(),
+                    if record.user_restored { 1i64 } else { 0i64 },
+                    format_ts(&record.created_at),
+                    format_ts(&record.updated_at),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    /// List all active (non-expired, non-restored) curation decisions.
+    pub fn list_active_inbox_curations(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<InboxCurationRecordDto>> {
+        let all = self.list_all_inbox_curations()?;
+        Ok(all
+            .into_iter()
+            .filter(|rec| {
+                !rec.user_restored && rec.expires_at.is_none_or(|exp| exp > now)
+            })
+            .collect())
+    }
+
+    /// List all curation records (including user-restored pins).
+    pub fn list_all_inbox_curations(&self) -> Result<Vec<InboxCurationRecordDto>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT entry_id, fingerprint, decision_kind, canonical_entry_id, group_key,
+                            override_title, override_summary, override_severity,
+                            original_title, original_category, project_id,
+                            reason, law_id, curated_by, expires_at, user_restored,
+                            created_at, updated_at
+                     FROM inbox_curation_decisions
+                     ORDER BY updated_at DESC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let kind_raw: String = r.get(2)?;
+                    let sev_raw: Option<String> = r.get(7)?;
+                    let cat_raw: Option<String> = r.get(9)?;
+                    let exp_raw: Option<String> = r.get(14)?;
+                    let restored_i: i64 = r.get(15)?;
+                    let created_raw: String = r.get(16)?;
+                    let updated_raw: String = r.get(17)?;
+                    Ok(InboxCurationRecordDto {
+                        entry_id: r.get(0)?,
+                        fingerprint: r.get(1)?,
+                        decision_kind: InboxCurationDecisionKind::parse(&kind_raw)
+                            .unwrap_or(InboxCurationDecisionKind::Snooze),
+                        canonical_entry_id: r.get(3)?,
+                        group_key: r.get(4)?,
+                        override_title: r.get(5)?,
+                        override_summary: r.get(6)?,
+                        override_severity: sev_raw.and_then(|s| {
+                            serde_json::from_value::<InboxSeverity>(serde_json::Value::String(s)).ok()
+                        }),
+                        original_title: r.get(8)?,
+                        original_category: cat_raw.and_then(|s| {
+                            serde_json::from_value::<InboxCategory>(serde_json::Value::String(s)).ok()
+                        }),
+                        project_id: r.get(10)?,
+                        reason: r.get(11)?,
+                        law_id: r.get(12)?,
+                        curated_by: r.get(13)?,
+                        expires_at: exp_raw.map(|s| parse_ts(&s)),
+                        user_restored: restored_i != 0,
+                        created_at: parse_ts(&created_raw),
+                        updated_at: parse_ts(&updated_raw),
+                    })
+                })
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(sqlite_err)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Mark an entry as explicitly restored by the operator (`user_restored = 1`) so it immediately
+    /// re-appears in the inbox and the Steward will not re-suppress or re-supersede it.
+    pub fn restore_inbox_curation(
+        &self,
+        entry_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<InboxCurationRecordDto>> {
+        let eid = entry_id.trim();
+        if eid.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "entry_id cannot be empty".to_string(),
+            ));
+        }
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE inbox_curation_decisions
+                 SET user_restored = 1, updated_at = ?2
+                 WHERE entry_id = ?1",
+                params![eid, format_ts(&now)],
+            )
+            .map_err(sqlite_err)?;
+            // If this was a superseded question prompt, re-open it cleanly when restored by user.
+            if let Some(pid) = eid.strip_prefix("question:")
+                && let Some(raw) = conn
+                    .query_row(
+                        "SELECT prompt_json FROM question_prompts WHERE prompt_id = ?1",
+                        params![pid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_err)?
+                && let Ok(mut qp) = serde_json::from_str::<QuestionPromptDto>(&raw)
+                && matches!(
+                    qp.status,
+                    QuestionPromptStatus::Superseded | QuestionPromptStatus::Dismissed
+                )
+            {
+                qp.status = QuestionPromptStatus::Pending;
+                qp.superseded_by = None;
+                qp.resolved_by = None;
+                qp.resolved_at = None;
+                let prompt_json = serde_json::to_string(&qp)?;
+                conn.execute(
+                    "UPDATE question_prompts
+                     SET status = 'pending', prompt_json = ?2, updated_at = ?3
+                     WHERE prompt_id = ?1",
+                    params![pid, prompt_json, format_ts(&now)],
+                )
+                .map_err(sqlite_err)?;
+            }
+            Ok(())
+        })?;
+        let all = self.list_all_inbox_curations()?;
+        Ok(all.into_iter().find(|r| r.entry_id == eid))
+    }
+
+    /// Returns `true` if the operator previously restored `entry_id` (pinning it against re-curation).
+    pub fn is_entry_user_restored(&self, entry_id: &str) -> Result<bool> {
+        self.with_conn(|conn| {
+            let flag: Option<i64> = conn
+                .query_row(
+                    "SELECT user_restored FROM inbox_curation_decisions WHERE entry_id = ?1",
+                    params![entry_id.trim()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Ok(flag.is_some_and(|v| v != 0))
+        })
+    }
+
+    /// Remove a curation decision completely (e.g. when a bundle dissolves or underlying item resolves).
+    pub fn delete_inbox_curation(&self, entry_id: &str) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM inbox_curation_decisions WHERE entry_id = ?1",
+                params![entry_id.trim()],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
     /// been followed by a newer `MessageProcessingRetrying` for the same `message_id`).
     pub fn list_unresolved_failed_messages(
         &self,
@@ -3814,6 +4340,8 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::GoalDispatchUpdated { .. } => "goal_dispatch_updated",
         DaemonEvent::GoalDirectorRunStatus { .. } => "goal_director_run_status",
         DaemonEvent::InboxEntryDismissed { .. } => "inbox_entry_dismissed",
+        DaemonEvent::InboxCurationUpdated { .. } => "inbox_curation_updated",
+        DaemonEvent::InboxStewardConfigUpdated { .. } => "inbox_steward_config_updated",
     }
 }
 
@@ -4259,6 +4787,30 @@ fn upsert_question_prompt_conn(
     prompt: &QuestionPromptDto,
     message_id: Option<&str>,
 ) -> Result<()> {
+    // Guard against stale replay reviving an already-resolved prompt back to `pending`.
+    let existing_status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM question_prompts WHERE prompt_id = ?1",
+            params![&prompt.prompt_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    if prompt.status.is_open()
+        && existing_status
+            .as_deref()
+            .is_some_and(|st| st != "pending")
+    {
+        if let Some(mid) = message_id {
+            conn.execute(
+                "UPDATE question_prompts SET message_id = COALESCE(message_id, ?2) WHERE prompt_id = ?1",
+                params![&prompt.prompt_id, mid],
+            )
+            .map_err(sqlite_err)?;
+        }
+        return Ok(());
+    }
+
     let prompt_json = serde_json::to_string(prompt)?;
     let dest = prompt
         .destination
@@ -4268,14 +4820,17 @@ fn upsert_question_prompt_conn(
     let now = Utc::now();
     conn.execute(
         "INSERT INTO question_prompts (
-            prompt_id, message_id, destination, project_id, status, prompt_json, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            prompt_id, message_id, destination, project_id, status, prompt_json,
+            topic_key, fingerprint, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(prompt_id) DO UPDATE SET
             message_id = COALESCE(excluded.message_id, question_prompts.message_id),
             destination = excluded.destination,
             project_id = COALESCE(excluded.project_id, question_prompts.project_id),
             status = excluded.status,
             prompt_json = excluded.prompt_json,
+            topic_key = COALESCE(excluded.topic_key, question_prompts.topic_key),
+            fingerprint = COALESCE(excluded.fingerprint, question_prompts.fingerprint),
             updated_at = excluded.updated_at",
         params![
             &prompt.prompt_id,
@@ -4284,6 +4839,8 @@ fn upsert_question_prompt_conn(
             &prompt.project_id,
             prompt.status.as_str(),
             prompt_json,
+            &prompt.topic_key,
+            &prompt.fingerprint,
             format_ts(&prompt.created_at),
             format_ts(&now),
         ],

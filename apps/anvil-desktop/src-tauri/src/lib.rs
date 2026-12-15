@@ -77,6 +77,8 @@ pub fn run() {
             commands::refresh_goals_overview,
             commands::refresh_execution_inbox,
             commands::dismiss_inbox_entry,
+            commands::trigger_inbox_curation,
+            commands::restore_inbox_curation,
             commands::acknowledge_work_review,
             commands::reopen_work_item,
             commands::resume_checkpoint,

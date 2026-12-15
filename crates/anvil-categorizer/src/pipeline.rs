@@ -706,6 +706,18 @@ impl BurstPipeline {
                             worker_id: None,
                             thread_id: None,
                             destination: Some(destination.key()),
+                            topic_key: Some(format!(
+                                "discovery:{}",
+                                query
+                                    .trim()
+                                    .to_ascii_lowercase()
+                                    .chars()
+                                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                                    .collect::<String>()
+                                    .trim_matches('-')
+                            )),
+                            fingerprint: None,
+                            superseded_by: None,
                             questions: vec![StructuredQuestionWidget {
                                 id: "adopt_candidate".to_string(),
                                 header: Some("Folder".to_string()),
@@ -1468,13 +1480,25 @@ impl BurstPipeline {
                         let widget = QuestionPromptWidget {
                             prompt_id,
                             source: "anvil_agent".to_string(),
-                            title: card_title,
+                            title: card_title.clone(),
                             summary: Some(prompt_msg),
                             project_id: None,
                             harness: None,
                             worker_id: None,
                             thread_id: None,
                             destination: Some(destination.key()),
+                            topic_key: Some(format!(
+                                "lookback:{}",
+                                card_title
+                                    .trim()
+                                    .to_ascii_lowercase()
+                                    .chars()
+                                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                                    .collect::<String>()
+                                    .trim_matches('-')
+                            )),
+                            fingerprint: None,
+                            superseded_by: None,
                             questions: structured_questions,
                             status: "pending".to_string(),
                             answers: Vec::new(),

@@ -3201,6 +3201,66 @@ async fn cmd_inbox(args: Vec<String>) -> Result<(), String> {
         println!("{msg}");
         return Ok(());
     }
+    if rest.first().map(String::as_str) == Some("curate") {
+        let force = rest.iter().any(|a| a == "--force") || !rest.iter().any(|a| a == "--no-force");
+        let as_json = rest.iter().any(|a| a == "--json");
+        let inbox = client.trigger_inbox_curation(force).await?;
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&inbox).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+        println!(
+            "Inbox Steward pass complete: {} active item(s), {} curated/hidden.",
+            inbox.total_count,
+            inbox.curated_entries.len()
+        );
+        if let Some(st) = inbox.steward_status.as_ref()
+            && let Some(ref summary) = st.last_summary
+        {
+            println!("  Steward ({}): {summary}", st.active_model.as_deref().unwrap_or("default"));
+        }
+        return Ok(());
+    }
+    if rest.first().map(String::as_str) == Some("restore") {
+        let entry_id = rest
+            .get(1)
+            .ok_or_else(|| "usage: anvil-agentd inbox restore <entry-id>".to_string())?;
+        let inbox = client.restore_inbox_curation(entry_id).await?;
+        println!(
+            "Restored '{entry_id}' (pinned against re-curation). Active inbox items: {}.",
+            inbox.total_count
+        );
+        return Ok(());
+    }
+    if rest.first().map(String::as_str) == Some("audit") {
+        let as_json = rest.iter().any(|a| a == "--json");
+        let inbox = client.get_execution_inbox().await?;
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&inbox.curated_entries).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+        println!(
+            "Curated by Inbox Steward: {} item(s)",
+            inbox.curated_entries.len()
+        );
+        for (idx, rec) in inbox.curated_entries.iter().enumerate() {
+            println!(
+                "  {}. [{:?}] {} — {} ({})",
+                idx + 1,
+                rec.decision_kind,
+                rec.original_title.as_deref().unwrap_or(&rec.entry_id),
+                rec.reason,
+                rec.entry_id
+            );
+        }
+        return Ok(());
+    }
     let as_json = rest.iter().any(|a| a == "--json");
     let inbox = client.get_execution_inbox().await?;
     if as_json {
@@ -3211,9 +3271,20 @@ async fn cmd_inbox(args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     println!(
-        "Execution Inbox: {} total ({} critical/high)",
-        inbox.total_count, inbox.critical_count
+        "Execution Inbox: {} total ({} critical/high, {} curated by Steward)",
+        inbox.total_count,
+        inbox.critical_count,
+        inbox.curated_entries.len()
     );
+    if let Some(st) = inbox.steward_status.as_ref() {
+        println!(
+            "  Steward: enabled={} · model={} · passes={} · zero-LLM skips={}",
+            st.enabled,
+            st.active_model.as_deref().unwrap_or("default"),
+            st.total_passes,
+            st.total_zero_llm_skips
+        );
+    }
     if inbox.entries.is_empty() {
         println!("  Inbox zero — nothing currently requires your attention.");
         return Ok(());

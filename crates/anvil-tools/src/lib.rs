@@ -66,6 +66,7 @@ pub enum HarnessFactoryId {
     SystemOps,
     GoalDirector,
     HumanTrier,
+    InboxSteward,
     ProjectManager,
 }
 
@@ -86,6 +87,7 @@ impl HarnessFactoryId {
             Self::SystemOps => "system_ops",
             Self::GoalDirector => "goal_director",
             Self::HumanTrier => "human_trier",
+            Self::InboxSteward => "inbox_steward",
             Self::ProjectManager => "project_manager",
         }
     }
@@ -99,6 +101,7 @@ impl HarnessFactoryId {
             "system_ops" => Some(Self::SystemOps),
             "goal_director" => Some(Self::GoalDirector),
             "human_trier" => Some(Self::HumanTrier),
+            "inbox_steward" => Some(Self::InboxSteward),
             "project_manager" => Some(Self::ProjectManager),
             _ => None,
         }
@@ -113,6 +116,7 @@ impl HarnessFactoryId {
             Self::SystemOps => "System Ops & Cluster AI",
             Self::GoalDirector => "Goal Director AI",
             Self::HumanTrier => "Human Trier AI (QA Tester)",
+            Self::InboxSteward => "Inbox Steward AI (Attention Curator)",
             Self::ProjectManager => "Project Manager AI",
         }
     }
@@ -127,6 +131,7 @@ impl HarnessFactoryId {
             Self::SystemOps => SystemOpsTool::CATALOG,
             Self::GoalDirector => GoalDirectorTool::CATALOG,
             Self::HumanTrier => HumanTrierTool::CATALOG,
+            Self::InboxSteward => InboxStewardTool::CATALOG,
             Self::ProjectManager => ProjectManagerTool::CATALOG,
         }
     }
@@ -141,6 +146,7 @@ impl HarnessFactoryId {
             Self::SystemOps => "SystemOpsTool",
             Self::GoalDirector => "GoalDirectorTool",
             Self::HumanTrier => "HumanTrierTool",
+            Self::InboxSteward => "InboxStewardTool",
             Self::ProjectManager => "ProjectManagerTool",
         }
     }
@@ -166,6 +172,7 @@ pub enum ToolGroup {
     Browser,
     Goals,
     Testing,
+    Inbox,
 }
 
 impl ToolGroup {
@@ -187,6 +194,7 @@ impl ToolGroup {
             Self::Browser => "Browser, CUA & Handoff",
             Self::Goals => "Global Goals & Quotas",
             Self::Testing => "Human Exploratory QA",
+            Self::Inbox => "Inbox Curation & Triage",
         }
     }
 }
@@ -213,6 +221,7 @@ pub enum ToolTarget {
     BrowserHost,
     GoalLedger,
     TrierSession,
+    ExecutionInbox,
 }
 
 /// Compile-time metadata record generated for every variant of an `AnvilToolCatalog` enum.
@@ -1205,6 +1214,94 @@ pub enum HumanTrierTool {
     ScheduleWithPm,
 }
 
+/// Authoritative catalog of every tool registered on the event-driven Inbox Steward AI
+/// (`inbox_steward`), curating operator attention items with semantic dedup, answer-triggered
+/// sibling cleanup, bundling, reprioritization, and Inbox Law enforcement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxStewardTool {
+    // Row 0 — Inspection & Semantic Deduplication
+    #[tool(
+        name = "inspect_open_inbox",
+        label = "scan",
+        group = Inspect,
+        target = ExecutionInbox,
+        row = 0,
+        col = 0,
+        mutates_stack = false,
+        desc = "Inspect the compact open Execution Inbox entries, recent 24h operator answers/dismissals, existing curations, and active Inbox Laws."
+    )]
+    InspectOpenInbox,
+    #[tool(
+        name = "supersede_entries",
+        label = "merge",
+        group = Inbox,
+        target = ExecutionInbox,
+        row = 0,
+        col = 1,
+        mutates_stack = true,
+        desc = "Collapse semantic duplicate entries into one canonical entry (`keep_id`), marking `drop_ids` superseded (and transitioning duplicate open question prompts to `superseded`)."
+    )]
+    SupersedeEntries,
+    #[tool(
+        name = "resolve_from_answer",
+        label = "reslv",
+        group = Inbox,
+        target = ExecutionInbox,
+        row = 0,
+        col = 2,
+        mutates_stack = true,
+        desc = "Automatically resolve an open duplicate or redundant question/pending-reply that was already settled by a recent operator answer."
+    )]
+    ResolveFromAnswer,
+    #[tool(
+        name = "bundle_entries",
+        label = "bundl",
+        group = Inbox,
+        target = ExecutionInbox,
+        row = 0,
+        col = 3,
+        mutates_stack = true,
+        desc = "Group 2+ noisy related entries (such as per-project completed reviews or repeated failures) into one collapsible triage bundle with batch actions."
+    )]
+    BundleEntries,
+
+    // Row 1 — Prioritization, Law-Governed Snooze & Opt-In Auto-Approval
+    #[tool(
+        name = "reprioritize_entry",
+        label = "prior",
+        group = Inbox,
+        target = ExecutionInbox,
+        row = 1,
+        col = 0,
+        mutates_stack = true,
+        desc = "Refine an entry's severity, title, or summary for operator clarity while preserving exact URLs, device codes, project IDs, and choices verbatim."
+    )]
+    ReprioritizeEntry,
+    #[tool(
+        name = "snooze_or_suppress_entry",
+        label = "snooz",
+        group = Inbox,
+        target = ExecutionInbox,
+        row = 1,
+        col = 1,
+        mutates_stack = true,
+        desc = "Snooze or suppress a low-signal entry backed by an explicit reason/Inbox Law (runtime hard-blocks suppressing browser handoffs, sync conflicts, or cluster reconciliation)."
+    )]
+    SnoozeOrSuppressEntry,
+    #[tool(
+        name = "auto_approve_review_work",
+        label = "apprv",
+        group = Inbox,
+        target = ExecutionInbox,
+        row = 1,
+        col = 2,
+        mutates_stack = true,
+        desc = "Opt-in only (requires `allow_auto_approve_reviews` or explicit matching Inbox Law + non-empty verification evidence): approve a low-risk verified completed work item."
+    )]
+    AutoApproveReviewWork,
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1347,5 +1444,26 @@ mod tests {
         assert!(!HumanTrierTool::OpenTargetApp.mutates_stack());
         assert!(!HumanTrierTool::LookAtScreen.mutates_stack());
         assert!(!HumanTrierTool::RunAppAsUser.mutates_stack());
+    }
+
+    #[test]
+    fn inbox_steward_catalog_has_seven_real_tools_and_valid_slots() {
+        assert_eq!(InboxStewardTool::ALL.len(), InboxStewardTool::CATALOG.len());
+        assert_eq!(InboxStewardTool::ALL.len(), 7);
+        assert_catalog_well_formed(InboxStewardTool::CATALOG);
+        assert_eq!(
+            HarnessFactoryId::parse("inbox_steward"),
+            Some(HarnessFactoryId::InboxSteward)
+        );
+        assert_eq!(HarnessFactoryId::InboxSteward.catalog().len(), 7);
+        for tool in InboxStewardTool::ALL {
+            assert_eq!(tool.kind(), CapabilityKind::Tool);
+            assert_eq!(InboxStewardTool::from_name(tool.name()), Some(*tool));
+        }
+        assert!(!InboxStewardTool::InspectOpenInbox.mutates_stack());
+        assert!(InboxStewardTool::SupersedeEntries.mutates_stack());
+        assert!(InboxStewardTool::ResolveFromAnswer.mutates_stack());
+        assert!(InboxStewardTool::BundleEntries.mutates_stack());
+        assert!(InboxStewardTool::AutoApproveReviewWork.mutates_stack());
     }
 }

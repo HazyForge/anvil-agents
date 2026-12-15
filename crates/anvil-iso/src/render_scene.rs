@@ -39,6 +39,7 @@ fn palette_for_tool_group(group: ToolGroup) -> IsoPalette {
         ToolGroup::Browser => IsoPalette::Purple,
         ToolGroup::Goals => IsoPalette::Orange,
         ToolGroup::Testing => IsoPalette::Cyan,
+        ToolGroup::Inbox => IsoPalette::Orange,
     }
 }
 
@@ -7440,7 +7441,8 @@ impl IsoSceneEngine {
                 | ToolTarget::RuntimeConfig
                 | ToolTarget::HostTerminal
                 | ToolTarget::BrowserHost
-                | ToolTarget::GoalLedger => (
+                | ToolTarget::GoalLedger
+                | ToolTarget::ExecutionInbox => (
                     pcell.add(9.8, 3.8, 2.0),
                     format!("{} Stack (kept unchanged)", proj.id),
                 ),

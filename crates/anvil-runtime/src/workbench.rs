@@ -1579,6 +1579,7 @@ impl AnvilRuntime {
             "lane_ops" => "system_ops",
             "goal_director" => "goal_director",
             "human_trier" => "human_trier",
+            "inbox_steward" => "inbox_steward",
             other => other,
         };
         models
@@ -1737,6 +1738,35 @@ impl AnvilRuntime {
                         timestamp: env.timestamp,
                     })
                 }
+                DaemonEvent::InboxCurationUpdated {
+                    active_curations,
+                    summary,
+                    ..
+                } if building_id == "inbox_steward" || is_global_overview => {
+                    Some(DbChangeRecordDto {
+                        table: "inbox_curation_decisions".to_string(),
+                        operation: format!("active={active_curations}"),
+                        entity_id: "inbox_steward".to_string(),
+                        summary: summary
+                            .clone()
+                            .unwrap_or_else(|| format!("{active_curations} active inbox curations")),
+                        timestamp: env.timestamp,
+                    })
+                }
+                DaemonEvent::InboxStewardConfigUpdated { config }
+                    if building_id == "inbox_steward" || is_global_overview =>
+                {
+                    Some(DbChangeRecordDto {
+                        table: "runtime_meta".to_string(),
+                        operation: if config.enabled { "enabled" } else { "disabled" }.to_string(),
+                        entity_id: "inbox_steward_config".to_string(),
+                        summary: format!(
+                            "Inbox Steward config updated (enabled={}, auto_approve_reviews={})",
+                            config.enabled, config.allow_auto_approve_reviews
+                        ),
+                        timestamp: env.timestamp,
+                    })
+                }
                 DaemonEvent::ComposableContextChanged {
                     context_id,
                     name,
@@ -1829,6 +1859,7 @@ impl AnvilRuntime {
             "lookback" | "lane_unsure" | "unsure" => "lookback",
             "goal_director" => "goal_director",
             "outbound_composer" | "outbound_bus" | "outbound" => "outbound_composer",
+            "inbox_steward" | "inbox_curator" | "inbox" => "inbox_steward",
             _ => "project_manager",
         };
         let role_enum = match canonical_role {
@@ -1837,6 +1868,7 @@ impl AnvilRuntime {
             "system_ops" => CompositionRole::SystemOps,
             "readonly_pm" => CompositionRole::ReadOnlyPm,
             "human_trier" => CompositionRole::HumanTrier,
+            "inbox_steward" => CompositionRole::InboxSteward,
             _ => CompositionRole::ProjectManager,
         };
         let role_injects_kb = matches!(
@@ -2996,10 +3028,12 @@ impl AnvilRuntime {
     }
 
     // ========================================================================
-    // ANV-16 — Real Execution Inbox
+    // ANV-16 — Real Execution Inbox (Unified Raw Collection + Curated Read Projection)
     // ========================================================================
 
-    pub async fn get_execution_inbox(&self) -> Result<ExecutionInboxDto> {
+    /// Collect all raw canonical attention items across the cluster (`0` LLM calls), with
+    /// deterministic Layer 1 `topic_key` / `fingerprint` stamping and repeated goal-failure folding.
+    pub async fn collect_raw_inbox_entries(&self) -> Result<Vec<InboxEntryDto>> {
         let now = Utc::now();
         let mut entries: Vec<InboxEntryDto> = Vec::new();
         let dismissals = self
@@ -3051,6 +3085,19 @@ impl AnvilRuntime {
                 .first()
                 .map(|item| item.question.clone())
                 .unwrap_or_else(|| q.title.clone());
+            let q_topic = crate::inbox_ingress::derive_question_topic_key(
+                q.topic_key.as_deref(),
+                q.project_id.as_deref(),
+                &q.title,
+                Some(&first_q),
+            );
+            let q_fp = q
+                .fingerprint
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    crate::inbox_ingress::compute_question_fingerprint(&q.title, &q.questions)
+                });
             entries.push(InboxEntryDto {
                 id: format!("question:{}", q.prompt_id),
                 category: InboxCategory::QuestionAwaitingAnswer,
@@ -3084,6 +3131,11 @@ impl AnvilRuntime {
                         payload: json!({ "prompt_id": q.prompt_id }),
                     },
                 ],
+                topic_key: Some(q_topic),
+                fingerprint: Some(q_fp),
+                bundled_entry_ids: Vec::new(),
+                superseded_entry_ids: Vec::new(),
+                curation_note: None,
             });
         }
 
@@ -3121,6 +3173,12 @@ impl AnvilRuntime {
                 })
                 .map(ToString::to_string)
                 .unwrap_or_else(|| truncate_preview(&pr.content, 160));
+            let pr_topic = crate::inbox_ingress::derive_question_topic_key(
+                None,
+                pr.project_id.as_deref(),
+                &title_str,
+                Some(&summary_str),
+            );
             entries.push(InboxEntryDto {
                 id: format!("pending_reply:{}", pr.message_id),
                 category: if pr.kind == "blocker" {
@@ -3168,6 +3226,11 @@ impl AnvilRuntime {
                         payload: json!({ "message_id": pr.message_id, "destination": pr.destination }),
                     },
                 ],
+                topic_key: Some(pr_topic),
+                fingerprint: Some(pr.message_id.clone()),
+                bundled_entry_ids: Vec::new(),
+                superseded_entry_ids: Vec::new(),
+                curation_note: None,
             });
         }
 
@@ -3216,6 +3279,11 @@ impl AnvilRuntime {
                             payload: json!({ "session_id": h.session_id }),
                         },
                     ],
+                    topic_key: Some(format!("browser_handoff:{}", h.session_id)),
+                    fingerprint: Some(h.updated_at.to_rfc3339()),
+                    bundled_entry_ids: Vec::new(),
+                    superseded_entry_ids: Vec::new(),
+                    curation_note: None,
                 });
             }
         }
@@ -3263,6 +3331,14 @@ impl AnvilRuntime {
                         payload: json!({ "conflict_id": conflict.conflict_id }),
                     },
                 ],
+                topic_key: Some(format!(
+                    "sync_conflict:{}:{}:{}",
+                    conflict.project_id, conflict.source_worker, conflict.target_worker
+                )),
+                fingerprint: Some(conflict.detected_at.to_rfc3339()),
+                bundled_entry_ids: Vec::new(),
+                superseded_entry_ids: Vec::new(),
+                curation_note: None,
             });
         }
 
@@ -3296,11 +3372,19 @@ impl AnvilRuntime {
                         payload: json!({ "strategy": "acknowledge" }),
                     },
                 ],
+                topic_key: Some("cluster_reconciliation".to_string()),
+                fingerprint: Some(format!("{}:{}", recon.local_seq, recon.leader_seq)),
+                bundled_entry_ids: Vec::new(),
+                superseded_entry_ids: Vec::new(),
+                curation_note: None,
             });
         }
 
         // 6. Decisions requiring approval (Goal Director PendingVeto / AwaitingApproval)
+        //    + Layer 1 deterministic folding for repeated failed dispatches sharing the same `goal_id`.
         let dispatches = self.list_goal_dispatches(50).unwrap_or_default();
+        let mut failed_goals_by_id: std::collections::BTreeMap<String, Vec<anvil_protocol::GoalDispatchDto>> =
+            std::collections::BTreeMap::new();
         for d in dispatches {
             match d.status {
                 GoalDispatchStatus::PendingVeto | GoalDispatchStatus::AwaitingApproval => {
@@ -3341,6 +3425,11 @@ impl AnvilRuntime {
                                 payload: json!({ "dispatch_id": d.id }),
                             },
                         ],
+                        topic_key: Some(format!("goal_dispatch:{}", d.id)),
+                        fingerprint: Some(d.created_at.to_rfc3339()),
+                        bundled_entry_ids: Vec::new(),
+                        superseded_entry_ids: Vec::new(),
+                        curation_note: None,
                     });
                 }
                 GoalDispatchStatus::Failed => {
@@ -3352,41 +3441,143 @@ impl AnvilRuntime {
                     if is_dismissed(&entry_id, &fp) {
                         continue;
                     }
-                    entries.push(InboxEntryDto {
-                        id: entry_id.clone(),
-                        category: InboxCategory::FailedTask,
-                        severity: InboxSeverity::Normal,
-                        title: format!("Goal dispatch failed: {}", d.goal_title),
-                        summary: d
-                            .resolution_note
-                            .clone()
-                            .unwrap_or_else(|| "Goal dispatch failed".to_string()),
-                        detail: Some(format!(
-                            "Project: {} · Task: {}",
-                            d.project_id, d.title
-                        )),
-                        project_id: Some(d.project_id.clone()),
-                        work_item_id: d.work_item_id.clone(),
-                        iso_node_id: Some("goal_director".to_string()),
-                        created_at: d.resolved_at.unwrap_or(d.created_at),
-                        metadata: json!({ "dispatch_id": d.id, "fingerprint": fp }),
-                        actions: vec![
-                            InboxActionDto {
-                                kind: "approve_goal_dispatch".to_string(),
-                                label: "Retry Dispatch".to_string(),
-                                style: "primary".to_string(),
-                                payload: json!({ "dispatch_id": d.id }),
-                            },
-                            InboxActionDto {
-                                kind: "dismiss_inbox_entry".to_string(),
-                                label: "Dismiss".to_string(),
-                                style: "secondary".to_string(),
-                                payload: json!({ "entry_id": entry_id, "fingerprint": fp }),
-                            },
-                        ],
-                    });
+                    failed_goals_by_id
+                        .entry(d.goal_id.clone())
+                        .or_default()
+                        .push(d);
                 }
                 _ => {}
+            }
+        }
+        for (goal_id, mut group) in failed_goals_by_id {
+            group.sort_by(|a, b| {
+                b.resolved_at
+                    .unwrap_or(b.created_at)
+                    .cmp(&a.resolved_at.unwrap_or(a.created_at))
+            });
+            if group.len() == 1 {
+                let d = group.remove(0);
+                let entry_id = format!("goal_failed:{}", d.id);
+                let fp = d.resolved_at.unwrap_or(d.created_at).to_rfc3339();
+                entries.push(InboxEntryDto {
+                    id: entry_id.clone(),
+                    category: InboxCategory::FailedTask,
+                    severity: InboxSeverity::Normal,
+                    title: format!("Goal dispatch failed: {}", d.goal_title),
+                    summary: d
+                        .resolution_note
+                        .clone()
+                        .unwrap_or_else(|| "Goal dispatch failed".to_string()),
+                    detail: Some(format!("Project: {} · Task: {}", d.project_id, d.title)),
+                    project_id: Some(d.project_id.clone()),
+                    work_item_id: d.work_item_id.clone(),
+                    iso_node_id: Some("goal_director".to_string()),
+                    created_at: d.resolved_at.unwrap_or(d.created_at),
+                    metadata: json!({ "dispatch_id": d.id, "goal_id": d.goal_id, "fingerprint": fp }),
+                    actions: vec![
+                        InboxActionDto {
+                            kind: "approve_goal_dispatch".to_string(),
+                            label: "Retry Dispatch".to_string(),
+                            style: "primary".to_string(),
+                            payload: json!({ "dispatch_id": d.id }),
+                        },
+                        InboxActionDto {
+                            kind: "dismiss_inbox_entry".to_string(),
+                            label: "Dismiss".to_string(),
+                            style: "secondary".to_string(),
+                            payload: json!({ "entry_id": entry_id, "fingerprint": fp }),
+                        },
+                    ],
+                    topic_key: Some(format!("goal_failed:{goal_id}")),
+                    fingerprint: Some(fp),
+                    bundled_entry_ids: Vec::new(),
+                    superseded_entry_ids: Vec::new(),
+                    curation_note: None,
+                });
+            } else if group.len() >= 2 {
+                let group_entry_id = format!("goal_failed_group:{goal_id}");
+                let latest = &group[0];
+                let newest_ts = latest.resolved_at.unwrap_or(latest.created_at);
+                let group_fp = format!("{}:{}", group.len(), newest_ts.to_rfc3339());
+                if is_dismissed(&group_entry_id, &group_fp) {
+                    continue;
+                }
+                let projects: Vec<String> = {
+                    let mut set = std::collections::BTreeSet::new();
+                    for d in &group {
+                        set.insert(d.project_id.clone());
+                    }
+                    set.into_iter().collect()
+                };
+                let member_ids: Vec<String> =
+                    group.iter().map(|d| format!("goal_failed:{}", d.id)).collect();
+                let member_summaries: Vec<serde_json::Value> = group
+                    .iter()
+                    .map(|d| {
+                        json!({
+                            "id": format!("goal_failed:{}", d.id),
+                            "dispatch_id": d.id,
+                            "project_id": d.project_id,
+                            "title": d.title,
+                            "summary": d.resolution_note.clone().unwrap_or_else(|| "Goal dispatch failed".to_string()),
+                            "created_at": d.resolved_at.unwrap_or(d.created_at),
+                        })
+                    })
+                    .collect();
+                entries.push(InboxEntryDto {
+                    id: group_entry_id.clone(),
+                    category: InboxCategory::FailedTask,
+                    severity: InboxSeverity::Normal,
+                    title: format!(
+                        "Goal dispatch failed ({} runs): {}",
+                        group.len(),
+                        latest.goal_title
+                    ),
+                    summary: latest
+                        .resolution_note
+                        .clone()
+                        .unwrap_or_else(|| "Multiple dispatches failed for this goal".to_string()),
+                    detail: Some(format!("Affected projects: {}", projects.join(", "))),
+                    project_id: if projects.len() == 1 {
+                        Some(projects[0].clone())
+                    } else {
+                        None
+                    },
+                    work_item_id: None,
+                    iso_node_id: Some("goal_director".to_string()),
+                    created_at: newest_ts,
+                    metadata: json!({
+                        "goal_id": goal_id,
+                        "dispatch_id": latest.id,
+                        "fingerprint": group_fp,
+                        "bundle_members": member_summaries,
+                    }),
+                    actions: vec![
+                        InboxActionDto {
+                            kind: "approve_goal_dispatch".to_string(),
+                            label: "Retry Latest".to_string(),
+                            style: "primary".to_string(),
+                            payload: json!({ "dispatch_id": latest.id }),
+                        },
+                        InboxActionDto {
+                            kind: "dismiss_inbox_entry".to_string(),
+                            label: format!("Dismiss All ({})", group.len()),
+                            style: "secondary".to_string(),
+                            payload: json!({
+                                "entry_id": group_entry_id,
+                                "fingerprint": group_fp,
+                            }),
+                        },
+                    ],
+                    topic_key: Some(format!("goal_failed:{goal_id}")),
+                    fingerprint: Some(group_fp),
+                    bundled_entry_ids: member_ids,
+                    superseded_entry_ids: Vec::new(),
+                    curation_note: Some(format!(
+                        "Folded {} repeated failures for the same goal (Layer 1 deterministic)",
+                        group.len()
+                    )),
+                });
             }
         }
 
@@ -3457,6 +3648,11 @@ impl AnvilRuntime {
                     "retryable": fm.retryable,
                 }),
                 actions,
+                topic_key: Some(format!("failed_message:{}", fm.message_id)),
+                fingerprint: Some(fp),
+                bundled_entry_ids: Vec::new(),
+                superseded_entry_ids: Vec::new(),
+                curation_note: None,
             });
         }
 
@@ -3507,6 +3703,11 @@ impl AnvilRuntime {
                     created_at: snap.project.updated_at,
                     metadata: json!({ "host_id": host_id.to_string() }),
                     actions,
+                    topic_key: Some(format!("host_offline:{pid_str}")),
+                    fingerprint: Some(host_id.to_string()),
+                    bundled_entry_ids: Vec::new(),
+                    superseded_entry_ids: Vec::new(),
+                    curation_note: None,
                 });
             }
 
@@ -3547,6 +3748,11 @@ impl AnvilRuntime {
                                 payload: json!({ "project_id": pid_str }),
                             },
                         ],
+                        topic_key: Some(format!("blocked_lease:{pid_str}:{}", lease.harness_kind)),
+                        fingerprint: Some(lease.updated_at.to_rfc3339()),
+                        bundled_entry_ids: Vec::new(),
+                        superseded_entry_ids: Vec::new(),
+                        curation_note: None,
                     });
                 }
             }
@@ -3599,6 +3805,11 @@ impl AnvilRuntime {
                         created_at: t.updated_at,
                         metadata: json!({ "thread_id": t.thread_id, "harness": t.harness_kind.to_string(), "fingerprint": fp }),
                         actions,
+                        topic_key: Some(format!("thread_error:{pid_str}:{}", t.harness_kind)),
+                        fingerprint: Some(fp),
+                        bundled_entry_ids: Vec::new(),
+                        superseded_entry_ids: Vec::new(),
+                        curation_note: None,
                     });
                 } else if t.status == ThreadStatus::Waiting {
                     let backoff_summary = t
@@ -3653,6 +3864,11 @@ impl AnvilRuntime {
                         created_at: t.updated_at,
                         metadata: json!({ "thread_id": t.thread_id, "harness": t.harness_kind.to_string() }),
                         actions,
+                        topic_key: Some(format!("thread_backoff:{pid_str}:{}", t.harness_kind)),
+                        fingerprint: Some(t.updated_at.to_rfc3339()),
+                        bundled_entry_ids: Vec::new(),
+                        superseded_entry_ids: Vec::new(),
+                        curation_note: None,
                     });
                 }
             }
@@ -3682,6 +3898,11 @@ impl AnvilRuntime {
                         style: "primary".to_string(),
                         payload: json!({ "project_id": pid_str }),
                     }],
+                    topic_key: Some(format!("paused_queue:{pid_str}")),
+                    fingerprint: Some(queued_count.to_string()),
+                    bundled_entry_ids: Vec::new(),
+                    superseded_entry_ids: Vec::new(),
+                    curation_note: None,
                 });
             }
 
@@ -3733,6 +3954,11 @@ impl AnvilRuntime {
                                     payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
                                 },
                             ],
+                            topic_key: Some(format!("blocked_dep:{pid_str}:{}", wi.id)),
+                            fingerprint: Some(wi.updated_at.to_rfc3339()),
+                            bundled_entry_ids: Vec::new(),
+                            superseded_entry_ids: Vec::new(),
+                            curation_note: None,
                         });
                     }
                 }
@@ -3793,6 +4019,11 @@ impl AnvilRuntime {
                         created_at: wi.updated_at,
                         metadata: json!({ "work_item_id": wi.id.to_string(), "fingerprint": fp }),
                         actions,
+                        topic_key: Some(format!("failed_work:{pid_str}:{}", wi.id)),
+                        fingerprint: Some(fp),
+                        bundled_entry_ids: Vec::new(),
+                        superseded_entry_ids: Vec::new(),
+                        curation_note: None,
                     });
                 } else if wi.status == WorkItemStatus::Completed
                     && wi.review_status == WorkReviewStatus::PendingReview
@@ -3841,6 +4072,11 @@ impl AnvilRuntime {
                                 payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
                             },
                         ],
+                        topic_key: Some(format!("review_work:{pid_str}:{}", wi.id)),
+                        fingerprint: Some(wi.updated_at.to_rfc3339()),
+                        bundled_entry_ids: Vec::new(),
+                        superseded_entry_ids: Vec::new(),
+                        curation_note: None,
                     });
                 }
             }
@@ -3896,6 +4132,11 @@ impl AnvilRuntime {
                                     payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
                                 },
                             ],
+                            topic_key: Some(format!("quota_error:{}", sub.provider)),
+                            fingerprint: Some(truncate_preview(err_msg, 64)),
+                            bundled_entry_ids: Vec::new(),
+                            superseded_entry_ids: Vec::new(),
+                            curation_note: None,
                         });
                     }
                 }
@@ -3961,6 +4202,11 @@ impl AnvilRuntime {
                             payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
                         },
                     ],
+                    topic_key: Some(format!("low_quota:{}:{}", sub.provider, low.id)),
+                    fingerprint: Some(format!("{:.0}", low.remaining_percent)),
+                    bundled_entry_ids: Vec::new(),
+                    superseded_entry_ids: Vec::new(),
+                    curation_note: None,
                 });
             }
         }
@@ -4047,6 +4293,11 @@ impl AnvilRuntime {
                                     payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
                                 },
                             ],
+                            topic_key: Some(format!("low_disk:{}", node.node_id)),
+                            fingerprint: Some(format!("{:.0}", free_disp)),
+                            bundled_entry_ids: Vec::new(),
+                            superseded_entry_ids: Vec::new(),
+                            curation_note: None,
                         });
                     }
                 }
@@ -4092,6 +4343,11 @@ impl AnvilRuntime {
                                     payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
                                 },
                             ],
+                            topic_key: Some(format!("memory_high:{host_key}")),
+                            fingerprint: Some(format!("{:.0}", node.mem_used_percent)),
+                            bundled_entry_ids: Vec::new(),
+                            superseded_entry_ids: Vec::new(),
+                            curation_note: None,
                         });
                     }
                 }
@@ -4132,6 +4388,11 @@ impl AnvilRuntime {
                                     payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
                                 },
                             ],
+                            topic_key: Some(format!("cpu_high:{host_key}")),
+                            fingerprint: Some(format!("{:.0}", cpu_pct)),
+                            bundled_entry_ids: Vec::new(),
+                            superseded_entry_ids: Vec::new(),
+                            curation_note: None,
                         });
                     }
                 }
@@ -4144,6 +4405,21 @@ impl AnvilRuntime {
                 .cmp(&severity_rank(b.severity))
                 .then_with(|| b.created_at.cmp(&a.created_at))
         });
+        Ok(entries)
+    }
+
+    /// Read the curated Execution Inbox (`0` LLM calls, `<5ms`). Applies durable Steward curation
+    /// decisions (supersedes, auto-resolutions, bundles, reprioritizations, snoozes) onto the
+    /// canonical raw entries and returns both the clean queue and the reversible audit list.
+    pub async fn get_execution_inbox(&self) -> Result<ExecutionInboxDto> {
+        let now = Utc::now();
+        let raw_entries = self.collect_raw_inbox_entries().await?;
+        let all_curations = self
+            .store()
+            .list_all_inbox_curations()
+            .unwrap_or_default();
+        let (entries, curated_entries) =
+            crate::inbox_steward::apply_inbox_curations(raw_entries, &all_curations, now);
 
         let mut counts_by_category: BTreeMap<String, usize> = BTreeMap::new();
         let mut critical_count = 0usize;
@@ -4158,12 +4434,20 @@ impl AnvilRuntime {
             *counts_by_category.entry(key).or_insert(0) += 1;
         }
 
+        let active_model = self.effective_building_model_name(anvil_categorizer::SLOT_INBOX_STEWARD);
+        let steward_status = Some(
+            self.inbox_steward()
+                .status(curated_entries.len(), active_model),
+        );
+
         Ok(ExecutionInboxDto {
             total_count: entries.len(),
             critical_count,
             counts_by_category,
             entries,
-            generated_at: Utc::now(),
+            curated_entries,
+            steward_status,
+            generated_at: now,
         })
     }
 
@@ -7279,6 +7563,7 @@ fn parse_building_dimensions(building_id: &str) -> (Option<String>, Option<Strin
         "lane_unsure" | "lookback" => (None, None, "lookback".to_string()),
         "goal_director" => (None, None, "goal_director".to_string()),
         "human_trier" => (None, None, "human_trier".to_string()),
+        "inbox_steward" | "inbox_curator" => (None, None, "inbox_steward".to_string()),
         "outbound_bus" | "outbound_composer" => (None, None, "outbound_composer".to_string()),
         "agent_hall" => (None, None, "specialist".to_string()),
         _ => (None, None, "project_manager".to_string()),
@@ -7352,6 +7637,12 @@ fn builtin_prompt_metadata(role: &str) -> (&'static str, &'static str, &'static 
             "anvil-categorizer/outbound",
             "Coalesces verified structured facts, receipts, blockers, and questions into grounded user-facing chat messages with strict anchor verification.",
             1950,
+        ),
+        "inbox_steward" => (
+            "Built-in Inbox Steward AI Curator prompt",
+            "anvil-runtime/inbox_steward",
+            "Event-driven attention curator that collapses semantic duplicate prompts, auto-resolves sibling questions after operator answers, bundles repetitive reviews/failures, and enforces operator Inbox Laws.",
+            2100,
         ),
         _ => (
             "Built-in system prompt",

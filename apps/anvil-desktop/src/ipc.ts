@@ -155,6 +155,12 @@ export const desktopApi = {
       snoozeSecs: snoozeSecs ?? null,
     }),
 
+  triggerInboxCuration: (force = true) =>
+    invoke<DesktopSnapshot>("trigger_inbox_curation", { force }),
+
+  restoreInboxCuration: (entryId: string) =>
+    invoke<DesktopSnapshot>("restore_inbox_curation", { entryId }),
+
   acknowledgeWorkReview: (
     projectId: string,
     workItemId: string,

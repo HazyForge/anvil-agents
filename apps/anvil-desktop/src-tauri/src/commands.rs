@@ -293,6 +293,26 @@ pub async fn dismiss_inbox_entry(
 }
 
 #[tauri::command]
+pub async fn trigger_inbox_curation(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    force: Option<bool>,
+) -> Result<DesktopSnapshot, String> {
+    engine
+        .trigger_inbox_curation(&app, force.unwrap_or(true))
+        .await
+}
+
+#[tauri::command]
+pub async fn restore_inbox_curation(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    entry_id: String,
+) -> Result<DesktopSnapshot, String> {
+    engine.restore_inbox_curation(&app, entry_id).await
+}
+
+#[tauri::command]
 pub async fn acknowledge_work_review(
     app: AppHandle,
     engine: State<'_, Arc<DesktopEngine>>,

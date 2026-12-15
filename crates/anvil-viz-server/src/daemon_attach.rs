@@ -1541,6 +1541,8 @@ where
                                 | DaemonEvent::InterventionUpdated { .. }
                                 | DaemonEvent::PlacementDecisionRecorded { .. }
                                 | DaemonEvent::InboxEntryDismissed { .. }
+                                | DaemonEvent::InboxCurationUpdated { .. }
+                                | DaemonEvent::InboxStewardConfigUpdated { .. }
                                 | DaemonEvent::PendingReplyResolved { .. }
                                 | DaemonEvent::QuestionPromptUpdated { .. }
                                 | DaemonEvent::WorkReviewChanged { .. } => {

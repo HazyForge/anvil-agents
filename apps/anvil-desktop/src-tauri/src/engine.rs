@@ -943,6 +943,44 @@ impl DesktopEngine {
         Ok(self.snapshot())
     }
 
+    pub async fn trigger_inbox_curation(
+        &self,
+        app: &AppHandle,
+        force: bool,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        let inbox = transport::trigger_inbox_curation(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            force,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        self.store.lock().unwrap().execution_inbox = Some(inbox);
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn restore_inbox_curation(
+        &self,
+        app: &AppHandle,
+        entry_id: String,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        let inbox = transport::restore_inbox_curation(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            entry_id,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        self.store.lock().unwrap().execution_inbox = Some(inbox);
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
     pub async fn acknowledge_work_review(
         &self,
         app: &AppHandle,
@@ -1926,6 +1964,8 @@ fn event_affects_inbox(ev: &DaemonEvent) -> bool {
             | DaemonEvent::MessageProcessingFailed { .. }
             | DaemonEvent::MessageProcessingRetrying { .. }
             | DaemonEvent::InboxEntryDismissed { .. }
+            | DaemonEvent::InboxCurationUpdated { .. }
+            | DaemonEvent::InboxStewardConfigUpdated { .. }
             | DaemonEvent::LeadershipChanged { .. }
             | DaemonEvent::PeerStatusChanged { .. }
             | DaemonEvent::WorkspaceHostStatusChanged { .. }

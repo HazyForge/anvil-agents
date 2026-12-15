@@ -492,6 +492,50 @@ pub async fn fetch_execution_inbox(
     }
 }
 
+pub async fn trigger_inbox_curation(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+    force: bool,
+) -> Result<ExecutionInboxDto, TransportError> {
+    match call_rpc(
+        http,
+        base_url,
+        token,
+        ClientRequest::TriggerInboxCuration { force },
+        None,
+    )
+    .await?
+    {
+        ClientResponsePayload::ExecutionInbox(inbox) => Ok(inbox),
+        other => Err(TransportError::Protocol(format!(
+            "Unexpected TriggerInboxCuration payload: {other:?}"
+        ))),
+    }
+}
+
+pub async fn restore_inbox_curation(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+    entry_id: String,
+) -> Result<ExecutionInboxDto, TransportError> {
+    match call_rpc(
+        http,
+        base_url,
+        token,
+        ClientRequest::RestoreInboxCuration { entry_id },
+        None,
+    )
+    .await?
+    {
+        ClientResponsePayload::ExecutionInbox(inbox) => Ok(inbox),
+        other => Err(TransportError::Protocol(format!(
+            "Unexpected RestoreInboxCuration payload: {other:?}"
+        ))),
+    }
+}
+
 pub async fn fetch_goals_overview(
     http: &reqwest::Client,
     base_url: &str,
