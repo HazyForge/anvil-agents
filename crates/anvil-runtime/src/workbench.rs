@@ -3141,11 +3141,15 @@ impl AnvilRuntime {
 
         let pending_replies = self.store().list_pending_replies(None).unwrap_or_default();
         for pr in pending_replies {
-            if pr
-                .question_prompt
-                .as_ref()
-                .is_some_and(|qp| open_prompt_ids.contains(&qp.prompt_id))
-            {
+            if pr.question_prompt.as_ref().is_some_and(|qp| {
+                open_prompt_ids.contains(&qp.prompt_id)
+                    || self
+                        .store()
+                        .get_question_prompt(&qp.prompt_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|stored| !stored.status.is_open())
+            }) {
                 continue;
             }
             if !waiting_handoffs.is_empty()

@@ -1235,6 +1235,15 @@ async fn run_steward_harness(
                             qp.resolved_by = Some("inbox_steward".to_string());
                             qp.resolved_at = Some(now);
                             let _ = rt.store().upsert_question_prompt(&qp, None);
+                            if let Ok(Some(mid)) = rt.store().find_message_id_for_prompt(pid)
+                                && let Ok(Some(pdest)) = rt.store().resolve_pending_reply(&mid)
+                            {
+                                let _ = rt.emit_event(DaemonEvent::PendingReplyResolved {
+                                    message_id: mid,
+                                    destination: pdest,
+                                    resolved_by_seq: rt.head_cursor().seq + 1,
+                                });
+                            }
                             let _ = rt.emit_event(DaemonEvent::QuestionPromptUpdated {
                                 destination: qp
                                     .destination
@@ -1386,6 +1395,15 @@ async fn run_steward_harness(
                         qp.resolved_by = Some("inbox_steward".to_string());
                         qp.resolved_at = Some(now);
                         let _ = rt.store().upsert_question_prompt(&qp, None);
+                        if let Ok(Some(mid)) = rt.store().find_message_id_for_prompt(pid)
+                            && let Ok(Some(pdest)) = rt.store().resolve_pending_reply(&mid)
+                        {
+                            let _ = rt.emit_event(DaemonEvent::PendingReplyResolved {
+                                message_id: mid,
+                                destination: pdest,
+                                resolved_by_seq: rt.head_cursor().seq + 1,
+                            });
+                        }
                         let _ = rt.emit_event(DaemonEvent::QuestionPromptUpdated {
                             destination: qp
                                 .destination

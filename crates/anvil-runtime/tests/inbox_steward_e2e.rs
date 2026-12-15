@@ -241,9 +241,27 @@ async fn steward_semantic_dedup_zero_llm_pregate_and_user_restore_stickiness() {
     rt.store()
         .upsert_question_prompt(&qp1, None)
         .expect("seed qp1");
+    // Link qp2 to a pending_reply row as OutboundChatBus does in production, so we verify
+    // superseding qp2 also resolves its paired pending_reply and never resurfaces a zombie card.
     rt.store()
-        .upsert_question_prompt(&qp2, None)
+        .upsert_question_prompt(&qp2, Some("msg-linked-beta"))
         .expect("seed qp2");
+    rt.store()
+        .upsert_pending_reply(&anvil_protocol::PendingReplyItem {
+            seq: 1,
+            message_id: "msg-linked-beta".to_string(),
+            destination: "local_chat".to_string(),
+            project_id: Some("hazy-trade".to_string()),
+            kind: "question".to_string(),
+            title: Some(qp2.title.clone()),
+            content: "Leftover hazy-trade checkout folders".to_string(),
+            question: Some("Remove them?".to_string()),
+            choices: vec!["Keep".into(), "Delete".into()],
+            question_prompt: Some(qp2.clone()),
+            created_at: Utc::now(),
+            resolved: false,
+        })
+        .expect("seed linked pending_reply");
 
     let mock = MockModel::new();
     mock.push_response(ModelResponse::tool_calls(
@@ -290,6 +308,20 @@ async fn steward_semantic_dedup_zero_llm_pregate_and_user_restore_stickiness() {
             .as_deref()
             .unwrap_or("")
             .contains("Merged 1 duplicate")
+    );
+    assert!(
+        !inbox
+            .entries
+            .iter()
+            .any(|e| e.id == "pending_reply:msg-linked-beta"),
+        "superseding qp-beta must also resolve its linked pending_reply without resurrecting a zombie card"
+    );
+    assert!(
+        rt.store()
+            .list_pending_replies(None)
+            .expect("list pending_replies")
+            .is_empty(),
+        "linked pending_reply row must be marked resolved when its prompt is superseded"
     );
 
     // Audit trail records the Supersede decision and underlying question_prompt transitioned.
