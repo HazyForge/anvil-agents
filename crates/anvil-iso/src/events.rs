@@ -545,6 +545,10 @@ pub enum VizEvent {
         /// question-prompt answer) and bypassed the timer-driven Burst Crate.
         #[serde(default, skip_serializing_if = "is_false")]
         bypasses_burst_crate: bool,
+        /// True when a baseline-compacted historical message was already flushed prior to an
+        /// archive cutoff so `IsoSceneEngine` restores chat history without re-opening the Burst Crate.
+        #[serde(default, skip_serializing_if = "is_false")]
+        already_flushed: bool,
         /// Optional structured reply provenance linking this user message to a prior question/query.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_context: Option<ReplyContextViz>,

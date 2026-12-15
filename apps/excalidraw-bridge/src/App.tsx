@@ -52,6 +52,7 @@ import { WorkItemsView } from "./WorkItemsView";
 import { ClusterCapacityView } from "./ClusterCapacityView";
 import { ContextTransparencyView } from "./ContextTransparencyView";
 import { TimeTravelView } from "./TimeTravelView";
+import { EventArchivesModal } from "./EventArchivesModal";
 import { FloatingWindow } from "./FloatingWindow";
 import {
   clampDockWidth,
@@ -103,6 +104,7 @@ import type {
   StudioRuntimeModeDto,
   TimeTravelStateSnapshot,
   WorkspaceSyncConflictDto,
+  ProfileArchiveStateDto,
   ProfileCatalogDto,
   QuestionAnswer,
   QuestionPromptWidget,
@@ -2312,6 +2314,9 @@ export default function App() {
   >(null);
   const [profilesCatalog, setProfilesCatalog] = useState<ProfileCatalogDto | null>(null);
   const [profilesModalOpen, setProfilesModalOpen] = useState(false);
+  const [eventArchivesModalOpen, setEventArchivesModalOpen] = useState(false);
+  const [archiveState, setArchiveState] = useState<ProfileArchiveStateDto | null>(null);
+  const [baselineEventCount, setBaselineEventCount] = useState<number>(0);
   const [devicesModalOpen, setDevicesModalOpen] = useState(false);
   const [syncConflictsModalOpen, setSyncConflictsModalOpen] = useState(false);
   const [runtimeMode, setRuntimeMode] = useState<StudioRuntimeModeDto>({ kind: "live" });
@@ -3086,10 +3091,15 @@ export default function App() {
       }
 
       const rebuiltChat: ChatMessageItem[] = [];
+      const seenChatKeys = new Set<string>();
       for (let i = 0; i < clamped; i++) {
         const ci = extractChatItem(events[i]);
-        if (ci && !rebuiltChat.some((x) => x.id === ci.id && x.seq === ci.seq)) {
-          rebuiltChat.push(ci);
+        if (ci) {
+          const key = `${ci.id}:${ci.seq}`;
+          if (!seenChatKeys.has(key)) {
+            seenChatKeys.add(key);
+            rebuiltChat.push(ci);
+          }
         }
       }
       rebuiltChat.sort((a, bItem) => a.seq - bItem.seq);
@@ -3514,6 +3524,10 @@ export default function App() {
             if (Array.isArray(msg.chat_processing_failures)) {
               setChatProcessingFailures(msg.chat_processing_failures);
             }
+            setBaselineEventCount(
+              typeof msg.baseline_event_count === "number" ? msg.baseline_event_count : 0
+            );
+            setArchiveState(msg.archive_state ?? null);
             if (Array.isArray(msg.ops_runs)) {
               setOpsRuns(msg.ops_runs);
             }
@@ -3625,7 +3639,7 @@ export default function App() {
               })
               .catch(() => {});
             void bridgeApi
-              .getStateSnapshot()
+              .getMetadataSnapshot()
               .then((snap) => {
                 setGlobalContext(snap.global_context ?? { projects: [] });
                 setGlobalPrompt(snap.global_context_prompt);
@@ -3671,6 +3685,8 @@ export default function App() {
             setFloatingReply(null);
             setGlobalPrompt("(no tracked projects yet)\n");
             setGlobalContext({ projects: [] });
+            setArchiveState(null);
+            setBaselineEventCount(0);
             applyBundleJson(b.clear_events_bundle_json());
           }
         } catch (err) {
@@ -3695,39 +3711,10 @@ export default function App() {
           retryTimer = null;
         }
         connect();
-      } else if (liveIsoMode && !activeRecordingRef.current) {
-        void bridgeApi
-          .getStateSnapshot()
-          .then((snap) => {
-            if (disposed || activeRecordingRef.current) return;
-            const filtered = snap.events.filter((e) => e.type !== "burst_window_tick");
-            timelineRef.current = filtered;
-            setTimelineEvents(filtered);
-            setBurstConfig(snap.burst_config);
-            lastGlobalPromptRef.current = snap.global_context_prompt;
-            setGlobalPrompt(snap.global_context_prompt);
-            setGlobalContext(snap.global_context ?? { projects: [] });
-            setLlmStatus(snap.llm_status);
-            if (Array.isArray(snap.ops_runs)) {
-              setOpsRuns(snap.ops_runs);
-            }
-            if (Array.isArray(snap.composable_contexts)) {
-              setComposableContexts(snap.composable_contexts);
-            }
-            if (Array.isArray(snap.scheduled_tasks)) {
-              setScheduledTasks(snap.scheduled_tasks);
-            }
-            if (snap.building_models && typeof snap.building_models === "object") {
-              setBuildingModels(snap.building_models);
-            }
-            setEventFeed([...filtered].reverse().slice(0, 120));
-            lastStepAtRef.current = Date.now();
-            renderAtCursor(filtered, filtered.length, true);
-          })
-          .catch(() => {
-            // WS reconnect loop handles server outages
-          });
       }
+      // When WS is already open, live events stream incrementally (and server lag automatically
+      // pushes a fresh Snapshot), so avoid re-downloading and replaying the full event log on
+      // every browser tab switch.
     };
     document.addEventListener("visibilitychange", handleVisibility);
     return () => {
@@ -5406,6 +5393,16 @@ export default function App() {
         disabled: !connectedToRustServer,
         onSelect: () => setProfilesModalOpen(true),
       },
+      {
+        id: "events:archive-modal",
+        group: "Profiles",
+        label: "Archive Iso Events (Keep Refresh Fast)",
+        subtitle: `${timelineEvents.length.toLocaleString()} live events${archiveState && archiveState.total_archived_events > 0 ? ` · ${archiveState.total_archived_events.toLocaleString()} archived` : ""}`,
+        badge: timelineEvents.length >= 1000 ? `${Math.round(timelineEvents.length / 100) / 10}k ev` : "Archive",
+        keywords: ["archive", "events", "compact", "refresh", "clear", "ddos", "slow", "timeline"],
+        disabled: !connectedToRustServer,
+        onSelect: () => setEventArchivesModalOpen(true),
+      },
     ];
 
     const clusterItems: CommandPaletteItem[] = [
@@ -5596,6 +5593,7 @@ export default function App() {
     activeGoalsCount,
     rules.length,
     timelineEvents.length,
+    archiveState,
     savedRecordings.length,
     globalContext.projects,
     profilesCatalog,
@@ -5864,7 +5862,7 @@ export default function App() {
       onToast={showToast}
       onProjectsUpdated={() => {
         void bridgeApi
-          .getStateSnapshot()
+          .getMetadataSnapshot()
           .then((snap) => {
             setGlobalContext(snap.global_context ?? { projects: [] });
             setGlobalPrompt(snap.global_context_prompt);
@@ -6066,6 +6064,20 @@ export default function App() {
             >
               Studio
             </button>
+            {!showcaseMode && (
+              <button
+                className={`pill-btn ${timelineEvents.length >= 1000 ? "archive-warn-btn" : ""}`}
+                disabled={!connectedToRustServer}
+                onClick={() => setEventArchivesModalOpen(true)}
+                title={`Archive older Iso events (${timelineEvents.length.toLocaleString()} live events${archiveState ? ` · ${archiveState.total_archived_events.toLocaleString()} archived` : ""})`}
+              >
+                {timelineEvents.length >= 1000
+                  ? `Archive (${(timelineEvents.length / 1000).toFixed(1)}k)`
+                  : archiveState && archiveState.archive_count > 0
+                    ? `Archive (${archiveState.archive_count})`
+                    : "Archive"}
+              </button>
+            )}
           </div>
         </header>
       ) : (
@@ -6967,6 +6979,26 @@ export default function App() {
                 >
                   {bufferedAhead > 0 ? `Live (+${bufferedAhead})` : "● Live"}
                 </button>
+                {!showcaseMode && (
+                  <button
+                    className={`timeline-speed-btn timeline-archive-btn ${
+                      !activeRecording && timelineEvents.length >= 1000 ? "warn" : ""
+                    }`}
+                    disabled={!connectedToRustServer}
+                    onClick={() => setEventArchivesModalOpen(true)}
+                    title={
+                      archiveState && archiveState.total_archived_events > 0
+                        ? `Put older events aside so refreshes stay fast (${timelineEvents.length.toLocaleString()} live · ${archiveState.total_archived_events.toLocaleString()} archived)`
+                        : `Put older events aside so refreshing Iso stays fast (${timelineEvents.length.toLocaleString()} live events)`
+                    }
+                  >
+                    {!activeRecording && timelineEvents.length >= 1000
+                      ? `Archive · ${(timelineEvents.length / 1000).toFixed(1)}k`
+                      : archiveState && archiveState.archive_count > 0
+                        ? `Archives (${archiveState.archive_count})`
+                        : "Archive"}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -8992,7 +9024,7 @@ export default function App() {
                     onToast={showToast}
                     onProjectsUpdated={() => {
                       void bridgeApi
-                        .getStateSnapshot()
+                        .getMetadataSnapshot()
                         .then((snap) => {
                           setGlobalContext(snap.global_context ?? { projects: [] });
                           setGlobalPrompt(snap.global_context_prompt);
@@ -10329,6 +10361,20 @@ export default function App() {
                       <div className="card-title">
                         <span>Live Rust Event Stream (click any step to scrub)</span>
                         <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                          {!showcaseMode && (
+                            <button
+                              className={`mini-btn ${
+                                !activeRecording && timelineEvents.length >= 1000 ? "warn" : ""
+                              }`}
+                              disabled={!connectedToRustServer}
+                              onClick={() => setEventArchivesModalOpen(true)}
+                              title="Put older Iso events aside into compressed archives so refreshing Iso stays fast"
+                            >
+                              {!activeRecording && timelineEvents.length >= 1000
+                                ? `Archive (${(timelineEvents.length / 1000).toFixed(1)}k)`
+                                : "Archive…"}
+                            </button>
+                          )}
                           <button
                             className="mini-btn"
                             onClick={() => {
@@ -10489,6 +10535,19 @@ export default function App() {
                       <div className="card-title">
                         <span>Saved Run Recordings</span>
                         <div className="row" style={{ gap: 4 }}>
+                          <button
+                            className={`mini-btn ${
+                              !activeRecording && timelineEvents.length >= 1000 ? "warn" : ""
+                            }`}
+                            disabled={!connectedToRustServer}
+                            onClick={() => setEventArchivesModalOpen(true)}
+                            title="Open Iso Event Archive to put older events aside or replay archived slices"
+                          >
+                            Event Archives
+                            {archiveState && archiveState.archive_count > 0
+                              ? ` (${archiveState.archive_count})`
+                              : ""}
+                          </button>
                           <button
                             className="mini-btn"
                             disabled={!connectedToRustServer}
@@ -10803,6 +10862,20 @@ export default function App() {
           onCatalogUpdated={setProfilesCatalog}
           onNotify={showToast}
           onClose={() => setProfilesModalOpen(false)}
+        />
+      )}
+      {eventArchivesModalOpen && (
+        <EventArchivesModal
+          connected={connectedToRustServer}
+          readOnly={Boolean(activeRecording)}
+          liveEventCount={timelineEvents.length}
+          baselineEventCount={baselineEventCount}
+          activeArchiveId={activeRecording?.id ?? null}
+          onReplayArchive={(rec, opts) => applyRecordingToStudio(rec, opts)}
+          onExitReplay={activeRecording ? () => void exitRecordingReplay() : undefined}
+          onArchiveStateChanged={setArchiveState}
+          onNotify={showToast}
+          onClose={() => setEventArchivesModalOpen(false)}
         />
       )}
       <DevicesSessionsModal

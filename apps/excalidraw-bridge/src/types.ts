@@ -1677,6 +1677,8 @@ export type ServerWireMsg =
       profiles_catalog?: ProfileCatalogDto | null;
       workspace_sync_conflicts?: WorkspaceSyncConflictDto[];
       chat_processing_failures?: ChatProcessingFailureDto[];
+      baseline_event_count?: number;
+      archive_state?: ProfileArchiveStateDto | null;
     }
   | {
       kind: "event";
@@ -1818,6 +1820,64 @@ export interface SavedRecordingMeta {
   total_output_tokens?: number;
   total_cached_input_tokens?: number;
   total_tokens?: number;
+}
+
+export interface EventArchiveMetaDto {
+  id: string;
+  name: string;
+  note: string;
+  profile_id: string;
+  profile_name: string;
+  state_epoch: number;
+  from_seq: number;
+  to_seq: number;
+  archived_at_unix_ms: number;
+  duration_ms: number;
+  event_count: number;
+  archived_event_count: number;
+  baseline_event_count: number;
+  size_bytes: number;
+  uncompressed_bytes: number;
+  model: string;
+  has_remote_worker: boolean;
+  project_ids: string[];
+  total_input_tokens?: number;
+  total_output_tokens?: number;
+  total_cached_input_tokens?: number;
+  total_tokens?: number;
+}
+
+export interface ProfileArchiveStateDto {
+  profile_id: string;
+  state_epoch: number;
+  cutoff_seq: number;
+  total_archived_events: number;
+  archive_count: number;
+  baseline_event_count: number;
+  last_archived_at_unix_ms: number;
+  last_archive_id?: string | null;
+}
+
+export interface EventArchiveOverviewDto {
+  active_event_count: number;
+  baseline_event_count: number;
+  active_new_event_count: number;
+  active_approx_bytes: number;
+  daemon_attached: boolean;
+  profile_id: string;
+  profile_name: string;
+  state_epoch: number;
+  head_seq: number;
+  archive_state?: ProfileArchiveStateDto | null;
+  archives: EventArchiveMetaDto[];
+}
+
+export interface ArchiveEventsResultDto {
+  archive: EventArchiveMetaDto;
+  archive_state: ProfileArchiveStateDto;
+  active_event_count: number;
+  baseline_event_count: number;
+  kept_recent_count: number;
 }
 
 export interface SimulationExpectationDto {

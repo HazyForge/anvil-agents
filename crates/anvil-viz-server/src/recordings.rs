@@ -357,6 +357,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             origin_node: Some(remote_node_id.clone()),
             destination: Some("local_chat".into()),
             bypasses_burst_crate: false,
+            already_flushed: false,
             reply_context: None,
         },
     );

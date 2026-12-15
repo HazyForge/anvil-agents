@@ -47,9 +47,13 @@ async fn main() {
 
     let (bridge, attached_desc) = if let Some(attach) = DaemonAttachConfig::from_env() {
         let desc = attach.describe();
-        let b = LiveBridge::start_attached(attach.into_client(), burst_cfg)
-            .await
-            .expect("attach anvil-viz-server to anvil-agentd");
+        let b = LiveBridge::start_attached_with_data_dir(
+            attach.into_client(),
+            burst_cfg,
+            data_dir.clone(),
+        )
+        .await
+        .expect("attach anvil-viz-server to anvil-agentd");
         (b, Some(desc))
     } else {
         let b = LiveBridge::start(data_dir.clone(), burst_cfg)

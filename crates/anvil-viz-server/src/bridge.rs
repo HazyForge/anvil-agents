@@ -366,6 +366,10 @@ pub enum ServerWireMsg {
         workspace_sync_conflicts: Vec<anvil_protocol::WorkspaceSyncConflictDto>,
         #[serde(default)]
         chat_processing_failures: Vec<ChatProcessingFailureDto>,
+        #[serde(default)]
+        baseline_event_count: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archive_state: Option<crate::archives::ProfileArchiveStateDto>,
     },
     Event {
         event: VizEvent,
@@ -420,12 +424,15 @@ struct OpenBurstTracker {
 }
 
 /// Real wall-clock event recorder capturing every genuine `VizEvent` emitted by the live runtime
-/// alongside its millisecond offset from the first event of the session.
+/// alongside its millisecond offset, optional daemon sequence number, and compacted baseline length.
 #[derive(Debug)]
 struct EventRecorder {
     started_at: Instant,
     events: Vec<VizEvent>,
     offsets_ms: Vec<u64>,
+    daemon_seqs: Vec<Option<u64>>,
+    baseline_count: usize,
+    max_daemon_seq: u64,
 }
 
 impl EventRecorder {
@@ -434,15 +441,26 @@ impl EventRecorder {
             started_at: Instant::now(),
             events: Vec::new(),
             offsets_ms: Vec::new(),
+            daemon_seqs: Vec::new(),
+            baseline_count: 0,
+            max_daemon_seq: 0,
         }
     }
 
     fn push(&mut self, ev: VizEvent) {
+        self.push_with_seq(ev, None);
+    }
+
+    fn push_with_seq(&mut self, ev: VizEvent, daemon_seq: Option<u64>) {
         if self.events.is_empty() {
             self.started_at = Instant::now();
         }
         let offset = self.started_at.elapsed().as_millis() as u64;
         self.offsets_ms.push(offset);
+        self.daemon_seqs.push(daemon_seq);
+        if let Some(s) = daemon_seq {
+            self.max_daemon_seq = self.max_daemon_seq.max(s);
+        }
         self.events.push(ev);
     }
 
@@ -450,12 +468,36 @@ impl EventRecorder {
         self.started_at = Instant::now();
         self.events.clear();
         self.offsets_ms.clear();
+        self.daemon_seqs.clear();
+        self.baseline_count = 0;
+        self.max_daemon_seq = 0;
     }
 
-    fn replace_all(&mut self, events: Vec<VizEvent>) {
+    fn replace_with_baseline_and_events(
+        &mut self,
+        baseline: Vec<VizEvent>,
+        events: Vec<(VizEvent, Option<u64>)>,
+        base_cutoff_seq: u64,
+    ) {
         self.started_at = Instant::now();
-        self.offsets_ms = vec![0; events.len()];
-        self.events = events;
+        let b_len = baseline.len();
+        let total = b_len + events.len();
+        self.events = Vec::with_capacity(total);
+        self.offsets_ms = vec![0; total];
+        self.daemon_seqs = Vec::with_capacity(total);
+        self.baseline_count = b_len;
+        self.max_daemon_seq = base_cutoff_seq;
+        for ev in baseline {
+            self.events.push(ev);
+            self.daemon_seqs.push(None);
+        }
+        for (ev, seq) in events {
+            if let Some(s) = seq {
+                self.max_daemon_seq = self.max_daemon_seq.max(s);
+            }
+            self.events.push(ev);
+            self.daemon_seqs.push(seq);
+        }
     }
 
     fn events_cloned(&self) -> Vec<VizEvent> {
@@ -473,6 +515,52 @@ impl EventRecorder {
         }
         (evs, offs)
     }
+}
+
+fn event_may_mutate_global_context(ev: &VizEvent) -> bool {
+    matches!(
+        ev,
+        VizEvent::ProjectUpserted { .. }
+            | VizEvent::ProjectSummaryUpdated { .. }
+            | VizEvent::ProjectPropertiesUpdated { .. }
+            | VizEvent::WorkQueued { .. }
+            | VizEvent::WorkActivated { .. }
+            | VizEvent::WorkProgressUpdated { .. }
+            | VizEvent::WorkSteered { .. }
+            | VizEvent::WorkAmended { .. }
+            | VizEvent::WorkCompleted { .. }
+            | VizEvent::WorkCancelled { .. }
+            | VizEvent::WorkFailed { .. }
+            | VizEvent::KbUpdated { .. }
+            | VizEvent::ComposableContextUpdated { .. }
+    )
+}
+
+/// Overview returned by `GET /api/events/archives`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventArchiveOverviewDto {
+    pub active_event_count: usize,
+    pub baseline_event_count: usize,
+    pub active_new_event_count: usize,
+    pub active_approx_bytes: usize,
+    pub daemon_attached: bool,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub state_epoch: u64,
+    pub head_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_state: Option<crate::archives::ProfileArchiveStateDto>,
+    pub archives: Vec<crate::archives::EventArchiveMetaDto>,
+}
+
+/// Result returned by `POST /api/events/archive`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveEventsResultDto {
+    pub archive: crate::archives::EventArchiveMetaDto,
+    pub archive_state: crate::archives::ProfileArchiveStateDto,
+    pub active_event_count: usize,
+    pub baseline_event_count: usize,
+    pub kept_recent_count: usize,
 }
 
 /// Exportable genuine recorded simulation payload (`GET /api/recording` and `/api/recordings/:id`).
@@ -759,13 +847,17 @@ pub struct LiveBridge {
     daemon_self_node_id: Option<String>,
     daemon_client: Option<anvil_agentd::DaemonClient>,
     daemon_reset_notify: Arc<tokio::sync::Notify>,
-    daemon_state_loaded_notify: Arc<tokio::sync::Notify>,
+    daemon_state_loaded_tx: Arc<tokio::sync::watch::Sender<u64>>,
+    archive_reload_notify: Arc<tokio::sync::Notify>,
+    latest_pump_seq: Arc<AtomicU64>,
     ops_runs: Arc<RwLock<Vec<OpsCodeRunDto>>>,
     browser_handoffs: Arc<RwLock<Vec<anvil_protocol::BrowserHandoffSessionDto>>>,
     workspace_sync_conflicts: Arc<RwLock<Vec<anvil_protocol::WorkspaceSyncConflictDto>>>,
     chat_processing_failures: Arc<RwLock<Vec<ChatProcessingFailureDto>>>,
     _daemon_pump: Arc<Mutex<Option<JoinHandle<()>>>>,
     recordings: crate::recordings::RecordingStore,
+    archives: crate::archives::EventArchiveStore,
+    archive_state: Arc<RwLock<Option<crate::archives::ProfileArchiveStateDto>>>,
 }
 
 impl LiveBridge {
@@ -876,6 +968,7 @@ impl LiveBridge {
         .await?;
 
         let recordings_dir = crate::recordings::default_recordings_dir(data_dir.as_deref());
+        let archives_dir = crate::archives::default_archives_dir(data_dir.as_deref());
         Ok(Self {
             inner: Arc::new(RwLock::new(inner_val)),
             event_log,
@@ -899,13 +992,17 @@ impl LiveBridge {
             daemon_self_node_id: None,
             daemon_client: None,
             daemon_reset_notify: Arc::new(tokio::sync::Notify::new()),
-            daemon_state_loaded_notify: Arc::new(tokio::sync::Notify::new()),
+            daemon_state_loaded_tx: Arc::new(tokio::sync::watch::channel(0u64).0),
+            archive_reload_notify: Arc::new(tokio::sync::Notify::new()),
+            latest_pump_seq: Arc::new(AtomicU64::new(0)),
             ops_runs: Arc::new(RwLock::new(Vec::new())),
             browser_handoffs: Arc::new(RwLock::new(Vec::new())),
             workspace_sync_conflicts: Arc::new(RwLock::new(Vec::new())),
             chat_processing_failures: Arc::new(RwLock::new(Vec::new())),
             _daemon_pump: Arc::new(Mutex::new(None)),
             recordings: crate::recordings::RecordingStore::new(recordings_dir),
+            archives: crate::archives::EventArchiveStore::new(archives_dir),
+            archive_state: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -914,6 +1011,16 @@ impl LiveBridge {
     pub async fn start_attached(
         client: anvil_agentd::DaemonClient,
         burst_config: BurstConfigDto,
+    ) -> Result<Self, String> {
+        Self::start_attached_with_data_dir(client, burst_config, None).await
+    }
+
+    /// Same as [`Self::start_attached`], with an optional custom `data_dir` for Studio recordings
+    /// and event archives (useful in isolated tests and custom deployments).
+    pub async fn start_attached_with_data_dir(
+        client: anvil_agentd::DaemonClient,
+        burst_config: BurstConfigDto,
+        data_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
         let health = client.health().await?;
         let llm_status = LlmProviderStatus {
@@ -951,7 +1058,25 @@ impl LiveBridge {
 
         let inner_arc = Arc::new(RwLock::new(inner_val));
         let daemon_reset_notify = Arc::new(tokio::sync::Notify::new());
-        let daemon_state_loaded_notify = Arc::new(tokio::sync::Notify::new());
+        let (daemon_state_loaded_tx, mut initial_ready_rx) = tokio::sync::watch::channel(0u64);
+        let daemon_state_loaded_tx = Arc::new(daemon_state_loaded_tx);
+        let archive_reload_notify = Arc::new(tokio::sync::Notify::new());
+        let latest_pump_seq = Arc::new(AtomicU64::new(health.head_cursor.seq));
+        let initial_profile_id = health
+            .active_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(anvil_protocol::DEFAULT_PROFILE_ID)
+            .to_string();
+        let initial_profile = (initial_profile_id, health.state_epoch, health.head_cursor.seq);
+        let global_context_cache: Arc<RwLock<Option<(GlobalProjectContext, String, Instant)>>> =
+            Arc::new(RwLock::new(None));
+        let recordings_dir = crate::recordings::default_recordings_dir(data_dir.as_deref());
+        let archives_dir = crate::archives::default_archives_dir(data_dir.as_deref());
+        let archives = crate::archives::EventArchiveStore::new(archives_dir);
+        let archive_state: Arc<RwLock<Option<crate::archives::ProfileArchiveStateDto>>> =
+            Arc::new(RwLock::new(None));
         let ops_runs = Arc::new(RwLock::new(Vec::<OpsCodeRunDto>::new()));
         let initial_handoffs = client.list_browser_handoffs().await.unwrap_or_default();
         let browser_handoffs = Arc::new(RwLock::new(initial_handoffs));
@@ -983,7 +1108,9 @@ impl LiveBridge {
         let th_map_bg = Arc::clone(&daemon_thread_harnesses);
         let fs_inflight_bg = Arc::clone(&fs_scan_inflight);
         let reset_notify_bg = Arc::clone(&daemon_reset_notify);
-        let state_loaded_notify_bg = Arc::clone(&daemon_state_loaded_notify);
+        let state_loaded_tx_bg = Arc::clone(&daemon_state_loaded_tx);
+        let gc_cache_bg = Arc::clone(&global_context_cache);
+        let archive_state_bg = Arc::clone(&archive_state);
         let ops_runs_bg = Arc::clone(&ops_runs);
         let browser_handoffs_bg = Arc::clone(&browser_handoffs);
         let sync_conflicts_bg = Arc::clone(&workspace_sync_conflicts);
@@ -995,7 +1122,13 @@ impl LiveBridge {
         let client_bg = client.clone();
         let llm_status_bg = llm_status.clone();
         let self_node_id_bg = self_node_id.clone();
-        let pump = crate::daemon_attach::spawn_daemon_event_pump(client.clone(), move |update| {
+        let pump = crate::daemon_attach::spawn_daemon_event_pump(
+            client.clone(),
+            archives.clone(),
+            initial_profile,
+            Arc::clone(&archive_reload_notify),
+            Arc::clone(&latest_pump_seq),
+            move |update| {
             let inner = Arc::clone(&inner_bg);
             let log = Arc::clone(&log_bg);
             let trk = Arc::clone(&tracker_bg);
@@ -1006,7 +1139,9 @@ impl LiveBridge {
             let th_map = Arc::clone(&th_map_bg);
             let fs_inflight = Arc::clone(&fs_inflight_bg);
             let reset_notify = Arc::clone(&reset_notify_bg);
-            let state_loaded_notify = Arc::clone(&state_loaded_notify_bg);
+            let state_loaded_tx = Arc::clone(&state_loaded_tx_bg);
+            let gc_cache = Arc::clone(&gc_cache_bg);
+            let archive_state_live = Arc::clone(&archive_state_bg);
             let ops_runs_live = Arc::clone(&ops_runs_bg);
             let browser_handoffs_live = Arc::clone(&browser_handoffs_bg);
             let sync_conflicts_live = Arc::clone(&sync_conflicts_bg);
@@ -1019,7 +1154,10 @@ impl LiveBridge {
             let self_nid = self_node_id_bg.clone();
             async move {
                 match update {
-                    crate::daemon_attach::DaemonPumpUpdate::Viz(viz) => {
+                    crate::daemon_attach::DaemonPumpUpdate::Viz {
+                        event: viz,
+                        daemon_seq,
+                    } => {
                         let fs_scan_request = match &viz {
                             VizEvent::ProjectPropertiesUpdated {
                                 project_id,
@@ -1228,9 +1366,32 @@ impl LiveBridge {
                                 });
                             }
                         }
-                        log.write().await.push(viz.clone());
-                        let (global_context, global_context_prompt) =
-                            crate::daemon_attach::fetch_daemon_global_context(&cli).await;
+                        log.write().await.push_with_seq(viz.clone(), daemon_seq);
+                        let need_fresh_gc = event_may_mutate_global_context(&viz);
+                        let (global_context, global_context_prompt) = {
+                            let cached = if !need_fresh_gc {
+                                gc_cache.read().await.as_ref().and_then(|(gc, prompt, ts)| {
+                                    (ts.elapsed() < Duration::from_secs(5))
+                                        .then(|| (gc.clone(), prompt.clone()))
+                                })
+                            } else {
+                                None
+                            };
+                            match cached {
+                                Some(pair) => pair,
+                                None => {
+                                    let fresh =
+                                        crate::daemon_attach::fetch_daemon_global_context(&cli)
+                                            .await;
+                                    *gc_cache.write().await = Some((
+                                        fresh.0.clone(),
+                                        fresh.1.clone(),
+                                        Instant::now(),
+                                    ));
+                                    fresh
+                                }
+                            }
+                        };
                         let _ = tx.send(ServerWireMsg::Event {
                             event: viz,
                             global_context_prompt: global_context_prompt.clone(),
@@ -1302,6 +1463,8 @@ impl LiveBridge {
                     }
                     crate::daemon_attach::DaemonPumpUpdate::RuntimeReset => {
                         log.write().await.clear();
+                        *archive_state_live.write().await = None;
+                        *gc_cache.write().await = None;
                         ops_runs_live.write().await.clear();
                         browser_handoffs_live.write().await.clear();
                         chat_failures_live.write().await.clear();
@@ -1319,10 +1482,24 @@ impl LiveBridge {
                         reset_notify.notify_waiters();
                     }
                     crate::daemon_attach::DaemonPumpUpdate::StateReloaded {
+                        baseline_events,
                         events,
                         ops_events,
+                        base_cutoff_seq,
+                        archive_state: reloaded_archive_state,
+                        is_initial,
                     } => {
-                        log.write().await.replace_all(events.clone());
+                        let baseline_event_count = baseline_events.len();
+                        let combined_events: Vec<VizEvent> = {
+                            let mut guard = log.write().await;
+                            guard.replace_with_baseline_and_events(
+                                baseline_events,
+                                events,
+                                base_cutoff_seq,
+                            );
+                            guard.events_cloned()
+                        };
+                        *archive_state_live.write().await = reloaded_archive_state.clone();
                         let restored_ops_runs = {
                             let mut runs = ops_runs_live.write().await;
                             runs.clear();
@@ -1339,7 +1516,7 @@ impl LiveBridge {
                             pw.clear();
                             let mut tm = th_map.lock().await;
                             tm.clear();
-                            for ev in &events {
+                            for ev in &combined_events {
                                 match ev {
                                     VizEvent::ProjectPropertiesUpdated {
                                         project_id,
@@ -1396,6 +1573,11 @@ impl LiveBridge {
                         *browser_handoffs_live.write().await = fresh_handoffs.clone();
                         let (global_context, global_context_prompt) =
                             crate::daemon_attach::fetch_daemon_global_context(&cli).await;
+                        *gc_cache.write().await = Some((
+                            global_context.clone(),
+                            global_context_prompt.clone(),
+                            Instant::now(),
+                        ));
                         // Also harvest any workspace_replicas from live daemon project overviews so
                         // every node checkout/replica gets its real live FS tree & worktrees!
                         let workspaces_to_scan: Vec<(String, String, String)> = {
@@ -1503,7 +1685,7 @@ impl LiveBridge {
                         let current_mode = runtime_mode_live.read().await.clone();
                         let cfg = inner.read().await.burst_config;
                         let _ = tx.send(ServerWireMsg::Snapshot {
-                            events,
+                            events: combined_events,
                             burst_config: cfg,
                             global_context_prompt: global_context_prompt.clone(),
                             global_context: global_context.clone(),
@@ -1518,8 +1700,11 @@ impl LiveBridge {
                             profiles_catalog,
                             workspace_sync_conflicts: fresh_conflicts,
                             chat_processing_failures: Vec::new(),
+                            baseline_event_count,
+                            archive_state: reloaded_archive_state,
                         });
-                        state_loaded_notify.notify_waiters();
+                        let _ = is_initial;
+                        state_loaded_tx.send_modify(|seq| *seq = seq.saturating_add(1));
 
                         // Re-hydrate BOTH local and remote peer 3D FS trees & worktrees asynchronously!
                         for (pid_str, wid_str, ws_path) in workspaces_to_scan {
@@ -1695,14 +1880,21 @@ impl LiveBridge {
             }
         });
 
-        let recordings_dir = crate::recordings::default_recordings_dir(None);
+        // Wait cleanly for initial batched hydration (race-free watch channel: returns
+        // immediately if initial replay already finished before we begin awaiting).
+        let _ = tokio::time::timeout(
+            Duration::from_secs(15),
+            initial_ready_rx.wait_for(|&seq| seq > 0),
+        )
+        .await;
+
         Ok(Self {
             inner: inner_arc,
             event_log,
             tracker,
             burst_seq,
             wire_tx,
-            data_dir: None,
+            data_dir,
             categorizer: None,
             responder_factory: None,
             organizer_factory: None,
@@ -1719,13 +1911,17 @@ impl LiveBridge {
             daemon_self_node_id: Some(self_node_id),
             daemon_client: Some(client),
             daemon_reset_notify,
-            daemon_state_loaded_notify,
+            daemon_state_loaded_tx,
+            archive_reload_notify,
+            latest_pump_seq,
             ops_runs,
             browser_handoffs,
             workspace_sync_conflicts,
             chat_processing_failures,
             _daemon_pump: Arc::new(Mutex::new(Some(pump))),
             recordings: crate::recordings::RecordingStore::new(recordings_dir),
+            archives,
+            archive_state,
         })
     }
 
@@ -1905,7 +2101,19 @@ impl LiveBridge {
     }
 
     pub async fn snapshot(&self) -> ServerWireMsg {
-        let events = self.event_log.read().await.events_cloned();
+        self.snapshot_with_options(true).await
+    }
+
+    pub async fn snapshot_with_options(&self, include_events: bool) -> ServerWireMsg {
+        let (events, baseline_event_count) = {
+            let guard = self.event_log.read().await;
+            let evs = if include_events {
+                guard.events_cloned()
+            } else {
+                Vec::new()
+            };
+            (evs, guard.baseline_count)
+        };
         let (burst_config, registry) = {
             let guard = self.inner.read().await;
             (guard.burst_config, guard.registry.clone())
@@ -1946,6 +2154,7 @@ impl LiveBridge {
             self.workspace_sync_conflicts.read().await.clone()
         };
         let chat_processing_failures = self.chat_processing_failures.read().await.clone();
+        let archive_state = self.archive_state.read().await.clone();
         ServerWireMsg::Snapshot {
             events,
             burst_config,
@@ -1962,6 +2171,8 @@ impl LiveBridge {
             profiles_catalog,
             workspace_sync_conflicts,
             chat_processing_failures,
+            baseline_event_count,
+            archive_state,
         }
     }
 
@@ -2243,7 +2454,8 @@ impl LiveBridge {
                 sim_handle.abort();
             }
             *self.sim_status.write().await = SimulationStatusDto::default();
-            let notified = self.daemon_state_loaded_notify.notified();
+            let mut state_rx = self.daemon_state_loaded_tx.subscribe();
+            let prev_gen = *state_rx.borrow_and_update();
             let catalog = cli
                 .create_profile(
                     name,
@@ -2255,7 +2467,11 @@ impl LiveBridge {
                     true,
                 )
                 .await?;
-            let _ = tokio::time::timeout(Duration::from_millis(1500), notified).await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(2500),
+                state_rx.wait_for(|&g| g > prev_gen),
+            )
+            .await;
             return Ok(catalog);
         }
         let catalog = cli
@@ -2293,10 +2509,15 @@ impl LiveBridge {
             .await
             .ok()
             .map(|c| c.active_profile_id);
-        let notified = self.daemon_state_loaded_notify.notified();
+        let mut state_rx = self.daemon_state_loaded_tx.subscribe();
+        let prev_gen = *state_rx.borrow_and_update();
         let catalog = cli.switch_profile(profile_id).await?;
         if prev_active.as_deref() != Some(catalog.active_profile_id.as_str()) {
-            let _ = tokio::time::timeout(Duration::from_millis(1500), notified).await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(2500),
+                state_rx.wait_for(|&g| g > prev_gen),
+            )
+            .await;
         }
         let switched_to_sim = catalog
             .profiles
@@ -2529,9 +2750,14 @@ impl LiveBridge {
             sim_handle.abort();
         }
         *self.sim_status.write().await = SimulationStatusDto::default();
-        let notified = self.daemon_state_loaded_notify.notified();
+        let mut state_rx = self.daemon_state_loaded_tx.subscribe();
+        let prev_gen = *state_rx.borrow_and_update();
         let catalog = cli.restore_snapshot(snapshot_id, backup_current).await?;
-        let _ = tokio::time::timeout(Duration::from_millis(1500), notified).await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(2500),
+            state_rx.wait_for(|&g| g > prev_gen),
+        )
+        .await;
         Ok(catalog)
     }
 
@@ -2892,6 +3118,363 @@ impl LiveBridge {
             .map_err(|e| format!("delete recording join error: {e}"))?
     }
 
+    async fn active_archive_profile_context(&self) -> (String, String, u64, u64) {
+        if let Some(ref cli) = self.daemon_client
+            && let Ok(cat) = cli.list_profiles().await
+        {
+            let pid = if cat.active_profile_id.trim().is_empty() {
+                anvil_protocol::DEFAULT_PROFILE_ID.to_string()
+            } else {
+                cat.active_profile_id.trim().to_string()
+            };
+            let pname = if cat.active_profile_name.trim().is_empty() {
+                anvil_protocol::DEFAULT_PROFILE_NAME.to_string()
+            } else {
+                cat.active_profile_name.trim().to_string()
+            };
+            let log_max = self.event_log.read().await.max_daemon_seq;
+            let head_seq = self.latest_pump_seq.load(Ordering::SeqCst).max(log_max);
+            return (pid, pname, cat.state_epoch, head_seq);
+        }
+        (
+            "standalone".to_string(),
+            "Standalone".to_string(),
+            0,
+            0,
+        )
+    }
+
+    /// Return current live event-stream metrics, active archive watermark, and saved archive bundles.
+    pub async fn archive_overview(&self) -> Result<EventArchiveOverviewDto, String> {
+        let (profile_id, profile_name, state_epoch, head_seq) =
+            self.active_archive_profile_context().await;
+        let (active_event_count, baseline_event_count, active_approx_bytes) = {
+            let guard = self.event_log.read().await;
+            let approx = serde_json::to_vec(&guard.events)
+                .map(|b| b.len())
+                .unwrap_or(0);
+            (guard.events.len(), guard.baseline_count, approx)
+        };
+        let active_new_event_count = active_event_count.saturating_sub(baseline_event_count);
+        let archive_state = self.archive_state.read().await.clone().or_else(|| {
+            self.archives
+                .load_profile_state(&profile_id)
+                .filter(|st| st.state_epoch == state_epoch)
+        });
+        let archives = self.list_event_archives().await?;
+        Ok(EventArchiveOverviewDto {
+            active_event_count,
+            baseline_event_count,
+            active_new_event_count,
+            active_approx_bytes,
+            daemon_attached: self.daemon_client.is_some(),
+            profile_id,
+            profile_name,
+            state_epoch,
+            head_seq,
+            archive_state,
+            archives,
+        })
+    }
+
+    /// List all persistently saved Event Archive bundles (newest-first, fast sidecar metadata read).
+    pub async fn list_event_archives(
+        &self,
+    ) -> Result<Vec<crate::archives::EventArchiveMetaDto>, String> {
+        let store = self.archives.clone();
+        tokio::task::spawn_blocking(move || store.list_archives())
+            .await
+            .map_err(|e| format!("list event archives join error: {e}"))?
+    }
+
+    /// Load & decompress one archived event bundle by ID for read-only Iso Replay or JSON download.
+    pub async fn get_event_archive(&self, id: String) -> Result<RecordedSimulationDto, String> {
+        let store = self.archives.clone();
+        tokio::task::spawn_blocking(move || store.load_archive(&id))
+            .await
+            .map_err(|e| format!("load event archive join error: {e}"))?
+    }
+
+    /// Permanently delete a saved Event Archive bundle file from disk.
+    pub async fn delete_event_archive(&self, id: String) -> Result<bool, String> {
+        let store = self.archives.clone();
+        tokio::task::spawn_blocking(move || store.delete_archive(&id))
+            .await
+            .map_err(|e| format!("delete event archive join error: {e}"))?
+    }
+
+    /// Archive older Iso events into a compressed replayable bundle on disk, compact the live
+    /// timeline down to a minimal state baseline (plus optional `keep_recent` tail events),
+    /// persist the daemon sequence watermark so restarts & refreshes skip archived history, and
+    /// broadcast the fresh lightweight snapshot to all connected Studio tabs.
+    pub async fn archive_events(
+        &self,
+        name: Option<String>,
+        note: Option<String>,
+        keep_recent: usize,
+    ) -> Result<ArchiveEventsResultDto, String> {
+        let (profile_id, profile_name, state_epoch, _daemon_head_seq) =
+            self.active_archive_profile_context().await;
+        let pump_seq_before_snapshot = self.latest_pump_seq.load(Ordering::SeqCst);
+
+        let (
+            orig_len,
+            prev_baseline_count,
+            max_seen_seq,
+            split_idx,
+            archived_events,
+            archived_offsets,
+            from_seq,
+            max_archived_seq,
+        ) = {
+            let guard = self.event_log.read().await;
+            let orig_len = guard.events.len();
+            let prev_baseline = guard.baseline_count.min(orig_len);
+            if orig_len == 0 {
+                return Err("No live events available to archive yet.".to_string());
+            }
+            let mut split = if keep_recent == 0 {
+                orig_len
+            } else {
+                orig_len.saturating_sub(keep_recent)
+            };
+            // Never split two VizEvents produced from the same durable daemon sequence number.
+            while split > 0
+                && split < orig_len
+                && guard.daemon_seqs[split - 1].is_some()
+                && guard.daemon_seqs[split - 1] == guard.daemon_seqs[split]
+            {
+                split -= 1;
+            }
+            if split == 0 {
+                return Err(format!(
+                    "Only {orig_len} live event(s) exist — fewer than keep_recent ({keep_recent})."
+                ));
+            }
+            if split <= prev_baseline {
+                return Err(if keep_recent == 0 {
+                    "Live timeline is already compacted to its baseline with 0 new events to archive."
+                        .to_string()
+                } else {
+                    format!(
+                        "Only {} new event(s) beyond the current baseline — fewer than keep_recent ({keep_recent}).",
+                        orig_len.saturating_sub(prev_baseline)
+                    )
+                });
+            }
+
+            let mut evs = Vec::with_capacity(split);
+            let mut offs = Vec::with_capacity(split);
+            for i in 0..split {
+                if !matches!(guard.events[i], VizEvent::BurstWindowTick { .. }) {
+                    evs.push(guard.events[i].clone());
+                    offs.push(guard.offsets_ms.get(i).copied().unwrap_or(0));
+                }
+            }
+            let mut first_seq: Option<u64> = None;
+            let mut last_seq: u64 = 0;
+            for i in prev_baseline..split {
+                if let Some(s) = guard.daemon_seqs.get(i).copied().flatten() {
+                    if first_seq.is_none() {
+                        first_seq = Some(s);
+                    }
+                    last_seq = last_seq.max(s);
+                }
+            }
+            (
+                orig_len,
+                prev_baseline,
+                guard.max_daemon_seq,
+                split,
+                evs,
+                offs,
+                first_seq.unwrap_or(0),
+                last_seq,
+            )
+        };
+
+        let archived_new_count = split_idx.saturating_sub(prev_baseline_count);
+        let cutoff_seq = if keep_recent == 0 {
+            pump_seq_before_snapshot
+                .max(max_seen_seq)
+                .max(max_archived_seq)
+        } else {
+            max_archived_seq
+        };
+        let to_seq = cutoff_seq.max(max_archived_seq);
+
+        let now_ms = unix_now_ms();
+        let duration_ms = archived_offsets.last().copied().unwrap_or(0);
+        let burst_config = self.inner.read().await.burst_config;
+        let (global_context, global_context_prompt) = self.current_global_context().await;
+        let daemon_topology = self.current_daemon_topology().await;
+
+        let resolved_name = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if from_seq > 0 && to_seq >= from_seq {
+                    format!(
+                        "{profile_name} Archive · {archived_new_count} events (#{from_seq}–#{to_seq})"
+                    )
+                } else {
+                    format!("{profile_name} Archive · {archived_new_count} events")
+                }
+            });
+        let slug = crate::recordings::sanitize_recording_id(&resolved_name);
+        let id = format!("arch-{}-{}", &slug[..slug.len().min(52)], now_ms % 1_000_000);
+        let resolved_note = note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "Archived {archived_new_count} Iso event(s) from profile '{profile_name}' so refreshes stay fast."
+                )
+            });
+
+        let mut tags = vec!["archive".to_string(), profile_id.clone()];
+        if let Some(ref topo) = daemon_topology
+            && !topo.node_label.trim().is_empty()
+        {
+            tags.push(topo.node_label.clone());
+        }
+
+        let rec = RecordedSimulationDto {
+            id: id.clone(),
+            name: resolved_name,
+            description: resolved_note.clone(),
+            source: "event_archive".to_string(),
+            tags,
+            recorded_at_unix_ms: now_ms,
+            duration_ms,
+            event_count: archived_events.len(),
+            llm_status: self.llm_status.clone(),
+            burst_config,
+            global_context_prompt,
+            global_context,
+            daemon_topology,
+            events: archived_events,
+            event_offsets_ms: archived_offsets,
+        };
+
+        let prev_state = self
+            .archive_state
+            .read()
+            .await
+            .clone()
+            .or_else(|| self.archives.load_profile_state(&profile_id))
+            .filter(|s| s.state_epoch == state_epoch);
+
+        let store = self.archives.clone();
+        let pid_clone = profile_id.clone();
+        let pname_clone = profile_name.clone();
+        let (meta, next_state, baseline_events) = tokio::task::spawn_blocking(move || {
+            let baseline_events = anvil_iso::compact_viz_events_baseline(
+                &rec.events,
+                &anvil_iso::BaselineCompactOptions::default(),
+            );
+            let meta = store.save_archive(
+                &rec,
+                crate::archives::ArchiveBuildMeta {
+                    note: resolved_note,
+                    profile_id: pid_clone.clone(),
+                    profile_name: pname_clone,
+                    state_epoch,
+                    from_seq,
+                    to_seq,
+                    archived_event_count: archived_new_count,
+                    baseline_event_count: baseline_events.len(),
+                },
+            )?;
+            let next_state = crate::archives::ProfileArchiveStateDto {
+                profile_id: pid_clone,
+                state_epoch,
+                cutoff_seq,
+                total_archived_events: prev_state
+                    .as_ref()
+                    .map(|p| p.total_archived_events)
+                    .unwrap_or(0)
+                    .saturating_add(archived_new_count),
+                archive_count: prev_state
+                    .as_ref()
+                    .map(|p| p.archive_count)
+                    .unwrap_or(0)
+                    .saturating_add(1),
+                baseline_event_count: baseline_events.len(),
+                last_archived_at_unix_ms: meta.archived_at_unix_ms,
+                last_archive_id: Some(meta.id.clone()),
+            };
+            store.save_profile_checkpoint(&next_state, &baseline_events)?;
+            Ok::<_, String>((meta, next_state, baseline_events))
+        })
+        .await
+        .map_err(|e| format!("archive events join error: {e}"))??;
+
+        let baseline_event_count = baseline_events.len();
+        let (active_event_count, kept_recent_count) = {
+            let mut guard = self.event_log.write().await;
+            let cur_len = guard.events.len();
+            let mut tail: Vec<(VizEvent, Option<u64>)> = Vec::with_capacity(
+                cur_len.saturating_sub(split_idx),
+            );
+            for i in split_idx..cur_len {
+                let ev = guard.events[i].clone();
+                let seq = guard.daemon_seqs.get(i).copied().flatten();
+                // Keep both the requested recent tail (`split_idx..orig_len`) AND any new live
+                // events (`orig_len..cur_len`) that arrived while disk compression ran!
+                if i < orig_len || seq.is_none_or(|s| s > cutoff_seq) {
+                    tail.push((ev, seq));
+                }
+            }
+            let kept = tail.len();
+            guard.replace_with_baseline_and_events(baseline_events, tail, cutoff_seq);
+            (guard.events.len(), kept)
+        };
+        *self.archive_state.write().await = Some(next_state.clone());
+
+        let snap = self.snapshot().await;
+        let _ = self.wire_tx.send(snap);
+
+        Ok(ArchiveEventsResultDto {
+            archive: meta,
+            archive_state: next_state,
+            active_event_count,
+            baseline_event_count,
+            kept_recent_count,
+        })
+    }
+
+    /// Clear the active profile's Event Archive watermark and reload full durable daemon history
+    /// (batched cleanly, without touching saved archive files on disk).
+    pub async fn clear_event_archive_watermark(&self) -> Result<bool, String> {
+        let (profile_id, _, _, _) = self.active_archive_profile_context().await;
+        let store = self.archives.clone();
+        let pid_clone = profile_id.clone();
+        let cleared = tokio::task::spawn_blocking(move || store.clear_profile_checkpoint(&pid_clone))
+            .await
+            .map_err(|e| format!("clear archive watermark join error: {e}"))??;
+        *self.archive_state.write().await = None;
+
+        if self.daemon_client.is_some() {
+            let mut state_rx = self.daemon_state_loaded_tx.subscribe();
+            let prev_gen = *state_rx.borrow_and_update();
+            self.archive_reload_notify.notify_one();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(20),
+                state_rx.wait_for(|&g| g > prev_gen),
+            )
+            .await;
+            return Ok(true);
+        }
+        let snap = self.snapshot().await;
+        let _ = self.wire_tx.send(snap);
+        Ok(cleared)
+    }
+
     pub async fn runtime_mode(&self) -> StudioRuntimeModeDto {
         self.runtime_mode.read().await.clone()
     }
@@ -2917,7 +3500,8 @@ impl LiveBridge {
             };
             let ts = unix_now_ms() % 1_000_000;
             let profile_name = format!("Sim: {display_name} ({ts})");
-            let notified = self.daemon_state_loaded_notify.notified();
+            let mut state_rx = self.daemon_state_loaded_tx.subscribe();
+            let prev_gen = *state_rx.borrow_and_update();
             let catalog = cli
                 .create_profile(
                     profile_name,
@@ -2935,7 +3519,11 @@ impl LiveBridge {
                     true,
                 )
                 .await?;
-            let _ = tokio::time::timeout(Duration::from_millis(2000), notified).await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(2500),
+                state_rx.wait_for(|&g| g > prev_gen),
+            )
+            .await;
             let mode = StudioRuntimeModeDto::Simulation {
                 simulation_name: display_name.to_string(),
                 isolated_profile_id: Some(catalog.active_profile_id.clone()),
@@ -2991,9 +3579,14 @@ impl LiveBridge {
         {
             let target_profile = previous_profile_id
                 .unwrap_or_else(|| anvil_protocol::DEFAULT_PROFILE_ID.to_string());
-            let notified = self.daemon_state_loaded_notify.notified();
+            let mut state_rx = self.daemon_state_loaded_tx.subscribe();
+            let prev_gen = *state_rx.borrow_and_update();
             let _ = cli.switch_profile(&target_profile).await?;
-            let _ = tokio::time::timeout(Duration::from_millis(2000), notified).await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(2500),
+                state_rx.wait_for(|&g| g > prev_gen),
+            )
+            .await;
             if delete_sim_profile
                 && let Some(sim_pid) = isolated_profile_id
                 && sim_pid != target_profile
@@ -9883,6 +10476,7 @@ async fn map_ingress_event(
                 origin_node,
                 destination,
                 bypasses_burst_crate: false,
+                already_flushed: false,
                 reply_context,
             }
         }

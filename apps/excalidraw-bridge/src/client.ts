@@ -1,5 +1,6 @@
 import type {
   ActiveSessionDto,
+  ArchiveEventsResultDto,
   AuthScope,
   AvailableSkillInfo,
   BrowserHandoffFrameDto,
@@ -22,6 +23,8 @@ import type {
   DaemonHealthSnapshot,
   DailyUsageAnalyticsDto,
   EditorOption,
+  EventArchiveMetaDto,
+  EventArchiveOverviewDto,
   ExecutionCheckpointDto,
   ExecutionInboxDto,
   FileVisualDiff,
@@ -287,6 +290,20 @@ export const bridgeApi = {
     ),
   getStateSnapshot: () =>
     getJson<Extract<ServerWireMsg, { kind: "snapshot" }>>("/api/state"),
+  getMetadataSnapshot: () =>
+    getJson<Extract<ServerWireMsg, { kind: "snapshot" }>>("/api/state?include_events=false"),
+  listEventArchives: () =>
+    getJson<{ ok: boolean; overview: EventArchiveOverviewDto }>("/api/events/archives"),
+  archiveEvents: (opts?: { name?: string; note?: string; keep_recent?: number }) =>
+    postJson<{ ok: boolean; result: ArchiveEventsResultDto }>("/api/events/archive", opts ?? {}),
+  clearEventArchiveWatermark: () =>
+    postJson<{ ok: boolean; reloaded: boolean }>("/api/events/archives/clear-watermark", {}),
+  getEventArchive: (id: string) =>
+    getJson<RecordedSimulation>(`/api/events/archives/${encodeURIComponent(id)}`),
+  deleteEventArchive: (id: string) =>
+    deleteJson<{ ok: boolean; deleted: boolean; id: string }>(
+      `/api/events/archives/${encodeURIComponent(id)}`
+    ),
   exportRecording: () => getJson<RecordedSimulation>("/api/recording"),
   listRecordings: () =>
     getJson<{ ok: boolean; recordings: SavedRecordingMeta[] }>("/api/recordings"),

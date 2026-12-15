@@ -105,6 +105,7 @@ BIN_DIR="$HOME/.local/bin"
 DATA_DIR="$HOME/.local/share/anvil-agentd"
 VIZ_DATA_DIR="$HOME/.local/share/anvil-viz"
 VIZ_RECORDINGS_DIR="$VIZ_DATA_DIR/recordings"
+VIZ_ARCHIVES_DIR="$VIZ_DATA_DIR/archives"
 PROD_UI_DIR="$HOME/.local/share/anvil-agents/prod/ui"
 PROD_UI_PREV="${PROD_UI_DIR}.prev"
 STAGE_DIR="/mnt/wsl/anvil-stage"
@@ -114,7 +115,7 @@ SECRETS_FILE="$SECRETS_DIR/secrets.env"
 REFRESH_LOG="$DATA_DIR/last-prod-refresh.log"
 REFRESH_UNIT="anvil-prod-refresh.service"
 
-mkdir -p "$BIN_DIR" "$DATA_DIR" "$VIZ_RECORDINGS_DIR" "$(dirname "$PROD_UI_DIR")" "$SYSTEMD_USER_DIR" "$SECRETS_DIR"
+mkdir -p "$BIN_DIR" "$DATA_DIR" "$VIZ_RECORDINGS_DIR" "$VIZ_ARCHIVES_DIR" "$(dirname "$PROD_UI_DIR")" "$SYSTEMD_USER_DIR" "$SECRETS_DIR"
 chmod 700 "$SECRETS_DIR"
 
 in_anvil_agentd_cgroup() {
@@ -458,6 +459,7 @@ Environment=ANVIL_DAEMON_SOCKET=%t/anvil-agentd/daemon.sock
 Environment=ANVIL_VIZ_HOST=${BIND_HOST}
 Environment=ANVIL_VIZ_PORT=4177
 Environment=ANVIL_VIZ_RECORDINGS_DIR=$VIZ_RECORDINGS_DIR
+Environment=ANVIL_VIZ_ARCHIVES_DIR=$VIZ_ARCHIVES_DIR
 Environment=ANVIL_VIZ_STATIC_DIR=$PROD_UI_DIR
 ExecStartPre=/bin/sh -c 'for i in \$(seq 1 40); do [ -S %t/anvil-agentd/daemon.sock ] && exit 0; sleep 0.2; done; exit 1'
 ExecStart=$BIN_DIR/anvil-viz-server
@@ -503,6 +505,7 @@ echo "  Viz binary:     $BIN_DIR/anvil-viz-server (release, backup: .prev)"
 echo "  Studio UI:      $PROD_UI_DIR"
 echo "  Leader data:    $DATA_DIR (persisted)"
 echo "  Recordings:     $VIZ_RECORDINGS_DIR (persisted)"
+echo "  Event Archives: $VIZ_ARCHIVES_DIR (persisted)"
 echo "  Studio URL:     http://127.0.0.1:4177/ (bind=${BIND_HOST}:4177, remote auth required)"
 echo "  Daemon HTTP:    http://127.0.0.1:4180 (bind=${BIND_HOST}:4180, auth_mode=paired)"
 echo ""

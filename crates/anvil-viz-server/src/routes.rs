@@ -213,6 +213,16 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
             post(save_remote_worker_walkthrough),
         )
         .route("/api/recordings/{id}", get(get_recording).delete(delete_recording))
+        .route("/api/events/archives", get(list_event_archives))
+        .route("/api/events/archive", post(archive_events_now))
+        .route(
+            "/api/events/archives/clear-watermark",
+            post(clear_event_archive_watermark),
+        )
+        .route(
+            "/api/events/archives/{id}",
+            get(get_event_archive).delete(delete_event_archive),
+        )
         .route("/api/simulations/status", get(simulation_status))
         .route("/api/simulations/full-lifecycle/start", post(start_full_lifecycle_simulation))
         .route("/api/simulations/parallel-two/start", post(start_parallel_two_simulation))
@@ -672,8 +682,19 @@ async fn browse_local_fs(Query(q): Query<BrowseFsQuery>) -> impl IntoResponse {
     }
 }
 
-async fn state_snapshot(State(bridge): State<LiveBridge>) -> Json<Value> {
-    let snap = bridge.snapshot().await;
+#[derive(Deserialize, Default)]
+struct StateSnapshotQuery {
+    #[serde(default)]
+    include_events: Option<bool>,
+}
+
+async fn state_snapshot(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<StateSnapshotQuery>,
+) -> Json<Value> {
+    let snap = bridge
+        .snapshot_with_options(q.include_events.unwrap_or(true))
+        .await;
     Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
 }
 
@@ -752,6 +773,82 @@ async fn delete_recording(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match bridge.delete_saved_recording(id.clone()).await {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "deleted": deleted, "id": id })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn list_event_archives(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.archive_overview().await {
+        Ok(overview) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "overview": overview })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ArchiveEventsReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    keep_recent: usize,
+}
+
+async fn archive_events_now(
+    State(bridge): State<LiveBridge>,
+    body: Option<Json<ArchiveEventsReq>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    match bridge
+        .archive_events(req.name, req.note, req.keep_recent)
+        .await
+    {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "result": result })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn clear_event_archive_watermark(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.clear_event_archive_watermark().await {
+        Ok(reloaded) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "reloaded": reloaded })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+async fn get_event_archive(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match bridge.get_event_archive(id).await {
+        Ok(rec) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(rec).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(err) => (StatusCode::NOT_FOUND, Json(json!({ "error": err }))),
+    }
+}
+
+async fn delete_event_archive(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match bridge.delete_event_archive(id.clone()).await {
         Ok(deleted) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "deleted": deleted, "id": id })),

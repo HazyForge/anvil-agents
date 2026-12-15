@@ -993,3 +993,246 @@ async fn anv05_studio_authoritative_project_controls_and_error_propagation() {
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn event_archive_compacts_live_snapshot_persists_across_restarts_and_can_restore() {
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-viz-archive-e2e-{}",
+        Uuid::new_v4().simple()
+    ));
+    let viz_data = dir.join("viz-data");
+    std::fs::create_dir_all(&viz_data).expect("create temp dirs");
+    let sock = dir.join("daemon.sock");
+
+    let cfg = DaemonConfig {
+        data_dir: Some(dir.clone()),
+        socket_path: Some(sock.clone()),
+        http_bind: None,
+        advertise_addr: None,
+        node_id: Some("archive-test-node".to_string()),
+        node_label: Some("archive-host".to_string()),
+        mesh_provider: MeshProviderKind::Static,
+        peers: Vec::new(),
+        failover_policy: FailoverPolicy::Auto,
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    };
+
+    let daemon = DaemonServer::start(cfg).await.expect("start daemon");
+    let client = DaemonClient::unix(&sock);
+    let bridge = LiveBridge::start_attached_with_data_dir(
+        client.clone(),
+        BurstConfigDto::default(),
+        Some(viz_data.clone()),
+    )
+    .await
+    .expect("attach bridge");
+    // Use a long burst quiet window so the 1.8s default auto-flush does not race with
+    // the exact pre/post archive event count assertions below.
+    let _ = bridge
+        .update_burst_config(BurstConfigDto {
+            quiet_window_ms: 60_000,
+            max_window_ms: 60_000,
+            max_messages: 100,
+            checkpoint_interval_secs: 0,
+        })
+        .await;
+
+    // Create a project, work items, messages, and noisy durable progress updates.
+    bridge
+        .register_project(
+            "demo-app".to_string(),
+            "Demo App".to_string(),
+            "Archive verification project".to_string(),
+            Some("codex".to_string()),
+        )
+        .await
+        .expect("register project");
+    let wi_id = bridge
+        .enqueue_work(
+            "demo-app".to_string(),
+            "Implement archive".to_string(),
+            "Implement archive".to_string(),
+            1,
+        )
+        .await
+        .expect("enqueue work");
+    let _ = bridge.claim_next("demo-app".to_string()).await.expect("claim");
+    for i in 0..25 {
+        bridge
+            .update_progress(
+                "demo-app".to_string(),
+                wi_id.clone(),
+                format!("progress tick #{i}"),
+            )
+            .await
+            .expect("progress update");
+    }
+    bridge
+        .ingest_message("hello before archive".to_string(), None)
+        .await
+        .expect("ingest message");
+
+    // Wait briefly until pump catches up through the final ingested message.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = bridge.snapshot().await;
+        if let ServerWireMsg::Snapshot { events, .. } = snap
+            && events.len() >= 25
+            && events.iter().any(|e| matches!(
+                e,
+                VizEvent::MessageStored { content, .. } if content == "hello before archive"
+            ))
+        {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for live events to land in bridge");
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let pre_count = match bridge.snapshot().await {
+        ServerWireMsg::Snapshot { events, .. } => events.len(),
+        _ => unreachable!(),
+    };
+    assert!(pre_count >= 25, "expected >=25 events before archive, got {pre_count}");
+
+    // Archive all events up to now!
+    let archived = bridge
+        .archive_events(
+            Some("Test Archive #1".to_string()),
+            Some("Put old progress ticks aside".to_string()),
+            0,
+        )
+        .await
+        .expect("archive_events");
+    assert_eq!(archived.archive.name, "Test Archive #1");
+    assert!(
+        archived.active_event_count < pre_count,
+        "expected compacted baseline ({}) < pre_count ({pre_count})",
+        archived.active_event_count
+    );
+    assert!(archived.archive_state.cutoff_seq > 0);
+    assert_eq!(archived.kept_recent_count, 0);
+
+    // Compacted snapshot still preserves the project, active work item, and user message!
+    if let ServerWireMsg::Snapshot {
+        events,
+        baseline_event_count,
+        archive_state,
+        ..
+    } = bridge.snapshot().await
+    {
+        assert_eq!(baseline_event_count, archived.baseline_event_count);
+        assert!(archive_state.is_some());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            VizEvent::ProjectUpserted { project_id, .. } if project_id == "demo-app"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            VizEvent::WorkActivated { work_id, .. } if work_id == &wi_id
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            VizEvent::MessageStored { content, .. } if content == "hello before archive"
+        )));
+    } else {
+        panic!("expected snapshot");
+    }
+
+    // Load saved archive bundle back from disk -> full uncompacted history preserved!
+    let loaded_rec = bridge
+        .get_event_archive(archived.archive.id.clone())
+        .await
+        .expect("load archive");
+    assert_eq!(loaded_rec.events.len(), pre_count);
+
+    // Emit one brand-new post-archive live event, then simulate a full `anvil-viz-server` restart!
+    bridge
+        .ingest_message("hello AFTER archive".to_string(), None)
+        .await
+        .expect("post-archive message");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    drop(bridge);
+
+    let bridge2 = LiveBridge::start_attached_with_data_dir(
+        client.clone(),
+        BurstConfigDto::default(),
+        Some(viz_data.clone()),
+    )
+    .await
+    .expect("restart bridge");
+
+    if let ServerWireMsg::Snapshot {
+        events,
+        baseline_event_count,
+        archive_state,
+        ..
+    } = bridge2.snapshot().await
+    {
+        assert_eq!(baseline_event_count, archived.baseline_event_count);
+        assert_eq!(
+            archive_state.as_ref().map(|s| s.cutoff_seq),
+            Some(archived.archive_state.cutoff_seq)
+        );
+        assert!(
+            events.len() < pre_count,
+            "restarted bridge must hydrate compact baseline + post-archive tail (got {} vs {})",
+            events.len(),
+            pre_count
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            VizEvent::MessageStored { content, .. } if content == "hello AFTER archive"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            VizEvent::ProjectUpserted { project_id, .. } if project_id == "demo-app"
+        )));
+    } else {
+        panic!("expected snapshot on restarted bridge");
+    }
+
+    // Clear watermark -> full daemon history reloads cleanly while archive file stays on disk!
+    assert!(
+        bridge2
+            .clear_event_archive_watermark()
+            .await
+            .expect("clear watermark")
+    );
+    if let ServerWireMsg::Snapshot {
+        events,
+        archive_state,
+        ..
+    } = bridge2.snapshot().await
+    {
+        assert!(archive_state.is_none());
+        assert!(
+            events.len() >= pre_count + 1,
+            "clearing watermark must reload full daemon log (got {}, expected >= {})",
+            events.len(),
+            pre_count + 1
+        );
+    }
+    let still_saved = bridge2.list_event_archives().await.expect("list archives");
+    assert_eq!(still_saved.len(), 1);
+    assert!(
+        bridge2
+            .delete_event_archive(archived.archive.id)
+            .await
+            .expect("delete archive")
+    );
+    assert!(
+        bridge2
+            .list_event_archives()
+            .await
+            .expect("empty after delete")
+            .is_empty()
+    );
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

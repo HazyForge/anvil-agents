@@ -80,10 +80,17 @@ impl WasmIsoBridge {
             self.engine.reset_state();
             self.cursor = 0;
         }
+        let delta = clamped.saturating_sub(self.cursor);
+        if delta > 1 {
+            self.engine.set_defer_layout_reflow(true);
+        }
         while self.cursor < clamped {
             let ev = self.events[self.cursor].clone();
             self.engine.apply(ev);
             self.cursor += 1;
+        }
+        if delta > 1 {
+            self.engine.set_defer_layout_reflow(false);
         }
         self.render_bundle_json()
     }

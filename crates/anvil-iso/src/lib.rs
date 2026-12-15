@@ -8,6 +8,7 @@
 //! - With `--features wasm`, [`WasmIsoBridge`] compiles directly to WebAssembly for the browser!
 
 pub mod belt_router;
+pub mod compact;
 pub mod events;
 pub mod floor_layout;
 pub mod grid;
@@ -35,6 +36,7 @@ pub use belt_router::{
     BELT_SURFACE_Z_OFFSET, BRIDGE_LIFT_Z, BeltNetwork, BeltRouter, BeltSpec, BeltTerminal,
     ObstacleRect, RoutedBelt,
 };
+pub use compact::{BaselineCompactOptions, compact_viz_events_baseline};
 pub use events::{
     ArtifactGalleryItemViz, ArtifactGalleryViz, BurstFlushReason, ChatWidgetViz,
     FileDiffPreviewViz, FsTreeEntryViz, GoalDispatchNoticeViz, OutboundDeliveryTelemetryViz,

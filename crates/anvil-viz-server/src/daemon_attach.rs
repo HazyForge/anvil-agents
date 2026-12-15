@@ -181,6 +181,7 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                 origin_node: Some(env.origin_node.to_string()),
                 destination: Some(destination.clone()),
                 bypasses_burst_crate: *bypasses_burst_crate,
+                already_flushed: false,
                 reply_context: reply_viz,
             }]
         }
@@ -1246,7 +1247,10 @@ pub fn question_prompt_dto_to_viz(p: &anvil_protocol::QuestionPromptDto) -> Ques
 /// Ordered updates streamed from an attached `anvil-agentd` daemon into `LiveBridge`.
 #[derive(Debug, Clone)]
 pub enum DaemonPumpUpdate {
-    Viz(VizEvent),
+    Viz {
+        event: VizEvent,
+        daemon_seq: Option<u64>,
+    },
     OpsCode(OpsCodeStreamEventDto),
     BrowserHandoff(BrowserHandoffSessionDto),
     /// Emitted once initial/reconnect event replay finishes so `LiveBridge` reconciles live
@@ -1254,8 +1258,12 @@ pub enum DaemonPumpUpdate {
     BrowserHandoffsResync,
     RuntimeReset,
     StateReloaded {
-        events: Vec<VizEvent>,
+        baseline_events: Vec<VizEvent>,
+        events: Vec<(VizEvent, Option<u64>)>,
         ops_events: Vec<OpsCodeStreamEventDto>,
+        base_cutoff_seq: u64,
+        archive_state: Option<crate::archives::ProfileArchiveStateDto>,
+        is_initial: bool,
     },
     ProfilesCatalogChanged,
     ClusterChanged,
@@ -1287,9 +1295,14 @@ pub enum DaemonPumpUpdate {
 }
 
 /// Continuously tail all events from the attached `anvil-agentd` daemon with automatic cursor
-/// resume across reconnects/failovers, forwarding translated updates strictly in arrival order.
+/// resume across reconnects/failovers, batched initial hydration, and persisted Event Archive
+/// watermark skipping so restarts never replay tens of thousands of archived historical events.
 pub fn spawn_daemon_event_pump<F, Fut>(
     client: DaemonClient,
+    archives: crate::archives::EventArchiveStore,
+    initial_profile: (String, u64, u64),
+    reload_notify: std::sync::Arc<tokio::sync::Notify>,
+    latest_pump_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     mut on_update: F,
 ) -> tokio::task::JoinHandle<()>
 where
@@ -1298,12 +1311,52 @@ where
 {
     tokio::spawn(async move {
         let mut cursor = EventCursor::ZERO;
-        let mut state_reload_pending = false;
-        let mut reload_events: Vec<VizEvent> = Vec::new();
+        let (mut active_profile_id, mut active_state_epoch, init_head_seq) = initial_profile;
+        let mut known_head_seq: Option<u64> = Some(init_head_seq);
+        // Batch-hydrate initial connect just like `RuntimeStateLoaded` so startup never fires
+        // thousands of per-event RPCs, FS scans, or WS broadcasts during historical replay.
+        let mut state_reload_pending = true;
+        let mut is_initial_connect = true;
+        let mut reload_baseline: Vec<VizEvent> = Vec::new();
+        let mut reload_base_cutoff_seq: u64 = 0;
+        let mut reload_archive_state: Option<crate::archives::ProfileArchiveStateDto> = None;
+        let mut reload_events: Vec<(VizEvent, Option<u64>)> = Vec::new();
         let mut reload_ops_events: Vec<OpsCodeStreamEventDto> = Vec::new();
         let mut seen_categorizer_outcomes: HashSet<(String, bool)> = HashSet::new();
         loop {
             let mut immediate_reconnect = false;
+            if state_reload_pending {
+                cursor = EventCursor::ZERO;
+                reload_baseline.clear();
+                reload_base_cutoff_seq = 0;
+                reload_archive_state = None;
+                reload_events.clear();
+                reload_ops_events.clear();
+                seen_categorizer_outcomes.clear();
+
+                // Load persisted Event Archive checkpoint for the active profile WITHOUT calling
+                // `client.health().await` (which invokes slow mesh CLI probes like Tailscale/NetBird).
+                if !active_profile_id.is_empty() {
+                    if let Some((st, baseline)) = archives.load_profile_checkpoint(&active_profile_id)
+                    {
+                        let head_ok = known_head_seq.is_none_or(|h| st.cutoff_seq <= h);
+                        if st.state_epoch == active_state_epoch && st.cutoff_seq > 0 && head_ok {
+                            cursor = EventCursor::new(0, st.cutoff_seq);
+                            latest_pump_seq.store(
+                                st.cutoff_seq,
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            reload_base_cutoff_seq = st.cutoff_seq;
+                            reload_baseline = baseline;
+                            reload_archive_state = Some(st);
+                        } else {
+                            let _ = archives.clear_profile_checkpoint(&active_profile_id);
+                        }
+                    } else if archives.load_profile_state(&active_profile_id).is_some() {
+                        let _ = archives.clear_profile_checkpoint(&active_profile_id);
+                    }
+                }
+            }
             if let Ok(mut stream) = client
                 .subscribe(
                     SubscriptionTopic::all(),
@@ -1314,14 +1367,49 @@ where
                 .await
             {
                 let mut replay_complete = false;
-                while let Some(frame) = stream.recv().await {
+                loop {
+                    let frame = tokio::select! {
+                        biased;
+                        _ = reload_notify.notified() => {
+                            if let Ok(cat) = client.list_profiles().await {
+                                let pid = cat.active_profile_id.trim();
+                                if !pid.is_empty() {
+                                    active_profile_id = pid.to_string();
+                                }
+                                active_state_epoch = cat.state_epoch;
+                            }
+                            known_head_seq = None;
+                            state_reload_pending = true;
+                            immediate_reconnect = true;
+                            break;
+                        }
+                        maybe_frame = stream.recv() => {
+                            match maybe_frame {
+                                Some(f) => f,
+                                None => break,
+                            }
+                        }
+                    };
                     match frame {
                         DaemonWireFrame::ReplayProgress { .. } => {}
                         DaemonWireFrame::ReplayComplete {
+                            head_cursor,
                             last_replayed_seq,
                             complete,
                             ..
                         } => {
+                            latest_pump_seq.fetch_max(
+                                head_cursor.seq,
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            // If a persisted archive watermark somehow outlived a daemon event log
+                            // truncation without an epoch bump, clear it and do a clean full reload.
+                            if state_reload_pending && reload_base_cutoff_seq > head_cursor.seq {
+                                let _ = archives.clear_profile_checkpoint(&active_profile_id);
+                                known_head_seq = Some(head_cursor.seq);
+                                immediate_reconnect = true;
+                                break;
+                            }
                             // ANV-08: If replay reported incomplete or left a sequence gap,
                             // recover all remaining pages via FetchEventsPage before marking complete.
                             if !complete || last_replayed_seq > cursor.seq {
@@ -1349,20 +1437,34 @@ where
                                                 break;
                                             }
                                             for env in envelopes {
+                                                let seq_opt = env
+                                                    .event
+                                                    .is_durable()
+                                                    .then_some(env.cursor.seq);
                                                 if env.event.is_durable()
                                                     && env.cursor.seq > cursor.seq
                                                 {
                                                     cursor = env.cursor;
+                                                    latest_pump_seq.fetch_max(
+                                                        env.cursor.seq,
+                                                        std::sync::atomic::Ordering::SeqCst,
+                                                    );
                                                 }
                                                 let mapped = dedup_categorizer_outcomes(
                                                     &mut seen_categorizer_outcomes,
                                                     map_daemon_event_to_viz(&env),
                                                 );
                                                 if state_reload_pending {
-                                                    reload_events.extend(mapped);
+                                                    reload_events.extend(
+                                                        mapped.into_iter().map(|v| (v, seq_opt)),
+                                                    );
                                                 } else {
                                                     for viz in mapped {
-                                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                                        on_update(DaemonPumpUpdate::Viz {
+                                                            event: viz,
+                                                            daemon_seq: seq_opt,
+                                                        })
+                                                        .await;
                                                     }
                                                 }
                                             }
@@ -1378,27 +1480,55 @@ where
                             replay_complete = true;
                             if state_reload_pending {
                                 state_reload_pending = false;
+                                let is_init = is_initial_connect;
+                                is_initial_connect = false;
+                                let baseline_events = std::mem::take(&mut reload_baseline);
                                 let events = std::mem::take(&mut reload_events);
                                 let ops_events = std::mem::take(&mut reload_ops_events);
-                                on_update(DaemonPumpUpdate::StateReloaded { events, ops_events })
-                                    .await;
+                                let base_cutoff_seq = reload_base_cutoff_seq;
+                                let archive_state = reload_archive_state.take();
+                                on_update(DaemonPumpUpdate::StateReloaded {
+                                    baseline_events,
+                                    events,
+                                    ops_events,
+                                    base_cutoff_seq,
+                                    archive_state,
+                                    is_initial: is_init,
+                                })
+                                .await;
                             } else {
                                 on_update(DaemonPumpUpdate::BrowserHandoffsResync).await;
                             }
                         }
                         DaemonWireFrame::Event { envelope } => {
-                            if matches!(envelope.event, DaemonEvent::RuntimeStateLoaded { .. }) {
-                                cursor = EventCursor::ZERO;
+                            if let DaemonEvent::RuntimeStateLoaded {
+                                active_profile_id: loaded_pid,
+                                state_epoch: loaded_epoch,
+                                ..
+                            } = &envelope.event
+                            {
+                                let pid = loaded_pid.trim();
+                                if !pid.is_empty() {
+                                    active_profile_id = pid.to_string();
+                                }
+                                active_state_epoch = *loaded_epoch;
+                                known_head_seq = None;
+                                latest_pump_seq.store(0, std::sync::atomic::Ordering::SeqCst);
                                 state_reload_pending = true;
-                                reload_events.clear();
-                                reload_ops_events.clear();
-                                seen_categorizer_outcomes.clear();
                                 immediate_reconnect = true;
                                 break;
                             }
+                            let seq_opt = envelope
+                                .event
+                                .is_durable()
+                                .then_some(envelope.cursor.seq);
                             if state_reload_pending {
                                 if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                     cursor = envelope.cursor;
+                                    latest_pump_seq.fetch_max(
+                                        envelope.cursor.seq,
+                                        std::sync::atomic::Ordering::SeqCst,
+                                    );
                                 }
                                 match &envelope.event {
                                     DaemonEvent::OpsCodeStarted {
@@ -1454,10 +1584,14 @@ where
                                         });
                                     }
                                     _ => {
-                                        reload_events.extend(dedup_categorizer_outcomes(
-                                            &mut seen_categorizer_outcomes,
-                                            map_daemon_event_to_viz(&envelope),
-                                        ));
+                                        reload_events.extend(
+                                            dedup_categorizer_outcomes(
+                                                &mut seen_categorizer_outcomes,
+                                                map_daemon_event_to_viz(&envelope),
+                                            )
+                                            .into_iter()
+                                            .map(|v| (v, seq_opt)),
+                                        );
                                     }
                                 }
                                 continue;
@@ -1465,7 +1599,11 @@ where
                             match &envelope.event {
                                 DaemonEvent::RuntimeReset => {
                                     cursor = EventCursor::ZERO;
+                                    latest_pump_seq.store(0, std::sync::atomic::Ordering::SeqCst);
                                     seen_categorizer_outcomes.clear();
+                                    if !active_profile_id.is_empty() {
+                                        let _ = archives.clear_profile_checkpoint(&active_profile_id);
+                                    }
                                     on_update(DaemonPumpUpdate::RuntimeReset).await;
                                 }
                                 DaemonEvent::ProfilesCatalogChanged => {
@@ -1490,6 +1628,10 @@ where
                                 | DaemonEvent::ClusterQuorumChanged { .. } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                     }
                                     on_update(DaemonPumpUpdate::ClusterChanged).await;
                                 }
@@ -1497,6 +1639,10 @@ where
                                 | DaemonEvent::WorkspaceSyncConflictResolved { .. } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                     }
                                     on_update(DaemonPumpUpdate::WorkspaceSyncConflictsChanged).await;
                                 }
@@ -1511,12 +1657,20 @@ where
                                 } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                     }
                                     for viz in dedup_categorizer_outcomes(
                                         &mut seen_categorizer_outcomes,
                                         map_daemon_event_to_viz(&envelope),
                                     ) {
-                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                        on_update(DaemonPumpUpdate::Viz {
+                                            event: viz,
+                                            daemon_seq: seq_opt,
+                                        })
+                                        .await;
                                     }
                                     on_update(DaemonPumpUpdate::MessageProcessingFailed {
                                         message_ids: message_ids.clone(),
@@ -1539,6 +1693,10 @@ where
                                 } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                     }
                                     on_update(DaemonPumpUpdate::MessageProcessingRetrying {
                                         message_ids: vec![message_id.clone()],
@@ -1549,9 +1707,17 @@ where
                                 DaemonEvent::ComposableContextChanged { .. } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                     }
                                     for viz in map_daemon_event_to_viz(&envelope) {
-                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                        on_update(DaemonPumpUpdate::Viz {
+                                            event: viz,
+                                            daemon_seq: seq_opt,
+                                        })
+                                        .await;
                                     }
                                     on_update(DaemonPumpUpdate::ContextsChanged).await;
                                 }
@@ -1562,9 +1728,17 @@ where
                                 | DaemonEvent::GoalDirectorRunStatus { .. } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                     }
                                     for viz in map_daemon_event_to_viz(&envelope) {
-                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                        on_update(DaemonPumpUpdate::Viz {
+                                            event: viz,
+                                            daemon_seq: seq_opt,
+                                        })
+                                        .await;
                                     }
                                     on_update(DaemonPumpUpdate::GoalsChanged).await;
                                 }
@@ -1580,12 +1754,20 @@ where
                                 | DaemonEvent::WorkReviewChanged { .. } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                     }
                                     for viz in dedup_categorizer_outcomes(
                                         &mut seen_categorizer_outcomes,
                                         map_daemon_event_to_viz(&envelope),
                                     ) {
-                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                        on_update(DaemonPumpUpdate::Viz {
+                                            event: viz,
+                                            daemon_seq: seq_opt,
+                                        })
+                                        .await;
                                     }
                                     on_update(DaemonPumpUpdate::WorkbenchChanged).await;
                                 }
@@ -1607,6 +1789,10 @@ where
                                 } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                     }
                                     on_update(DaemonPumpUpdate::OpsCode(
                                         OpsCodeStreamEventDto::Started {
@@ -1659,6 +1845,10 @@ where
                                 } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                     }
                                     on_update(DaemonPumpUpdate::OpsCode(
                                         OpsCodeStreamEventDto::Finished {
@@ -1682,6 +1872,10 @@ where
                                 DaemonEvent::BrowserHandoffUpdated { session } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                     }
                                     // Live browser handoffs live strictly in daemon memory and do
                                     // not survive daemon restarts. Ignore historical replay items
@@ -1695,21 +1889,37 @@ where
                                 DaemonEvent::WorkspaceReplicated { .. } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                     }
                                     for viz in map_daemon_event_to_viz(&envelope) {
-                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                        on_update(DaemonPumpUpdate::Viz {
+                                            event: viz,
+                                            daemon_seq: seq_opt,
+                                        })
+                                        .await;
                                     }
                                     on_update(DaemonPumpUpdate::ClusterChanged).await;
                                 }
                                 _ => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
                                     }
                                     for viz in dedup_categorizer_outcomes(
                                         &mut seen_categorizer_outcomes,
                                         map_daemon_event_to_viz(&envelope),
                                     ) {
-                                        on_update(DaemonPumpUpdate::Viz(viz)).await;
+                                        on_update(DaemonPumpUpdate::Viz {
+                                            event: viz,
+                                            daemon_seq: seq_opt,
+                                        })
+                                        .await;
                                     }
                                 }
                             }

@@ -56,6 +56,7 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             origin_node: Some("node-local".into()),
             destination: None,
             bypasses_burst_crate: false,
+            already_flushed: false,
             reply_context: None,
         }
     );
@@ -70,6 +71,7 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             origin_node: Some("node-local".into()),
             destination: None,
             bypasses_burst_crate: false,
+            already_flushed: false,
             reply_context: None,
         }
     );
@@ -102,6 +104,7 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
             origin_node: Some("node-local".into()),
             destination: None,
             bypasses_burst_crate: false,
+            already_flushed: false,
             reply_context: None,
         }
     );
@@ -2071,6 +2074,7 @@ fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_proced
             origin_node: Some("node-local".into()),
             destination: None,
             bypasses_burst_crate: false,
+            already_flushed: false,
             reply_context: None,
         }
     );
@@ -2085,6 +2089,7 @@ fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_proced
             origin_node: Some("node-local".into()),
             destination: None,
             bypasses_burst_crate: false,
+            already_flushed: false,
             reply_context: None,
         }
     );
@@ -5181,16 +5186,6 @@ fn unified_agent_hall_hosts_human_trier_and_videographer_with_no_standalone_trie
             default_agent: "codex".into(),
         }
     );
-    iso_emit!(
-        engine,
-        WorkQueued {
-            project_id: "hazy-chat".into(),
-            work_id: "wi-3".into(),
-            title: "Human Trier QA batch review".into(),
-            priority: 8,
-            agent_name: "human_trier".into(),
-        }
-    );
     engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
         project_id: "*".into(),
         profile_id: "human-trier".into(),
@@ -5229,6 +5224,16 @@ fn unified_agent_hall_hosts_human_trier_and_videographer_with_no_standalone_trie
         origin: "builtin".into(),
         backing_project_id: Some("hazy-media-suite".into()),
     });
+    iso_emit!(
+        engine,
+        WorkQueued {
+            project_id: "hazy-chat".into(),
+            work_id: "wi-3".into(),
+            title: "Human Trier QA batch review".into(),
+            priority: 8,
+            agent_name: "human_trier".into(),
+        }
+    );
     iso_emit!(
         engine,
         ProjectToolCallStarted {
@@ -5812,6 +5817,7 @@ fn durable_replay_consumes_bursts_and_evicts_bypassed_crate_messages() {
             origin_node: Some("node-leader".into()),
             destination: Some("local_chat".into()),
             bypasses_burst_crate: false,
+            already_flushed: false,
             reply_context: None,
         }
     );
@@ -5853,6 +5859,7 @@ fn durable_replay_consumes_bursts_and_evicts_bypassed_crate_messages() {
             origin_node: Some("node-leader".into()),
             destination: Some("local_chat".into()),
             bypasses_burst_crate: true,
+            already_flushed: false,
             reply_context: None,
         }
     );
@@ -5875,6 +5882,7 @@ fn durable_replay_consumes_bursts_and_evicts_bypassed_crate_messages() {
             origin_node: Some("node-leader".into()),
             destination: Some("local_chat".into()),
             bypasses_burst_crate: false,
+            already_flushed: false,
             reply_context: None,
         }
     );
@@ -5891,6 +5899,7 @@ fn durable_replay_consumes_bursts_and_evicts_bypassed_crate_messages() {
             origin_node: Some("node-leader".into()),
             destination: Some("local_chat".into()),
             bypasses_burst_crate: false,
+            already_flushed: false,
             reply_context: None,
         }
     );

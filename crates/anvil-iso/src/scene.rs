@@ -1295,6 +1295,9 @@ pub struct IsoSceneEngine {
     /// Cached footprint signature of the last automatic compound floor reflow so high-frequency
     /// status/token events short-circuit in O(projects) without re-running `FloorPlacer`.
     pub(crate) last_layout_signature: Vec<(String, i32, i32)>,
+    /// When true (during multi-event WASM seek replays), defer `reflow_auto_layout` until the
+    /// batch completes so replaying thousands of events only runs layout once at the end.
+    pub(crate) defer_layout_reflow: bool,
     pub(crate) event_count: u64,
     pub(crate) history_messages: Vec<StoredMessageViz>,
     pub(crate) open_crate_seqs: Vec<u64>,
@@ -1413,6 +1416,7 @@ impl IsoSceneEngine {
             node_anchors: default_node_anchors(),
             manually_dragged_nodes: BTreeSet::new(),
             last_layout_signature: Vec::new(),
+            defer_layout_reflow: false,
             event_count: 0,
             history_messages: Vec::new(),
             open_crate_seqs: Vec::new(),
@@ -2460,6 +2464,15 @@ impl IsoSceneEngine {
         sig
     }
 
+    /// Enable or disable deferred automatic floor reflow during bulk event replays.
+    /// Turning deferral off triggers one immediate reflow pass if footprints changed.
+    pub fn set_defer_layout_reflow(&mut self, defer: bool) {
+        self.defer_layout_reflow = defer;
+        if !defer {
+            self.reflow_auto_layout(false);
+        }
+    }
+
     /// Canonical compound-aware automatic floor layout engine.
     ///
     /// Keeps every non-manually-dragged Project mat tightly paired with its own Per-Node Platform
@@ -2468,6 +2481,9 @@ impl IsoSceneEngine {
     /// respecting any user-dragged nodes and dynamically sliding north-deck stations if `cluster_mesh`
     /// or `contexts_hub` widens.
     pub(crate) fn reflow_auto_layout(&mut self, force: bool) {
+        if self.defer_layout_reflow && !force {
+            return;
+        }
         let sig = self.compute_layout_signature();
         if !force && sig == self.last_layout_signature {
             return;
@@ -3017,6 +3033,7 @@ impl IsoSceneEngine {
                 origin_node,
                 destination,
                 bypasses_burst_crate,
+                already_flushed,
                 reply_context: _,
             } => {
                 if !self.history_messages.iter().any(|m| m.seq == seq) {
@@ -3025,7 +3042,7 @@ impl IsoSceneEngine {
                         id,
                         sender,
                         content,
-                        burst_seq: None,
+                        burst_seq: if already_flushed { Some(0) } else { None },
                         cutoff_after: None,
                         source_surface,
                         origin_node,
@@ -3033,7 +3050,10 @@ impl IsoSceneEngine {
                         bypassed_crate: bypasses_burst_crate,
                     });
                 }
-                if !bypasses_burst_crate && !self.open_crate_seqs.contains(&seq) {
+                if !bypasses_burst_crate
+                    && !already_flushed
+                    && !self.open_crate_seqs.contains(&seq)
+                {
                     self.open_crate_seqs.push(seq);
                 }
             }
