@@ -339,13 +339,19 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         }
         let (agy_model, agy_effort) = normalize_agy_model_and_effort(&spec.model);
         let mut cmd = Command::new(&self.agy_binary);
+        // NOTE: Do NOT pass `--mode plan` here — `agy` expands `/plan` in plan mode, which
+        // causes it to skip executing MCP/browser/web tools, write an `implementation_plan.md`,
+        // and stall asking for human approval. Instead run `--mode auto --sandbox` with
+        // `--dangerously-skip-permissions` so unattended read-only QA/research runs execute
+        // `browseros-neo` and `search_web` cleanly inside the sandbox with zero approval prompts.
         cmd.arg("-p")
             .arg(&spec.prompt)
             .arg("--output-format")
             .arg("stream-json")
             .arg("--mode")
-            .arg("plan")
+            .arg("auto")
             .arg("--sandbox")
+            .arg("--dangerously-skip-permissions")
             .arg("--model")
             .arg(&agy_model);
         if let Some(ref effort) = agy_effort {
@@ -357,7 +363,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let timeout_secs = spec.timeout_secs.clamp(30, 300);
+        let timeout_secs = spec.timeout_secs.clamp(30, 900);
         let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
             .await
             .map_err(|_| {

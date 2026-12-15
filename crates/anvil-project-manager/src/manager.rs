@@ -7896,13 +7896,14 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          {}\
                          - Required `origin` tag if you enqueue coding/review work: `\"{internal_origin}\"`\n\n\
                          ## Goal Brief\n{}\n\n\
-                         ## Instructions For Project Manager (YOU Decide Execution)\n\
+                         ## Instructions For Project Manager (YOU Decide Execution — Unattended OK)\n\
                          1. Live stack, leases, and builder state are already embedded above (skip redundant `inspect_working_thread` unless raw logs are needed).\n\
-                         2. Choose the highest-value concrete action for `{project_id}` that honors any pinned `required_harness` / `required_model` above:\n\
+                         2. The operator may be away from the PC/device — act autonomously on safe non-destructive reviews, audits, QA passes, and incremental improvements without asking the user for confirmation (only ask the user if an action is genuinely destructive, ambiguous in product intent, or blocked on missing credentials).\n\
+                         3. Choose the highest-value concrete action for `{project_id}` that honors any pinned `required_harness` / `required_model` above:\n\
                             - Enqueue & dispatch a concrete review or improvement item via `add_todo(origin=\"{internal_origin}\", ...)` + `feed_builder` (preserving the `[goal_dispatch:...]` tag in the work item prompt so completion reconciles cleanly), OR\n\
                             - Invoke an appropriate specialized Agent Hall profile (`invoke_agent`, passing `harness_override`/`model_override` matching any pinned harness/model), OR\n\
                             - If `{project_id}` genuinely has nothing useful to run right now (or active prerequisite work shouldn't be disturbed), call `keep_stack_unchanged` and begin your 1-sentence summary with `DEFERRED_BY_PM: <concise reason>`.\n\
-                         3. Remember: builder dispatch is asynchronous — do NOT poll after `feed_builder`; finish with a concise 1-sentence summary.\n",
+                         4. Remember: builder dispatch is asynchronous — do NOT poll after `feed_builder`; finish with a concise 1-sentence summary.\n",
                         signal.source_kind.as_str(),
                         signal.source_id,
                         signal.source_label,
@@ -8317,12 +8318,32 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         } else {
             None
         };
+        // For Quota Strategist wakes, `required_harness` / `required_model` explicitly pin the
+        // expiring subscription pool that this specialist run ITSELF must execute on. For normal
+        // scheduler wakes, those fields carry PM follow-up builder obligations while the specialist
+        // runs on its own configured profile harness/model.
+        let is_quota_strategist_wake =
+            req.source_kind == ProjectSignalSourceKind::QuotaStrategist.as_str();
+        let wake_harness_override = if is_quota_strategist_wake {
+            req.required_harness
+                .as_deref()
+                .and_then(HarnessKind::parse_loose)
+        } else {
+            None
+        };
+        let wake_model_override = if is_quota_strategist_wake {
+            req.required_model.clone()
+        } else {
+            None
+        };
         let runtime_deps = SpecialistRuntimeDeps::new(registry.clone())
             .with_workers(self.workers.clone())
             .with_calling_schedule_id(calling_schedule.as_ref().map(|t| t.id.clone()))
             .with_history(self.history.clone())
             .with_active_destination(Some(self.active_destination_for(&req.project_id)))
-            .with_browser_mcp(self.browser_mcp.clone());
+            .with_browser_mcp(self.browser_mcp.clone())
+            .with_harness_override(wake_harness_override)
+            .with_model_override(wake_model_override);
 
         let spec_ctx = format!(
             "Wake Ping From Global Scheduler / Hook: source=`{}` ({}) | reason=`{}`\n\
@@ -8361,19 +8382,35 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             }
         );
 
-        // 2. Run the read-only Specialist Agent on the Shared Agent Hall.
+        // 2. Run the read-only Specialist Agent on the Shared Agent Hall (honoring Quota Strategist
+        //    pinned harness/model overrides via `runtime_deps`).
+        let effective_model_hint = if is_quota_strategist_wake {
+            req.required_model.as_deref().or(profile.model.as_deref())
+        } else {
+            profile.model.as_deref()
+        };
         let report = run_specialist_agent(
-            self.active_specialist_model(&req.project_id, profile.model.as_deref()),
+            self.active_specialist_model(&req.project_id, effective_model_hint),
             &req.project_id,
             &profile,
             ws_path.as_deref().map(Path::new),
             &req.trigger_reason,
             &spec_ctx,
-            None,
+            if is_quota_strategist_wake {
+                req.required_harness.clone()
+            } else {
+                None
+            },
             Some(runtime_deps),
             events,
         )
         .await;
+
+        if report.outcome == "error" && is_quota_strategist_wake {
+            return Err(anvil_categorizer::CategorizerError::Other(
+                report.summary.clone(),
+            ));
+        }
 
         // 3. Quiet No-Op Gate + Calling Schedule consecutive-noop tracking (re-reading the live
         //    schedule so we NEVER overwrite an interval the agent just self-tuned via `tune_schedule`!).

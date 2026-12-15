@@ -3430,7 +3430,7 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
             let mut title = String::new();
             let mut description = String::new();
             let mut kind = anvil_protocol::GlobalGoalKind::Evergreen;
-            let mut autonomy = anvil_protocol::GoalAutonomyMode::PreFlightVeto;
+            let mut autonomy = anvil_protocol::GoalAutonomyMode::Immediate;
             let mut priority: i32 = 10;
             let mut projects: Vec<String> = vec!["*".to_string()];
             let mut providers: Vec<String> = Vec::new();
@@ -3454,11 +3454,11 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
                     }
                     "--autonomy" => {
                         i += 1;
-                        autonomy = match sub_args.get(i).map(String::as_str) {
-                            Some("propose_only") => anvil_protocol::GoalAutonomyMode::ProposeOnly,
-                            Some("immediate") => anvil_protocol::GoalAutonomyMode::Immediate,
-                            _ => anvil_protocol::GoalAutonomyMode::PreFlightVeto,
-                        };
+                        let raw = sub_args
+                            .get(i)
+                            .ok_or("--autonomy requires immediate|pre_flight_veto|propose_only")?;
+                        autonomy = anvil_protocol::GoalAutonomyMode::parse_loose(raw)
+                            .ok_or("invalid --autonomy (expected immediate, pre_flight_veto, or propose_only)")?;
                     }
                     "--priority" => {
                         i += 1;
@@ -3541,6 +3541,32 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
             };
             let saved = client.upsert_global_goal(g).await?;
             println!("Updated {} -> {}", saved.id, saved.status.as_str());
+            Ok(())
+        }
+        "autonomy" => {
+            let goal_id = sub_args
+                .first()
+                .ok_or("usage: anvil-agentd goals autonomy <goal-id> <immediate|pre_flight_veto|propose_only>")?;
+            let mode_raw = sub_args
+                .get(1)
+                .ok_or("usage: anvil-agentd goals autonomy <goal-id> <immediate|pre_flight_veto|propose_only>")?;
+            let mode = anvil_protocol::GoalAutonomyMode::parse_loose(mode_raw).ok_or(
+                "invalid autonomy mode (expected immediate, pre_flight_veto, or propose_only)",
+            )?;
+            let ov = client.goal_director_overview(7).await?;
+            let mut g = ov
+                .goals
+                .into_iter()
+                .find(|g| g.id == *goal_id)
+                .ok_or_else(|| format!("Global Goal `{goal_id}` not found"))?;
+            g.autonomy = mode;
+            let saved = client.upsert_global_goal(g).await?;
+            println!(
+                "Updated {} autonomy -> {} ({})",
+                saved.id,
+                saved.autonomy.as_str(),
+                saved.title
+            );
             Ok(())
         }
         "delete" | "rm" => {

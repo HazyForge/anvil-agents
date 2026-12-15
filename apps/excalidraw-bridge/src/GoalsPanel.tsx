@@ -109,7 +109,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
   const [priority, setPriority] = useState(10);
   const [targetScope, setTargetScope] = useState("*");
   const [preferredProviders, setPreferredProviders] = useState<string[]>([]);
-  const [autonomy, setAutonomy] = useState<GoalAutonomyMode>("pre_flight_veto");
+  const [autonomy, setAutonomy] = useState<GoalAutonomyMode>("immediate");
   const [cooldownMins, setCooldownMins] = useState(30);
   const [savingGoal, setSavingGoal] = useState(false);
 
@@ -192,7 +192,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
     setPriority(10);
     setTargetScope("*");
     setPreferredProviders([]);
-    setAutonomy("pre_flight_veto");
+    setAutonomy("immediate");
     setCooldownMins(30);
   };
 
@@ -730,9 +730,9 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   onChange={(e) => setAutonomy(e.target.value as GoalAutonomyMode)}
                   style={{ width: "100%", marginTop: 2 }}
                 >
+                  <option value="immediate">Immediate (unattended)</option>
                   <option value="pre_flight_veto">Pre-flight notice + veto timer</option>
                   <option value="propose_only">Propose only (manual Run Now)</option>
-                  <option value="immediate">Immediate dispatch</option>
                 </select>
               </label>
             </div>

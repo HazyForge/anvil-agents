@@ -3935,6 +3935,36 @@ impl AnvilRuntime {
         (cluster_idle, idle_secs, active_builders)
     }
 
+    /// Returns `true` when at least one non-paused, non-sandbox project can accept parallel
+    /// Quota Strategist work — either because that project is coding-idle (even if ANOTHER
+    /// project currently has an active builder!) or because it permits parallel read-only
+    /// research/QA specialists (`allow_specialist_when_queued = true`).
+    pub async fn has_quota_sweep_eligible_project(&self, cfg: &GoalDirectorConfigDto) -> bool {
+        if cfg.allow_busy_projects {
+            return true;
+        }
+        let cluster_nodes = self.cluster_node_summaries().await;
+        let is_sandbox_host = |host: Option<&anvil_protocol::NodeId>| -> bool {
+            let Some(h) = host else { return false };
+            cluster_nodes.iter().any(|n| {
+                n.is_sandbox()
+                    && (n.node_id.eq_ignore_ascii_case(h.as_str())
+                        || n.label.eq_ignore_ascii_case(h.as_str()))
+            })
+        };
+        self.list_project_overviews()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|p| {
+                if p.builder_paused || is_sandbox_host(p.workspace_host.as_ref()) {
+                    return false;
+                }
+                let coding_idle = p.active_work_title.is_none() && p.queued_count == 0;
+                coding_idle || cfg.profile_for_project(&p.project_id).allow_specialist_when_queued
+            })
+    }
+
     pub async fn daily_usage_analytics(
         &self,
         days: u32,
@@ -4021,9 +4051,12 @@ impl AnvilRuntime {
 
     /// Compute the effective concurrency ceiling for Quota Strategist dispatches.
     ///
-    /// Baseline is `cfg.max_concurrent_goal_runs`. During `ResetRatioRamp` cram/final_sprint,
-    /// multiple distinct cramming weekly pools may run in parallel (up to 3 distinct pools) so
-    /// independent paid subscriptions don't serialize behind a single run.
+    /// Baseline is `cfg.max_concurrent_goal_runs`. During `ResetRatioRamp`:
+    /// - `final_sprint` (`urgency_score >= 0.85`): allow up to 3 parallel quota runs across
+    ///   distinct projects (even on the same expiring weekly pool, while still respecting the
+    ///   5-hour burst guardrail!) so a large expiring balance actually burns cleanly.
+    /// - `cram` (`urgency_score >= 0.60`): allow at least 2 (up to 3) parallel quota runs across
+    ///   distinct projects / cramming weekly pools.
     pub fn effective_max_concurrent_goal_runs(
         &self,
         analytics: &DailyUsageAnalyticsDto,
@@ -4033,18 +4066,27 @@ impl AnvilRuntime {
         if cfg.pacing_mode != QuotaPacingMode::ResetRatioRamp {
             return base;
         }
-        let cramming_providers: HashSet<String> = analytics
-            .pace_insights
-            .iter()
-            .filter(|p| {
-                p.metered
-                    && p.is_weekly_reset_window()
-                    && p.above_reserve_floor
-                    && p.urgency_score >= 0.60
-            })
-            .map(|p| p.provider.to_ascii_lowercase())
-            .collect();
-        base.max(cramming_providers.len().min(3))
+        let mut has_final_sprint = false;
+        let mut cramming_providers: HashSet<String> = HashSet::new();
+        for p in &analytics.pace_insights {
+            if p.metered
+                && p.is_weekly_reset_window()
+                && p.above_reserve_floor
+                && p.urgency_score >= 0.60
+            {
+                if p.urgency_score >= 0.85 {
+                    has_final_sprint = true;
+                }
+                cramming_providers.insert(p.provider.to_ascii_lowercase());
+            }
+        }
+        if has_final_sprint {
+            base.max(3).min(6)
+        } else if !cramming_providers.is_empty() {
+            base.max(cramming_providers.len().max(2).min(3))
+        } else {
+            base
+        }
     }
 
     fn window_reserve_floor(
@@ -4375,7 +4417,12 @@ impl AnvilRuntime {
         }
         let in_flight_count = active_or_pending
             .iter()
-            .filter(|d| matches!(d.status, GoalDispatchStatus::Dispatched))
+            .filter(|d| {
+                matches!(
+                    d.status,
+                    GoalDispatchStatus::Dispatched | GoalDispatchStatus::PendingVeto
+                )
+            })
             .count();
         if in_flight_count >= effective_max_concurrent {
             return Err(RuntimeError::Conflict(format!(
@@ -4557,8 +4604,9 @@ impl AnvilRuntime {
             return Ok(dispatch);
         }
 
-        // Immediate autonomy mode: dispatch straight away (atomically claimed inside `dispatch_goal_to_project`).
-        self.dispatch_goal_to_project(dispatch, true).await
+        // Immediate autonomy mode: dispatch straight away (atomically claimed inside `dispatch_goal_to_project`)
+        // while still enforcing per-project safety checks & live reserve-floor guardrails (`manual_override = false`).
+        self.dispatch_goal_to_project(dispatch, false).await
     }
 
     async fn publish_goal_dispatch_notice(&self, dispatch: &GoalDispatchDto, veto_secs: u64) {
@@ -4809,10 +4857,21 @@ impl AnvilRuntime {
                         .await;
                 }
                 let coding_busy = snap.stack.active.is_some();
-                let blocked_by_busy = if latest.dispatch_mode.is_direct_agent_pass() {
-                    !cfg.allow_busy_projects && coding_busy && !proj_profile.allow_specialist_when_queued
-                } else {
-                    !cfg.allow_busy_projects && coding_busy
+                let blocked_by_busy = match latest.dispatch_mode {
+                    QuotaDispatchMode::SpecialistRun => {
+                        // Read-only research specialists do not touch coding leases or git worktrees,
+                        // so they run safely in parallel alongside active/queued coding waves.
+                        !cfg.allow_busy_projects
+                            && coding_busy
+                            && !proj_profile.allow_specialist_when_queued
+                    }
+                    QuotaDispatchMode::QaPass => {
+                        // Live browser QA avoids testing a repo mid-mutation while a coding wave
+                        // actively rewrites it (unless allow_busy_projects=true), while running
+                        // freely when coding items are merely queued or idle.
+                        !cfg.allow_busy_projects && coding_busy
+                    }
+                    QuotaDispatchMode::PmReviewBrief => !cfg.allow_busy_projects && coding_busy,
                 };
                 if blocked_by_busy {
                     return self
@@ -5555,28 +5614,16 @@ impl AnvilRuntime {
         }
 
         let (cluster_idle, idle_secs, active_builders) = self.cluster_idle_snapshot().await;
-        // Even if coding items are queued on some projects, non-paused projects with
-        // `allow_specialist_when_queued = true` can still receive direct QA (`human_trier`) or
-        // research specialist passes without colliding with coding leases!
-        let has_specialist_eligible = if !cluster_idle && !cfg.allow_busy_projects && active_builders == 0 {
-            self.list_project_overviews()
-                .await
-                .unwrap_or_default()
-                .iter()
-                .any(|p| {
-                    !p.builder_paused
-                        && p.active_work_title.is_none()
-                        && cfg.profile_for_project(&p.project_id).allow_specialist_when_queued
-                })
-        } else {
-            false
-        };
-        if !force && !cluster_idle && !cfg.allow_busy_projects && !has_specialist_eligible {
+        // Never freeze Quota Strategist across the whole cluster just because ONE project has an
+        // active builder: idle sibling projects and read-only research specialists can always run
+        // in parallel on expiring pools without touching active coding leases!
+        let has_eligible_project =
+            cluster_idle || self.has_quota_sweep_eligible_project(&cfg).await;
+        if !force && !has_eligible_project {
             return Ok(json!({
                 "ran": false,
                 "reason": format!(
-                    "Cluster is not idle yet (active_builders={active_builders}, idle_secs={idle_secs}s < {}s)",
-                    cfg.idle_grace_secs
+                    "No non-paused project is eligible for parallel quota work right now (active_builders={active_builders}, idle_secs={idle_secs}s)"
                 ),
             }));
         }
@@ -16751,22 +16798,11 @@ impl AnvilRuntime {
                     if in_flight >= eff_cap {
                         continue;
                     }
-                    let (cluster_idle, _idle_secs, active_builders) =
+                    let (cluster_idle, _idle_secs, _active_builders) =
                         rt.cluster_idle_snapshot().await;
-                    let has_specialist_eligible = !cluster_idle
-                        && !cfg.allow_busy_projects
-                        && active_builders == 0
-                        && rt
-                            .list_project_overviews()
-                            .await
-                            .unwrap_or_default()
-                            .iter()
-                            .any(|p| {
-                                !p.builder_paused
-                                    && p.active_work_title.is_none()
-                                    && cfg.profile_for_project(&p.project_id).allow_specialist_when_queued
-                            });
-                    if !cluster_idle && !cfg.allow_busy_projects && !has_specialist_eligible {
+                    let has_eligible_project =
+                        cluster_idle || rt.has_quota_sweep_eligible_project(&cfg).await;
+                    if !has_eligible_project {
                         continue;
                     }
                     let _ = rt
@@ -22545,6 +22581,124 @@ mod builder_error_tests {
         assert!(
             out[0].signal_id.is_some(),
             "healthy dispatch should claim and emit a signal"
+        );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parallel_sweep_eligibility_and_final_sprint_concurrency_never_stall_behind_busy_project() {
+        use anvil_projects::{NewWorkItem, Project, ProjectId};
+        use anvil_protocol::{
+            DailyUsageAnalyticsDto, GoalDirectorConfigDto, ProviderPaceInsightDto,
+            QuotaEntropyPosture, QuotaPacingMode,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-parallel-sweep-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-parallel-sweep-test".into()),
+            node_label: Some("test-host".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        // Register a busy project (`world-economy` with an active coding wave) AND an idle sibling.
+        let busy_pid = ProjectId::new("world-economy");
+        let idle_pid = ProjectId::new("hazy-trade");
+        rt.registry()
+            .register_project(Project::new(busy_pid.clone(), "World Economy"))
+            .await
+            .unwrap();
+        rt.registry()
+            .register_project(Project::new(idle_pid.clone(), "Hazy Trade"))
+            .await
+            .unwrap();
+        let _wi = rt
+            .registry()
+            .enqueue(&busy_pid, NewWorkItem::new("Wave 10", "active wave"))
+            .await
+            .unwrap();
+        rt.registry().claim_next(&busy_pid).await.unwrap();
+
+        let cfg = GoalDirectorConfigDto::default();
+        assert!(
+            rt.has_quota_sweep_eligible_project(&cfg).await,
+            "idle sibling project and read-only research specialist must keep Quota Strategist eligible even while world-economy runs an active wave"
+        );
+
+        // Even if the sibling is paused, world-economy's default `allow_specialist_when_queued = true`
+        // keeps read-only research specialists eligible in parallel!
+        rt.registry()
+            .set_builder_paused(&idle_pid, true)
+            .await
+            .unwrap();
+        assert!(
+            rt.has_quota_sweep_eligible_project(&cfg).await,
+            "busy project with allow_specialist_when_queued=true must remain eligible for parallel specialist_run"
+        );
+
+        // Single weekly pool in final_sprint (urgency >= 0.85) scales concurrency to 3 in ramp mode,
+        // while staying at 1 in steady_daily or calm!
+        let mk_analytics = |urgency: f64| DailyUsageAnalyticsDto {
+            generated_at: Utc::now(),
+            days: 7,
+            model_daily: Vec::new(),
+            provider_daily: Vec::new(),
+            pace_insights: vec![ProviderPaceInsightDto {
+                provider: "google-ai-ultra".to_string(),
+                display_name: "Antigravity · Gemini Models".to_string(),
+                harnesses: vec!["agy".to_string()],
+                window_id: "gemini-weekly".to_string(),
+                window_label: "Gemini Models (Weekly)".to_string(),
+                window_kind: "weekly".to_string(),
+                metered: true,
+                remaining_percent: 60.8,
+                used_percent: 39.2,
+                reset_after_secs: Some(24 * 3600),
+                resets_at: None,
+                avg_daily_burn_percent_7d: 6.5,
+                projected_unspent_at_reset_percent: Some(54.2),
+                above_reserve_floor: true,
+                pacing_mode: QuotaPacingMode::ResetRatioRamp,
+                urgency_score: urgency,
+                urgency_band: if urgency >= 0.85 {
+                    "final_sprint".to_string()
+                } else {
+                    "calm".to_string()
+                },
+                effective_reserve_floor_percent: 15.1,
+                time_remaining_ratio: Some(0.143),
+                remaining_to_time_ratio: Some(4.2),
+                daily_target_percent: Some(45.0),
+                today_burn_percent: 9.8,
+                recommended_entropy: QuotaEntropyPosture::Liberal,
+            }],
+        };
+
+        assert_eq!(
+            rt.effective_max_concurrent_goal_runs(&mk_analytics(0.99), &cfg),
+            3,
+            "single final_sprint weekly pool must unlock 3 parallel quota slots across distinct projects"
+        );
+        assert_eq!(
+            rt.effective_max_concurrent_goal_runs(&mk_analytics(0.10), &cfg),
+            1,
+            "calm weekly pool must stay at baseline concurrency 1"
+        );
+        let mut steady_cfg = cfg.clone();
+        steady_cfg.pacing_mode = QuotaPacingMode::SteadyDaily;
+        assert_eq!(
+            rt.effective_max_concurrent_goal_runs(&mk_analytics(0.99), &steady_cfg),
+            1,
+            "steady_daily mode must stay at baseline concurrency"
         );
 
         rt.shutdown().await;

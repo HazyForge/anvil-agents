@@ -210,7 +210,7 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                             excluded_projects: Vec::new(),
                             preferred_providers: Vec::new(),
                             preferred_harnesses: Vec::new(),
-                            autonomy: GoalAutonomyMode::PreFlightVeto,
+                            autonomy: GoalAutonomyMode::Immediate,
                             cooldown_secs: 1800,
                             last_dispatched_at: None,
                             dispatch_count: 0,
@@ -282,12 +282,10 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                                 .filter(|s| !s.is_empty())
                                 .collect();
                         }
-                        if let Some(a) = args.get("autonomy").and_then(|v| v.as_str()) {
-                            goal.autonomy = match a {
-                                "propose_only" => GoalAutonomyMode::ProposeOnly,
-                                "immediate" => GoalAutonomyMode::Immediate,
-                                _ => GoalAutonomyMode::PreFlightVeto,
-                            };
+                        if let Some(a) = args.get("autonomy").and_then(|v| v.as_str())
+                            && let Some(parsed) = GoalAutonomyMode::parse_loose(a)
+                        {
+                            goal.autonomy = parsed;
                         }
                         if let Some(cd) = args.get("cooldown_secs").and_then(|v| v.as_u64()) {
                             goal.cooldown_secs = cd.clamp(60, 86_400 * 7);

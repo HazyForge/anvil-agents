@@ -92,6 +92,12 @@ pub struct SpecialistRuntimeDeps {
     pub history: Option<Arc<dyn HistoryStore>>,
     pub active_destination: Option<String>,
     pub browser_mcp: Option<Arc<dyn SpecialistBrowserMcpPort>>,
+    /// Optional per-wake worker harness override (e.g. from Quota Strategist pinning an
+    /// expiring subscription pool like `agy`, `claude`, `codex`, or `pi`). Takes precedence
+    /// over both the Agent Hall profile default and project-level tuning.
+    pub harness_override: Option<HarnessKind>,
+    /// Optional per-wake model slug override paired with `harness_override`.
+    pub model_override: Option<String>,
 }
 
 impl SpecialistRuntimeDeps {
@@ -103,6 +109,8 @@ impl SpecialistRuntimeDeps {
             history: None,
             active_destination: None,
             browser_mcp: None,
+            harness_override: None,
+            model_override: None,
         }
     }
 
@@ -131,6 +139,18 @@ impl SpecialistRuntimeDeps {
         browser_mcp: Option<Arc<dyn SpecialistBrowserMcpPort>>,
     ) -> Self {
         self.browser_mcp = browser_mcp;
+        self
+    }
+
+    pub fn with_harness_override(mut self, harness_override: Option<HarnessKind>) -> Self {
+        self.harness_override = harness_override;
+        self
+    }
+
+    pub fn with_model_override(mut self, model_override: Option<String>) -> Self {
+        self.model_override = model_override
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
         self
     }
 }
@@ -1520,6 +1540,7 @@ async fn run_specialist_via_worker_harness(
            \"tune_schedule_reason\": null\n\
          }\n\
          ```\n\
+         Execute autonomously without asking the user to approve a plan or confirm actions — perform your read-only research/inspection directly and return the final JSON block.\n\
          Use `outcome=\"noop\"` (with empty `proposed_work_items`) ONLY if nothing actionable changed and the PM should stay quiet.\n",
     );
 
@@ -1547,9 +1568,9 @@ async fn run_specialist_via_worker_harness(
         allow_web_research: has_web_tools || wants_browser_mcp,
         allow_browseros: wants_browser_mcp,
         timeout_secs: if has_web_tools || wants_browser_mcp {
-            210
+            600
         } else {
-            120
+            360
         },
     };
 
@@ -1727,6 +1748,17 @@ where
         }
         if let Some(ref mo) = tuning.model_override {
             effective_profile.model = Some(mo.clone());
+        }
+    }
+    // Per-wake overrides (e.g. Quota Strategist pinning an expiring weekly pool like `agy`)
+    // take highest precedence on this ephemeral clone so the specialist actually runs on the
+    // pinned provider/model instead of falling back to the profile's default model.
+    if let Some(ref deps) = runtime_deps {
+        if let Some(h) = deps.harness_override {
+            effective_profile.harness = Some(h);
+        }
+        if let Some(ref m) = deps.model_override {
+            effective_profile.model = Some(m.clone());
         }
     }
     let profile = &effective_profile;

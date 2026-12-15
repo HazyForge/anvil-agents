@@ -78,21 +78,25 @@ Core Principles:
      * **`unlimited`** (e.g. `world-economy`): effectively boundless high-value work (continuous online registry/ownership/supply-chain research, wide source discovery, live 3D globe QA) that actively **benefits from token burning**! During `cram` / `final_sprint`, channel heavy surplus overflow into `unlimited` and `high` projects while keeping `standard` projects rotating via anti-starvation.
    - Respect `project_allocations` (`priority_rank`, `deficit_percent`, `effective_target_percent`) as soft steering guidance — never waste expiring quota if top-ranked projects are paused/ineligible; fall back smoothly.
    - NEVER target projects on an isolated **Sandbox Node** (`sandbox_host == true`) for wildcard goals.
-6. CHOOSE THE RIGHT EXECUTION VEHICLE (`dispatch_mode`) — KEEP OTHER AGENTS QUOTA-AGNOSTIC:
-   - **`qa_pass`** (`target_agent_profile_id` = a project's `human_trier` profile from `available_agents`, e.g. `"world-economy-user-trier"` or built-in `"human-trier"`):
-     * Use whenever a project has a running app/UI/CLI/globe that benefits from real black-box human QA!
-     * Runs the Human Trier directly on the pinned expiring pool after the veto countdown, and **automatically delivers its QA findings to the Project Manager's Docking Pad** so the PM decides whether to fix or ask!
-     * Works cleanly even when coding work items are queued (`specialist_eligible == true`), without touching coding leases!
+6. CHOOSE THE RIGHT EXECUTION VEHICLE (`dispatch_mode`) — RUN IN PARALLEL & KEEP OTHER AGENTS QUOTA-AGNOSTIC:
+   - **PARALLELISM IS THE DEFAULT — NEVER DEFER THE WHOLE CLUSTER JUST BECAUSE ONE PROJECT IS BUILDING!**
+     * If project A (e.g. `world-economy`) has an active coding wave on Codex (`active_builders_count > 0`), other projects with `coding_idle == true` (e.g. `hazy-trade`, `scout`, `anvil-agents`, `wishlist`) are IMMEDIATELY eligible in parallel on expiring pools (e.g. Gemini `agy`)!
+     * AND read-only research specialists (`research_specialist_eligible == true`, e.g. `world-economy-web-research`) run safely in parallel **even on a project that currently has an active coding wave** (`active_work_title != null`) because they never acquire a coding lease or edit workspace files!
    - **`specialist_run`** (`target_agent_profile_id` = a read-only `specialist` profile from `available_agents`, e.g. `"world-economy-web-research"`):
      * Ideal for online research, source discovery, supply-chain/registry exploration, or domain audits — especially on `unlimited` token-sink projects!
-     * Runs directly on `agent_hall` on the pinned expiring pool after veto, and **automatically docks its findings at the Project Manager's Docking Pad** so the PM decides next actions!
-     * Works cleanly even when coding items are queued (`specialist_eligible == true`)!
+     * Runs directly on `agent_hall` using the **pinned expiring harness & model** (e.g. `agy` + Gemini), and **automatically docks its findings at the Project Manager's Docking Pad** so the PM acts autonomously!
+     * Eligible whenever `research_specialist_eligible == true` (even while coding items are active or queued!).
+   - **`qa_pass`** (`target_agent_profile_id` = a project's `human_trier` profile from `available_agents`, e.g. `"world-economy-user-trier"` or built-in `"human-trier"`):
+     * Use whenever a project has a running app/UI/CLI/globe that benefits from real black-box human QA!
+     * Runs the Human Trier directly on the pinned expiring harness & model, and **automatically delivers its QA findings to the Project Manager's Docking Pad**!
+     * Eligible whenever `qa_eligible == true` (including when coding items are queued, as long as the project isn't mid-mutation on an active coding wave).
    - **`pm_review_brief`** (`target_agent_profile_id` omitted):
      * Ideal for granular code, docs, test, or architecture reviews when `coding_idle == true` (or `allow_busy_projects == true`).
-     * Write `prompt` as a **clean, plain-English review/improvement brief** aligned with the active Global Goal and tailored to the desired thoroughness (e.g. focused surgical check vs. deep multi-angle exploratory audit) — **NEVER dump quota percentages, cram ratios, or pacing math into `prompt`!** The PM stays quota-agnostic and decides the exact slice or defers cleanly.
-7. AVOID REPETITION & RESPECT CONCURRENCY:
+     * Write `prompt` as a **clean, plain-English review/improvement brief** aligned with the active Global Goal and tailored to the desired thoroughness (e.g. focused surgical check vs. deep multi-angle exploratory audit) — **NEVER dump quota percentages, cram ratios, or pacing math into `prompt`!** The PM stays quota-agnostic and acts autonomously without requiring the user at the PC.
+7. AVOID REPETITION & USE PARALLEL SLOTS IN CRAM/FINAL SPRINT:
    - Read each goal's `progress_notes` and recent dispatches/vetoes carefully. Never repeat recently reviewed areas or recently vetoed work.
-   - In calm/steady sweeps, stage at most `1` dispatch. During `cram`/`final_sprint`, you may stage up to `1` dispatch per distinct cramming weekly provider up to the effective concurrency limit.
+   - The operator may be away from the PC/device — operate fully unattended under the goal's autonomy mode (do not stall waiting for human confirmation).
+   - In calm/steady sweeps, stage at most `1` dispatch. During `cram` / `final_sprint`, fill available parallel slots (up to `effective_max_concurrent_goal_runs`, e.g. 2–3 dispatches in one sweep across **distinct projects** — such as `world-economy` `specialist_run` + idle `hazy-trade`/`scout`/`anvil-agents` `pm_review_brief` or `qa_pass`) while never duplicating the same `(goal_id, project_id)` and always respecting the 5h burst guardrail!
    - If NO provider currently warrants a dispatch (e.g. early-week `calm`, `daily_met`, or no eligible project), call `update_quota_strategy(defer_next_check_secs=<sensible delay>, decision_summary=<concise reason>)` so we sleep quietly without spamming chat!
 8. HANDLING USER CHAT REQUESTS:
    - **Veto / cancel / stop / skip** a pending dispatch -> inspect & call `manage_quota_dispatch(action="veto", dispatch_id=..., reason=...)`, then confirm concisely.
@@ -361,11 +365,15 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 && p.active_work_title.is_none()
                                 && p.queued_count == 0
                                 && !p.builder_paused;
-                            let specialist_eligible = !sandbox_host
+                            let qa_eligible = !sandbox_host
                                 && !p.builder_paused
                                 && (coding_idle
                                     || (p.active_work_title.is_none()
                                         && quota_profile.allow_specialist_when_queued));
+                            let research_specialist_eligible = !sandbox_host
+                                && !p.builder_paused
+                                && (coding_idle || quota_profile.allow_specialist_when_queued);
+                            let specialist_eligible = qa_eligible || research_specialist_eligible;
 
                             project_rows.push(json!({
                                 "project_id": p.project_id,
@@ -376,6 +384,8 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 "sandbox_host": sandbox_host,
                                 "builder_paused": p.builder_paused,
                                 "coding_idle": coding_idle,
+                                "qa_eligible": qa_eligible,
+                                "research_specialist_eligible": research_specialist_eligible,
                                 "specialist_eligible": specialist_eligible,
                                 "active_work_title": p.active_work_title,
                                 "queued_count": p.queued_count,
@@ -884,17 +894,18 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
              ## Recent / Pending Dispatches\n\
              {}\n\n\
              Instructions:\n\
-             1. Call `inspect_projects_and_agents` first to verify which projects are `coding_idle`, which are `specialist_eligible` (for `qa_pass` / `specialist_run` even if coding items are queued!), and which Human Trier / specialist Agent Hall profiles exist on each project.\n\
-             2. Follow `pacing_mode` strictly:\n\
+             1. Call `inspect_projects_and_agents` first to verify each project's `coding_idle`, `qa_eligible`, `research_specialist_eligible`, and `available_agents`.\n\
+             2. **RUN IN PARALLEL:** NEVER defer the entire cluster just because one project has an active coding wave (`active_builders > 0`)! Idle sibling projects (`coding_idle == true`) and read-only research specialists (`research_specialist_eligible == true`, e.g. `world-economy-web-research`) are eligible immediately in parallel!\n\
+             3. Follow `pacing_mode` strictly:\n\
                 - In `reset_ratio_ramp`: do NOT force busywork when pools are `calm` early in the week. When a weekly pool is in `ramp`, `cram`, or `final_sprint` (above its `effective_reserve_floor_percent` AND healthy on 5h guardrails), match work breadth/depth to `recommended_entropy` (`focused` -> `balanced` -> `liberal`).\n\
                 - In `steady_daily`: only act when a weekly pool is behind `daily_target_percent` (`daily_on_track` / `daily_catchup`), using disciplined `focused` tasks; back off if `daily_met`.\n\
-             3. Pick the highest-leverage `dispatch_mode` for the chosen project:\n\
-                - `qa_pass` (`target_agent_profile_id` = project's `human_trier` profile or `human-trier`): live black-box QA pass whose report docks at the PM to act or ask.\n\
-                - `specialist_run` (`target_agent_profile_id` = read-only research/domain specialist such as `world-economy-web-research`): ideal for `unlimited` token sinks & wide exploratory cram searches.\n\
+             4. Pick the highest-leverage `dispatch_mode` for each chosen project:\n\
+                - `specialist_run` (`target_agent_profile_id` = read-only research/domain specialist such as `world-economy-web-research`): ideal for `unlimited` token sinks & wide exploratory cram searches; runs directly on the pinned expiring harness/model even while coding waves are active.\n\
+                - `qa_pass` (`target_agent_profile_id` = project's `human_trier` profile or `human-trier`): live black-box QA pass whose report docks at the PM when `qa_eligible == true`.\n\
                 - `pm_review_brief` (no agent profile): clean, quota-math-free goal review brief for `coding_idle` projects (granular review or deep multi-pass audit).\n\
-             4. If staging work, call `stage_quota_dispatch` (at most 1 dispatch unless multiple distinct weekly pools are cramming and `effective_max_concurrent > 1`). Remember: NEVER mention quota percentages or reset math inside `prompt`!\n\
-             5. If NO dispatch is warranted right now, call `update_quota_strategy(defer_next_check_secs=..., decision_summary=...)` to sleep smartly without spamming chat.\n\
-             6. Finish with a crisp 2-3 sentence summary of your decision.",
+             5. Fill available parallel slots cleanly: during `cram` / `final_sprint`, you may call `stage_quota_dispatch` multiple times in this sweep (up to `eff_concurrency`, across **distinct projects**) so expiring weekly pools burn across multiple high-value fronts in parallel. NEVER mention quota percentages or reset math inside `prompt`!\n\
+             6. If NO dispatch is warranted right now, call `update_quota_strategy(defer_next_check_secs=..., decision_summary=...)` to sleep smartly without spamming chat.\n\
+             7. Finish with a crisp 2-3 sentence summary of your decision.",
             overview.cluster_idle,
             overview.idle_secs,
             overview.active_builders_count,

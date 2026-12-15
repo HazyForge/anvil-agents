@@ -308,6 +308,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         prompt.push_str(
             "\n\n## External Harness Black-Box Human Trier Execution Rules\n\
              - You are running inside a strictly READ-ONLY sandboxed harness with BrowserOS neo MCP access.\n\
+             - Execute completely autonomously — NEVER write an implementation plan, NEVER pause asking the user to approve or confirm actions. Run the live read-only QA walkthrough end-to-end and return the final JSON object immediately.\n\
              - NEVER edit, write, or modify any source files or git history. Test the live running app strictly like a human user!\n\
              - Use BrowserOS neo (`navigate`, `snapshot`, `screenshot`, `act`, `read`, `evaluate_in_page`) to open the target URL, click real buttons, test real user journeys, inspect console/network/visual errors, and verify edge cases.\n\
              - When finished, end your response with ONE valid JSON object (fenced in ```json ... ```) matching:\n\
@@ -365,7 +366,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             prompt,
             allow_web_research: false,
             allow_browseros: true,
-            timeout_secs: 240,
+            timeout_secs: 600,
         };
         let run_out = workers
             .run_ephemeral_specialist(&binding, exec_harness, &spec)

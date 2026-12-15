@@ -82,7 +82,7 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [kind, setKind] = useState<GlobalGoalKind>("evergreen");
-  const [autonomy, setAutonomy] = useState<GoalAutonomyMode>("pre_flight_veto");
+  const [autonomy, setAutonomy] = useState<GoalAutonomyMode>("immediate");
   const [priority, setPriority] = useState(10);
   const [targetScope, setTargetScope] = useState("*");
   const [policyDraft, setPolicyDraft] = useState<GoalDirectorConfigDto | null>(null);
@@ -110,7 +110,7 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
     setTitle("");
     setDescription("");
     setKind("evergreen");
-    setAutonomy("pre_flight_veto");
+    setAutonomy("immediate");
     setPriority(10);
     setTargetScope("*");
   };
@@ -359,9 +359,9 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                       value={autonomy}
                       onChange={(e) => setAutonomy(e.target.value as GoalAutonomyMode)}
                     >
+                      <option value="immediate">Immediate (unattended)</option>
                       <option value="pre_flight_veto">Pre-flight Veto (5m)</option>
                       <option value="propose_only">Propose Only</option>
-                      <option value="immediate">Immediate</option>
                     </select>
                     <input
                       className="field-input"

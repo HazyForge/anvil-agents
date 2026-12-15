@@ -46,17 +46,18 @@ impl GlobalGoalStatus {
     }
 }
 
-/// How the Goal Director executes a planned work slice for a Global Goal.
+/// How the Quota Strategist executes a planned work slice for a Global Goal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalAutonomyMode {
     /// Announce the planned work in chat & UI and wait `veto_window_secs` (default 5 min)
     /// before auto-dispatching unless the user stops it (or clicks Run Now).
-    #[default]
     PreFlightVeto,
     /// Announce the proposal in chat & UI and wait for explicit user approval (Run Now).
     ProposeOnly,
-    /// Dispatch immediately onto the project's Docking Pad and post a concise chat notice.
+    /// Dispatch immediately & unattended (no confirmation prompt or veto wait), while still
+    /// enforcing per-project safety checks and reserve-floor guardrails.
+    #[default]
     Immediate,
 }
 
@@ -66,6 +67,15 @@ impl GoalAutonomyMode {
             Self::PreFlightVeto => "pre_flight_veto",
             Self::ProposeOnly => "propose_only",
             Self::Immediate => "immediate",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "immediate" | "autonomous" | "auto" | "unattended" => Some(Self::Immediate),
+            "pre_flight_veto" | "preflight_veto" | "veto" => Some(Self::PreFlightVeto),
+            "propose_only" | "propose" | "confirm" | "confirm_each" => Some(Self::ProposeOnly),
+            _ => None,
         }
     }
 }

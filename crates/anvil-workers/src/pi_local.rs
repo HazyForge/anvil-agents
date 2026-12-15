@@ -478,7 +478,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let timeout_secs = spec.timeout_secs.clamp(30, 300);
+        let timeout_secs = spec.timeout_secs.clamp(30, 900);
         let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
             .await
             .map_err(|_| {
