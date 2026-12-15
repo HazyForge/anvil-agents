@@ -57,10 +57,50 @@ function Sync-Dir {
     }
 }
 
+function Get-TreeHash {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Roots
+    )
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($root in $Roots) {
+            if (-not (Test-Path $root)) { continue }
+            $base = (Resolve-Path $root).ProviderPath
+            $files = Get-ChildItem -Path $base -Recurse -File -ErrorAction SilentlyContinue | Sort-Object FullName
+            foreach ($f in $files) {
+                $rel = $f.FullName.Substring($base.Length)
+                if ([string]::IsNullOrEmpty($rel)) { $rel = "\" + $f.Name }
+                $fh = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash
+                $lines.Add("$rel|$fh")
+            }
+        }
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
+        return ([System.BitConverter]::ToString($sha.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).ProviderPath
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\AnvilAgentsDesktop"
 $TargetDir = Join-Path $env:LOCALAPPDATA "AnvilAgentsDesktop\build-target"
 $IsUnc = $RepoRoot.StartsWith("\\")
+
+# Serialize concurrent build-desktop.ps1 invocations (e.g. a background agent + manual rebuild)
+# so they never race on build-src staging, cargo clean, or Copy-Item of anvil-desktop.exe.
+$BuildMutex = New-Object System.Threading.Mutex($false, "Local\AnvilAgentsDesktopBuildLock")
+$MutexAcquired = $false
+try {
+    try {
+        $MutexAcquired = $BuildMutex.WaitOne(0)
+        if (-not $MutexAcquired) {
+            Write-Host "Another Anvil Desktop build is already running; waiting for it to finish..." -ForegroundColor Yellow
+            $MutexAcquired = $BuildMutex.WaitOne()
+        }
+    } catch [System.Threading.AbandonedMutexException] {
+        $MutexAcquired = $true
+    }
 
 if ($IsUnc) {
     Write-Host "[0/3] Staging sources from WSL UNC onto local NTFS for fast native Windows build..." -ForegroundColor Cyan
@@ -119,9 +159,38 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 $env:CARGO_TARGET_DIR = $TargetDir
 
+# Robocopy /MIR preserves source mtimes, so git checkouts/merges with older timestamps than
+# Cargo's previous invoked.timestamp can otherwise be skipped by Cargo's mtime-only freshness
+# check. Compare content hashes of our two local crates against the last successful build and
+# clean only the stale crate(s) while keeping all third-party dependency caches warm.
+$ProtocolRoot = Join-Path $WorkRoot "crates\anvil-protocol"
+$ProtocolHash = Get-TreeHash -Roots @(
+    (Join-Path $ProtocolRoot "Cargo.toml"),
+    (Join-Path $ProtocolRoot "src")
+)
+$DesktopHash = Get-TreeHash -Roots @(
+    (Join-Path $AppDir "src-tauri\Cargo.toml"),
+    (Join-Path $AppDir "src-tauri\tauri.conf.json"),
+    (Join-Path $AppDir "src-tauri\build.rs"),
+    (Join-Path $AppDir "src-tauri\src"),
+    (Join-Path $AppDir "dist")
+)
+$ProtocolStampFile = Join-Path $TargetDir ".anvil-protocol.sha256"
+$DesktopStampFile = Join-Path $TargetDir ".anvil-desktop.sha256"
+$PrevProtocolHash = if (Test-Path $ProtocolStampFile) { (Get-Content -Raw $ProtocolStampFile).Trim() } else { "" }
+$PrevDesktopHash = if (Test-Path $DesktopStampFile) { (Get-Content -Raw $DesktopStampFile).Trim() } else { "" }
+
 Push-Location (Join-Path $AppDir "src-tauri")
 try {
+    if ($ProtocolHash -ne $PrevProtocolHash) {
+        & cargo clean --release -p anvil-protocol --manifest-path $ManifestPath | Out-Null
+    }
+    if ($DesktopHash -ne $PrevDesktopHash -or $ProtocolHash -ne $PrevProtocolHash) {
+        & cargo clean --release -p anvil-desktop --manifest-path $ManifestPath | Out-Null
+    }
     Invoke-Checked "cargo build --release" { & cargo build --release --manifest-path $ManifestPath }
+    Set-Content -Path $ProtocolStampFile -Value $ProtocolHash -NoNewline
+    Set-Content -Path $DesktopStampFile -Value $DesktopHash -NoNewline
 } finally {
     Pop-Location
 }
@@ -166,4 +235,10 @@ if (-not $NoInstall) {
     Write-Host ""
     Write-Host "=== ANVIL DESKTOP BUILT (Windows 11) ===" -ForegroundColor Green
     Write-Host "  Executable: $ExeSrc"
+}
+} finally {
+    if ($MutexAcquired) {
+        $BuildMutex.ReleaseMutex()
+    }
+    $BuildMutex.Dispose()
 }
