@@ -8687,16 +8687,17 @@ fn spawn_wiring_tasks(
         let out_bus = outbound_bus.clone();
         let debounce = Arc::clone(&checkpoint_debounce);
         tasks.push(tokio::spawn(async move {
-            let mut checkpoint_streak: std::collections::HashMap<ProjectId, u32> =
-                std::collections::HashMap::new();
+            let mut loop_guard = anvil_project_manager::AutoDispatchLoopGuard::default();
             while let Some(trigger) = floor_rx.recv().await {
                 let pid = trigger.project_id().clone();
                 match &trigger {
                     ProjectFloorTrigger::OutsideStackChanged { .. }
                     | ProjectFloorTrigger::UserDirective(_) => {
-                        checkpoint_streak.remove(&pid);
+                        loop_guard.record_operator_reset(&pid);
                     }
-                    ProjectFloorTrigger::ThreadCheckpoint { reason, .. } => {
+                    ProjectFloorTrigger::ThreadCheckpoint {
+                        reason, delta_text, ..
+                    } => {
                         if let Ok(Some(proj)) = reg.get_project(&pid).await
                             && proj.properties.builder_paused
                         {
@@ -8709,7 +8710,8 @@ fn spawn_wiring_tasks(
                             // Lease is WaitingForUser — wait for user reply before running automated checkpoints!
                             continue;
                         }
-                        if (reason == "agent_settled" || reason == "scheduled_tick")
+                        if (anvil_project_manager::is_agent_settled_reason(reason)
+                            || reason == "scheduled_tick")
                             && is_settled_checkpoint_already_reconciled(&reg, &w, &pid).await
                         {
                             // Earlier run (e.g. overlapping `scheduled_tick`) already marked the
@@ -8719,40 +8721,62 @@ fn spawn_wiring_tasks(
                             continue;
                         }
                         // Loop protection ONLY counts consecutive autonomous `agent_settled` turn
-                        // completions (potential re-dispatch loops), NEVER read-only `scheduled_tick`
+                        // completions (or `builder_error:*` failures), NEVER read-only `scheduled_tick`
                         // progress peeks while a single builder turn is legitimately still running!
-                        if reason == "agent_settled" {
-                            let count = checkpoint_streak.entry(pid.clone()).or_insert(0);
-                            *count += 1;
-                            if *count > 4 {
-                                let _ = reg.set_builder_paused(&pid, true).await;
-                                let _ = out_bus
-                                    .publish(
-                                        OutboundItem::blocker(
-                                            format!("project:{pid}"),
-                                            format!(
-                                                "Paused automated next-task dispatch on `{pid}` after {count} consecutive completed builder turns without operator input (loop guard). Click Resume or Feed Now when ready."
-                                            ),
-                                        )
-                                        .with_lane("project")
-                                        .with_project(pid.to_string())
-                                        .with_requires_reply(true)
-                                        .with_title("Auto-Dispatch Loop Guard"),
+                        let guard_decision = if reason.starts_with("builder_error:") {
+                            loop_guard.record_builder_error(&pid, delta_text)
+                        } else if anvil_project_manager::is_agent_settled_reason(reason) {
+                            let active_work_ids: Vec<String> = reg
+                                .project_stack(&pid)
+                                .await
+                                .map(|stack| {
+                                    stack
+                                        .all_active()
+                                        .into_iter()
+                                        .map(|wi| wi.id.to_string())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            loop_guard.record_agent_settled(&pid, &active_work_ids, Instant::now())
+                        } else {
+                            anvil_project_manager::LoopGuardDecision::Allow
+                        };
+                        if let anvil_project_manager::LoopGuardDecision::Trip(trip) = guard_decision
+                        {
+                            let _ = reg.set_builder_paused(&pid, true).await;
+                            let _ = out_bus
+                                .publish(
+                                    OutboundItem::blocker(
+                                        format!("project:{pid}"),
+                                        trip.message(&pid),
                                     )
-                                    .await;
-                                checkpoint_streak.remove(&pid);
-                                continue;
-                            }
+                                    .with_lane("project")
+                                    .with_project(pid.to_string())
+                                    .with_requires_reply(true)
+                                    .with_title(trip.title()),
+                                )
+                                .await;
+                            continue;
                         }
                     }
                     ProjectFloorTrigger::PropertyMissing { .. } => {}
                     ProjectFloorTrigger::BuilderQuestionRequested { .. } => {}
-                    ProjectFloorTrigger::InternalSignal { .. } => {
+                    ProjectFloorTrigger::InternalSignal { signal, .. } => {
                         if let Ok(Some(proj)) = reg.get_project(&pid).await
                             && proj.properties.builder_paused
                         {
                             continue;
                         }
+                        let stack_is_idle = reg
+                            .project_stack(&pid)
+                            .await
+                            .map(|stack| stack.is_idle())
+                            .unwrap_or(false);
+                        loop_guard.record_internal_signal(
+                            &pid,
+                            signal.source_kind,
+                            stack_is_idle,
+                        );
                     }
                 }
                 let org_clone = org.clone();

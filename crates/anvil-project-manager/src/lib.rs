@@ -4,12 +4,17 @@
 //! keeping `anvil-categorizer` (`BurstPipeline`) completely decoupled from `anvil-workers`
 //! and `anvil-tools` with zero circular dependencies.
 
+pub mod loop_guard;
 pub mod manager;
 pub mod process_context;
 pub mod specialist;
 
 pub use anvil_categorizer::{
     ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
+};
+pub use loop_guard::{
+    AutoDispatchLoopGuard, LoopGuardConfig, LoopGuardDecision, LoopGuardTrip,
+    is_agent_settled_reason, is_external_wave_signal,
 };
 pub use manager::{
     FastDispatchOutcome, HarnessProjectOrganizer, PROJECT_FLOOR_SYSTEM_PROMPT_CHARS, PmToolScope,

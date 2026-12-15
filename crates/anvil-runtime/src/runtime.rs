@@ -13330,8 +13330,7 @@ impl AnvilRuntime {
             let rt = self.clone();
             let ev_tx = floor_events_tx.clone();
             tasks.push(tokio::spawn(async move {
-                let mut checkpoint_streak: HashMap<ProjectId, u32> = HashMap::new();
-                let mut builder_error_streak: HashMap<ProjectId, u32> = HashMap::new();
+                let mut loop_guard = anvil_project_manager::AutoDispatchLoopGuard::default();
                 while let Some(trigger) = floor_rx.recv().await {
                     if !rt.leadership.is_writable_leader() {
                         continue;
@@ -13373,8 +13372,7 @@ impl AnvilRuntime {
                     match &trigger {
                         ProjectFloorTrigger::OutsideStackChanged { .. }
                         | ProjectFloorTrigger::UserDirective(_) => {
-                            checkpoint_streak.remove(&pid);
-                            builder_error_streak.remove(&pid);
+                            loop_guard.record_operator_reset(&pid);
                         }
                         ProjectFloorTrigger::ThreadCheckpoint {
                             reason, delta_text, ..
@@ -13389,66 +13387,67 @@ impl AnvilRuntime {
                             {
                                 continue;
                             }
-                            if reason.starts_with("agent_settled") {
-                                builder_error_streak.remove(&pid);
-                            }
-                            if reason.starts_with("builder_error:") {
-                                let count = builder_error_streak.entry(pid.clone()).or_insert(0);
-                                *count += 1;
-                                if *count > 3 {
-                                    let _ = rt.registry().set_builder_paused(&pid, true).await;
-                                    let excerpt: String = delta_text.trim().chars().take(280).collect();
-                                    let _ = rt
-                                        .outbound_bus()
-                                        .publish(
-                                            OutboundItem::blocker(
-                                                format!("project:{pid}"),
-                                                format!(
-                                                    "Paused automated recovery on `{pid}` after {count} consecutive builder runtime errors without operator input.\n\nLatest error:\n{excerpt}"
-                                                ),
-                                            )
-                                            .with_lane("project")
-                                            .with_project(pid.to_string())
-                                            .with_requires_reply(true)
-                                            .with_title("Builder Error Loop Guard"),
+                            let guard_decision = if reason.starts_with("builder_error:") {
+                                loop_guard.record_builder_error(&pid, delta_text)
+                            } else if anvil_project_manager::is_agent_settled_reason(reason) {
+                                let active_work_ids: Vec<String> = rt
+                                    .registry()
+                                    .project_stack(&pid)
+                                    .await
+                                    .map(|stack| {
+                                        stack
+                                            .all_active()
+                                            .into_iter()
+                                            .map(|w| w.id.to_string())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                loop_guard.record_agent_settled(
+                                    &pid,
+                                    &active_work_ids,
+                                    std::time::Instant::now(),
+                                )
+                            } else {
+                                anvil_project_manager::LoopGuardDecision::Allow
+                            };
+                            if let anvil_project_manager::LoopGuardDecision::Trip(trip) =
+                                guard_decision
+                            {
+                                let _ = rt.registry().set_builder_paused(&pid, true).await;
+                                let _ = rt
+                                    .outbound_bus()
+                                    .publish(
+                                        OutboundItem::blocker(
+                                            format!("project:{pid}"),
+                                            trip.message(&pid),
                                         )
-                                        .await;
-                                    builder_error_streak.remove(&pid);
-                                    continue;
-                                }
-                            }
-                            if reason.starts_with("agent_settled") {
-                                let count = checkpoint_streak.entry(pid.clone()).or_insert(0);
-                                *count += 1;
-                                if *count > 4 {
-                                    let _ = rt.registry().set_builder_paused(&pid, true).await;
-                                    let _ = rt
-                                        .outbound_bus()
-                                        .publish(
-                                            OutboundItem::blocker(
-                                                format!("project:{pid}"),
-                                                format!(
-                                                    "Paused automated dispatch on `{pid}` after {count} consecutive turns without operator input (loop guard)."
-                                                ),
-                                            )
-                                            .with_lane("project")
-                                            .with_project(pid.to_string())
-                                            .with_requires_reply(true)
-                                            .with_title("Auto-Dispatch Loop Guard"),
-                                        )
-                                        .await;
-                                    checkpoint_streak.remove(&pid);
-                                    continue;
-                                }
+                                        .with_lane("project")
+                                        .with_project(pid.to_string())
+                                        .with_requires_reply(true)
+                                        .with_title(trip.title()),
+                                    )
+                                    .await;
+                                continue;
                             }
                         }
                         ProjectFloorTrigger::PropertyMissing { .. } => {}
-                        ProjectFloorTrigger::InternalSignal { .. } => {
+                        ProjectFloorTrigger::InternalSignal { signal, .. } => {
                             if let Ok(Some(proj)) = rt.registry().get_project(&pid).await
                                 && proj.properties.builder_paused
                             {
                                 continue;
                             }
+                            let stack_is_idle = rt
+                                .registry()
+                                .project_stack(&pid)
+                                .await
+                                .map(|stack| stack.is_idle())
+                                .unwrap_or(false);
+                            loop_guard.record_internal_signal(
+                                &pid,
+                                signal.source_kind,
+                                stack_is_idle,
+                            );
                         }
                         ProjectFloorTrigger::BuilderQuestionRequested { .. } => {}
                     }
