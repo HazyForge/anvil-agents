@@ -29,7 +29,7 @@ use anvil_categorizer::{
     OutboundComposer, OutboundDelivery, OutboundDestination, OutboundFacts, OutboundItem,
     OutboundKind, OutboundPublisher, ProjectDiscoverer, ProjectDiscoverySource,
     ProjectFloorTrigger, ProjectStackOrganizer, QuestionAnswerWidget, QuestionOptionWidget,
-    QuestionPromptWidget, ResponseSpeaker, RouteAction, StackReceiptVerifier,
+    QuestionPromptWidget, QuotaStrategistAgent, ResponseSpeaker, RouteAction, StackReceiptVerifier,
     StructuredQuestionWidget, SystemOpsAgent, SystemOpsRequest, WorkspaceAdopter,
     build_live_openai_model, build_outbound_instant_model, normalize_building_model_slot,
 };
@@ -46,7 +46,8 @@ use anvil_project_manager::{
 };
 use anvil_projects::{
     AgentProfile, AgentTrigger, ArtifactPurgeSummary, ArtifactRetentionPolicy, ArtifactSourceKind,
-    BUILTIN_MASTER_PAIR_PRESETS, ClusterNodeSummary, ComposableContext, ContextPolicy,
+    BUILTIN_HUMAN_TRIER_PROFILE_ID, BUILTIN_MASTER_PAIR_PRESETS, ClusterNodeSummary,
+    ComposableContext, ContextPolicy,
     GLOBAL_AGENT_SCOPE, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
     InMemoryProjectStore, KnowledgeBase, LeaseAccess, LeaseState, LocalGitLogReader, MarkdownKb,
     MasterHarnessSpec, NewHarnessEvent, NewWorkItem, Project, ProjectArtifact, ProjectEvent,
@@ -77,12 +78,14 @@ use anvil_protocol::{
     PmInboxItemDto, ProfileCatalogDto, ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto,
     ProjectQuotaAllocationInput, ProjectQuotaAllocationInsightDto, ProviderBackoffDto,
     QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto, QuestionPromptSource,
-    QuestionPromptStatus, ReconciliationStrategy, ReconciliationSummaryDto, ReplicatedKbDoc,
+    QuestionPromptStatus, QuotaDispatchMode, QuotaEntropyPosture, QuotaPacingMode,
+    ReconciliationStrategy, ReconciliationSummaryDto, ReplicatedKbDoc,
     ReplyContextDto, RuntimeProfileDto, RuntimeSnapshotDto, StructuredQuestionDto,
     SubscriptionQuotasSnapshot,
     TelemetryThresholdBreach, TelemetryWatchConfig, WireError, WireErrorCode, WorkspaceHostStatus,
     WorkspaceReplicaDto, WorkspaceSyncConflictDto, WorkspaceSyncResolution,
-    compute_project_quota_allocations,
+    compute_project_quota_allocations_with_profiles, effective_weekly_reserve_floor,
+    evaluate_weekly_window_pacing,
 };
 use anvil_workers::{
     BuilderQuestionAnswer, BuilderQuestionItem, BuilderUserInputResolution, CanonicalThreadEvent,
@@ -108,6 +111,7 @@ use crate::event_log::{
 };
 use crate::goal_director::HarnessGoalDirectorAgent;
 use crate::human_trier::{HarnessHumanTrierAgent, RuntimeProjectHumanTrierBridge};
+use crate::quota_strategist::HarnessQuotaStrategistAgent;
 use crate::identity::load_or_create_node_identity;
 use crate::leadership::LeadershipController;
 use crate::mesh::{MeshNetworkAdapter, build_mesh_adapter};
@@ -197,6 +201,7 @@ pub struct AnvilRuntimeOverrides {
     pub discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     pub system_ops: Option<Arc<dyn SystemOpsAgent>>,
     pub goal_director: Option<Arc<dyn GoalDirectorAgent>>,
+    pub quota_strategist: Option<Arc<dyn QuotaStrategistAgent>>,
     pub human_trier: Option<Arc<dyn HumanTrierAgent>>,
     pub mesh_adapter: Option<Arc<dyn MeshNetworkAdapter>>,
     pub ops_authorizer: Option<Arc<dyn OpsCodeAuthorizer>>,
@@ -501,6 +506,7 @@ impl AnvilRuntime {
             overrides.discoverer,
             overrides.system_ops,
             overrides.goal_director,
+            overrides.quota_strategist,
             overrides.human_trier,
             Arc::clone(&history),
             workers.clone(),
@@ -3942,9 +3948,9 @@ impl AnvilRuntime {
                 &owned
             }
         };
-        let floor = self.goal_director_config().reserve_floor_percent;
+        let cfg = self.goal_director_config();
         self.daemon_store
-            .build_daily_usage_analytics(quotas, floor, days)
+            .build_daily_usage_analytics_with_config(quotas, &cfg, days)
             .unwrap_or_else(|_| DailyUsageAnalyticsDto {
                 generated_at: Utc::now(),
                 days: days.clamp(1, 90),
@@ -3958,7 +3964,27 @@ impl AnvilRuntime {
         &self,
         days: u32,
     ) -> Vec<ProjectQuotaAllocationInsightDto> {
+        let analytics = self.daily_usage_analytics(days, None).await;
+        self.project_quota_allocations_with_analytics(days, &analytics)
+            .await
+    }
+
+    async fn project_quota_allocations_with_analytics(
+        &self,
+        days: u32,
+        analytics: &DailyUsageAnalyticsDto,
+    ) -> Vec<ProjectQuotaAllocationInsightDto> {
         let cfg = self.goal_director_config();
+        let cram_urgency = if cfg.pacing_mode == QuotaPacingMode::ResetRatioRamp {
+            analytics
+                .pace_insights
+                .iter()
+                .filter(|p| p.metered && p.is_weekly_reset_window() && p.above_reserve_floor)
+                .map(|p| p.urgency_score)
+                .fold(0.0_f64, f64::max)
+        } else {
+            0.0
+        };
         let projects = self.list_project_overviews().await.unwrap_or_default();
         let usage = self
             .daemon_store
@@ -3984,7 +4010,82 @@ impl AnvilRuntime {
                 }
             })
             .collect();
-        compute_project_quota_allocations(&inputs, &cfg.project_quota_shares, Utc::now())
+        compute_project_quota_allocations_with_profiles(
+            &inputs,
+            &cfg.project_quota_shares,
+            &cfg.project_quota_profiles,
+            cram_urgency,
+            Utc::now(),
+        )
+    }
+
+    /// Compute the effective concurrency ceiling for Quota Strategist dispatches.
+    ///
+    /// Baseline is `cfg.max_concurrent_goal_runs`. During `ResetRatioRamp` cram/final_sprint,
+    /// multiple distinct cramming weekly pools may run in parallel (up to 3 distinct pools) so
+    /// independent paid subscriptions don't serialize behind a single run.
+    pub fn effective_max_concurrent_goal_runs(
+        &self,
+        analytics: &DailyUsageAnalyticsDto,
+        cfg: &GoalDirectorConfigDto,
+    ) -> usize {
+        let base = cfg.max_concurrent_goal_runs.max(1) as usize;
+        if cfg.pacing_mode != QuotaPacingMode::ResetRatioRamp {
+            return base;
+        }
+        let cramming_providers: HashSet<String> = analytics
+            .pace_insights
+            .iter()
+            .filter(|p| {
+                p.metered
+                    && p.is_weekly_reset_window()
+                    && p.above_reserve_floor
+                    && p.urgency_score >= 0.60
+            })
+            .map(|p| p.provider.to_ascii_lowercase())
+            .collect();
+        base.max(cramming_providers.len().min(3))
+    }
+
+    fn window_reserve_floor(
+        w: &anvil_protocol::QuotaWindowDto,
+        cfg: &GoalDirectorConfigDto,
+    ) -> f64 {
+        if w.is_short_burst_window() {
+            cfg.reserve_floor_percent
+        } else if w.is_weekly_reset_window() {
+            effective_weekly_reserve_floor(w.reset_after_secs, cfg)
+        } else {
+            cfg.reserve_floor_percent
+        }
+    }
+
+    fn lowest_window_below_config_reserve_floor<'a>(
+        sub: &'a anvil_protocol::SubscriptionQuotaDto,
+        cfg: &GoalDirectorConfigDto,
+    ) -> Option<&'a anvil_protocol::QuotaWindowDto> {
+        sub.windows
+            .iter()
+            .filter(|w| w.metered && w.remaining_percent < Self::window_reserve_floor(w, cfg))
+            .min_by(|a, b| a.remaining_percent.total_cmp(&b.remaining_percent))
+    }
+
+    fn sub_has_consumable_headroom_for_config(
+        sub: &anvil_protocol::SubscriptionQuotaDto,
+        cfg: &GoalDirectorConfigDto,
+    ) -> bool {
+        if sub.status != "ok" || sub.windows.is_empty() {
+            return false;
+        }
+        if Self::lowest_window_below_config_reserve_floor(sub, cfg).is_some() {
+            return false;
+        }
+        sub.windows.iter().any(|w| {
+            (w.metered
+                && w.is_weekly_reset_window()
+                && w.remaining_percent >= Self::window_reserve_floor(w, cfg))
+                || (!w.metered && w.remaining_percent > 0.0)
+        })
     }
 
     pub async fn goal_director_overview(&self, days: u32) -> GoalDirectorOverviewDto {
@@ -3992,7 +4093,9 @@ impl AnvilRuntime {
         let goals = self.daemon_store.list_global_goals().unwrap_or_default();
         let dispatches = self.daemon_store.list_goal_dispatches(50).unwrap_or_default();
         let analytics = self.daily_usage_analytics(days, None).await;
-        let project_allocations = self.project_quota_allocations(days).await;
+        let project_allocations = self
+            .project_quota_allocations_with_analytics(days, &analytics)
+            .await;
         let (cluster_idle, idle_secs, active_builders_count) = self.cluster_idle_snapshot().await;
         GoalDirectorOverviewDto {
             config,
@@ -4006,7 +4109,7 @@ impl AnvilRuntime {
         }
     }
 
-    /// Canonical `GoalDirectorAgent` resolver shared by the chat pipeline and autonomous sweep loop.
+    /// Canonical `GoalDirectorAgent` resolver shared by the chat pipeline.
     fn resolve_goal_director_agent(&self) -> Option<Arc<dyn GoalDirectorAgent>> {
         self.ai_components.goal_director.clone().or_else(|| {
             self.resolve_live_goal_director_harness()
@@ -4026,6 +4129,33 @@ impl AnvilRuntime {
             .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
             .map(|model| {
                 let mut agent = HarnessGoalDirectorAgent::new(model, self.clone());
+                if let Some(ref bm) = self.ai_components.building_models {
+                    agent = agent.with_building_models(bm.clone());
+                }
+                Arc::new(agent)
+            })
+    }
+
+    /// Canonical `QuotaStrategistAgent` resolver shared by the chat pipeline and autonomous quota sweep loop.
+    fn resolve_quota_strategist_agent(&self) -> Option<Arc<dyn QuotaStrategistAgent>> {
+        self.ai_components.quota_strategist.clone().or_else(|| {
+            self.resolve_live_quota_strategist_harness()
+                .map(|a| a as Arc<dyn QuotaStrategistAgent>)
+        })
+    }
+
+    fn resolve_live_quota_strategist_harness(
+        &self,
+    ) -> Option<Arc<HarnessQuotaStrategistAgent<harness::prelude::FallbackModel>>> {
+        if !self.enable_live_llm {
+            return None;
+        }
+        self.ai_components
+            .shared_model
+            .clone()
+            .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
+            .map(|model| {
+                let mut agent = HarnessQuotaStrategistAgent::new(model, self.clone());
                 if let Some(ref bm) = self.ai_components.building_models {
                     agent = agent.with_building_models(bm.clone());
                 }
@@ -4053,7 +4183,7 @@ impl AnvilRuntime {
         })
     }
 
-    /// Stage a concrete Global Goal dispatch (with pre-flight veto countdown, proposal wait, or immediate run).
+    /// Stage a concrete Global Goal dispatch (compatibility entrypoint for `PmReviewBrief`).
     #[allow(clippy::too_many_arguments)]
     pub async fn stage_goal_dispatch(
         &self,
@@ -4067,6 +4197,43 @@ impl AnvilRuntime {
         required_model: Option<String>,
         rationale: String,
         veto_window_secs_override: Option<u64>,
+    ) -> Result<GoalDispatchDto> {
+        self.stage_quota_dispatch(
+            goal_id,
+            project_id,
+            title,
+            prompt,
+            provider,
+            window_id,
+            required_harness,
+            required_model,
+            rationale,
+            veto_window_secs_override,
+            QuotaDispatchMode::PmReviewBrief,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Stage a Quota Strategist dispatch (`qa_pass`, `specialist_run`, or `pm_review_brief`)
+    /// pinned to an expiring weekly subscription pool with pre-flight veto/approval controls.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_quota_dispatch(
+        &self,
+        goal_id: String,
+        project_id: String,
+        title: String,
+        prompt: String,
+        provider: String,
+        window_id: Option<String>,
+        required_harness: String,
+        required_model: Option<String>,
+        rationale: String,
+        veto_window_secs_override: Option<u64>,
+        dispatch_mode: QuotaDispatchMode,
+        target_agent_profile_id: Option<String>,
+        entropy_posture_override: Option<QuotaEntropyPosture>,
     ) -> Result<GoalDispatchDto> {
         let mut goal = self
             .daemon_store
@@ -4116,7 +4283,82 @@ impl AnvilRuntime {
             }
         }
 
+        // Validate target Agent Hall profile when staging direct `qa_pass` or `specialist_run`.
+        let resolved_profile_id: Option<String> = match dispatch_mode {
+            QuotaDispatchMode::PmReviewBrief => None,
+            QuotaDispatchMode::QaPass => {
+                let requested = target_agent_profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(BUILTIN_HUMAN_TRIER_PROFILE_ID);
+                let prof = self
+                    .registry()
+                    .get_agent_profile(&pid, requested)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                    .ok_or_else(|| {
+                        RuntimeError::NotFound(format!(
+                            "Human Trier profile `{requested}` is not registered for project `{pid}`"
+                        ))
+                    })?;
+                if !prof.enabled {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "Human Trier profile `{}` is currently paused/disabled",
+                        prof.id
+                    )));
+                }
+                if !prof.is_human_trier() {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "Agent profile `{}` has kind `{}` (expected `human_trier` for `qa_pass`; use `specialist_run` instead)",
+                        prof.id,
+                        prof.agent_kind.as_str()
+                    )));
+                }
+                Some(prof.id)
+            }
+            QuotaDispatchMode::SpecialistRun => {
+                let requested = target_agent_profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        RuntimeError::InvalidArgument(
+                            "target_agent_profile_id is required when dispatch_mode is `specialist_run`"
+                                .to_string(),
+                        )
+                    })?;
+                let prof = self
+                    .registry()
+                    .get_agent_profile(&pid, requested)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                    .ok_or_else(|| {
+                        RuntimeError::NotFound(format!(
+                            "Agent profile `{requested}` is not registered for project `{pid}`"
+                        ))
+                    })?;
+                if !prof.enabled {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "Agent profile `{}` is currently paused/disabled",
+                        prof.id
+                    )));
+                }
+                if prof.is_human_trier() {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "Agent profile `{}` is a `human_trier` QA persona — use `dispatch_mode=\"qa_pass\"`",
+                        prof.id
+                    )));
+                }
+                Some(prof.id)
+            }
+        };
+
         let cfg = self.goal_director_config();
+        let quotas = self.inspect_subscription_quotas(false).await;
+        let analytics = self.daily_usage_analytics(7, Some(&quotas)).await;
+        let effective_max_concurrent = self.effective_max_concurrent_goal_runs(&analytics, &cfg);
+
         // ANV-06: Deduplicate pending/active dispatches for the same (goal, project) and honor concurrency cap.
         let active_or_pending = self.daemon_store.active_or_pending_goal_dispatches()?;
         if let Some(existing) = active_or_pending
@@ -4135,13 +4377,11 @@ impl AnvilRuntime {
             .iter()
             .filter(|d| matches!(d.status, GoalDispatchStatus::Dispatched))
             .count();
-        if in_flight_count >= cfg.max_concurrent_goal_runs.max(1) as usize {
+        if in_flight_count >= effective_max_concurrent {
             return Err(RuntimeError::Conflict(format!(
-                "max concurrent goal runs ({}) already active",
-                cfg.max_concurrent_goal_runs.max(1)
+                "max concurrent quota runs ({effective_max_concurrent}) already active"
             )));
         }
-        let quotas = self.inspect_subscription_quotas(false).await;
         let matching_sub = quotas
             .subscriptions
             .iter()
@@ -4181,17 +4421,18 @@ impl AnvilRuntime {
             )));
         }
         if let Some(sub) = matching_sub
-            && let Some(depleted) = sub.lowest_window_below_reserve_floor(cfg.reserve_floor_percent)
+            && let Some(depleted) = Self::lowest_window_below_config_reserve_floor(sub, &cfg)
         {
+            let floor_used = Self::window_reserve_floor(depleted, &cfg);
             if depleted.is_short_burst_window() {
                 return Err(RuntimeError::InvalidArgument(format!(
                     "provider `{provider}` short-window rate limit `{}` is running low at {:.1}% remaining (below reserve floor {:.1}%) — switch to another provider",
-                    depleted.id, depleted.remaining_percent, cfg.reserve_floor_percent
+                    depleted.id, depleted.remaining_percent, floor_used
                 )));
             }
             return Err(RuntimeError::InvalidArgument(format!(
-                "provider `{provider}` window `{}` is at {:.1}% remaining (below reserve floor {:.1}%)",
-                depleted.id, depleted.remaining_percent, cfg.reserve_floor_percent
+                "provider `{provider}` window `{}` is at {:.1}% remaining (below effective reserve floor {:.1}%)",
+                depleted.id, depleted.remaining_percent, floor_used
             )));
         }
 
@@ -4217,6 +4458,30 @@ impl AnvilRuntime {
                 norm_model = Some("google-ai-ultra/gemini-4-hydrogen".to_string());
             }
         }
+
+        let matching_pace = analytics.pace_insights.iter().find(|p| {
+            p.provider.eq_ignore_ascii_case(&provider)
+                && (matching_window.is_none()
+                    || matching_window.is_some_and(|w| w.id == p.window_id))
+        });
+        let computed_assessment = matching_window
+            .filter(|w| w.metered && w.is_weekly_reset_window())
+            .map(|w| {
+                evaluate_weekly_window_pacing(
+                    w.remaining_percent,
+                    w.reset_after_secs,
+                    matching_pace.map(|p| p.today_burn_percent).unwrap_or(0.0),
+                    &cfg,
+                )
+            });
+        let urgency_score = matching_pace
+            .map(|p| p.urgency_score)
+            .or_else(|| computed_assessment.as_ref().map(|a| a.urgency_score));
+        let raw_entropy = entropy_posture_override
+            .or_else(|| matching_pace.map(|p| p.recommended_entropy))
+            .or_else(|| computed_assessment.as_ref().map(|a| a.recommended_entropy))
+            .unwrap_or(QuotaEntropyPosture::Balanced);
+        let entropy_posture = raw_entropy.min(cfg.entropy_ceiling);
 
         let now = Utc::now();
         let veto_secs = veto_window_secs_override
@@ -4256,6 +4521,12 @@ impl AnvilRuntime {
             work_item_id: None,
             remaining_percent_at_plan: matching_window.filter(|w| w.metered).map(|w| w.remaining_percent),
             reset_after_secs_at_plan: matching_window.and_then(|w| w.reset_after_secs),
+            pacing_mode: Some(cfg.pacing_mode),
+            urgency_score,
+            entropy_posture: Some(entropy_posture),
+            pm_outcome: None,
+            dispatch_mode,
+            target_agent_profile_id: resolved_profile_id,
         };
 
         self.daemon_store.upsert_goal_dispatch(&dispatch)?;
@@ -4267,7 +4538,13 @@ impl AnvilRuntime {
             provider: Some(dispatch.provider.clone()),
             harness: Some(dispatch.required_harness.clone()),
             model: dispatch.required_model.clone(),
-            summary: format!("Staged `{}` on `{}` ({})", dispatch.title, dispatch.project_id, dispatch.rationale),
+            summary: format!(
+                "Staged [{}] `{}` on `{}` ({})",
+                dispatch.dispatch_mode.as_str(),
+                dispatch.title,
+                dispatch.project_id,
+                dispatch.rationale
+            ),
         });
         let saved_goal = self.daemon_store.upsert_global_goal(goal)?;
         let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved_goal });
@@ -4296,24 +4573,49 @@ impl AnvilRuntime {
             (Some(r), None) => format!("{} ({r})", dispatch.provider),
             _ => dispatch.provider.clone(),
         };
+        let mode_label = match dispatch.dispatch_mode {
+            QuotaDispatchMode::QaPass => format!(
+                "QA Pass (`{}` -> PM decides fixes)",
+                dispatch
+                    .target_agent_profile_id
+                    .as_deref()
+                    .unwrap_or(BUILTIN_HUMAN_TRIER_PROFILE_ID)
+            ),
+            QuotaDispatchMode::SpecialistRun => format!(
+                "Specialist (`{}` -> findings to PM)",
+                dispatch
+                    .target_agent_profile_id
+                    .as_deref()
+                    .unwrap_or("specialist")
+            ),
+            QuotaDispatchMode::PmReviewBrief => "PM Review Brief".to_string(),
+        };
+        let entropy_suffix = dispatch
+            .entropy_posture
+            .map(|e| format!(" · {} posture", e.as_str()))
+            .unwrap_or_default();
         let countdown_str = format_short_duration_secs(veto_secs);
         let headline = match dispatch.status {
             GoalDispatchStatus::PendingVeto => format!(
-                "Goal Director is about to run **{}** on `{}` in **{}** using `{}` ({}) for Global Goal **{}**. Reason: {} — Reply \"stop\" or click Stop to cancel, or Run Now to start immediately.",
+                "Quota Strategist is about to run **{}** [{}] on `{}` in **{}** using `{}` ({}{}) for Global Goal **{}**. Reason: {} — Reply \"stop\" or click Stop to cancel, or Run Now to start immediately.",
                 dispatch.title,
+                mode_label,
                 dispatch.project_id,
                 countdown_str,
                 dispatch.required_harness,
                 quota_clause,
+                entropy_suffix,
                 dispatch.goal_title,
                 dispatch.rationale,
             ),
             _ => format!(
-                "Goal Director proposes running **{}** on `{}` using `{}` ({}) for Global Goal **{}**. Reason: {} — Click Run Now or reply \"run it\" to approve, or \"stop\" to dismiss.",
+                "Quota Strategist proposes running **{}** [{}] on `{}` using `{}` ({}{}) for Global Goal **{}**. Reason: {} — Click Run Now or reply \"run it\" to approve, or \"stop\" to dismiss.",
                 dispatch.title,
+                mode_label,
                 dispatch.project_id,
                 dispatch.required_harness,
                 quota_clause,
+                entropy_suffix,
                 dispatch.goal_title,
                 dispatch.rationale,
             ),
@@ -4336,12 +4638,12 @@ impl AnvilRuntime {
         });
 
         let facts = OutboundFacts::default()
-            .with_subject(format!("Goal Director Pre-Flight: {}", dispatch.title))
+            .with_subject(format!("Quota Strategist Pre-Flight: {}", dispatch.title))
             .with_fact(headline.clone());
-        let item = OutboundItem::progress_report("goal_director:pre_flight", headline)
-            .with_lane("goal_director")
+        let item = OutboundItem::progress_report("quota_strategist:pre_flight", headline)
+            .with_lane("quota_strategist")
             .with_project(dispatch.project_id.clone())
-            .with_title(format!("Goal Director: {}", dispatch.title))
+            .with_title(format!("Quota Strategist: {}", dispatch.title))
             .with_facts(facts)
             .with_widget(widget)
             .with_batchable(false);
@@ -4494,7 +4796,9 @@ impl AnvilRuntime {
         let pid = ProjectId::new(latest.project_id.clone());
 
         if !manual_override {
-            // Re-verify project is still idle unless allow_busy_projects is enabled.
+            let proj_profile = cfg.profile_for_project(pid.as_str());
+            // Re-verify project is still eligible unless allow_busy_projects is enabled.
+            // Direct read-only QA / research specialist runs don't collide with queued coding items!
             if let Ok(Some(snap)) = self.registry().project_snapshot(&pid).await {
                 if snap.project.properties.builder_paused {
                     return self
@@ -4504,7 +4808,13 @@ impl AnvilRuntime {
                         )
                         .await;
                 }
-                if !cfg.allow_busy_projects && snap.stack.active.is_some() {
+                let coding_busy = snap.stack.active.is_some();
+                let blocked_by_busy = if latest.dispatch_mode.is_direct_agent_pass() {
+                    !cfg.allow_busy_projects && coding_busy && !proj_profile.allow_specialist_when_queued
+                } else {
+                    !cfg.allow_busy_projects && coding_busy
+                };
+                if blocked_by_busy {
                     return self
                         .mark_goal_dispatch_skipped(
                             latest,
@@ -4514,25 +4824,26 @@ impl AnvilRuntime {
                         .await;
                 }
             }
-            // Re-verify ALL metered windows on this provider remain above the reserve floor
-            // (so a healthy 5h window never bypasses a depleted weekly window).
+            // Re-verify ALL metered windows on this provider remain above their effective floor
+            // (5h burst guards ALWAYS keep the full untapered reserve_floor_percent).
             let quotas = self.inspect_subscription_quotas(false).await;
             if let Some(sub) = quotas
                 .subscriptions
                 .iter()
                 .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&latest.provider))
                 && let Some(depleted) =
-                    sub.lowest_window_below_reserve_floor(cfg.reserve_floor_percent)
+                    Self::lowest_window_below_config_reserve_floor(sub, &cfg)
             {
+                let floor_used = Self::window_reserve_floor(depleted, &cfg);
                 let skip_msg = if depleted.is_short_burst_window() {
                     format!(
                         "Provider `{}` short-window rate limit `{}` dropped to {:.1}% remaining (below {:.1}% reserve floor) — switch to another provider",
-                        latest.provider, depleted.id, depleted.remaining_percent, cfg.reserve_floor_percent
+                        latest.provider, depleted.id, depleted.remaining_percent, floor_used
                     )
                 } else {
                     format!(
-                        "Provider `{}` window `{}` dropped to {:.1}% remaining (below {:.1}% reserve floor)",
-                        latest.provider, depleted.id, depleted.remaining_percent, cfg.reserve_floor_percent
+                        "Provider `{}` window `{}` dropped to {:.1}% remaining (below {:.1}% effective reserve floor)",
+                        latest.provider, depleted.id, depleted.remaining_percent, floor_used
                     )
                 };
                 return self.mark_goal_dispatch_skipped(latest, skip_msg).await;
@@ -4584,55 +4895,118 @@ impl AnvilRuntime {
             }
         };
 
-        let packet_summary = format!(
-            "[Global Goal: {} ({}) | Dispatch: {}]\n\
-             Task: {}\n\
-             Quota context: {} -> harness `{}`{}\n\
-             Rationale: {}\n\n\
-             Directive:\n{}\n\n\
-             Include `[goal_dispatch:{}]` in the work item prompt so completion automatically updates the Global Goal ledger.",
-            dispatch.goal_title,
-            dispatch.goal_id,
-            dispatch.id,
-            dispatch.title,
-            dispatch.provider,
-            dispatch.required_harness,
-            dispatch
-                .required_model
-                .as_deref()
-                .map(|m| format!(" (model `{m}`)"))
-                .unwrap_or_default(),
-            dispatch.rationale,
-            dispatch.prompt,
-            dispatch.id,
-        );
-        let mut packet = ProjectSignalPacket::new(
-            signal_id.clone(),
-            pid.clone(),
-            ProjectSignalSourceKind::GoalDirector,
-            dispatch.goal_id.clone(),
-            format!("Goal Director: {}", dispatch.goal_title),
-            "goal_director_quota_dispatch",
-            packet_summary,
-        );
-        packet.required_harness = Some(dispatch.required_harness.clone());
-        packet.required_model = dispatch.required_model.clone();
+        match dispatch.dispatch_mode {
+            QuotaDispatchMode::QaPass | QuotaDispatchMode::SpecialistRun => {
+                // Direct QA (`Human Trier`) or read-only Agent Hall specialist execution:
+                // runs on the pinned expiring harness/model FIRST, then docks its structured
+                // results straight onto the target Project Manager's Docking Pad so the PM acts or asks!
+                let profile_id = dispatch
+                    .target_agent_profile_id
+                    .clone()
+                    .unwrap_or_else(|| BUILTIN_HUMAN_TRIER_PROFILE_ID.to_string());
+                let trigger_reason = match dispatch.dispatch_mode {
+                    QuotaDispatchMode::QaPass => "quota_strategist:qa_pass",
+                    QuotaDispatchMode::SpecialistRun => "quota_strategist:specialist_run",
+                    QuotaDispatchMode::PmReviewBrief => "quota_strategist:pm_review_brief",
+                };
+                let profile_meta = self
+                    .registry()
+                    .get_agent_profile(&pid, &profile_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let thoroughness_note = match dispatch.entropy_posture {
+                    Some(QuotaEntropyPosture::Liberal) => {
+                        "Thoroughness: exploratory & wide-ranging — probe edge cases, deeper paths, and novel angles thoroughly."
+                    }
+                    Some(QuotaEntropyPosture::Focused) => {
+                        "Thoroughness: focused & surgical — keep scope tight, verifiable, and high-precision."
+                    }
+                    _ => "Thoroughness: balanced — thorough and structured.",
+                };
+                let clean_context_prompt = format!(
+                    "[Global Goal: {}]\n\
+                     Focus: {}\n\
+                     {thoroughness_note}\n\n\
+                     {}\n",
+                    dispatch.goal_title, dispatch.title, dispatch.prompt,
+                );
+                let wake_req = AgentWakeRequest {
+                    wake_id: signal_id.clone(),
+                    source_kind: ProjectSignalSourceKind::QuotaStrategist.as_str().to_string(),
+                    source_id: dispatch.id.clone(),
+                    source_label: format!("Quota Strategist · {}", dispatch.goal_title),
+                    project_id: pid.clone(),
+                    profile_id: profile_id.clone(),
+                    trigger_reason: trigger_reason.to_string(),
+                    context_prompt: clean_context_prompt,
+                    completed_work_ids: Vec::new(),
+                    required_harness: Some(dispatch.required_harness.clone()),
+                    required_model: dispatch.required_model.clone(),
+                    skills: profile_meta
+                        .as_ref()
+                        .map(|p| p.skills.clone())
+                        .unwrap_or_default(),
+                    target_url: profile_meta.as_ref().and_then(|p| p.target_url.clone()),
+                    launch_hint: profile_meta.as_ref().and_then(|p| p.launch_hint.clone()),
+                    target_node: None,
+                };
+                let _ = self.agent_wake_tx().send(wake_req);
+            }
+            QuotaDispatchMode::PmReviewBrief => {
+                // Plain-English, quota-math-free goal brief sent to the Project Manager so the PM
+                // decides the exact coding/review slice (or defers) without learning quota math.
+                let thoroughness_note = match dispatch.entropy_posture {
+                    Some(QuotaEntropyPosture::Liberal) => {
+                        "Suggested depth: deep & exploratory (multi-file / multi-angle review, edge-case hunting, or comprehensive verification)."
+                    }
+                    Some(QuotaEntropyPosture::Focused) => {
+                        "Suggested depth: focused & surgical (tightly bounded single-module review or targeted check)."
+                    }
+                    _ => "Suggested depth: balanced granular review.",
+                };
+                let packet_summary = format!(
+                    "[Global Goal: {} ({}) | Dispatch: {}]\n\
+                     Focus: {}\n\
+                     {thoroughness_note}\n\n\
+                     Brief:\n{}\n\n\
+                     Include `[goal_dispatch:{}]` in any queued work item prompt so completion automatically updates the Global Goal ledger.",
+                    dispatch.goal_title,
+                    dispatch.goal_id,
+                    dispatch.id,
+                    dispatch.title,
+                    dispatch.prompt,
+                    dispatch.id,
+                );
+                let mut packet = ProjectSignalPacket::new(
+                    signal_id.clone(),
+                    pid.clone(),
+                    ProjectSignalSourceKind::QuotaStrategist,
+                    dispatch.goal_id.clone(),
+                    format!("Quota Strategist: {}", dispatch.goal_title),
+                    "quota_strategist_review_brief",
+                    packet_summary,
+                );
+                packet.required_harness = Some(dispatch.required_harness.clone());
+                packet.required_model = dispatch.required_model.clone();
 
-        let _ = self.emit_event(DaemonEvent::ProjectSignalEmitted {
-            signal_id: signal_id.clone(),
-            project_id: dispatch.project_id.clone(),
-            source_kind: ProjectSignalSourceKind::GoalDirector.as_str().to_string(),
-            source_id: dispatch.goal_id.clone(),
-            source_label: format!("Goal Director: {}", dispatch.goal_title),
-            trigger_reason: "goal_director_quota_dispatch".to_string(),
-            summary: format!("{} ({})", dispatch.title, dispatch.required_harness),
-            completed_work_ids: Vec::new(),
-            proposed_work_titles: vec![dispatch.title.clone()],
-        });
-        let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-            project_id: pid,
-            signal: Box::new(packet),
-        });
+                let _ = self.emit_event(DaemonEvent::ProjectSignalEmitted {
+                    signal_id: signal_id.clone(),
+                    project_id: dispatch.project_id.clone(),
+                    source_kind: ProjectSignalSourceKind::QuotaStrategist.as_str().to_string(),
+                    source_id: dispatch.goal_id.clone(),
+                    source_label: format!("Quota Strategist: {}", dispatch.goal_title),
+                    trigger_reason: "quota_strategist_review_brief".to_string(),
+                    summary: format!("{} ({})", dispatch.title, dispatch.required_harness),
+                    completed_work_ids: Vec::new(),
+                    proposed_work_titles: vec![dispatch.title.clone()],
+                });
+                let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                    project_id: pid,
+                    signal: Box::new(packet),
+                });
+            }
+        }
         let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
             dispatch: dispatch.clone(),
         });
@@ -4640,6 +5014,23 @@ impl AnvilRuntime {
         if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
             goal.dispatch_count = goal.dispatch_count.saturating_add(1);
             goal.last_dispatched_at = Some(now);
+            let mode_note = match dispatch.dispatch_mode {
+                QuotaDispatchMode::QaPass => format!(
+                    "QA pass `{}`",
+                    dispatch
+                        .target_agent_profile_id
+                        .as_deref()
+                        .unwrap_or(BUILTIN_HUMAN_TRIER_PROFILE_ID)
+                ),
+                QuotaDispatchMode::SpecialistRun => format!(
+                    "specialist `{}`",
+                    dispatch
+                        .target_agent_profile_id
+                        .as_deref()
+                        .unwrap_or("specialist")
+                ),
+                QuotaDispatchMode::PmReviewBrief => "PM review brief".to_string(),
+            };
             goal.push_note(GoalProgressNoteDto {
                 id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
                 timestamp: now,
@@ -4649,8 +5040,8 @@ impl AnvilRuntime {
                 harness: Some(dispatch.required_harness.clone()),
                 model: dispatch.required_model.clone(),
                 summary: format!(
-                    "Dispatched `{}` to `{}` via `{}`",
-                    dispatch.title, dispatch.project_id, dispatch.required_harness
+                    "Dispatched {} `{}` to `{}` via `{}`",
+                    mode_note, dispatch.title, dispatch.project_id, dispatch.required_harness
                 ),
             });
             if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
@@ -4788,7 +5179,144 @@ impl AnvilRuntime {
         }
     }
 
-    /// Reconcile any `Dispatched` Goal Director runs whose work item already finished or that have
+    /// Reconcile a `Dispatched` Quota Strategist `qa_pass` or `specialist_run` directly when the
+    /// Human Trier or Agent Hall specialist completes and docks its results at the PM's Docking Pad.
+    async fn reconcile_goal_dispatch_from_agent_wake(
+        &self,
+        dispatch_id: &str,
+        succeeded: bool,
+        pm_outcome: &str,
+        summary: &str,
+    ) {
+        let Ok(Some(mut dispatch)) = self.daemon_store.get_goal_dispatch(dispatch_id) else {
+            return;
+        };
+        if dispatch.status != GoalDispatchStatus::Dispatched {
+            return;
+        }
+        let now = Utc::now();
+        dispatch.status = if succeeded {
+            GoalDispatchStatus::Completed
+        } else {
+            GoalDispatchStatus::Failed
+        };
+        dispatch.resolved_at = Some(now);
+        dispatch.pm_outcome = Some(pm_outcome.to_string());
+        let clipped: String = summary.trim().chars().take(280).collect();
+        dispatch.resolution_note = Some(if clipped.is_empty() {
+            if succeeded {
+                format!("Completed {} and delivered results to PM", dispatch.dispatch_mode.as_str())
+            } else {
+                format!("{} failed before delivering results to PM", dispatch.dispatch_mode.as_str())
+            }
+        } else {
+            clipped.clone()
+        });
+        let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
+        let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+            dispatch: dispatch.clone(),
+        });
+
+        if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
+            if succeeded {
+                goal.completed_count = goal.completed_count.saturating_add(1);
+            }
+            goal.push_note(GoalProgressNoteDto {
+                id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                timestamp: now,
+                kind: if succeeded { "completed" } else { "failed" }.to_string(),
+                project_id: Some(dispatch.project_id.clone()),
+                provider: Some(dispatch.provider.clone()),
+                harness: Some(dispatch.required_harness.clone()),
+                model: dispatch.required_model.clone(),
+                summary: format!(
+                    "{} [{}] `{}` on `{}`{}",
+                    if succeeded { "Completed" } else { "Failed" },
+                    dispatch.dispatch_mode.as_str(),
+                    dispatch.title,
+                    dispatch.project_id,
+                    if clipped.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {clipped}")
+                    }
+                ),
+            });
+            if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
+                let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
+            }
+        }
+    }
+
+    /// Reconcile a `pm_review_brief` Quota Strategist dispatch immediately after the target PM turn
+    /// finishes — catching clean PM deferrals (`DEFERRED_BY_PM:`) and synchronous PM-side specialist
+    /// invocations without waiting for the stale timeout!
+    async fn reconcile_goal_dispatch_after_pm_turn(
+        &self,
+        dispatch_id: &str,
+        project_id: &ProjectId,
+        outcome: std::result::Result<
+            Option<anvil_categorizer::ProjectOrganizerOutput>,
+            anvil_categorizer::CategorizerError,
+        >,
+    ) {
+        let Ok(Some(mut dispatch)) = self.daemon_store.get_goal_dispatch(dispatch_id) else {
+            return;
+        };
+        if dispatch.status != GoalDispatchStatus::Dispatched {
+            return;
+        }
+        // If a coding builder or work item matching this dispatch is now active/queued, let normal
+        // work-item completion reconcile it asynchronously.
+        if let Ok(Some(snap)) = self.registry().project_snapshot(project_id).await {
+            let tag = format!("[goal_dispatch:{}]", dispatch.id);
+            let matches_wi = |wi: &WorkItem| {
+                wi.prompt.contains(&tag)
+                    || wi.prompt.contains(&dispatch.id)
+                    || wi.title.eq_ignore_ascii_case(&dispatch.title)
+            };
+            if snap.stack.active.as_ref().is_some_and(&matches_wi)
+                || snap.stack.queued.iter().any(&matches_wi)
+            {
+                if dispatch.pm_outcome.is_none() {
+                    dispatch.pm_outcome = Some("accepted_builder".to_string());
+                    let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
+                    let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated { dispatch });
+                }
+                return;
+            }
+        }
+        let Ok(Some(out)) = outcome else {
+            return;
+        };
+        let summary_trimmed = out.summary.trim();
+        let upper = summary_trimmed.to_ascii_uppercase();
+        if upper.contains("DEFERRED_BY_PM:") || out.tool_calls_executed == 0 {
+            let note = summary_trimmed
+                .strip_prefix("DEFERRED_BY_PM:")
+                .or_else(|| summary_trimmed.strip_prefix("deferred_by_pm:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if summary_trimmed.is_empty() {
+                    "Project Manager deferred review brief"
+                } else {
+                    summary_trimmed
+                })
+                .to_string();
+            dispatch.pm_outcome = Some("deferred_by_pm".to_string());
+            let _ = self.mark_goal_dispatch_skipped(dispatch, note).await;
+        } else {
+            // PM executed tool(s) synchronously (e.g. `invoke_agent` / KB review) without leaving
+            // an open coding work item -> mark completed immediately!
+            self.reconcile_goal_dispatch_from_agent_wake(
+                dispatch_id,
+                true,
+                "accepted_specialist",
+                summary_trimmed,
+            )
+            .await;
+        }
+    }
     /// been stalled/blocked with no active builder on the target project (e.g. login/auth blocker
     /// rolled the lease back to `Queued`), so a blocked dispatch never deadlocks the autopilot.
     pub async fn reconcile_stale_or_blocked_goal_dispatches(&self) -> usize {
@@ -4855,10 +5383,42 @@ impl AnvilRuntime {
         active_handoffs: &[anvil_protocol::BrowserHandoffSessionDto],
     ) -> Option<(GoalDispatchStatus, Option<String>, String)> {
         const STALLED_NO_BUILDER_GRACE_SECS: i64 = 300;
+        const DIRECT_AGENT_PASS_GRACE_SECS: i64 = 1800;
         const HARD_MAX_DISPATCH_SECS: i64 = 7200;
 
         let started_at = dispatch.dispatched_at.unwrap_or(dispatch.created_at);
         let elapsed_secs = now.signed_duration_since(started_at).num_seconds().max(0);
+        if dispatch.dispatch_mode.is_direct_agent_pass() {
+            if elapsed_secs >= HARD_MAX_DISPATCH_SECS {
+                return Some((
+                    GoalDispatchStatus::Failed,
+                    dispatch.work_item_id.clone(),
+                    format!(
+                        "Direct {} timed out after {}m without completing",
+                        dispatch.dispatch_mode.as_str(),
+                        elapsed_secs / 60
+                    ),
+                ));
+            }
+            if elapsed_secs >= DIRECT_AGENT_PASS_GRACE_SECS {
+                // Only reap if past 30m and no active handoff is waiting for user.
+                let waiting_handoff = active_handoffs.iter().any(|h| {
+                    h.status == anvil_protocol::BrowserHandoffStatus::WaitingForUser
+                });
+                if !waiting_handoff {
+                    return Some((
+                        GoalDispatchStatus::Failed,
+                        dispatch.work_item_id.clone(),
+                        format!(
+                            "Direct {} did not report completion after {}m; releasing Quota Strategist slot",
+                            dispatch.dispatch_mode.as_str(),
+                            elapsed_secs / 60
+                        ),
+                    ));
+                }
+            }
+            return None;
+        }
         let pid = ProjectId::new(dispatch.project_id.clone());
         let snap = self.registry().project_snapshot(&pid).await.ok().flatten();
 
@@ -4948,7 +5508,7 @@ impl AnvilRuntime {
         terminal
     }
 
-    /// Run one Goal Director evaluation sweep (zero-LLM pre-gate unless `force=true`, then live Goal Director AI).
+    /// Run one Quota Strategist evaluation sweep (zero-LLM pre-gate unless `force=true`, then live Quota Strategist AI).
     pub async fn trigger_goal_director_sweep(
         &self,
         reason: &str,
@@ -4958,7 +5518,7 @@ impl AnvilRuntime {
         let Ok(_guard) = self.goal_sweep_lock.try_lock() else {
             return Ok(json!({
                 "ran": false,
-                "reason": "Goal Director sweep already in progress",
+                "reason": "Quota Strategist sweep already in progress",
             }));
         };
 
@@ -4977,20 +5537,41 @@ impl AnvilRuntime {
 
         let _ = self.reconcile_stale_or_blocked_goal_dispatches().await;
 
+        // Refresh quotas so daily usage history, live reset countdowns, and cram concurrency are fresh.
+        let quotas = self.inspect_subscription_quotas(true).await;
+        let analytics = self.daily_usage_analytics(7, Some(&quotas)).await;
+        let effective_max_concurrent = self.effective_max_concurrent_goal_runs(&analytics, &cfg);
+
         let in_flight = self.daemon_store.active_or_pending_goal_dispatches()?;
-        if !force && in_flight.len() >= cfg.max_concurrent_goal_runs as usize {
+        if !force && in_flight.len() >= effective_max_concurrent {
             return Ok(json!({
                 "ran": false,
                 "reason": format!(
-                    "Already at max_concurrent_goal_runs ({}/{})",
+                    "Already at effective max_concurrent_goal_runs ({}/{})",
                     in_flight.len(),
-                    cfg.max_concurrent_goal_runs
+                    effective_max_concurrent
                 ),
             }));
         }
 
         let (cluster_idle, idle_secs, active_builders) = self.cluster_idle_snapshot().await;
-        if !force && !cluster_idle && !cfg.allow_busy_projects {
+        // Even if coding items are queued on some projects, non-paused projects with
+        // `allow_specialist_when_queued = true` can still receive direct QA (`human_trier`) or
+        // research specialist passes without colliding with coding leases!
+        let has_specialist_eligible = if !cluster_idle && !cfg.allow_busy_projects && active_builders == 0 {
+            self.list_project_overviews()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|p| {
+                    !p.builder_paused
+                        && p.active_work_title.is_none()
+                        && cfg.profile_for_project(&p.project_id).allow_specialist_when_queued
+                })
+        } else {
+            false
+        };
+        if !force && !cluster_idle && !cfg.allow_busy_projects && !has_specialist_eligible {
             return Ok(json!({
                 "ran": false,
                 "reason": format!(
@@ -5000,16 +5581,14 @@ impl AnvilRuntime {
             }));
         }
 
-        // Refresh quotas so daily usage history & live reset countdowns are fresh.
-        let quotas = self.inspect_subscription_quotas(true).await;
-        // A provider has usable Goal Director headroom ONLY when ALL its metered windows (weekly
-        // AND 5h burst guards) remain at or above the reserve floor AND it has a consumable
-        // weekly resetting window or active unmetered external pool (a healthy 5h window alone
-        // never triggers consumption sweeps).
+        // A provider has usable Quota Strategist headroom ONLY when ALL its metered windows
+        // remain at or above their effective floor (full floor for 5h burst guards, tapered floor
+        // for weekly windows inside cram_window_hours) AND it has a consumable weekly window or
+        // active unmetered external pool.
         let has_headroom = quotas
             .subscriptions
             .iter()
-            .any(|sub| sub.has_consumable_headroom(cfg.reserve_floor_percent));
+            .any(|sub| Self::sub_has_consumable_headroom_for_config(sub, &cfg));
         if !force && !has_headroom {
             let mut next_cfg = self.goal_director_config();
             next_cfg.last_evaluation_at = Some(Utc::now());
@@ -5017,7 +5596,7 @@ impl AnvilRuntime {
                 Utc::now() + chrono::Duration::seconds(next_cfg.evaluation_interval_secs as i64),
             );
             next_cfg.last_decision_summary = Some(format!(
-                "No subscription provider currently has consumable weekly/pool headroom above {:.0}% reserve floor (with healthy 5h guard)",
+                "No subscription provider currently has consumable weekly/pool headroom above effective reserve floor (base {:.0}%, with healthy 5h guard)",
                 cfg.reserve_floor_percent
             ));
             let _ = self.update_goal_director_config(next_cfg);
@@ -5027,25 +5606,28 @@ impl AnvilRuntime {
             }));
         }
 
-        let Some(gd_harness) = self.resolve_live_goal_director_harness() else {
+        let Some(qs_harness) = self.resolve_live_quota_strategist_harness() else {
             return Err(RuntimeError::Internal(
-                "Goal Director live LLM is not configured on this runtime".to_string(),
+                "Quota Strategist live LLM is not configured on this runtime".to_string(),
             ));
         };
 
-        let run_id = format!("gd-sweep-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let run_id = format!("qs-sweep-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let _ = self.emit_event(DaemonEvent::GoalDirectorRunStatus {
             run_id: run_id.clone(),
             status: "started".to_string(),
-            summary: format!("Evaluating daily quota pace & Global Goals ({reason})"),
+            summary: format!(
+                "Quota Strategist evaluating {} pacing & projects ({reason})",
+                cfg.pacing_mode.as_str()
+            ),
             provider: None,
-            model: gd_harness.resolved_model_name(),
+            model: qs_harness.resolved_model_name(),
             input_tokens: 0,
             output_tokens: 0,
         });
 
         let started_before = self.daemon_store.list_goal_dispatches(5)?.first().map(|d| d.id.clone());
-        let res = gd_harness
+        let res = qs_harness
             .run_autonomous_sweep(run_id.clone(), reason, force, events)
             .await;
 
@@ -5055,9 +5637,9 @@ impl AnvilRuntime {
                 if out.input_tokens > 0 || out.output_tokens > 0 {
                     let _ = self.emit_event(DaemonEvent::LlmUsageRecorded {
                         call_id: run_id.clone(),
-                        lane: "goal_director".to_string(),
+                        lane: "quota_strategist".to_string(),
                         project_id: None,
-                        source_label: "Goal Director".to_string(),
+                        source_label: "Quota Strategist".to_string(),
                         model: out.model.clone(),
                         input_tokens: out.input_tokens,
                         output_tokens: out.output_tokens,
@@ -5118,12 +5700,12 @@ impl AnvilRuntime {
                     status: "failed".to_string(),
                     summary: err.to_string(),
                     provider: None,
-                    model: gd_harness.resolved_model_name(),
+                    model: qs_harness.resolved_model_name(),
                     input_tokens: 0,
                     output_tokens: 0,
                 });
                 Err(RuntimeError::Internal(format!(
-                    "Goal Director sweep failed: {err}"
+                    "Quota Strategist sweep failed: {err}"
                 )))
             }
         }
@@ -11153,6 +11735,7 @@ impl AnvilRuntime {
                     "agent" => ProjectSignalSourceKind::Agent,
                     "system_ops" => ProjectSignalSourceKind::SystemOps,
                     "goal_director" => ProjectSignalSourceKind::GoalDirector,
+                    "quota_strategist" => ProjectSignalSourceKind::QuotaStrategist,
                     "human_trier" => ProjectSignalSourceKind::HumanTrier,
                     "artifact_producer" => ProjectSignalSourceKind::ArtifactProducer,
                     _ => ProjectSignalSourceKind::Listener,
@@ -13904,6 +14487,13 @@ impl AnvilRuntime {
                         } else {
                             None
                         };
+                        let quota_dispatch_id = if wake_req.source_kind
+                            == ProjectSignalSourceKind::QuotaStrategist.as_str()
+                        {
+                            Some(wake_req.source_id.clone())
+                        } else {
+                            None
+                        };
                         let profile_opt = rt
                             .registry()
                             .get_agent_profile(&pid, &wake_req.profile_id)
@@ -13972,6 +14562,7 @@ impl AnvilRuntime {
                                 };
                                 match trier_agent.handle(req, Some(&ev_tx)).await {
                                     Ok(out) => {
+                                        let summary_for_quota = out.content.clone();
                                         let _ = ev_tx.send(CategorizerEvent::ResponderCompleted {
                                             call_id: wake_req.wake_id.clone(),
                                             burst_id,
@@ -13982,18 +14573,37 @@ impl AnvilRuntime {
                                             output_tokens: out.output_tokens,
                                             output_preview: out.content,
                                         });
+                                        if let Some(ref did) = quota_dispatch_id {
+                                            rt.reconcile_goal_dispatch_from_agent_wake(
+                                                did,
+                                                true,
+                                                "qa_delivered_to_pm",
+                                                &summary_for_quota,
+                                            )
+                                            .await;
+                                        }
                                     }
                                     Err(err) => {
+                                        let err_str = err.to_string();
                                         let _ = ev_tx.send(CategorizerEvent::ResponderFailed {
                                             call_id: wake_req.wake_id.clone(),
                                             burst_id,
                                             lane: "human_trier".to_string(),
                                             project_id: Some(pid.to_string()),
                                             model: configured_model,
-                                            error: err.to_string(),
+                                            error: err_str.clone(),
                                             destination: None,
                                             message_ids: Vec::new(),
                                         });
+                                        if let Some(ref did) = quota_dispatch_id {
+                                            rt.reconcile_goal_dispatch_from_agent_wake(
+                                                did,
+                                                false,
+                                                "qa_failed",
+                                                &err_str,
+                                            )
+                                            .await;
+                                        }
                                         let signal = ProjectSignalPacket::new(
                                             wake_req.wake_id.clone(),
                                             pid.clone(),
@@ -14079,11 +14689,45 @@ impl AnvilRuntime {
                         if let Some(ref key) = sched_in_flight_key {
                             rt.in_flight_schedules.lock().await.remove(key);
                         }
-                        if let Ok(Some(agent_msg)) = outcome {
-                            let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                                project_id: pid,
-                                signal: Box::new(agent_msg),
-                            });
+                        match outcome {
+                            Ok(Some(agent_msg)) => {
+                                let summary_for_quota = agent_msg.summary.clone();
+                                let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                    project_id: pid,
+                                    signal: Box::new(agent_msg),
+                                });
+                                if let Some(ref did) = quota_dispatch_id {
+                                    rt.reconcile_goal_dispatch_from_agent_wake(
+                                        did,
+                                        true,
+                                        "specialist_delivered_to_pm",
+                                        &summary_for_quota,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Ok(None) => {
+                                if let Some(ref did) = quota_dispatch_id {
+                                    rt.reconcile_goal_dispatch_from_agent_wake(
+                                        did,
+                                        true,
+                                        "specialist_completed",
+                                        "Specialist run finished",
+                                    )
+                                    .await;
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(ref did) = quota_dispatch_id {
+                                    rt.reconcile_goal_dispatch_from_agent_wake(
+                                        did,
+                                        false,
+                                        "specialist_failed",
+                                        &err.to_string(),
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                     });
                 }
@@ -14231,16 +14875,34 @@ impl AnvilRuntime {
                         }
                         _ => None,
                     };
+                    let quota_brief_dispatch_id = match &trigger {
+                        ProjectFloorTrigger::InternalSignal { signal, .. }
+                            if matches!(
+                                signal.source_kind,
+                                ProjectSignalSourceKind::QuotaStrategist
+                                    | ProjectSignalSourceKind::GoalDirector
+                            ) =>
+                        {
+                            extract_goal_dispatch_tag(&signal.summary)
+                        }
+                        _ => None,
+                    };
                     let builder_q_req_id = match &trigger {
                         ProjectFloorTrigger::BuilderQuestionRequested { request_id, .. } => {
                             Some(request_id.clone())
                         }
                         _ => None,
                     };
+                    let pid_after = pid.clone();
                     tokio::spawn(async move {
-                        let _ = org_clone
+                        let outcome = org_clone
                             .handle_trigger(trigger, &reg_clone, &ev_tx_clone)
                             .await;
+                        if let Some(did) = quota_brief_dispatch_id {
+                            rt_after
+                                .reconcile_goal_dispatch_after_pm_turn(&did, &pid_after, outcome)
+                                .await;
+                        }
                         if let Some(req_id) = builder_q_req_id {
                             // Fail-safe: if the PM turn finished/errored without resolving or
                             // proxying the builder's blocking question, surface it directly to the
@@ -16056,12 +16718,27 @@ impl AnvilRuntime {
                         .active_or_pending_goal_dispatches()
                         .map(|v| v.len())
                         .unwrap_or(0);
-                    if in_flight >= cfg.max_concurrent_goal_runs as usize {
+                    let analytics_pre = rt.daily_usage_analytics(7, None).await;
+                    let eff_cap = rt.effective_max_concurrent_goal_runs(&analytics_pre, &cfg);
+                    if in_flight >= eff_cap {
                         continue;
                     }
-                    let (cluster_idle, _idle_secs, _active_builders) =
+                    let (cluster_idle, _idle_secs, active_builders) =
                         rt.cluster_idle_snapshot().await;
-                    if !cluster_idle && !cfg.allow_busy_projects {
+                    let has_specialist_eligible = !cluster_idle
+                        && !cfg.allow_busy_projects
+                        && active_builders == 0
+                        && rt
+                            .list_project_overviews()
+                            .await
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|p| {
+                                !p.builder_paused
+                                    && p.active_work_title.is_none()
+                                    && cfg.profile_for_project(&p.project_id).allow_specialist_when_queued
+                            });
+                    if !cluster_idle && !cfg.allow_busy_projects && !has_specialist_eligible {
                         continue;
                     }
                     let _ = rt
@@ -16596,6 +17273,19 @@ impl AnvilRuntime {
                 factory_id,
                 capability_name,
                 ..
+            } if factory_id == "quota_strategist" => {
+                let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+                    destination: "local_chat".to_string(),
+                    project_id: None,
+                    activity: ChatActivityState::Thinking {
+                        summary: format!("Quota Strategist ({capability_name})"),
+                    },
+                });
+            }
+            CategorizerEvent::FactoryCapabilityStarted {
+                factory_id,
+                capability_name,
+                ..
             } if factory_id == "human_trier" || factory_id.starts_with("agent_hall:") => {
                 let agent_label = factory_id
                     .strip_prefix("agent_hall:")
@@ -16681,6 +17371,7 @@ impl AnvilRuntime {
                         "unsure" => "Lookback ?".to_string(),
                         "system_ops" => "System Ops".to_string(),
                         "goal_director" => "Goal Director".to_string(),
+                        "quota_strategist" => "Quota Strategist".to_string(),
                         "human_trier" => "Human Trier".to_string(),
                         "artifact_producer" => "Artifact Producer".to_string(),
                         "discovery" => "Project Discovery".to_string(),
@@ -18210,6 +18901,7 @@ struct ResolvedAiComponents {
     discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     system_ops: Option<Arc<dyn SystemOpsAgent>>,
     goal_director: Option<Arc<dyn GoalDirectorAgent>>,
+    quota_strategist: Option<Arc<dyn QuotaStrategistAgent>>,
     human_trier: Option<Arc<dyn HumanTrierAgent>>,
     shared_model: Option<harness::prelude::FallbackModel>,
     building_models: Option<BuildingModelRegistry>,
@@ -18230,6 +18922,8 @@ fn build_pipeline_on_existing_bus(
     let final_system_ops: Option<Arc<dyn SystemOpsAgent>> = runtime.resolve_system_ops_agent();
     let final_goal_director: Option<Arc<dyn GoalDirectorAgent>> =
         runtime.resolve_goal_director_agent();
+    let final_quota_strategist: Option<Arc<dyn QuotaStrategistAgent>> =
+        runtime.resolve_quota_strategist_agent();
     let final_human_trier: Option<Arc<dyn HumanTrierAgent>> = runtime.resolve_human_trier_agent();
 
     let pm_ops_bridge: Option<Arc<dyn ProjectSystemOpsPort>> = final_system_ops
@@ -18307,6 +19001,9 @@ fn build_pipeline_on_existing_bus(
         if let Some(gd) = final_goal_director.clone() {
             pipe = pipe.with_goal_director_agent(gd);
         }
+        if let Some(qs) = final_quota_strategist.clone() {
+            pipe = pipe.with_quota_strategist_agent(qs);
+        }
         if let Some(trier) = final_human_trier.clone() {
             pipe = pipe.with_human_trier_agent(trier);
         }
@@ -18369,6 +19066,7 @@ fn resolve_ai_components(
     disc_ov: Option<Arc<dyn ProjectDiscoverer>>,
     ops_ov: Option<Arc<dyn SystemOpsAgent>>,
     gd_ov: Option<Arc<dyn GoalDirectorAgent>>,
+    qs_ov: Option<Arc<dyn QuotaStrategistAgent>>,
     trier_ov: Option<Arc<dyn HumanTrierAgent>>,
     history: Arc<dyn HistoryStore>,
     _workers: WorkerRegistry,
@@ -18383,6 +19081,7 @@ fn resolve_ai_components(
             discoverer: disc_ov,
             system_ops: ops_ov,
             goal_director: gd_ov,
+            quota_strategist: qs_ov,
             human_trier: trier_ov,
             shared_model: None,
             building_models: None,
@@ -18433,6 +19132,7 @@ fn resolve_ai_components(
                 discoverer: disc,
                 system_ops: ops_ov,
                 goal_director: gd_ov,
+                quota_strategist: qs_ov,
                 human_trier: trier_ov,
                 shared_model: Some(model),
                 building_models: Some(bm),
@@ -18447,6 +19147,7 @@ fn resolve_ai_components(
             discoverer: disc_ov,
             system_ops: ops_ov,
             goal_director: gd_ov,
+            quota_strategist: qs_ov,
             human_trier: trier_ov,
             shared_model: None,
             building_models: None,
@@ -18937,6 +19638,15 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::ExecuteIntervention { .. }
             | ClientRequest::BranchFromHistory { .. }
     )
+}
+
+fn extract_goal_dispatch_tag(text: &str) -> Option<String> {
+    let marker = "[goal_dispatch:";
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let end = rest.find(']')?;
+    let id = rest[..end].trim();
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 fn format_short_duration_secs(secs: u64) -> String {
@@ -21110,6 +21820,103 @@ mod builder_error_tests {
         assert_eq!(ok_dispatch.window_id.as_deref(), Some("claude-seven_day"));
         assert_eq!(ok_dispatch.remaining_percent_at_plan, Some(85.0));
 
+        // 4. Tapered weekly reserve floor in ResetRatioRamp:
+        //    With 6h left inside the 36h cram window (`final_reserve_floor_percent = 5%`, base `20%`),
+        //    effective weekly floor tapers to `7.5%`. A weekly window at `14%` (with healthy 5h at `65%`)
+        //    IS allowed to stage a QA pass, while a low 5h at `14%` is STILL strictly blocked!
+        let _ = rt.veto_goal_dispatch(&ok_dispatch.id, Some("cleanup".into())).await;
+        let mk_cram_snap = |weekly_rem: f64, five_h_rem: f64| SubscriptionQuotasSnapshot {
+            fetched_at: Utc::now().to_rfc3339(),
+            cached: false,
+            subscriptions: vec![SubscriptionQuotaDto {
+                provider: "anthropic-claude".into(),
+                display_name: "Anthropic Claude".into(),
+                harnesses: vec!["claude".into()],
+                plan: Some("pro".into()),
+                account: None,
+                source_node: "node-quota-guard".into(),
+                status: "ok".into(),
+                windows: vec![
+                    QuotaWindowDto {
+                        id: "claude-five_hour".into(),
+                        label: "5-Hour Session Limit".into(),
+                        window: "5h".into(),
+                        remaining_percent: five_h_rem,
+                        used_percent: 100.0 - five_h_rem,
+                        metered: true,
+                        resets_at: Some((Utc::now() + chrono::Duration::hours(3)).to_rfc3339()),
+                        reset_after_secs: Some(10_800),
+                        limit_dollars: None,
+                        used_dollars: None,
+                        remaining_dollars: None,
+                        note: None,
+                    },
+                    QuotaWindowDto {
+                        id: "claude-seven_day".into(),
+                        label: "7-Day All Models".into(),
+                        window: "weekly".into(),
+                        remaining_percent: weekly_rem,
+                        used_percent: 100.0 - weekly_rem,
+                        metered: true,
+                        resets_at: Some((Utc::now() + chrono::Duration::hours(6)).to_rfc3339()),
+                        reset_after_secs: Some(6 * 3600),
+                        limit_dollars: None,
+                        used_dollars: None,
+                        remaining_dollars: None,
+                        note: None,
+                    },
+                ],
+                credits_balance: None,
+                model_availability: BTreeMap::new(),
+                pool_note: None,
+                error: None,
+                fetched_at: Utc::now().to_rfc3339(),
+            }],
+        };
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), mk_cram_snap(14.0, 14.0)));
+        let err_5h_untapered = rt
+            .stage_quota_dispatch(
+                goal.id.clone(),
+                "anvil-agents".into(),
+                "QA pass blocked by 5h guard".into(),
+                "Test UI".into(),
+                "anthropic-claude".into(),
+                Some("claude-seven_day".into()),
+                "claude".into(),
+                None,
+                "Weekly 14% left in 6h".into(),
+                Some(300),
+                QuotaDispatchMode::QaPass,
+                Some("human-trier".into()),
+                None,
+            )
+            .await
+            .expect_err("5h burst guard must NEVER taper below base 20% floor");
+        assert!(err_5h_untapered.to_string().contains("switch to another provider"));
+
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), mk_cram_snap(14.0, 65.0)));
+        let cram_qa = rt
+            .stage_quota_dispatch(
+                goal.id.clone(),
+                "anvil-agents".into(),
+                "Final-sprint QA pass".into(),
+                "Explore UI flows and check console errors".into(),
+                "anthropic-claude".into(),
+                Some("claude-seven_day".into()),
+                "claude".into(),
+                None,
+                "Weekly 14% left with 6h to reset (tapered floor 7.5%)".into(),
+                Some(300),
+                QuotaDispatchMode::QaPass,
+                Some("human-trier".into()),
+                None,
+            )
+            .await
+            .expect("tapered weekly floor near reset should allow QA pass");
+        assert_eq!(cram_qa.dispatch_mode, QuotaDispatchMode::QaPass);
+        assert_eq!(cram_qa.target_agent_profile_id.as_deref(), Some("human-trier"));
+        assert_eq!(cram_qa.pacing_mode, Some(QuotaPacingMode::ResetRatioRamp));
+
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -21197,6 +22004,12 @@ mod builder_error_tests {
             work_item_id: None,
             remaining_percent_at_plan: Some(80.0),
             reset_after_secs_at_plan: Some(3600),
+            pacing_mode: Some(QuotaPacingMode::ResetRatioRamp),
+            urgency_score: Some(0.9),
+            entropy_posture: Some(QuotaEntropyPosture::Liberal),
+            pm_outcome: None,
+            dispatch_mode: QuotaDispatchMode::PmReviewBrief,
+            target_agent_profile_id: None,
         };
         rt.daemon_store.upsert_goal_dispatch(&failed_dispatch).unwrap();
 
@@ -21615,6 +22428,12 @@ mod builder_error_tests {
             work_item_id: None,
             remaining_percent_at_plan: Some(90.0),
             reset_after_secs_at_plan: Some(10_800),
+            pacing_mode: None,
+            urgency_score: None,
+            entropy_posture: None,
+            pm_outcome: None,
+            dispatch_mode: QuotaDispatchMode::PmReviewBrief,
+            target_agent_profile_id: None,
         };
 
         // 1. wi-4 regression: 5h = 90%, weekly = 19%, floor = 20% with triggering window set to

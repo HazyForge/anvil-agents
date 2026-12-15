@@ -8,8 +8,12 @@ import type {
   GoalDirectorConfigDto,
   GoalDirectorOverviewDto,
   GoalDispatchDto,
+  ProjectQuotaAbsorption,
   ProjectQuotaAllocationInsightDto,
+  ProjectQuotaProfileDto,
   ProjectSnapshot,
+  QuotaEntropyPosture,
+  QuotaPacingMode,
 } from "./types";
 
 const SHARE_PALETTE = [
@@ -113,8 +117,9 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
   const [policyDraft, setPolicyDraft] = useState<GoalDirectorConfigDto | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
 
-  // Soft project quota priority share editor draft (project_id -> editable percentage 0..100)
+  // Soft project quota priority share & absorption profile editor draft
   const [shareDraft, setShareDraft] = useState<Record<string, number>>({});
+  const [profileDraft, setProfileDraft] = useState<Record<string, ProjectQuotaProfileDto>>({});
   const [sharesDirty, setSharesDirty] = useState(false);
   const [savingShares, setSavingShares] = useState(false);
   const sharesDirtyRef = useRef(false);
@@ -142,12 +147,19 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
         setPolicyDraft(res.overview.config);
         if (!sharesDirtyRef.current) {
           const nextShares: Record<string, number> = {};
+          const nextProfiles: Record<string, ProjectQuotaProfileDto> = {};
           for (const alloc of res.overview.project_allocations ?? []) {
             nextShares[alloc.project_id] = Number(
               (alloc.configured_share_percent ?? alloc.effective_target_percent).toFixed(1)
             );
+            nextProfiles[alloc.project_id] = {
+              absorption: alloc.absorption ?? "standard",
+              emphasis: alloc.emphasis ?? "",
+              allow_specialist_when_queued: alloc.allow_specialist_when_queued ?? true,
+            };
           }
           setShareDraft(nextShares);
+          setProfileDraft(nextProfiles);
         }
         onOverviewChangedRef.current?.(res.overview);
       }
@@ -329,6 +341,24 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
     setSharesDirty(true);
   };
 
+  const handleProfileChange = (
+    projectId: string,
+    patch: Partial<ProjectQuotaProfileDto>
+  ) => {
+    setProfileDraft((prev) => {
+      const existing = prev[projectId] ?? {
+        absorption: "standard" as ProjectQuotaAbsorption,
+        emphasis: "",
+        allow_specialist_when_queued: true,
+      };
+      return {
+        ...prev,
+        [projectId]: { ...existing, ...patch },
+      };
+    });
+    setSharesDirty(true);
+  };
+
   const handleNormalizeShares = () => {
     if (allocations.length === 0) return;
     const vals = allocations.map((a) => Math.max(0, shareDraft[a.project_id] ?? a.effective_target_percent));
@@ -379,17 +409,29 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
     setSavingShares(true);
     try {
       const cleaned: Record<string, number> = {};
+      const cleanedProfiles: Record<string, ProjectQuotaProfileDto> = {};
       for (const a of allocations) {
         const raw = shareDraft[a.project_id] ?? a.effective_target_percent;
         cleaned[a.project_id] = Math.max(0, Math.min(100, Math.round(raw * 10) / 10));
+        const prof = profileDraft[a.project_id] ?? {
+          absorption: a.absorption ?? "standard",
+          emphasis: a.emphasis ?? "",
+          allow_specialist_when_queued: a.allow_specialist_when_queued ?? true,
+        };
+        cleanedProfiles[a.project_id] = {
+          absorption: prof.absorption ?? "standard",
+          emphasis: (prof.emphasis ?? "").trim(),
+          allow_specialist_when_queued: prof.allow_specialist_when_queued ?? true,
+        };
       }
       await bridgeApi.updateGoalDirectorConfig({
         ...overview.config,
         project_quota_shares: cleaned,
+        project_quota_profiles: cleanedProfiles,
       });
       setSharesDirty(false);
       sharesDirtyRef.current = false;
-      onToast("Saved soft project quota priorities");
+      onToast("Saved project quota priorities & absorption profiles");
       await loadOverview();
     } catch (err) {
       onToast(`Save shares failed: ${String(err)}`);
@@ -416,13 +458,13 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
       {/* Header / Status card */}
       <div className="card">
         <div className="card-title">
-          <span>Goal Director · Global Goals</span>
+          <span>Global Goals &amp; Quota Strategist</span>
           <div style={{ display: "flex", gap: 6 }}>
             <button
               type="button"
               className="pill-btn"
               onClick={onFocusGoalDirectorOnMap}
-              title="Focus the 3D Goal Director station on the Iso floor"
+              title="Focus Goal Director & Quota Strategist stations on the 3D Iso floor"
             >
               Locate on Map
             </button>
@@ -437,9 +479,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
           </div>
         </div>
         <p style={{ margin: "0 0 8px", fontSize: 11, color: "#475569" }}>
-          Cross-project objectives above individual stacks. Monitors daily burn per provider/model
-          and puts expiring quota to work when idle — with a pre-flight veto countdown so you can
-          stop any run.
+          <strong>Goal Director</strong> manages Global Goals while <strong>Quota Strategist</strong>{" "}
+          tunes weekly pacing curves, per-project absorption sinks, and QA / research / review dispatches.
         </p>
         {overview && (
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8, fontSize: 11 }}>
@@ -451,6 +492,27 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
               }}
             >
               Autopilot: {overview.config.enabled ? "ON" : "PAUSED"}
+            </span>
+            <span
+              className="badge"
+              style={{
+                background:
+                  (overview.config.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp"
+                    ? "#ccfbf1"
+                    : "#e0e7ff",
+                color:
+                  (overview.config.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp"
+                    ? "#0f766e"
+                    : "#3730a3",
+              }}
+            >
+              {(overview.config.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp"
+                ? `Reset Ramp (${overview.config.cram_window_hours ?? 36}h cram)`
+                : `Steady Daily${
+                    typeof overview.config.daily_target_percent === "number"
+                      ? ` (${overview.config.daily_target_percent}%/d)`
+                      : " (auto)"
+                  }`}
             </span>
             <span
               className="badge"
@@ -467,7 +529,12 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
               Veto: {fmtSecs(overview.config.veto_window_secs)}
             </span>
             <span className="badge">
-              Reserve: {Math.round(overview.config.reserve_floor_percent)}%
+              Floor:{" "}
+              {(overview.config.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp"
+                ? `${Math.round(overview.config.reserve_floor_percent)}%→${Math.round(
+                    overview.config.final_reserve_floor_percent ?? 5
+                  )}%`
+                : `${Math.round(overview.config.reserve_floor_percent)}%`}
             </span>
           </div>
         )}
@@ -563,11 +630,42 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                     : "Awaiting approval"}
                 </span>
               </div>
-              <div style={{ color: "#475569", marginBottom: 4 }}>
-                Goal: <strong>{d.goal_title}</strong> · {d.provider} → <code>{d.required_harness}</code>
-                {typeof d.remaining_percent_at_plan === "number"
-                  ? ` (${Math.round(d.remaining_percent_at_plan)}% left)`
-                  : ""}
+              <div style={{ color: "#475569", marginBottom: 4, display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
+                <span
+                  className="badge"
+                  style={{
+                    background:
+                      d.dispatch_mode === "qa_pass"
+                        ? "#ede9fe"
+                        : d.dispatch_mode === "specialist_run"
+                        ? "#ccfbf1"
+                        : "#f1f5f9",
+                    color:
+                      d.dispatch_mode === "qa_pass"
+                        ? "#5b21b6"
+                        : d.dispatch_mode === "specialist_run"
+                        ? "#0f766e"
+                        : "#334155",
+                    fontSize: 10,
+                  }}
+                >
+                  {d.dispatch_mode === "qa_pass"
+                    ? `QA Pass · ${d.target_agent_profile_id ?? "human-trier"}`
+                    : d.dispatch_mode === "specialist_run"
+                    ? `Specialist · ${d.target_agent_profile_id ?? "agent"}`
+                    : "PM Review Brief"}
+                </span>
+                {d.entropy_posture && (
+                  <span className="badge" style={{ fontSize: 10 }}>
+                    {d.entropy_posture}
+                  </span>
+                )}
+                <span>
+                  Goal: <strong>{d.goal_title}</strong> · {d.provider} → <code>{d.required_harness}</code>
+                  {typeof d.remaining_percent_at_plan === "number"
+                    ? ` (${Math.round(d.remaining_percent_at_plan)}% left)`
+                    : ""}
+                </span>
               </div>
               <div style={{ color: "#334155", marginBottom: 6 }}>{d.rationale}</div>
               <div style={{ display: "flex", gap: 6 }}>
@@ -867,18 +965,19 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
         return (
           <div className="card">
             <div className="card-title">
-              <span>Project Quota Priorities (Soft)</span>
+              <span>Project Priorities &amp; Absorption Tiers</span>
               <span
                 className="badge"
                 style={{ background: "#ecfeff", color: "#155e75", fontWeight: 600 }}
-                title="Soft priority weights — guides autonomous quota-reset runs without hard-capping or starving projects"
+                title="Soft priority weights & absorption tiers — guides Quota Strategist without hard-capping or starving projects"
               >
                 Soft · Never Blocks
               </span>
             </div>
             <p style={{ margin: "0 0 8px", fontSize: 11, color: "#475569" }}>
-              Editable priority share for quota-reset autonomous work. Higher-% projects get more
-              runs while smaller projects still rotate in — never a hard limit.
+              Set soft priority weights and how much surplus quota each project can productively
+              absorb (<strong>Standard</strong> granular reviews, <strong>High</strong> deep audits,
+              or <strong>Unlimited</strong> token sinks like continuous online research &amp; QA).
             </p>
 
             {/* Stacked visual share bar */}
@@ -1016,7 +1115,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                       )}
                     </div>
 
-                    <div style={{ fontSize: 10, color: "#64748b", display: "flex", justifyContent: "space-between", gap: 6 }}>
+                    <div style={{ fontSize: 10, color: "#64748b", display: "flex", justifyContent: "space-between", gap: 6, marginBottom: 5 }}>
                       <span>
                         7d goal share: <strong>{a.actual_goal_share_percent.toFixed(0)}%</strong> (
                         {a.recent_goal_dispatches}{" "}
@@ -1030,6 +1129,67 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                           : "awaiting turn"}
                       </span>
                     </div>
+
+                    {/* Per-project absorption tier & surplus emphasis */}
+                    {(() => {
+                      const prof = profileDraft[a.project_id] ?? {
+                        absorption: a.absorption ?? "standard",
+                        emphasis: a.emphasis ?? "",
+                        allow_specialist_when_queued: a.allow_specialist_when_queued ?? true,
+                      };
+                      return (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4, paddingTop: 4, borderTop: "1px dashed #e2e8f0" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <select
+                              value={prof.absorption}
+                              onChange={(e) =>
+                                handleProfileChange(a.project_id, {
+                                  absorption: e.target.value as ProjectQuotaAbsorption,
+                                })
+                              }
+                              aria-label={`${a.project_name} quota absorption tier`}
+                              style={{ fontSize: 10.5, padding: "2px 4px", flex: "1 1 130px" }}
+                            >
+                              <option value="standard">Standard · Granular Reviews</option>
+                              <option value="high">High · Deep Audits &amp; QA</option>
+                              <option value="unlimited">Unlimited · Token Sink (Research/QA)</option>
+                            </select>
+                            <label
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                fontSize: 10,
+                                color: "#475569",
+                                whiteSpace: "nowrap",
+                              }}
+                              title="Allow Quota Strategist to run read-only Human Trier QA or research specialists even while coding work items are queued"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={prof.allow_specialist_when_queued !== false}
+                                onChange={(e) =>
+                                  handleProfileChange(a.project_id, {
+                                    allow_specialist_when_queued: e.target.checked,
+                                  })
+                                }
+                              />
+                              <span>QA/Research when queued</span>
+                            </label>
+                          </div>
+                          <input
+                            type="text"
+                            value={prof.emphasis ?? ""}
+                            placeholder="Optional surplus emphasis (e.g. online registry research, live globe QA, deep audits…)"
+                            onChange={(e) =>
+                              handleProfileChange(a.project_id, { emphasis: e.target.value })
+                            }
+                            aria-label={`${a.project_name} surplus quota emphasis`}
+                            style={{ fontSize: 10.5, padding: "3px 6px", width: "100%", boxSizing: "border-box" }}
+                          />
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}
@@ -1154,6 +1314,52 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                           </strong>
                         </>
                       )}
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4, alignItems: "center" }}>
+                        {p.urgency_band && (
+                          <span
+                            className="badge"
+                            style={{
+                              fontSize: 9.5,
+                              background:
+                                p.urgency_band === "final_sprint" || p.urgency_band === "cram"
+                                  ? "#fef3c7"
+                                  : p.urgency_band === "daily_met" || p.urgency_band === "calm"
+                                  ? "#dcfce7"
+                                  : "#e0f2fe",
+                              color:
+                                p.urgency_band === "final_sprint" || p.urgency_band === "cram"
+                                  ? "#92400e"
+                                  : p.urgency_band === "daily_met" || p.urgency_band === "calm"
+                                  ? "#166534"
+                                  : "#075985",
+                            }}
+                          >
+                            {p.urgency_band.replace(/_/g, " ")} (
+                            {Math.round((p.urgency_score ?? 0) * 100)}%)
+                          </span>
+                        )}
+                        {typeof p.remaining_to_time_ratio === "number" && (
+                          <span className="badge" style={{ fontSize: 9.5 }}>
+                            ratio {p.remaining_to_time_ratio.toFixed(2)}×
+                          </span>
+                        )}
+                        {p.recommended_entropy && (
+                          <span className="badge" style={{ fontSize: 9.5 }}>
+                            entropy: {p.recommended_entropy}
+                          </span>
+                        )}
+                        {typeof p.effective_reserve_floor_percent === "number" && (
+                          <span className="badge" style={{ fontSize: 9.5 }}>
+                            floor {p.effective_reserve_floor_percent.toFixed(0)}%
+                          </span>
+                        )}
+                        {p.pacing_mode === "steady_daily" &&
+                          typeof p.daily_target_percent === "number" && (
+                            <span className="badge" style={{ fontSize: 9.5 }}>
+                              target {p.daily_target_percent.toFixed(1)}%/d
+                            </span>
+                          )}
+                      </div>
                     </>
                   )}
                 </div>
@@ -1199,7 +1405,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
       {policyDraft && (
         <details className="card">
           <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 700 }}>
-            Goal Director Autopilot Policy
+            Quota Strategist Pacing &amp; Autopilot Policy
           </summary>
           <div style={{ display: "flex", flexDirection: "column", gap: 7, marginTop: 8, fontSize: 11.5 }}>
             <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -1210,9 +1416,130 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   setPolicyDraft({ ...policyDraft, enabled: e.target.checked })
                 }
               />
-              <span>Enable automatic idle-time Goal Director evaluations</span>
+              <span>Enable automatic Quota Strategist evaluations</span>
             </label>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              <label>
+                Weekly Pacing Mode
+                <select
+                  value={policyDraft.pacing_mode ?? "reset_ratio_ramp"}
+                  onChange={(e) =>
+                    setPolicyDraft({
+                      ...policyDraft,
+                      pacing_mode: e.target.value as QuotaPacingMode,
+                    })
+                  }
+                  style={{ width: "100%", marginTop: 2 }}
+                >
+                  <option value="reset_ratio_ramp">Reset Ratio Ramp (Cram near reset)</option>
+                  <option value="steady_daily">Steady Daily (Focused per-day target)</option>
+                </select>
+              </label>
+              <label>
+                Entropy Ceiling
+                <select
+                  value={policyDraft.entropy_ceiling ?? "liberal"}
+                  onChange={(e) =>
+                    setPolicyDraft({
+                      ...policyDraft,
+                      entropy_ceiling: e.target.value as QuotaEntropyPosture,
+                    })
+                  }
+                  style={{ width: "100%", marginTop: 2 }}
+                >
+                  <option value="liberal">Liberal (exploratory cram allowed)</option>
+                  <option value="balanced">Balanced (moderate depth)</option>
+                  <option value="focused">Focused (surgical low-entropy only)</option>
+                </select>
+              </label>
+              {(policyDraft.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp" ? (
+                <>
+                  <label>
+                    Cram Window (hours)
+                    <input
+                      type="number"
+                      min={6}
+                      max={96}
+                      value={policyDraft.cram_window_hours ?? 36}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          cram_window_hours: Number(e.target.value) || 36,
+                        })
+                      }
+                      style={{ width: "100%", marginTop: 2 }}
+                    />
+                  </label>
+                  <label>
+                    Final Floor at Reset (%)
+                    <input
+                      type="number"
+                      min={2}
+                      max={policyDraft.reserve_floor_percent}
+                      value={policyDraft.final_reserve_floor_percent ?? 5}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          final_reserve_floor_percent: Number(e.target.value) || 5,
+                        })
+                      }
+                      style={{ width: "100%", marginTop: 2 }}
+                    />
+                  </label>
+                </>
+              ) : (
+                <label style={{ gridColumn: "1 / -1" }}>
+                  Daily Target % (blank = auto usable/days_left)
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    step={0.5}
+                    placeholder="Auto"
+                    value={policyDraft.daily_target_percent ?? ""}
+                    onChange={(e) =>
+                      setPolicyDraft({
+                        ...policyDraft,
+                        daily_target_percent:
+                          e.target.value.trim() === "" ? null : Number(e.target.value),
+                      })
+                    }
+                    style={{ width: "100%", marginTop: 2 }}
+                  />
+                </label>
+              )}
+              <label>
+                Base Reserve Floor (%)
+                <input
+                  type="number"
+                  min={5}
+                  max={80}
+                  value={policyDraft.reserve_floor_percent}
+                  onChange={(e) =>
+                    setPolicyDraft({
+                      ...policyDraft,
+                      reserve_floor_percent: Number(e.target.value) || 20,
+                    })
+                  }
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
+              <label>
+                Max Concurrent Runs
+                <input
+                  type="number"
+                  min={1}
+                  max={6}
+                  value={policyDraft.max_concurrent_goal_runs}
+                  onChange={(e) =>
+                    setPolicyDraft({
+                      ...policyDraft,
+                      max_concurrent_goal_runs: Number(e.target.value) || 1,
+                    })
+                  }
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
               <label>
                 Pre-flight Veto (secs)
                 <input
@@ -1224,22 +1551,6 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                     setPolicyDraft({
                       ...policyDraft,
                       veto_window_secs: Number(e.target.value) || 300,
-                    })
-                  }
-                  style={{ width: "100%", marginTop: 2 }}
-                />
-              </label>
-              <label>
-                Reserve Floor (%)
-                <input
-                  type="number"
-                  min={5}
-                  max={80}
-                  value={policyDraft.reserve_floor_percent}
-                  onChange={(e) =>
-                    setPolicyDraft({
-                      ...policyDraft,
-                      reserve_floor_percent: Number(e.target.value) || 20,
                     })
                   }
                   style={{ width: "100%", marginTop: 2 }}
@@ -1261,7 +1572,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   style={{ width: "100%", marginTop: 2 }}
                 />
               </label>
-              <label>
+              <label style={{ gridColumn: "1 / -1" }}>
                 Eval Cadence (secs)
                 <input
                   type="number"
@@ -1289,7 +1600,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   })
                 }
               />
-              <span>Allow targeting busy projects (default: idle projects only)</span>
+              <span>Allow targeting busy coding projects (QA/research specialists already respect per-project toggle)</span>
             </label>
             <button
               type="button"
@@ -1297,7 +1608,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
               disabled={savingPolicy}
               onClick={() => void handleSavePolicy()}
             >
-              {savingPolicy ? "Saving…" : "Save Policy"}
+              {savingPolicy ? "Saving…" : "Save Strategy Policy"}
             </button>
           </div>
         </details>
@@ -1319,8 +1630,15 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                 }}
               >
                 <div>
-                  <strong>[{d.status}]</strong> {d.title} → <code>{d.project_id}</code> (
-                  {d.required_harness})
+                  <strong>[{d.status}]</strong>{" "}
+                  {d.dispatch_mode && d.dispatch_mode !== "pm_review_brief" && (
+                    <span className="badge" style={{ fontSize: 9.5, marginRight: 4 }}>
+                      {d.dispatch_mode === "qa_pass"
+                        ? `QA:${d.target_agent_profile_id ?? "human-trier"}`
+                        : `Spec:${d.target_agent_profile_id ?? "agent"}`}
+                    </span>
+                  )}
+                  {d.title} → <code>{d.project_id}</code> ({d.required_harness})
                 </div>
                 {d.resolution_note && (
                   <div style={{ color: "#64748b", fontSize: 10.5 }}>{d.resolution_note}</div>

@@ -1486,6 +1486,8 @@ fn default_lane_for_source(src: &str) -> String {
         "unsure".to_string()
     } else if src.starts_with("goal_director") {
         "goal_director".to_string()
+    } else if src.starts_with("quota_strategist") {
+        "quota_strategist".to_string()
     } else if src.starts_with("project:") {
         "project".to_string()
     } else {

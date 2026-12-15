@@ -825,23 +825,27 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         ? (ev.completed_work_ids as string[])
         : [];
       const badge =
-        kind === "goal_director"
-          ? "GOAL DIRECTOR → DOCK"
-          : kind === "scheduler"
-            ? "SCHEDULER → DOCK"
-            : kind === "timer"
-              ? "TIMER → DOCK"
-              : kind === "agent"
-                ? "AGENT → DOCK"
-                : "HOOK → DOCK";
+        kind === "quota_strategist"
+          ? "QUOTA STRATEGIST → DOCK"
+          : kind === "goal_director"
+            ? "GOAL DIRECTOR → DOCK"
+            : kind === "scheduler"
+              ? "SCHEDULER → DOCK"
+              : kind === "timer"
+                ? "TIMER → DOCK"
+                : kind === "agent"
+                  ? "AGENT → DOCK"
+                  : "HOOK → DOCK";
       const color =
-        kind === "goal_director"
-          ? "#d97706"
-          : kind === "scheduler" || kind === "timer"
-            ? "#1d4ed8"
-            : kind === "agent"
-              ? "#7e22ce"
-              : "#0e7490";
+        kind === "quota_strategist"
+          ? "#0d9488"
+          : kind === "goal_director"
+            ? "#d97706"
+            : kind === "scheduler" || kind === "timer"
+              ? "#1d4ed8"
+              : kind === "agent"
+                ? "#7e22ce"
+                : "#0e7490";
       const tail =
         proposed.length > 0
           ? `proposes: ${proposed.join(", ")}`
@@ -5700,6 +5704,7 @@ export default function App() {
       { id: "outbound_bus", label: "Outbound Bus Composer" },
       { id: "inbox_steward", label: "Inbox Steward AI" },
       { id: "goal_director", label: "Goal Director" },
+      { id: "quota_strategist", label: "Quota Strategist" },
       { id: "scheduler", label: "Scheduler" },
       { id: "agent_hall", label: "Shared Agent Hall" },
       { id: "human_trier", label: "Human Trier (Agent Hall)" },

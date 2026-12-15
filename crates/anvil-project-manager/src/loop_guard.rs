@@ -135,6 +135,7 @@ pub fn is_external_wave_signal(source_kind: ProjectSignalSourceKind) -> bool {
     matches!(
         source_kind,
         ProjectSignalSourceKind::GoalDirector
+            | ProjectSignalSourceKind::QuotaStrategist
             | ProjectSignalSourceKind::Scheduler
             | ProjectSignalSourceKind::Timer
             | ProjectSignalSourceKind::HumanTrier

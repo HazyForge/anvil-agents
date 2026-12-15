@@ -21,6 +21,7 @@ pub mod mesh;
 pub mod notifications;
 pub mod ops_code;
 pub mod profiles;
+pub mod quota_strategist;
 pub mod readiness;
 pub mod runtime;
 pub mod system_ops;
@@ -49,6 +50,7 @@ pub use capabilities::{
 pub use error::{Result, RuntimeError};
 pub use event_log::{DaemonStore, infer_provider_from_harness_or_model};
 pub use goal_director::HarnessGoalDirectorAgent;
+pub use quota_strategist::HarnessQuotaStrategistAgent;
 pub use human_trier::{
     HarnessHumanTrierAgent, is_allowed_user_doc_path, render_feedback_packet_markdown,
     validate_trier_user_command,

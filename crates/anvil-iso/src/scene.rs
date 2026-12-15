@@ -794,6 +794,7 @@ fn normalize_token_lane(raw: &str) -> String {
         "unsure" | "lookback" | "?" => "lookback".to_string(),
         "system_ops" | "ops" => "system_ops".to_string(),
         "goal_director" | "goals" => "goal_director".to_string(),
+        "quota_strategist" | "quota-strategist" | "quota" => "quota_strategist".to_string(),
         "human_trier" | "human-trier" | "trier" => "human_trier".to_string(),
         "discovery" => "discovery".to_string(),
         "specialist" => "specialist".to_string(),
@@ -1313,6 +1314,7 @@ pub struct IsoSceneEngine {
     pub(crate) unsure_call: LlmCallSiteState,
     pub(crate) ops_call: LlmCallSiteState,
     pub(crate) goal_director_call: LlmCallSiteState,
+    pub(crate) quota_strategist_call: LlmCallSiteState,
     pub(crate) goal_director_enabled: bool,
     pub(crate) goal_director_active_goals: usize,
     pub(crate) goal_director_pending_vetos: usize,
@@ -1430,6 +1432,7 @@ impl IsoSceneEngine {
             unsure_call: LlmCallSiteState::default(),
             ops_call: LlmCallSiteState::default(),
             goal_director_call: LlmCallSiteState::default(),
+            quota_strategist_call: LlmCallSiteState::default(),
             goal_director_enabled: true,
             goal_director_active_goals: 0,
             goal_director_pending_vetos: 0,
@@ -2217,7 +2220,7 @@ impl IsoSceneEngine {
         placer: &mut crate::floor_layout::FloorPlacer,
         exclude_node_id: Option<&str>,
     ) {
-        const CORE_IDS: [&str; 11] = [
+        const CORE_IDS: [&str; 12] = [
             "history",
             "belt",
             "router_splitter",
@@ -2225,6 +2228,7 @@ impl IsoSceneEngine {
             "global",
             "scheduler",
             "goal_director",
+            "quota_strategist",
             "fluff_bin",
             "lane_q",
             "lane_unsure",
@@ -2526,6 +2530,19 @@ impl IsoSceneEngine {
             };
             self.node_anchors
                 .insert("goal_director".to_string(), IsoCoord::new(gd_x, def_gd.y, 0.0));
+        }
+        if !self.manually_dragged_nodes.contains("quota_strategist") {
+            let gd_anchor = self
+                .node_anchors
+                .get("goal_director")
+                .copied()
+                .unwrap_or_else(|| crate::floor_layout::default_core_anchor("goal_director"));
+            let def_qs = crate::floor_layout::default_core_anchor("quota_strategist");
+            let qs_x = def_qs.x.max(gd_anchor.x + 28.0);
+            self.node_anchors.insert(
+                "quota_strategist".to_string(),
+                IsoCoord::new(qs_x, def_qs.y, 0.0),
+            );
         }
 
         // 2. Seed a clean `FloorPlacer` with all active core stations + all visible manually-dragged
@@ -2862,6 +2879,7 @@ impl IsoSceneEngine {
         self.unsure_call = LlmCallSiteState::default();
         self.ops_call = LlmCallSiteState::default();
         self.goal_director_call = LlmCallSiteState::default();
+        self.quota_strategist_call = LlmCallSiteState::default();
         self.goal_director_enabled = true;
         self.goal_director_active_goals = 0;
         self.goal_director_pending_vetos = 0;
@@ -2945,6 +2963,8 @@ impl IsoSceneEngine {
                 Some(self.ops_call.model_label().to_string())
             } else if self.goal_director_call.is_calling() {
                 Some(self.goal_director_call.model_label().to_string())
+            } else if self.quota_strategist_call.is_calling() {
+                Some(self.quota_strategist_call.model_label().to_string())
             } else if self.human_trier_call.is_calling() {
                 Some(self.human_trier_call.model_label().to_string())
             } else if self.outbound_composer_call.is_calling() {
@@ -3300,6 +3320,7 @@ impl IsoSceneEngine {
                     "unsure" => &mut self.unsure_call,
                     "system_ops" => &mut self.ops_call,
                     "goal_director" => &mut self.goal_director_call,
+                    "quota_strategist" => &mut self.quota_strategist_call,
                     "human_trier" => {
                         if let Some(pid) = project_id.clone() {
                             self.human_trier_last_project = Some(pid);
@@ -3364,6 +3385,7 @@ impl IsoSceneEngine {
                     "unsure" => &mut self.unsure_call,
                     "system_ops" => &mut self.ops_call,
                     "goal_director" => &mut self.goal_director_call,
+                    "quota_strategist" => &mut self.quota_strategist_call,
                     "human_trier" => {
                         if let Some(pid) = project_id.clone() {
                             self.human_trier_last_project = Some(pid);
@@ -3444,6 +3466,7 @@ impl IsoSceneEngine {
                     "unsure" => &mut self.unsure_call,
                     "system_ops" => &mut self.ops_call,
                     "goal_director" => &mut self.goal_director_call,
+                    "quota_strategist" => &mut self.quota_strategist_call,
                     "human_trier" => {
                         if let Some(pid) = project_id.clone() {
                             self.human_trier_last_project = Some(pid);
@@ -5627,6 +5650,7 @@ impl IsoSceneEngine {
                         "lookback" => Some(&mut self.unsure_call),
                         "system_ops" => Some(&mut self.ops_call),
                         "goal_director" => Some(&mut self.goal_director_call),
+                        "quota_strategist" => Some(&mut self.quota_strategist_call),
                         "human_trier" => Some(&mut self.human_trier_call),
                         "outbound_composer" => Some(&mut self.outbound_composer_call),
                         "project_pm" => project_id.as_deref().map(|pid| {
@@ -5732,25 +5756,26 @@ impl IsoSceneEngine {
                 if !summary.trim().is_empty() {
                     self.goal_director_summary = Some(summary.clone());
                 }
+                let target_site = &mut self.quota_strategist_call;
                 match status.as_str() {
                     "started" | "calling" => {
-                        self.goal_director_call.status = "calling".to_string();
+                        target_site.status = "calling".to_string();
                         if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-                            self.goal_director_call.model = Some(m);
+                            target_site.model = Some(m);
                         }
                     }
                     "completed" => {
-                        self.goal_director_call.status = "completed".to_string();
+                        target_site.status = "completed".to_string();
                         if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-                            self.goal_director_call.model = Some(m);
+                            target_site.model = Some(m);
                         }
-                        self.goal_director_call.input_tokens = input_tokens;
-                        self.goal_director_call.output_tokens = output_tokens;
-                        self.goal_director_call.output_preview = Some(summary);
+                        target_site.input_tokens = input_tokens;
+                        target_site.output_tokens = output_tokens;
+                        target_site.output_preview = Some(summary);
                     }
                     "failed" => {
-                        self.goal_director_call.status = "failed".to_string();
-                        self.goal_director_call.error = Some(summary);
+                        target_site.status = "failed".to_string();
+                        target_site.error = Some(summary);
                     }
                     _ => {}
                 }
@@ -5956,6 +5981,7 @@ impl IsoSceneEngine {
             ("categorizer", &self.categorizer_call),
             ("system_ops", &self.ops_call),
             ("goal_director", &self.goal_director_call),
+            ("quota_strategist", &self.quota_strategist_call),
             ("human_trier", &self.human_trier_call),
         ] {
             if site.total_calls > 0 || site.is_calling() {

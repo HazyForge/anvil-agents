@@ -27,6 +27,7 @@ pub const SLOT_LANE_Q: &str = "lane_q";
 pub const SLOT_LANE_UNSURE: &str = "lane_unsure";
 pub const SLOT_SYSTEM_OPS: &str = "system_ops";
 pub const SLOT_GOAL_DIRECTOR: &str = "goal_director";
+pub const SLOT_QUOTA_STRATEGIST: &str = "quota_strategist";
 pub const SLOT_HUMAN_TRIER: &str = "human_trier";
 pub const SLOT_INBOX_STEWARD: &str = "inbox_steward";
 pub const SLOT_PROJECT_MANAGER: &str = "project_manager";
@@ -66,6 +67,12 @@ pub fn normalize_building_model_slot(raw: &str) -> Option<String> {
         "goal_director" | "goals" | "lane_goals" | "goal_director_ai" => {
             Some(SLOT_GOAL_DIRECTOR.to_string())
         }
+        "quota_strategist"
+        | "quota-strategist"
+        | "quota_tuner"
+        | "quota_optimizer"
+        | "lane_quota"
+        | "quota" => Some(SLOT_QUOTA_STRATEGIST.to_string()),
         "human_trier" | "human-trier" | "trier" | "lane_trier" | "human_trier_ai" => {
             Some(SLOT_HUMAN_TRIER.to_string())
         }

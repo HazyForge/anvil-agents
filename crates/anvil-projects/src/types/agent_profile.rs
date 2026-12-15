@@ -73,6 +73,9 @@ pub enum ProjectSignalSourceKind {
     SystemOps,
     /// Goal Director dispatching idle-time / expiring-quota work slices toward a Global Goal.
     GoalDirector,
+    /// Quota Strategist emphasizing a goal-aligned review/improvement brief onto a project's
+    /// Docking Pad (or orchestrating QA / specialist passes whose results dock back at the PM).
+    QuotaStrategist,
     /// Human Trier QA harness delivering an exploratory human-testing feedback packet (full step
     /// trace, visual/UX/functional observations, and open questions) back to a project's Docking Pad (`DOCK`)
     /// so the Project Manager decides whether code or UX changes are needed.
@@ -92,6 +95,7 @@ impl ProjectSignalSourceKind {
             Self::Agent => "agent",
             Self::SystemOps => "system_ops",
             Self::GoalDirector => "goal_director",
+            Self::QuotaStrategist => "quota_strategist",
             Self::HumanTrier => "human_trier",
             Self::ArtifactProducer => "artifact_producer",
         }

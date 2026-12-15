@@ -67,6 +67,7 @@ pub enum HarnessFactoryId {
     OutboundComposer,
     SystemOps,
     GoalDirector,
+    QuotaStrategist,
     HumanTrier,
     InboxSteward,
     ProjectManager,
@@ -88,6 +89,7 @@ impl HarnessFactoryId {
             Self::OutboundComposer => "outbound_composer",
             Self::SystemOps => "system_ops",
             Self::GoalDirector => "goal_director",
+            Self::QuotaStrategist => "quota_strategist",
             Self::HumanTrier => "human_trier",
             Self::InboxSteward => "inbox_steward",
             Self::ProjectManager => "project_manager",
@@ -102,6 +104,7 @@ impl HarnessFactoryId {
             "outbound_composer" => Some(Self::OutboundComposer),
             "system_ops" => Some(Self::SystemOps),
             "goal_director" => Some(Self::GoalDirector),
+            "quota_strategist" => Some(Self::QuotaStrategist),
             "human_trier" => Some(Self::HumanTrier),
             "inbox_steward" => Some(Self::InboxSteward),
             "project_manager" => Some(Self::ProjectManager),
@@ -117,6 +120,7 @@ impl HarnessFactoryId {
             Self::OutboundComposer => "Outbound Composer AI",
             Self::SystemOps => "System Ops & Cluster AI",
             Self::GoalDirector => "Goal Director AI",
+            Self::QuotaStrategist => "Quota Strategist AI",
             Self::HumanTrier => "Human Trier AI (QA Tester)",
             Self::InboxSteward => "Inbox Steward AI (Attention Curator)",
             Self::ProjectManager => "Project Manager AI",
@@ -132,6 +136,7 @@ impl HarnessFactoryId {
             Self::OutboundComposer => OutboundComposerCapability::CATALOG,
             Self::SystemOps => SystemOpsTool::CATALOG,
             Self::GoalDirector => GoalDirectorTool::CATALOG,
+            Self::QuotaStrategist => QuotaStrategistTool::CATALOG,
             Self::HumanTrier => HumanTrierTool::CATALOG,
             Self::InboxSteward => InboxStewardTool::CATALOG,
             Self::ProjectManager => ProjectManagerTool::CATALOG,
@@ -147,6 +152,7 @@ impl HarnessFactoryId {
             Self::OutboundComposer => "OutboundComposerCapability",
             Self::SystemOps => "SystemOpsTool",
             Self::GoalDirector => "GoalDirectorTool",
+            Self::QuotaStrategist => "QuotaStrategistTool",
             Self::HumanTrier => "HumanTrierTool",
             Self::InboxSteward => "InboxStewardTool",
             Self::ProjectManager => "ProjectManagerTool",
@@ -957,13 +963,12 @@ pub enum SystemOpsTool {
 
 /// Authoritative tool catalog for the Goal Director AI (`goal_director`).
 ///
-/// Orchestrates cross-project Global Goals, analyzes daily per-provider/per-model quota burn rates
-/// and reset windows, stages pre-flight veto-window dispatches onto idle projects, and lets the
-/// user create, steer, veto, or prioritize studio-wide goals via natural chat.
+/// Owns studio-wide / cross-project Global Goals (finite milestones and ongoing evergreen
+/// objectives). Quota pacing curves, absorption tuning, and QA/research/review dispatching live in
+/// the dedicated [`QuotaStrategistTool`] / `quota_strategist` agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalDirectorTool {
-    // Row 0 — Read-Only Inspection & Goal Ledger Management (5 cols)
     #[tool(
         name = "inspect_global_goals",
         label = "goal",
@@ -972,38 +977,16 @@ pub enum GoalDirectorTool {
         row = 0,
         col = 0,
         mutates_stack = false,
-        desc = "Inspect all Global Goals, pending pre-flight veto dispatches, recent dispatch history, and Goal Director autopilot config."
+        desc = "Inspect all Global Goals, progress notes, and recent Quota Strategist dispatch history."
     )]
     InspectGlobalGoals,
-    #[tool(
-        name = "inspect_quota_and_daily_usage",
-        label = "q7d",
-        group = Inspect,
-        target = ClusterMesh,
-        row = 0,
-        col = 1,
-        mutates_stack = false,
-        desc = "Inspect live subscription quotas across all pools (Antigravity Gemini, Antigravity Claude & GPT, Google AI Ultra External Harnesses, OpenAI Codex, Anthropic Claude), reset countdowns, 7-day daily burn rates, projected unspent quota at reset, and daily per-model token/run usage."
-    )]
-    InspectQuotaAndDailyUsage,
-    #[tool(
-        name = "inspect_cluster_idle_state",
-        label = "idle",
-        group = Inspect,
-        target = ClusterMesh,
-        row = 0,
-        col = 2,
-        mutates_stack = false,
-        desc = "Inspect cluster idle duration, active builders, node CPU/RAM/disk health, and per-project stack idle status + recent completed work."
-    )]
-    InspectClusterIdleState,
     #[tool(
         name = "upsert_global_goal",
         label = "+add",
         group = Goals,
         target = GoalLedger,
         row = 0,
-        col = 3,
+        col = 1,
         mutates_stack = true,
         desc = "Create or update a cross-project Global Goal (milestone or evergreen, priority, target projects or *, preferred providers/harnesses, autonomy mode, cooldown)."
     )]
@@ -1014,57 +997,104 @@ pub enum GoalDirectorTool {
         group = Goals,
         target = GoalLedger,
         row = 0,
-        col = 4,
+        col = 2,
         mutates_stack = true,
         desc = "Pause, resume, mark achieved, archive, or append a progress reflection note to an existing Global Goal."
     )]
     UpdateGlobalGoalStatus,
-
-    // Row 1 — Deletion, Dynamic Dispatch, Pre-Flight Veto & Policy Control (4 cols)
     #[tool(
         name = "delete_global_goal",
         label = "del",
         group = Goals,
         target = GoalLedger,
-        row = 1,
-        col = 0,
+        row = 0,
+        col = 3,
         mutates_stack = true,
         desc = "Delete an existing Global Goal by ID."
     )]
     DeleteGlobalGoal,
+}
+
+/// Authoritative tool catalog for the dedicated Quota Strategist AI (`quota_strategist`).
+///
+/// Single dedicated owner of weekly quota maximization: evaluates configurable pacing modes
+/// (`reset_ratio_ramp` cram curve vs. `steady_daily` focused daily targets), per-project absorption
+/// tiers (`standard` granular reviews, `high` deep audits, `unlimited` token sinks like
+/// `world-economy`), soft priority shares, and stages pre-flight dispatches across live QA passes
+/// (`human-trier` / custom Human Trier profiles), read-only research specialists, and plain-English
+/// PM review briefs so other agents never have to learn quota math.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaStrategistTool {
+    // Row 0 — Live Pacing, Goals & Project/Agent Inspection (3 cols)
     #[tool(
-        name = "stage_goal_dispatch",
+        name = "inspect_quota_pacing",
+        label = "pace",
+        group = Inspect,
+        target = ClusterMesh,
+        row = 0,
+        col = 0,
+        mutates_stack = false,
+        desc = "Inspect live weekly subscription quotas, remaining-to-time ratios, pacing urgency bands, recommended entropy postures, effective reserve floors, low 5h guardrails, and 7-day daily model usage."
+    )]
+    InspectQuotaPacing,
+    #[tool(
+        name = "inspect_global_goals",
+        label = "goal",
+        group = Inspect,
+        target = GoalLedger,
+        row = 0,
+        col = 1,
+        mutates_stack = false,
+        desc = "Read active Global Goals, recent progress notes, pending pre-flight dispatches, and current Quota Strategist policy."
+    )]
+    InspectGlobalGoals,
+    #[tool(
+        name = "inspect_projects_and_agents",
+        label = "proj",
+        group = Inspect,
+        target = ClusterMesh,
+        row = 0,
+        col = 2,
+        mutates_stack = false,
+        desc = "Inspect tracked projects, coding idle vs specialist eligibility, per-project absorption tiers & emphasis notes, soft quota priority ranks, available Agent Hall profiles (Human Triers, research specialists), and node health."
+    )]
+    InspectProjectsAndAgents,
+
+    // Row 1 — Dispatch Staging, Veto Management & Strategy Tuning (3 cols)
+    #[tool(
+        name = "stage_quota_dispatch",
         label = "plan",
         group = Builder,
         target = TodoStack,
         row = 1,
-        col = 1,
+        col = 0,
         mutates_stack = true,
-        desc = "Stage a concrete work slice for an active Global Goal on an eligible project pinned to a specific expiring provider/harness, posting a pre-flight veto notice (5-minute default countdown) to chat so the user can stop it or let it run."
+        desc = "Stage a quota-backed dispatch (qa_pass via Human Trier, specialist_run via Agent Hall specialist, or pm_review_brief to a project's PM) pinned to an expiring weekly pool with a pre-flight veto countdown."
     )]
-    StageGoalDispatch,
+    StageQuotaDispatch,
     #[tool(
-        name = "manage_goal_dispatch",
+        name = "manage_quota_dispatch",
         label = "veto",
         group = Control,
         target = OutboundBus,
         row = 1,
-        col = 2,
+        col = 1,
         mutates_stack = true,
-        desc = "Veto/cancel a pending pre-flight Goal Director dispatch (e.g. when the user says stop/cancel) or execute it immediately without waiting for the countdown."
+        desc = "Veto/cancel a pending pre-flight Quota Strategist dispatch (e.g. when the user says stop/cancel) or execute it immediately without waiting for the countdown."
     )]
-    ManageGoalDispatch,
+    ManageQuotaDispatch,
     #[tool(
-        name = "update_goal_director_policy",
-        label = "pol",
+        name = "update_quota_strategy",
+        label = "tune",
         group = Config,
         target = RuntimeConfig,
         row = 1,
-        col = 3,
+        col = 2,
         mutates_stack = true,
-        desc = "Update Goal Director autopilot settings (enabled, veto_window_secs, evaluation_interval_secs, idle_grace_secs, reserve_floor_percent, max_concurrent_goal_runs, allow_busy_projects) or defer the next evaluation dynamically."
+        desc = "Tune Quota Strategist pacing mode (reset_ratio_ramp vs steady_daily), cram window, reserve floor taper, daily target, entropy ceiling, soft project shares, per-project absorption tiers/emphasis, or defer the next evaluation."
     )]
-    UpdateGoalDirectorPolicy,
+    UpdateQuotaStrategy,
 }
 
 /// Authoritative tool catalog for the Human Trier AI (`human_trier`).
@@ -1398,22 +1428,44 @@ mod tests {
     }
 
     #[test]
-    fn goal_director_catalog_has_nine_real_tools_and_valid_slots() {
+    fn goal_director_catalog_has_four_goal_tools_and_valid_slots() {
         assert_eq!(GoalDirectorTool::ALL.len(), GoalDirectorTool::CATALOG.len());
-        assert_eq!(GoalDirectorTool::ALL.len(), 9);
+        assert_eq!(GoalDirectorTool::ALL.len(), 4);
         assert_catalog_well_formed(GoalDirectorTool::CATALOG);
         assert_eq!(
             HarnessFactoryId::parse("goal_director"),
             Some(HarnessFactoryId::GoalDirector)
         );
-        assert_eq!(HarnessFactoryId::GoalDirector.catalog().len(), 9);
+        assert_eq!(HarnessFactoryId::GoalDirector.catalog().len(), 4);
         for tool in GoalDirectorTool::ALL {
             assert_eq!(tool.kind(), CapabilityKind::Tool);
             assert_eq!(GoalDirectorTool::from_name(tool.name()), Some(*tool));
         }
-        assert!(GoalDirectorTool::StageGoalDispatch.mutates_stack());
-        assert!(GoalDirectorTool::ManageGoalDispatch.mutates_stack());
-        assert!(!GoalDirectorTool::InspectQuotaAndDailyUsage.mutates_stack());
+        assert!(GoalDirectorTool::UpsertGlobalGoal.mutates_stack());
+        assert!(!GoalDirectorTool::InspectGlobalGoals.mutates_stack());
+    }
+
+    #[test]
+    fn quota_strategist_catalog_has_six_real_tools_and_valid_slots() {
+        assert_eq!(
+            QuotaStrategistTool::ALL.len(),
+            QuotaStrategistTool::CATALOG.len()
+        );
+        assert_eq!(QuotaStrategistTool::ALL.len(), 6);
+        assert_catalog_well_formed(QuotaStrategistTool::CATALOG);
+        assert_eq!(
+            HarnessFactoryId::parse("quota_strategist"),
+            Some(HarnessFactoryId::QuotaStrategist)
+        );
+        assert_eq!(HarnessFactoryId::QuotaStrategist.catalog().len(), 6);
+        for tool in QuotaStrategistTool::ALL {
+            assert_eq!(tool.kind(), CapabilityKind::Tool);
+            assert_eq!(QuotaStrategistTool::from_name(tool.name()), Some(*tool));
+        }
+        assert!(QuotaStrategistTool::StageQuotaDispatch.mutates_stack());
+        assert!(QuotaStrategistTool::ManageQuotaDispatch.mutates_stack());
+        assert!(QuotaStrategistTool::UpdateQuotaStrategy.mutates_stack());
+        assert!(!QuotaStrategistTool::InspectQuotaPacing.mutates_stack());
     }
 
     #[test]

@@ -447,6 +447,8 @@ impl IsoSceneEngine {
         let global_cell = self.anchor("global", default_core_anchor("global"));
         let scheduler_cell = self.anchor("scheduler", default_core_anchor("scheduler"));
         let goal_director_cell = self.anchor("goal_director", default_core_anchor("goal_director"));
+        let quota_strategist_cell =
+            self.anchor("quota_strategist", default_core_anchor("quota_strategist"));
         let agent_hall_cell = self.anchor("agent_hall", default_core_anchor("agent_hall"));
         let bin_cell = self.anchor("fluff_bin", default_core_anchor("fluff_bin"));
         let lane_q_cell = self.anchor("lane_q", default_core_anchor("lane_q"));
@@ -2748,6 +2750,7 @@ impl IsoSceneEngine {
                     "listener" => "DRAIN".to_string(),
                     "system_ops" => "OPS".to_string(),
                     "goal_director" => "GOAL".to_string(),
+                    "quota_strategist" => "QUOTA".to_string(),
                     "human_trier" => "TRIER".to_string(),
                     _ => "MSG".to_string(),
                 };
@@ -2914,12 +2917,22 @@ impl IsoSceneEngine {
                         animated: sig_is_fresh,
                     });
                 } else if sig.source_kind == "goal_director" {
-                    // Quota-aware dispatch arc from Goal Director (`goal_director`) -> Project Docking Pad (`DOCK`)
+                    // Goal brief arc from Goal Director (`goal_director`) -> Project Docking Pad (`DOCK`)
                     primitives.push(RenderPrimitive::Connector {
                         id: format!("conn_goal_director_to_dock_{}", proj.id),
                         from: goal_director_cell.add(6.9, 8.0, 1.9),
                         to: dock_target,
                         color: if sig_is_fresh { "#d97706" } else { "#b45309" }.into(),
+                        dashed: !sig_is_fresh,
+                        animated: sig_is_fresh,
+                    });
+                } else if sig.source_kind == "quota_strategist" {
+                    // Quota-backed review brief arc from Quota Strategist (`quota_strategist`) -> Project Docking Pad (`DOCK`)
+                    primitives.push(RenderPrimitive::Connector {
+                        id: format!("conn_quota_strategist_to_dock_{}", proj.id),
+                        from: quota_strategist_cell.add(6.9, 8.0, 1.9),
+                        to: dock_target,
+                        color: if sig_is_fresh { "#0d9488" } else { "#0f766e" }.into(),
                         dashed: !sig_is_fresh,
                         animated: sig_is_fresh,
                     });
@@ -6085,6 +6098,138 @@ impl IsoSceneEngine {
                 llm_anchor: goal_director_cell.add(6.9, 3.9, 4.1),
                 accent: "#d97706",
                 llm_state: &self.goal_director_call,
+                history: &self.factory_capability_calls,
+            },
+        );
+
+        // -------------------------------------------------------------------
+        // NODE 7c: QUOTA STRATEGIST STATION (Dedicated Weekly Quota Pacing, Absorption & QA/Research/Review Dispatcher)
+        // -------------------------------------------------------------------
+        let qs_thinking = self.quota_strategist_call.is_calling();
+        let (qs_call_eff, qs_is_override) =
+            self.effective_llm_call_state("quota_strategist", &self.quota_strategist_call);
+        nodes.push(DraggableNodeInfo {
+            node_id: "quota_strategist".into(),
+            label: "QUOTA STRATEGIST (PACING & QA/RESEARCH)".into(),
+            anchor: quota_strategist_cell,
+            width: 13.8,
+            depth: 13.8,
+            bounds: IsoBounds::from_box(
+                quota_strategist_cell.x,
+                quota_strategist_cell.y,
+                quota_strategist_cell.z,
+                13.8,
+                13.8,
+                0.5,
+            ),
+            accent: "#0d9488".into(),
+        });
+        let qs_badge = if qs_thinking {
+            "TUNING…".to_string()
+        } else if self.goal_director_pending_vetos > 0 {
+            format!("{} VETO COUNTDOWN", self.goal_director_pending_vetos)
+        } else if !self.goal_director_enabled {
+            "PAUSED".to_string()
+        } else {
+            "PACING READY".to_string()
+        };
+        primitives.push(RenderPrimitive::Box {
+            id: "quota_strategist_floor".into(),
+            node_id: "quota_strategist".into(),
+            x: quota_strategist_cell.x,
+            y: quota_strategist_cell.y,
+            z: 0.0,
+            w: 13.8,
+            d: 8.0,
+            h: 0.55,
+            palette: if self.goal_director_pending_vetos > 0 || qs_thinking {
+                IsoPalette::Orange
+            } else {
+                IsoPalette::Cyan
+            },
+            opacity: if self.goal_director_enabled || qs_thinking {
+                0.96
+            } else {
+                0.78
+            },
+            dashed: !self.goal_director_enabled,
+            struck: false,
+            face_label: None,
+            anim: AnimHint::Static,
+            inspect: Some(InspectInfo {
+                title: "Quota Strategist · Pacing & Token Utilization".into(),
+                badge: qs_badge.clone(),
+                accent: "#0d9488".into(),
+                subtitle: Some(
+                    "Dedicated weekly quota curves, absorption tiers & QA/research/review dispatcher"
+                        .into(),
+                ),
+                body: Some(self.goal_director_summary.clone().unwrap_or_else(|| {
+                    "Tunes weekly quota pacing (reset-ratio cram vs steady-daily), project absorption sinks, and dispatches Human Trier QA passes, online research specialists, and PM review briefs."
+                        .into()
+                })),
+                fields: vec![
+                    ("Model".into(), qs_call_eff.model_label().to_string()),
+                    (
+                        "Autopilot".into(),
+                        if self.goal_director_enabled {
+                            "Enabled".into()
+                        } else {
+                            "Paused".into()
+                        },
+                    ),
+                    (
+                        "Pending Veto".into(),
+                        self.goal_director_pending_vetos.to_string(),
+                    ),
+                ],
+            }),
+        });
+        primitives.push(RenderPrimitive::FloorCaption {
+            id: "cap_quota_strategist".into(),
+            node_id: "quota_strategist".into(),
+            at: quota_strategist_cell.add(1.1, 13.9, 0.0),
+            title: "QUOTA STRATEGIST".into(),
+            metric: Some(qs_badge.clone()),
+            color: "#0f766e".into(),
+        });
+        emit_llm_building(
+            &mut primitives,
+            LlmBuildingSpec {
+                prefix: "quota_strategist_ai",
+                node_id: "quota_strategist",
+                origin: quota_strategist_cell.add(4.5, 1.5, 0.6),
+                w: 4.8,
+                d: 4.8,
+                housing_h: 1.65,
+                building_title: "Quota Strategist AI",
+                building_subtitle: "Weekly reset-ratio cramming, absorption tuning & QA/research dispatcher",
+                accent: "#0d9488",
+                state: &qs_call_eff,
+                detail_override: None,
+                context_fallback: "Weekly reset ratios, project absorption profiles & Agent Hall",
+            },
+        );
+        building_models.push(BuildingModelTarget {
+            id: "quota_strategist".into(),
+            kind: "llm_building".into(),
+            label: "Quota Strategist AI".into(),
+            target_id: "quota_strategist".into(),
+            harness: None,
+            current_model: qs_call_eff.model_label().to_string(),
+            default_model: self.default_llm_model.clone(),
+            is_override: qs_is_override,
+            linked_prim_ids: llm_building_prim_ids("quota_strategist_ai"),
+        });
+        emit_mini_factory_tool_board(
+            &mut primitives,
+            MiniFactoryToolBoardSpec {
+                factory: HarnessFactoryId::QuotaStrategist,
+                node_id: "quota_strategist",
+                deck_origin: quota_strategist_cell.add(0.68, 8.4, 0.0),
+                llm_anchor: quota_strategist_cell.add(6.9, 3.9, 4.1),
+                accent: "#0d9488",
+                llm_state: &self.quota_strategist_call,
                 history: &self.factory_capability_calls,
             },
         );

@@ -7,6 +7,10 @@ import type {
   GoalDirectorOverviewDto,
   GoalDispatchDto,
   ProjectOverviewDto,
+  ProjectQuotaAbsorption,
+  ProjectQuotaProfileDto,
+  QuotaEntropyPosture,
+  QuotaPacingMode,
 } from "../types";
 import { RefreshIcon, XIcon } from "./AnvilIcon";
 import { isShortBurstQuotaWindow } from "./QuotasModal";
@@ -170,9 +174,10 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
       >
         <div className="modal-head">
           <div>
-            <h2 className="modal-title">Global Goals &amp; Goal Director</h2>
+            <h2 className="modal-title">Global Goals &amp; Quota Strategist</h2>
             <p className="modal-subtitle">
-              Cross-project objectives driven by daily quota burn &amp; idle-time pre-flight veto runs.
+              Goal Director manages Global Goals; Quota Strategist tunes weekly pacing curves,
+              project absorption sinks, and QA / research / review dispatches.
             </p>
           </div>
           <div className="modal-head-actions">
@@ -221,13 +226,27 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                   Autopilot: {overview.config.enabled ? "ON" : "PAUSED"}
                 </span>
                 <span className="mono-chip">
+                  {(overview.config.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp"
+                    ? `Reset Ramp (${overview.config.cram_window_hours ?? 36}h)`
+                    : `Steady Daily${
+                        typeof overview.config.daily_target_percent === "number"
+                          ? ` (${overview.config.daily_target_percent}%/d)`
+                          : ""
+                      }`}
+                </span>
+                <span className="mono-chip">
                   {overview.cluster_idle
                     ? `Idle (${fmtSecs(overview.idle_secs)})`
                     : `Busy (${overview.active_builders_count} builders)`}
                 </span>
                 <span className="mono-chip">Veto: {fmtSecs(overview.config.veto_window_secs)}</span>
                 <span className="mono-chip">
-                  Reserve: {Math.round(overview.config.reserve_floor_percent)}%
+                  Floor:{" "}
+                  {(overview.config.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp"
+                    ? `${Math.round(overview.config.reserve_floor_percent)}%→${Math.round(
+                        overview.config.final_reserve_floor_percent ?? 5
+                      )}%`
+                    : `${Math.round(overview.config.reserve_floor_percent)}%`}
                 </span>
                 <button
                   type="button"
@@ -267,7 +286,13 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                           {d.title} → {d.project_id}
                         </div>
                         <div className="telemetry-sub">
-                          Goal: {d.goal_title} · {d.provider} → {d.required_harness}
+                          {d.dispatch_mode === "qa_pass"
+                            ? `QA Pass (${d.target_agent_profile_id ?? "human-trier"})`
+                            : d.dispatch_mode === "specialist_run"
+                            ? `Specialist (${d.target_agent_profile_id ?? "agent"})`
+                            : "PM Review Brief"}
+                          {d.entropy_posture ? ` · ${d.entropy_posture}` : ""} · Goal: {d.goal_title} ·{" "}
+                          {d.provider} → {d.required_harness}
                         </div>
                       </div>
                       <span className="mono-chip">
@@ -477,6 +502,27 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                               <strong>{p.projected_unspent_at_reset_percent.toFixed(1)}%</strong>
                             </>
                           )}
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                            {p.urgency_band && (
+                              <span className="mono-chip">
+                                {p.urgency_band.replace(/_/g, " ")} (
+                                {Math.round((p.urgency_score ?? 0) * 100)}%)
+                              </span>
+                            )}
+                            {typeof p.remaining_to_time_ratio === "number" && (
+                              <span className="mono-chip">
+                                ratio {p.remaining_to_time_ratio.toFixed(2)}×
+                              </span>
+                            )}
+                            {p.recommended_entropy && (
+                              <span className="mono-chip">entropy: {p.recommended_entropy}</span>
+                            )}
+                            {typeof p.effective_reserve_floor_percent === "number" && (
+                              <span className="mono-chip">
+                                floor {p.effective_reserve_floor_percent.toFixed(0)}%
+                              </span>
+                            )}
+                          </div>
                         </>
                       )}
                     </div>
@@ -488,7 +534,7 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
 
             {policyDraft && (
               <div className="telemetry-card">
-                <div className="section-label">Autopilot Policy</div>
+                <div className="section-label">Quota Strategist Policy &amp; Project Absorption</div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 6 }}>
                   <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
                     <input
@@ -498,9 +544,116 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                         setPolicyDraft({ ...policyDraft, enabled: e.target.checked })
                       }
                     />
-                    <span>Enable idle-time Goal Director evaluations</span>
+                    <span>Enable automatic Quota Strategist evaluations</span>
                   </label>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                    <label style={{ fontSize: 11.5 }}>
+                      Weekly Pacing Mode
+                      <select
+                        className="field-input"
+                        value={policyDraft.pacing_mode ?? "reset_ratio_ramp"}
+                        onChange={(e) =>
+                          setPolicyDraft({
+                            ...policyDraft,
+                            pacing_mode: e.target.value as QuotaPacingMode,
+                          })
+                        }
+                      >
+                        <option value="reset_ratio_ramp">Reset Ratio Ramp (Cram near reset)</option>
+                        <option value="steady_daily">Steady Daily (Focused per-day target)</option>
+                      </select>
+                    </label>
+                    <label style={{ fontSize: 11.5 }}>
+                      Entropy Ceiling
+                      <select
+                        className="field-input"
+                        value={policyDraft.entropy_ceiling ?? "liberal"}
+                        onChange={(e) =>
+                          setPolicyDraft({
+                            ...policyDraft,
+                            entropy_ceiling: e.target.value as QuotaEntropyPosture,
+                          })
+                        }
+                      >
+                        <option value="liberal">Liberal (exploratory cram allowed)</option>
+                        <option value="balanced">Balanced</option>
+                        <option value="focused">Focused (low-entropy only)</option>
+                      </select>
+                    </label>
+                  </div>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+                    {(policyDraft.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp" ? (
+                      <>
+                        <label style={{ fontSize: 11.5 }}>
+                          Cram Window (h)
+                          <input
+                            className="field-input"
+                            type="number"
+                            min={6}
+                            max={96}
+                            value={policyDraft.cram_window_hours ?? 36}
+                            onChange={(e) =>
+                              setPolicyDraft({
+                                ...policyDraft,
+                                cram_window_hours: Number(e.target.value) || 36,
+                              })
+                            }
+                          />
+                        </label>
+                        <label style={{ fontSize: 11.5 }}>
+                          Final Floor (%)
+                          <input
+                            className="field-input"
+                            type="number"
+                            min={2}
+                            max={policyDraft.reserve_floor_percent}
+                            value={policyDraft.final_reserve_floor_percent ?? 5}
+                            onChange={(e) =>
+                              setPolicyDraft({
+                                ...policyDraft,
+                                final_reserve_floor_percent: Number(e.target.value) || 5,
+                              })
+                            }
+                          />
+                        </label>
+                      </>
+                    ) : (
+                      <label style={{ fontSize: 11.5, gridColumn: "1 / span 2" }}>
+                        Daily Target % (blank = auto)
+                        <input
+                          className="field-input"
+                          type="number"
+                          min={1}
+                          max={50}
+                          step={0.5}
+                          placeholder="Auto"
+                          value={policyDraft.daily_target_percent ?? ""}
+                          onChange={(e) =>
+                            setPolicyDraft({
+                              ...policyDraft,
+                              daily_target_percent:
+                                e.target.value.trim() === "" ? null : Number(e.target.value),
+                            })
+                          }
+                        />
+                      </label>
+                    )}
+                    <label style={{ fontSize: 11.5 }}>
+                      Max Concurrent
+                      <input
+                        className="field-input"
+                        type="number"
+                        min={1}
+                        max={6}
+                        value={policyDraft.max_concurrent_goal_runs}
+                        onChange={(e) =>
+                          setPolicyDraft({
+                            ...policyDraft,
+                            max_concurrent_goal_runs: Number(e.target.value) || 1,
+                          })
+                        }
+                      />
+                    </label>
                     <label style={{ fontSize: 11.5 }}>
                       Veto Window (s)
                       <input
@@ -518,7 +671,7 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                       />
                     </label>
                     <label style={{ fontSize: 11.5 }}>
-                      Reserve Floor (%)
+                      Base Floor (%)
                       <input
                         className="field-input"
                         type="number"
@@ -550,13 +703,70 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                       />
                     </label>
                   </div>
+
+                  {projects.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                      <div className="section-label">Per-Project Absorption Tiers</div>
+                      {projects.map((proj) => {
+                        const key = proj.project_id.toLowerCase();
+                        const current: ProjectQuotaProfileDto =
+                          policyDraft.project_quota_profiles?.[key] ?? {
+                            absorption: "standard",
+                            emphasis: "",
+                            allow_specialist_when_queued: true,
+                          };
+                        const updateProj = (patch: Partial<ProjectQuotaProfileDto>) =>
+                          setPolicyDraft({
+                            ...policyDraft,
+                            project_quota_profiles: {
+                              ...(policyDraft.project_quota_profiles ?? {}),
+                              [key]: { ...current, ...patch },
+                            },
+                          });
+                        return (
+                          <div
+                            key={proj.project_id}
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "130px 150px 1fr",
+                              gap: 6,
+                              alignItems: "center",
+                            }}
+                          >
+                            <strong style={{ fontSize: 12 }}>{proj.name}</strong>
+                            <select
+                              className="field-input"
+                              value={current.absorption}
+                              onChange={(e) =>
+                                updateProj({
+                                  absorption: e.target.value as ProjectQuotaAbsorption,
+                                })
+                              }
+                            >
+                              <option value="standard">Standard (Reviews)</option>
+                              <option value="high">High (Deep/QA)</option>
+                              <option value="unlimited">Unlimited (Sink)</option>
+                            </select>
+                            <input
+                              className="field-input"
+                              type="text"
+                              placeholder="Surplus emphasis (optional)…"
+                              value={current.emphasis ?? ""}
+                              onChange={(e) => updateProj({ emphasis: e.target.value })}
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     className="btn-primary-sm"
                     style={{ alignSelf: "flex-start" }}
                     onClick={() => void onUpdateConfig(policyDraft)}
                   >
-                    Save Policy
+                    Save Strategy Policy
                   </button>
                 </div>
               </div>

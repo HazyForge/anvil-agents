@@ -2750,13 +2750,30 @@ impl DaemonStore {
     }
 
     /// Build a complete [`DailyUsageAnalyticsDto`] merging live subscription windows with
-    /// durable daily burn history and per-model token consumption.
+    /// durable daily burn history, per-model token consumption, and canonical weekly pacing curves.
     pub fn build_daily_usage_analytics(
         &self,
         live_quotas: &SubscriptionQuotasSnapshot,
         reserve_floor_percent: f64,
         days: u32,
     ) -> Result<DailyUsageAnalyticsDto> {
+        let cfg = anvil_protocol::GoalDirectorConfigDto {
+            reserve_floor_percent,
+            ..anvil_protocol::GoalDirectorConfigDto::default()
+        }
+        .clamped();
+        self.build_daily_usage_analytics_with_config(live_quotas, &cfg, days)
+    }
+
+    /// Build a complete [`DailyUsageAnalyticsDto`] using the active [`GoalDirectorConfigDto`]
+    /// pacing mode (`reset_ratio_ramp` vs `steady_daily`), cram window, floor taper, and entropy ceiling.
+    pub fn build_daily_usage_analytics_with_config(
+        &self,
+        live_quotas: &SubscriptionQuotasSnapshot,
+        cfg: &anvil_protocol::GoalDirectorConfigDto,
+        days: u32,
+    ) -> Result<DailyUsageAnalyticsDto> {
+        let reserve_floor_percent = cfg.reserve_floor_percent;
         let days = days.clamp(1, 90);
         let provider_daily = self.query_daily_provider_usage(days)?;
         let model_daily = self.query_daily_model_usage(days)?;
@@ -2773,71 +2790,128 @@ impl DaemonStore {
             for w in &sub.windows {
                 // Short-burst (5h) windows are strictly low-headroom switch-away guardrails —
                 // NEVER consumption targets. Omit healthy 5h windows from pace insights entirely,
-                // and surface a 5h window ONLY when it drops below the reserve floor so Goal
-                // Director and dashboards know to switch to another provider.
+                // and surface a 5h window ONLY when it drops below the full untapered reserve floor.
                 if w.metered && w.is_short_burst_window() && w.remaining_percent >= reserve_floor_percent {
                     continue;
                 }
 
-                let (today_burn, avg_daily_burn, projected_unspent, above_reserve_floor) =
-                    if !w.metered {
-                        (0.0, 0.0, None, w.remaining_percent > 0.0)
-                    } else {
-                        let matching_7d: Vec<&DailyProviderUsageDto> = provider_daily
-                            .iter()
-                            .filter(|d| {
-                                d.provider == sub.provider
-                                    && d.window_id == w.id
-                                    && d.date >= last_7d_cutoff
-                            })
-                            .collect();
-                        let today_burn = matching_7d
-                            .iter()
-                            .find(|d| d.date == today)
-                            .map(|d| d.estimated_used_delta_percent)
-                            .unwrap_or(0.0);
-                        let avg_daily_burn = if matching_7d.is_empty() {
-                            // Cold-start estimate from the current weekly window's used_percent when no multi-day history exists yet.
-                            if w.is_weekly_reset_window() {
-                                if let Some(secs) = w.reset_after_secs {
-                                    let elapsed_days = ((7.0 * 86_400.0 - secs as f64).max(3600.0))
-                                        / 86_400.0;
-                                    ((w.used_percent / elapsed_days) * 10.0).round() / 10.0
-                                } else {
-                                    ((w.used_percent / 7.0) * 10.0).round() / 10.0
-                                }
+                let (
+                    today_burn,
+                    avg_daily_burn,
+                    projected_unspent,
+                    above_reserve_floor,
+                    effective_reserve_floor_percent,
+                    time_remaining_ratio,
+                    remaining_to_time_ratio,
+                    daily_target_percent,
+                    urgency_score,
+                    urgency_band,
+                    recommended_entropy,
+                ) = if !w.metered {
+                    (
+                        0.0,
+                        0.0,
+                        None,
+                        w.remaining_percent > 0.0,
+                        0.0,
+                        None,
+                        None,
+                        None,
+                        0.25,
+                        "unmetered_pool".to_string(),
+                        anvil_protocol::QuotaEntropyPosture::Balanced.min(cfg.entropy_ceiling),
+                    )
+                } else {
+                    let matching_7d: Vec<&DailyProviderUsageDto> = provider_daily
+                        .iter()
+                        .filter(|d| {
+                            d.provider == sub.provider
+                                && d.window_id == w.id
+                                && d.date >= last_7d_cutoff
+                        })
+                        .collect();
+                    let today_burn_raw = matching_7d
+                        .iter()
+                        .find(|d| d.date == today)
+                        .map(|d| d.estimated_used_delta_percent)
+                        .unwrap_or(0.0);
+                    let avg_daily_burn = if matching_7d.is_empty() {
+                        if w.is_weekly_reset_window() {
+                            if let Some(secs) = w.reset_after_secs {
+                                let elapsed_days =
+                                    ((7.0 * 86_400.0 - secs as f64).max(3600.0)) / 86_400.0;
+                                ((w.used_percent / elapsed_days) * 10.0).round() / 10.0
                             } else {
-                                (today_burn * 10.0).round() / 10.0
+                                ((w.used_percent / 7.0) * 10.0).round() / 10.0
                             }
                         } else {
-                            let sum: f64 = matching_7d
-                                .iter()
-                                .map(|d| d.estimated_used_delta_percent)
-                                .sum();
-                            ((sum / matching_7d.len() as f64) * 10.0).round() / 10.0
-                        };
+                            (today_burn_raw * 10.0).round() / 10.0
+                        }
+                    } else {
+                        let sum: f64 = matching_7d
+                            .iter()
+                            .map(|d| d.estimated_used_delta_percent)
+                            .sum();
+                        ((sum / matching_7d.len() as f64) * 10.0).round() / 10.0
+                    };
+                    let today_burn = (today_burn_raw * 10.0).round() / 10.0;
 
-                        // Only metered weekly resetting windows have "use-it-or-lose-it" unspent
-                        // quota projections before reset; 5h burst guards and non-weekly buckets
-                        // must NEVER project unused-at-reset burn urgency.
-                        let projected_unspent = if w.is_weekly_reset_window() {
-                            w.reset_after_secs.map(|secs| {
-                                let days_left = secs as f64 / 86_400.0;
-                                let expected_more_burn = avg_daily_burn * days_left;
-                                (((w.remaining_percent - expected_more_burn).max(0.0)) * 10.0)
-                                    .round()
-                                    / 10.0
-                            })
-                        } else {
-                            None
-                        };
+                    if w.is_short_burst_window() {
                         (
-                            (today_burn * 10.0).round() / 10.0,
+                            today_burn,
+                            avg_daily_burn,
+                            None,
+                            w.remaining_percent >= reserve_floor_percent,
+                            reserve_floor_percent,
+                            None,
+                            None,
+                            None,
+                            0.0,
+                            "low_5h_guard".to_string(),
+                            anvil_protocol::QuotaEntropyPosture::Focused,
+                        )
+                    } else if w.is_weekly_reset_window() {
+                        let projected_unspent = w.reset_after_secs.map(|secs| {
+                            let days_left = secs as f64 / 86_400.0;
+                            let expected_more_burn = avg_daily_burn * days_left;
+                            (((w.remaining_percent - expected_more_burn).max(0.0)) * 10.0).round()
+                                / 10.0
+                        });
+                        let assessment = anvil_protocol::evaluate_weekly_window_pacing(
+                            w.remaining_percent,
+                            w.reset_after_secs,
+                            today_burn,
+                            cfg,
+                        );
+                        (
+                            today_burn,
                             avg_daily_burn,
                             projected_unspent,
-                            w.remaining_percent >= reserve_floor_percent,
+                            assessment.above_effective_reserve,
+                            assessment.effective_reserve_floor_percent,
+                            assessment.time_remaining_ratio,
+                            assessment.remaining_to_time_ratio,
+                            assessment.daily_target_percent,
+                            assessment.urgency_score,
+                            assessment.urgency_band,
+                            assessment.recommended_entropy,
                         )
-                    };
+                    } else {
+                        (
+                            today_burn,
+                            avg_daily_burn,
+                            None,
+                            w.remaining_percent >= reserve_floor_percent,
+                            reserve_floor_percent,
+                            None,
+                            None,
+                            None,
+                            0.0,
+                            "other_window".to_string(),
+                            anvil_protocol::QuotaEntropyPosture::Focused,
+                        )
+                    }
+                };
 
                 pace_insights.push(ProviderPaceInsightDto {
                     provider: sub.provider.clone(),
@@ -2855,6 +2929,14 @@ impl DaemonStore {
                     avg_daily_burn_percent_7d: avg_daily_burn,
                     projected_unspent_at_reset_percent: projected_unspent,
                     above_reserve_floor,
+                    pacing_mode: cfg.pacing_mode,
+                    effective_reserve_floor_percent,
+                    time_remaining_ratio,
+                    remaining_to_time_ratio,
+                    daily_target_percent,
+                    urgency_score,
+                    urgency_band,
+                    recommended_entropy,
                 });
             }
         }

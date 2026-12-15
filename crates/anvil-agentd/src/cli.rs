@@ -3330,14 +3330,19 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
         "list" | "ls" | "status" => {
             let ov = client.goal_director_overview(7).await?;
             println!(
-                "Goal Director: enabled={} | idle={} ({}s, {} active builders) | veto={}s | reserve={:.0}% | eval={}s",
+                "Quota Strategist: enabled={} | pacing={} (cram={}h, floor={:.0}%->{:.0}%, entropy<={}) | idle={} ({}s, {} active builders) | veto={}s | eval={}s | max_runs={}",
                 ov.config.enabled,
+                ov.config.pacing_mode.as_str(),
+                ov.config.cram_window_hours,
+                ov.config.reserve_floor_percent,
+                ov.config.final_reserve_floor_percent,
+                ov.config.entropy_ceiling.as_str(),
                 ov.cluster_idle,
                 ov.idle_secs,
                 ov.active_builders_count,
                 ov.config.veto_window_secs,
-                ov.config.reserve_floor_percent,
-                ov.config.evaluation_interval_secs
+                ov.config.evaluation_interval_secs,
+                ov.config.max_concurrent_goal_runs
             );
             if let Some(ref s) = ov.config.last_decision_summary {
                 println!("  last decision: {s}");
@@ -3346,10 +3351,22 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
             if !pending.is_empty() {
                 println!("\nPending Pre-Flight Dispatches ({}):", pending.len());
                 for d in pending {
+                    let mode_tag = match d.dispatch_mode {
+                        anvil_protocol::QuotaDispatchMode::QaPass => format!(
+                            "qa:{}",
+                            d.target_agent_profile_id.as_deref().unwrap_or("human-trier")
+                        ),
+                        anvil_protocol::QuotaDispatchMode::SpecialistRun => format!(
+                            "spec:{}",
+                            d.target_agent_profile_id.as_deref().unwrap_or("agent")
+                        ),
+                        anvil_protocol::QuotaDispatchMode::PmReviewBrief => "pm_brief".to_string(),
+                    };
                     println!(
-                        "  {} [{}] {} -> {} ({} / {}) exec_at={:?}",
+                        "  {} [{} · {}] {} -> {} ({} / {}) exec_at={:?}",
                         d.id,
                         d.status.as_str(),
+                        mode_tag,
                         d.title,
                         d.project_id,
                         d.provider,
@@ -3366,16 +3383,23 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
                         .map(|v| format!("set={v:.0}%"))
                         .unwrap_or_else(|| "auto".to_string());
                     let deficit_sign = if a.deficit_percent >= 0.0 { "+" } else { "" };
+                    let abs_label = a.absorption.as_str();
                     println!(
-                        "  #{} {:<18} target={:5.1}% ({:<8}) | 7d_goal={:5.1}% ({} runs) | deficit={}{:.1}%",
+                        "  #{} {:<18} [{:<9}] target={:5.1}% ({:<8}) | 7d_goal={:5.1}% ({} runs) | deficit={}{:.1}%{}",
                         a.priority_rank,
                         a.project_id,
+                        abs_label,
                         a.effective_target_percent,
                         cfg_label,
                         a.actual_goal_share_percent,
                         a.recent_goal_dispatches,
                         deficit_sign,
-                        a.deficit_percent
+                        a.deficit_percent,
+                        if a.emphasis.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" | {}", a.emphasis)
+                        }
                     );
                 }
             }
@@ -3589,12 +3613,26 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
                         .projected_unspent_at_reset_percent
                         .map(|v| format!("proj_unused={v:.1}%"))
                         .unwrap_or_else(|| "proj_unused=n/a".to_string());
+                    let ratio_str = p
+                        .remaining_to_time_ratio
+                        .map(|r| format!("ratio={r:.2}x"))
+                        .unwrap_or_else(|| "ratio=n/a".to_string());
+                    let daily_str = p
+                        .daily_target_percent
+                        .map(|d| format!("target={d:.1}%/d"))
+                        .unwrap_or_default();
                     println!(
-                        "  {} [{}] rem={:.1}% | today={:.1}% | 7d_avg={:.1}%/d | {}",
+                        "  {} [{}] rem={:.1}% (floor={:.1}%) | {} | urgency={:.0}% ({}) entropy={} | today={:.1}% {} | 7d_avg={:.1}%/d | {}",
                         p.display_name,
                         p.window_label,
                         p.remaining_percent,
+                        p.effective_reserve_floor_percent,
+                        ratio_str,
+                        p.urgency_score * 100.0,
+                        p.urgency_band,
+                        p.recommended_entropy.as_str(),
                         p.today_burn_percent,
+                        daily_str,
                         p.avg_daily_burn_percent_7d,
                         proj
                     );
@@ -3757,6 +3795,92 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
                     }
                     "--equal-shares" => {
                         cfg.project_quota_shares.clear();
+                        changed = true;
+                    }
+                    "--pacing" => {
+                        i += 1;
+                        let raw = sub_args.get(i).ok_or("--pacing requires reset_ratio_ramp|steady_daily")?;
+                        cfg.pacing_mode = anvil_protocol::QuotaPacingMode::parse_loose(raw)
+                            .ok_or("invalid --pacing (expected reset_ratio_ramp or steady_daily)")?;
+                        changed = true;
+                    }
+                    "--cram-hours" => {
+                        i += 1;
+                        cfg.cram_window_hours = sub_args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .ok_or("invalid --cram-hours")?;
+                        changed = true;
+                    }
+                    "--final-reserve" => {
+                        i += 1;
+                        cfg.final_reserve_floor_percent = sub_args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .ok_or("invalid --final-reserve")?;
+                        changed = true;
+                    }
+                    "--daily-target" => {
+                        i += 1;
+                        let raw = sub_args.get(i).ok_or("--daily-target requires percent or auto")?;
+                        if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("none") {
+                            cfg.daily_target_percent = None;
+                        } else {
+                            let pct: f64 = raw
+                                .trim()
+                                .trim_end_matches('%')
+                                .parse()
+                                .map_err(|_| "invalid --daily-target")?;
+                            cfg.daily_target_percent = Some(pct);
+                        }
+                        changed = true;
+                    }
+                    "--entropy-ceiling" => {
+                        i += 1;
+                        let raw = sub_args.get(i).ok_or("--entropy-ceiling requires focused|balanced|liberal")?;
+                        cfg.entropy_ceiling = anvil_protocol::QuotaEntropyPosture::parse_loose(raw)
+                            .ok_or("invalid --entropy-ceiling (expected focused|balanced|liberal)")?;
+                        changed = true;
+                    }
+                    "--max-concurrent" => {
+                        i += 1;
+                        cfg.max_concurrent_goal_runs = sub_args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .ok_or("invalid --max-concurrent")?;
+                        changed = true;
+                    }
+                    "--allow-busy" => {
+                        i += 1;
+                        cfg.allow_busy_projects = sub_args.get(i).map(|s| s == "true").unwrap_or(true);
+                        changed = true;
+                    }
+                    "--absorption" => {
+                        i += 1;
+                        let raw = sub_args
+                            .get(i)
+                            .ok_or("--absorption requires project=standard|high|unlimited")?;
+                        let (proj, tier_raw) = raw
+                            .split_once('=')
+                            .ok_or("invalid --absorption (expected project=standard|high|unlimited)")?;
+                        let tier = anvil_protocol::ProjectQuotaAbsorption::parse_loose(tier_raw)
+                            .ok_or("invalid absorption tier (expected standard|high|unlimited)")?;
+                        let key = proj.trim().to_ascii_lowercase();
+                        let entry = cfg.project_quota_profiles.entry(key).or_default();
+                        entry.absorption = tier;
+                        changed = true;
+                    }
+                    "--emphasis" => {
+                        i += 1;
+                        let raw = sub_args
+                            .get(i)
+                            .ok_or("--emphasis requires project=guidance text")?;
+                        let (proj, text) = raw
+                            .split_once('=')
+                            .ok_or("invalid --emphasis (expected project=text)")?;
+                        let key = proj.trim().to_ascii_lowercase();
+                        let entry = cfg.project_quota_profiles.entry(key).or_default();
+                        entry.emphasis = text.trim().to_string();
                         changed = true;
                     }
                     _ => {}

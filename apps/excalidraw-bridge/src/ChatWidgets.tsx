@@ -651,7 +651,7 @@ const GoalDispatchNoticeCard: React.FC<GoalDispatchCardProps> = React.memo(
               style={{ background: canAct ? "#d97706" : badgeColor }}
               aria-hidden="true"
             />
-            <span>Goal Director · {notice.goal_title}</span>
+            <span>Quota Strategist · {notice.goal_title}</span>
           </span>
           <span
             className="queue-receipt-badge"

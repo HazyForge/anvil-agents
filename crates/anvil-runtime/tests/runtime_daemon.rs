@@ -3288,6 +3288,12 @@ async fn follower_replicates_schedules_models_and_clean_profile_switches_and_rec
         resolution_note: None,
         work_item_id: None,
         signal_id: Some("sig-gd-test".into()),
+        pacing_mode: None,
+        urgency_score: None,
+        entropy_posture: None,
+        pm_outcome: None,
+        dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
+        target_agent_profile_id: None,
     };
     leader.store().upsert_goal_dispatch(&stalled).unwrap();
 
@@ -3640,6 +3646,12 @@ async fn anv06_atomic_goal_cancellation_parent_delete_and_duplicate_dispatch_pre
         resolution_note: None,
         work_item_id: None,
         signal_id: None,
+        pacing_mode: None,
+        urgency_score: None,
+        entropy_posture: None,
+        pm_outcome: None,
+        dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
+        target_agent_profile_id: None,
     };
 
     // 1. Vetoed goal dispatch CANNOT execute even if ExecuteGoalDispatchNow is called immediately.
@@ -5042,6 +5054,12 @@ async fn goal_director_project_quota_shares_track_usage_and_soft_rank_without_st
             work_item_id: None,
             remaining_percent_at_plan: Some(85.0),
             reset_after_secs_at_plan: Some(3600),
+            pacing_mode: None,
+            urgency_score: None,
+            entropy_posture: None,
+            pm_outcome: None,
+            dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
+            target_agent_profile_id: None,
         })
         .unwrap();
     rt.store()
@@ -5067,6 +5085,12 @@ async fn goal_director_project_quota_shares_track_usage_and_soft_rank_without_st
             work_item_id: None,
             remaining_percent_at_plan: Some(85.0),
             reset_after_secs_at_plan: Some(3600),
+            pacing_mode: None,
+            urgency_score: None,
+            entropy_posture: None,
+            pm_outcome: None,
+            dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
+            target_agent_profile_id: None,
         })
         .unwrap();
 
@@ -5761,6 +5785,246 @@ async fn wi8_late_worker_success_and_failure_fenced_after_release_and_same_harne
 
     // Keep claude_ev_tx alive until shutdown.
     drop(claude_ev_tx);
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn quota_strategist_qa_pass_runs_human_trier_docks_at_pm_and_reconciles_when_queued() {
+    use anvil_categorizer::{
+        CategorizerEvent, HumanTrierAgent, HumanTrierOutput, HumanTrierRequest,
+        ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
+    };
+    use anvil_projects::{NewWorkItem, Project, ProjectId, ProjectRegistry, ProjectSignalSourceKind};
+    use anvil_protocol::{
+        ClientRequest, ClientRequestFrame, GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus,
+        GoalAutonomyMode, GoalDispatchStatus, QuotaDispatchMode, QuotaEntropyPosture,
+    };
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::broadcast;
+
+    struct RecordingPm {
+        docked: Arc<Mutex<Vec<(String, ProjectSignalSourceKind, String)>>>,
+    }
+    #[async_trait]
+    impl ProjectStackOrganizer for RecordingPm {
+        async fn organize(
+            &self,
+            _req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            Ok(ProjectOrganizerOutput {
+                summary: "ok".into(),
+                mutated_stack: false,
+                tool_calls_executed: 0,
+                model: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                context_report_json: None,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+
+        async fn handle_trigger(
+            &self,
+            trigger: ProjectFloorTrigger,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            if let ProjectFloorTrigger::InternalSignal { project_id, signal } = trigger {
+                self.docked.lock().unwrap().push((
+                    project_id.to_string(),
+                    signal.source_kind,
+                    signal.summary.clone(),
+                ));
+            }
+            Ok(None)
+        }
+    }
+
+    struct CapturingQaTrier {
+        rt_holder: Arc<Mutex<Option<AnvilRuntime>>>,
+        captured: Arc<Mutex<Vec<(Option<String>, Option<String>, Option<String>, String)>>>,
+    }
+    #[async_trait]
+    impl HumanTrierAgent for CapturingQaTrier {
+        fn model_name(&self) -> Option<&str> {
+            Some("stub-qa-trier")
+        }
+        async fn handle(
+            &self,
+            req: HumanTrierRequest,
+            _events: Option<&broadcast::Sender<CategorizerEvent>>,
+        ) -> anvil_categorizer::Result<HumanTrierOutput> {
+            self.captured.lock().unwrap().push((
+                req.project_id.clone(),
+                req.harness_override.clone(),
+                req.model_override.clone(),
+                req.directive.clone(),
+            ));
+            let pid_str = req.project_id.clone().unwrap_or_else(|| "world-economy".into());
+            let maybe_rt = self.rt_holder.lock().unwrap().clone();
+            if let Some(rt) = maybe_rt {
+                let _ = rt
+                    .execute_request(
+                        ClientRequestFrame {
+                            request_id: "fire-qa-pkt".into(),
+                            idempotency_key: None,
+                            request: ClientRequest::FireProjectSignal {
+                                project_id: pid_str.clone(),
+                                source_kind: "human_trier".into(),
+                                source_id: "qa-pkt-1".into(),
+                                summary: Some("QA pass found 3D globe filter overlap.".into()),
+                                profile_id: None,
+                            },
+                        },
+                        true,
+                    )
+                    .await;
+            }
+            Ok(HumanTrierOutput {
+                content: "QA pass completed and delivered report to PM.".into(),
+                verdict: "issues_found".into(),
+                target_project_id: Some(pid_str),
+                packet_deployed: true,
+                packet_id: Some("qa-pkt-1".into()),
+                observations: Vec::new(),
+                steps_taken: Vec::new(),
+                model: Some("stub-qa-trier".into()),
+                input_tokens: 0,
+                output_tokens: 0,
+                tool_calls_executed: 3,
+            })
+        }
+    }
+
+    let dir = temp_dir("quota-strategist-qa-pass");
+    let docked = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let rt_holder: Arc<Mutex<Option<AnvilRuntime>>> = Arc::new(Mutex::new(None));
+
+    let overrides = anvil_runtime::AnvilRuntimeOverrides {
+        organizer: Some(Arc::new(RecordingPm {
+            docked: Arc::clone(&docked),
+        })),
+        human_trier: Some(Arc::new(CapturingQaTrier {
+            rt_holder: Arc::clone(&rt_holder),
+            captured: Arc::clone(&captured),
+        })),
+        ..Default::default()
+    };
+    let rt = AnvilRuntime::start_with_overrides(test_config(Some(dir.clone()), "node-qs-qa"), overrides)
+        .await
+        .expect("start runtime");
+    *rt_holder.lock().unwrap() = Some(rt.clone());
+
+    let pid = ProjectId::new("world-economy");
+    rt.registry()
+        .register_project(Project::new(pid.clone(), "World Economy"))
+        .await
+        .unwrap();
+    // Queue a coding work item so `queued_count == 1` — QA passes MUST still proceed cleanly!
+    rt.registry()
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Pending ingestion wave", "Ingest next registry batch")
+                .with_priority(10),
+        )
+        .await
+        .unwrap();
+
+    let goal = rt
+        .upsert_global_goal(GlobalGoalDto {
+            id: "goal-qa-e2e".into(),
+            title: "Continuous QA & Research".into(),
+            description: "Run live QA passes and domain research.".into(),
+            kind: GlobalGoalKind::Evergreen,
+            status: GlobalGoalStatus::Active,
+            priority: 20,
+            target_projects: vec!["world-economy".into()],
+            excluded_projects: Vec::new(),
+            preferred_providers: Vec::new(),
+            preferred_harnesses: Vec::new(),
+            autonomy: GoalAutonomyMode::Immediate,
+            cooldown_secs: 600,
+            last_dispatched_at: None,
+            dispatch_count: 0,
+            completed_count: 0,
+            vetoed_count: 0,
+            progress_notes: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        })
+        .unwrap();
+
+    let dispatched = rt
+        .stage_quota_dispatch(
+            goal.id.clone(),
+            "world-economy".into(),
+            "Explore 3D globe filter interactions".into(),
+            "Test filter toggles, zoom transitions, and country tooltips end-to-end.".into(),
+            "google-ai-ultra".into(),
+            None,
+            "agy".into(),
+            Some("gemini-4-neon-high".into()),
+            "Late-week cram on unlimited research/QA project".into(),
+            Some(60),
+            QuotaDispatchMode::QaPass,
+            Some("human-trier".into()),
+            Some(QuotaEntropyPosture::Liberal),
+        )
+        .await
+        .expect("stage & execute QA pass immediately even with queued coding work");
+
+    assert_eq!(dispatched.dispatch_mode, QuotaDispatchMode::QaPass);
+    assert_eq!(
+        dispatched.target_agent_profile_id.as_deref(),
+        Some("human-trier")
+    );
+    assert_eq!(dispatched.entropy_posture, Some(QuotaEntropyPosture::Liberal));
+
+    // Wait for async agent_wake_rx -> HumanTrier -> PM Docking Pad -> reconciliation!
+    for _ in 0..40 {
+        let cur = rt.store().get_goal_dispatch(&dispatched.id).unwrap().unwrap();
+        if cur.status == GoalDispatchStatus::Completed && !docked.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let cap = captured.lock().unwrap().clone();
+    assert_eq!(cap.len(), 1, "Human Trier must have executed directly");
+    assert_eq!(cap[0].0.as_deref(), Some("world-economy"));
+    assert_eq!(cap[0].1.as_deref(), Some("agy"));
+    assert_eq!(cap[0].2.as_deref(), Some("gemini-4-neon-high"));
+    assert!(
+        !cap[0].3.contains("remaining_percent") && !cap[0].3.contains("reserve_floor"),
+        "Human Trier prompt must stay quota-math-free: {}",
+        cap[0].3
+    );
+
+    let pm_packets = docked.lock().unwrap().clone();
+    assert!(
+        pm_packets
+            .iter()
+            .any(|(p, k, s)| p == "world-economy"
+                && *k == ProjectSignalSourceKind::HumanTrier
+                && s.contains("3D globe filter overlap")),
+        "QA results must be delivered to PM Docking Pad so PM can act or ask: {pm_packets:?}"
+    );
+
+    let final_disp = rt.store().get_goal_dispatch(&dispatched.id).unwrap().unwrap();
+    assert_eq!(final_disp.status, GoalDispatchStatus::Completed);
+    assert_eq!(final_disp.pm_outcome.as_deref(), Some("qa_delivered_to_pm"));
+
+    let updated_goal = rt.get_global_goal(&goal.id).unwrap().unwrap();
+    assert_eq!(updated_goal.completed_count, 1);
+
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

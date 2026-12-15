@@ -10,6 +10,7 @@ use crate::discovery::{ProjectDiscoverer, ProjectDiscoveryCandidate, ProjectDisc
 use crate::error::Result;
 use crate::goal_director::{GoalDirectorAgent, GoalDirectorRequest};
 use crate::human_trier::{HumanTrierAgent, HumanTrierRequest};
+use crate::quota_strategist::{QuotaStrategistAgent, QuotaStrategistRequest};
 use crate::model_factory::{SLOT_LANE_Q, SLOT_LANE_UNSURE, project_manager_slot};
 use crate::outbound::{
     ChatWidget, OutboundBatchConfig, OutboundChatBus, OutboundDestination, OutboundFacts,
@@ -55,6 +56,7 @@ pub struct BurstPipeline {
     project_discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     system_ops_agent: Option<Arc<dyn SystemOpsAgent>>,
     goal_director_agent: Option<Arc<dyn GoalDirectorAgent>>,
+    quota_strategist_agent: Option<Arc<dyn QuotaStrategistAgent>>,
     human_trier_agent: Option<Arc<dyn HumanTrierAgent>>,
     cluster_context_provider: Option<Arc<dyn ClusterContextProvider>>,
     /// Mandatory single outbound delivery path — `BurstPipeline` never writes `Sender::Assistant` directly.
@@ -96,6 +98,7 @@ impl BurstPipeline {
             project_discoverer: None,
             system_ops_agent: None,
             goal_director_agent: None,
+            quota_strategist_agent: None,
             human_trier_agent: None,
             cluster_context_provider: None,
             outbound_bus,
@@ -143,10 +146,17 @@ impl BurstPipeline {
         self
     }
 
-    /// Attach the Goal Director primitive agent gate (`goal_director`) for cross-project Global Goals,
-    /// daily quota/model pacing, autonomous sweeps, and pre-flight dispatch vetoes.
+    /// Attach the Goal Director primitive agent gate (`goal_director`) for cross-project Global Goals.
     pub fn with_goal_director_agent(mut self, agent: Arc<dyn GoalDirectorAgent>) -> Self {
         self.goal_director_agent = Some(agent);
+        self
+    }
+
+    /// Attach the dedicated Quota Strategist primitive agent gate (`quota_strategist`) for weekly
+    /// quota pacing curves, project absorption tiers, soft priority shares, and QA/research/review
+    /// dispatch & veto management.
+    pub fn with_quota_strategist_agent(mut self, agent: Arc<dyn QuotaStrategistAgent>) -> Self {
+        self.quota_strategist_agent = Some(agent);
         self
     }
 
@@ -1224,6 +1234,72 @@ impl BurstPipeline {
                             .with_title(format!("Goal Director ({topic})")),
                     );
                 }
+                RouteAction::HandledQuotaStrategist { topic, directive } => {
+                    let ctx_dump = global_context.render_for_prompt();
+                    let answer = if let Some(qs_agent) = &self.quota_strategist_agent {
+                        let configured_model = qs_agent.resolved_model_name();
+                        let _ = self.events.send(CategorizerEvent::ResponderStarted {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "quota_strategist".to_string(),
+                            project_id: None,
+                            model: configured_model.clone(),
+                            uses_global_context: true,
+                            input_preview: format!("[{topic}] {directive}"),
+                            context_preview: ctx_dump,
+                        });
+                        let req = QuotaStrategistRequest {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            topic: topic.clone(),
+                            directive: directive.clone(),
+                            history_tail: history_tail.to_vec(),
+                            global_context: global_context.clone(),
+                        };
+                        match qs_agent.handle(req, Some(&self.events)).await {
+                            Ok(out) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderCompleted {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "quota_strategist".to_string(),
+                                    project_id: None,
+                                    model: out.model.or(configured_model),
+                                    input_tokens: out.input_tokens,
+                                    output_tokens: out.output_tokens,
+                                    output_preview: out.content.clone(),
+                                });
+                                out.content
+                            }
+                            Err(e) => {
+                                let _ = self.events.send(CategorizerEvent::ResponderFailed {
+                                    call_id: call_id.clone(),
+                                    burst_id: burst_id.clone(),
+                                    lane: "quota_strategist".to_string(),
+                                    project_id: None,
+                                    model: configured_model,
+                                    error: e.to_string(),
+                                    destination: Some(destination.key()),
+                                    message_ids: message_ids.to_vec(),
+                                });
+                                format!("Quota Strategist failed while handling `{topic}`: {e}")
+                            }
+                        }
+                    } else {
+                        format!(
+                            "Quota Strategist (`{topic}`) is not configured on this runtime yet — received: {directive}"
+                        )
+                    };
+                    let facts = OutboundFacts::default()
+                        .with_subject(format!("Quota Strategist ({topic})"))
+                        .with_fact(answer.clone());
+                    outbound_items.push(
+                        OutboundItem::result("quota_strategist", answer)
+                            .with_lane("quota_strategist")
+                            .with_burst(burst_id.to_string())
+                            .with_facts(facts)
+                            .with_title(format!("Quota Strategist ({topic})")),
+                    );
+                }
                 RouteAction::HandledHumanTrier {
                     project_id,
                     topic,
@@ -1613,6 +1689,14 @@ impl BurstPipeline {
 
             ClauseSubject::GoalDirector { topic } => Ok(vec![(
                 RouteAction::HandledGoalDirector {
+                    topic: topic.clone(),
+                    directive: clause.directive.clone(),
+                },
+                false,
+            )]),
+
+            ClauseSubject::QuotaStrategist { topic } => Ok(vec![(
+                RouteAction::HandledQuotaStrategist {
                     topic: topic.clone(),
                     directive: clause.directive.clone(),
                 },

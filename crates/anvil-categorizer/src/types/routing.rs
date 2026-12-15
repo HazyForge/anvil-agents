@@ -86,9 +86,14 @@ pub enum RouteAction {
         topic: String,
         directive: String,
     },
-    /// Routed a Global Goals, quota utilization, or pre-flight dispatch veto request to the
-    /// dedicated Goal Director primitive agent gate (`goal_director`).
+    /// Routed a studio-wide Global Goals request to the Goal Director (`goal_director`).
     HandledGoalDirector {
+        topic: String,
+        directive: String,
+    },
+    /// Routed a quota maximization, pacing curve, absorption tuning, or pre-flight dispatch
+    /// veto/run-now request to the dedicated Quota Strategist (`quota_strategist`).
+    HandledQuotaStrategist {
         topic: String,
         directive: String,
     },

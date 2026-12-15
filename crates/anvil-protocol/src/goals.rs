@@ -174,7 +174,178 @@ impl GlobalGoalDto {
     }
 }
 
-/// Lifecycle state of one Goal Director planned/staged/dispatched work slice.
+/// Weekly quota pacing strategy for the Goal Director autopilot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaPacingMode {
+    /// End-loaded ratio toward time left until weekly reset (default).
+    /// Avoids forcing daily burn early in the week; as reset approaches with unused quota,
+    /// smoothly ramps cram urgency, tapers the weekly reserve floor, and shifts toward
+    /// broader / higher-entropy searches, reviews, and token-burning work.
+    #[default]
+    ResetRatioRamp,
+    /// Dedicated per-day quota targets spread across the week with lower-entropy,
+    /// tightly scoped requests.
+    SteadyDaily,
+}
+
+impl QuotaPacingMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ResetRatioRamp => "reset_ratio_ramp",
+            Self::SteadyDaily => "steady_daily",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reset_ratio_ramp" | "ratio_ramp" | "ramp" | "cram" | "end_loaded" | "ratio" => {
+                Some(Self::ResetRatioRamp)
+            }
+            "steady_daily" | "daily" | "steady" | "uniform" | "daily_target" => {
+                Some(Self::SteadyDaily)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Recommended exploration/entropy posture communicated by Goal Director to Project Managers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaEntropyPosture {
+    /// Low-entropy, surgical, tightly bounded reviews or targeted checks.
+    Focused,
+    /// Moderate exploration and thoroughness (multi-file audits, scoped research waves).
+    #[default]
+    Balanced,
+    /// Liberal, high-entropy exploration & deep token-burning work (wide online discovery,
+    /// multi-angle deep reviews, exhaustive QA/edge-case sweeps).
+    Liberal,
+}
+
+impl QuotaEntropyPosture {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Focused => "focused",
+            Self::Balanced => "balanced",
+            Self::Liberal => "liberal",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "focused" | "low" | "tight" | "surgical" => Some(Self::Focused),
+            "balanced" | "medium" | "moderate" => Some(Self::Balanced),
+            "liberal" | "high" | "exploratory" | "cram" => Some(Self::Liberal),
+            _ => None,
+        }
+    }
+}
+
+/// How much surplus/expiring quota a project can productively absorb without busywork.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectQuotaAbsorption {
+    /// Standard project: benefits from granular code, docs, test, and architecture reviews.
+    #[default]
+    Standard,
+    /// High-absorption project: benefits from deeper multi-pass audits, test hardening, or heavy analysis.
+    High,
+    /// Unlimited token-sink project (e.g. `world-economy`): effectively boundless high-value work
+    /// (continuous online research, source discovery, live QA) that thrives on burning expiring quota.
+    Unlimited,
+}
+
+impl ProjectQuotaAbsorption {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::High => "high",
+            Self::Unlimited => "unlimited",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard" | "normal" | "granular" | "review" => Some(Self::Standard),
+            "high" | "deep" | "heavy" => Some(Self::High),
+            "unlimited" | "sink" | "token_sink" | "research" | "unbounded" => Some(Self::Unlimited),
+            _ => None,
+        }
+    }
+}
+
+/// Editable per-project surplus quota absorption & emphasis profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectQuotaProfileDto {
+    #[serde(default)]
+    pub absorption: ProjectQuotaAbsorption,
+    /// Optional concise guidance emphasized to the PM when offering surplus quota
+    /// (e.g. online registry research, live globe QA, deep invariant audits).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub emphasis: String,
+    /// Allow Goal Director to send read-only/specialist quota opportunities to this project's PM
+    /// even when coding items are queued (no active builder collision; PM decides execution).
+    #[serde(default = "default_true")]
+    pub allow_specialist_when_queued: bool,
+}
+
+impl Default for ProjectQuotaProfileDto {
+    fn default() -> Self {
+        Self {
+            absorption: ProjectQuotaAbsorption::Standard,
+            emphasis: String::new(),
+            allow_specialist_when_queued: true,
+        }
+    }
+}
+
+/// Execution vehicle chosen by the Quota Strategist for a quota-backed dispatch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaDispatchMode {
+    /// Send a clean, quota-agnostic goal review/improvement brief to the Project Manager's Docking Pad;
+    /// the PM decides the exact coding/review slice or defers.
+    #[default]
+    PmReviewBrief,
+    /// Run a black-box QA pass directly via a Human Trier Agent Hall profile (e.g. `human-trier` or
+    /// `world-economy-user-trier`) on the pinned expiring pool, then dock the QA report at the PM so
+    /// the PM acts or asks.
+    QaPass,
+    /// Run a read-only domain specialist Agent Hall profile (e.g. `world-economy-web-research`) on
+    /// the pinned expiring pool, then dock the research/audit findings at the PM so the PM acts or asks.
+    SpecialistRun,
+}
+
+impl QuotaDispatchMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PmReviewBrief => "pm_review_brief",
+            Self::QaPass => "qa_pass",
+            Self::SpecialistRun => "specialist_run",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pm_review_brief" | "pm_brief" | "review" | "code_review" | "builder" => {
+                Some(Self::PmReviewBrief)
+            }
+            "qa_pass" | "qa" | "human_trier" | "trier" => Some(Self::QaPass),
+            "specialist_run" | "specialist" | "research" | "agent" => Some(Self::SpecialistRun),
+            _ => None,
+        }
+    }
+
+    /// True when this dispatch runs directly on Agent Hall / Human Trier and docks results at the PM
+    /// without colliding with active/queued coding leases.
+    pub const fn is_direct_agent_pass(self) -> bool {
+        matches!(self, Self::QaPass | Self::SpecialistRun)
+    }
+}
+
+/// Lifecycle state of one Quota Strategist planned/staged/dispatched work slice.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalDispatchStatus {
@@ -258,6 +429,25 @@ pub struct GoalDispatchDto {
     pub remaining_percent_at_plan: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_after_secs_at_plan: Option<u64>,
+    /// Active pacing mode when this dispatch was planned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacing_mode: Option<QuotaPacingMode>,
+    /// Computed provider urgency score (`0.0..=1.0`) when this dispatch was planned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urgency_score: Option<f64>,
+    /// Recommended exploration/entropy posture emphasized to the Project Manager.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entropy_posture: Option<QuotaEntropyPosture>,
+    /// Recorded Project Manager execution outcome (`"accepted_builder"`, `"accepted_specialist"`, `"qa_delivered_to_pm"`, `"specialist_delivered_to_pm"`, `"deferred_by_pm"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pm_outcome: Option<String>,
+    /// Execution vehicle chosen by Quota Strategist (`pm_review_brief`, `qa_pass`, or `specialist_run`).
+    #[serde(default)]
+    pub dispatch_mode: QuotaDispatchMode,
+    /// Target Agent Hall profile ID when `dispatch_mode` is `qa_pass` (e.g. `human-trier`,
+    /// `world-economy-user-trier`) or `specialist_run` (e.g. `world-economy-web-research`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_agent_profile_id: Option<String>,
 }
 
 /// Inline interactive chat card emitted when the Goal Director stages a pre-flight dispatch.
@@ -324,6 +514,25 @@ pub struct GoalDirectorConfigDto {
     /// expiring/resetting quota across projects while ensuring lower-percentage projects still get turns.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_quota_shares: BTreeMap<String, f64>,
+    /// Weekly pacing strategy (`reset_ratio_ramp` default vs `steady_daily`).
+    #[serde(default)]
+    pub pacing_mode: QuotaPacingMode,
+    /// Hours before weekly reset where `reset_ratio_ramp` enters full cram ramp & weekly floor taper (default: 36h).
+    #[serde(default = "default_cram_window_hours")]
+    pub cram_window_hours: u64,
+    /// Weekly reserve floor % tapered down to right before reset in `reset_ratio_ramp` (default: 5%).
+    /// Short-burst 5-hour windows ALWAYS keep the full untapered `reserve_floor_percent`.
+    #[serde(default = "default_final_reserve_floor_percent")]
+    pub final_reserve_floor_percent: f64,
+    /// Optional explicit daily % burn target used in `steady_daily` mode (if `None`, computes `usable_remaining / days_left`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_target_percent: Option<f64>,
+    /// Upper bound on the entropy/exploration posture emphasized to PMs (default: `liberal`).
+    #[serde(default = "default_entropy_ceiling")]
+    pub entropy_ceiling: QuotaEntropyPosture,
+    /// Per-project quota absorption tier (`standard` / `high` / `unlimited`) and surplus emphasis notes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_quota_profiles: BTreeMap<String, ProjectQuotaProfileDto>,
 }
 
 fn default_true() -> bool {
@@ -347,6 +556,15 @@ fn default_max_concurrent_goal_runs() -> u32 {
 fn default_usage_retention_days() -> u32 {
     30
 }
+fn default_cram_window_hours() -> u64 {
+    36
+}
+fn default_final_reserve_floor_percent() -> f64 {
+    5.0
+}
+fn default_entropy_ceiling() -> QuotaEntropyPosture {
+    QuotaEntropyPosture::Liberal
+}
 
 impl Default for GoalDirectorConfigDto {
     fn default() -> Self {
@@ -363,6 +581,12 @@ impl Default for GoalDirectorConfigDto {
             last_evaluation_at: None,
             last_decision_summary: None,
             project_quota_shares: BTreeMap::new(),
+            pacing_mode: QuotaPacingMode::default(),
+            cram_window_hours: default_cram_window_hours(),
+            final_reserve_floor_percent: default_final_reserve_floor_percent(),
+            daily_target_percent: None,
+            entropy_ceiling: default_entropy_ceiling(),
+            project_quota_profiles: BTreeMap::new(),
         }
     }
 }
@@ -376,7 +600,27 @@ impl GoalDirectorConfigDto {
         self.max_concurrent_goal_runs = self.max_concurrent_goal_runs.clamp(1, 6);
         self.daily_usage_retention_days = self.daily_usage_retention_days.clamp(7, 90);
         self.project_quota_shares = sanitize_project_quota_shares(&self.project_quota_shares);
+        self.cram_window_hours = self.cram_window_hours.clamp(6, 96);
+        self.final_reserve_floor_percent = self
+            .final_reserve_floor_percent
+            .clamp(2.0, self.reserve_floor_percent);
+        self.daily_target_percent = self.daily_target_percent.and_then(|v| {
+            if v.is_finite() {
+                Some(((v.clamp(1.0, 50.0)) * 10.0).round() / 10.0)
+            } else {
+                None
+            }
+        });
+        self.project_quota_profiles = sanitize_project_quota_profiles(&self.project_quota_profiles);
         self
+    }
+
+    pub fn profile_for_project(&self, project_id: &str) -> ProjectQuotaProfileDto {
+        let key = project_id.trim().to_ascii_lowercase();
+        self.project_quota_profiles
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -392,6 +636,231 @@ pub fn sanitize_project_quota_shares(raw: &BTreeMap<String, f64>) -> BTreeMap<St
         cleaned.insert(key, clamped);
     }
     cleaned
+}
+
+/// Sanitize `project_id -> ProjectQuotaProfileDto` entries (lowercase keys, trimmed emphasis).
+pub fn sanitize_project_quota_profiles(
+    raw: &BTreeMap<String, ProjectQuotaProfileDto>,
+) -> BTreeMap<String, ProjectQuotaProfileDto> {
+    let mut cleaned = BTreeMap::new();
+    for (k, p) in raw {
+        let key = k.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let emphasis: String = p.emphasis.trim().chars().take(400).collect();
+        cleaned.insert(
+            key,
+            ProjectQuotaProfileDto {
+                absorption: p.absorption,
+                emphasis,
+                allow_specialist_when_queued: p.allow_specialist_when_queued,
+            },
+        );
+    }
+    cleaned
+}
+
+/// Canonical weekly pacing computation result for one metered weekly resetting window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeeklyPacingAssessment {
+    pub pacing_mode: QuotaPacingMode,
+    pub effective_reserve_floor_percent: f64,
+    pub time_remaining_ratio: Option<f64>,
+    pub remaining_to_time_ratio: Option<f64>,
+    pub daily_target_percent: Option<f64>,
+    pub urgency_score: f64,
+    pub urgency_band: String,
+    pub recommended_entropy: QuotaEntropyPosture,
+    pub above_effective_reserve: bool,
+}
+
+/// Compute the effective weekly reserve floor % for a metered weekly window.
+///
+/// In `ResetRatioRamp`, smoothly tapers from `reserve_floor_percent` down to
+/// `final_reserve_floor_percent` inside `cram_window_hours` before reset.
+/// In `SteadyDaily`, holds `reserve_floor_percent` constant.
+/// Short-burst 5-hour windows NEVER call this — they always keep the untapered `reserve_floor_percent`.
+pub fn effective_weekly_reserve_floor(
+    reset_after_secs: Option<u64>,
+    cfg: &GoalDirectorConfigDto,
+) -> f64 {
+    let base = cfg.reserve_floor_percent.clamp(5.0, 80.0);
+    if cfg.pacing_mode != QuotaPacingMode::ResetRatioRamp {
+        return (base * 10.0).round() / 10.0;
+    }
+    let final_floor = cfg.final_reserve_floor_percent.clamp(2.0, base);
+    let cram_secs = (cfg.cram_window_hours.clamp(6, 96) as f64) * 3600.0;
+    let Some(secs) = reset_after_secs else {
+        return (base * 10.0).round() / 10.0;
+    };
+    let secs_f = secs as f64;
+    if secs_f >= cram_secs {
+        return (base * 10.0).round() / 10.0;
+    }
+    let progress = (1.0 - (secs_f / cram_secs)).clamp(0.0, 1.0);
+    let tapered = base - progress * (base - final_floor);
+    (tapered * 10.0).round() / 10.0
+}
+
+/// Canonical weekly quota pacing evaluator shared by `event_log`, `runtime`, `goal_director`, CLI, and UI.
+pub fn evaluate_weekly_window_pacing(
+    remaining_percent: f64,
+    reset_after_secs: Option<u64>,
+    today_burn_percent: f64,
+    cfg: &GoalDirectorConfigDto,
+) -> WeeklyPacingAssessment {
+    const WEEK_SECS: f64 = 7.0 * 86_400.0;
+    let effective_floor = effective_weekly_reserve_floor(reset_after_secs, cfg);
+    let usable_rem = (remaining_percent - effective_floor).max(0.0);
+    let above_effective_reserve = remaining_percent >= effective_floor;
+
+    let time_remaining_ratio = reset_after_secs.map(|s| {
+        let r = (s as f64 / WEEK_SECS).clamp(0.0, 1.0);
+        (r * 1000.0).round() / 1000.0
+    });
+    let remaining_to_time_ratio = time_remaining_ratio.map(|t_rem| {
+        let denom = (100.0 * t_rem).max(2.0);
+        ((remaining_percent / denom) * 100.0).round() / 100.0
+    });
+    let days_left = reset_after_secs
+        .map(|s| (s as f64 / 86_400.0).max(1.0 / 24.0))
+        .unwrap_or(7.0);
+    let computed_daily_slice = if usable_rem > 0.0 {
+        let raw = usable_rem / days_left.max(1.0);
+        Some(((raw.clamp(0.5, usable_rem)) * 10.0).round() / 10.0)
+    } else {
+        Some(0.0)
+    };
+
+    let cap_entropy = |raw: QuotaEntropyPosture| -> QuotaEntropyPosture {
+        if raw > cfg.entropy_ceiling {
+            cfg.entropy_ceiling
+        } else {
+            raw
+        }
+    };
+
+    match cfg.pacing_mode {
+        QuotaPacingMode::ResetRatioRamp => {
+            if !above_effective_reserve || usable_rem <= 0.0 {
+                return WeeklyPacingAssessment {
+                    pacing_mode: cfg.pacing_mode,
+                    effective_reserve_floor_percent: effective_floor,
+                    time_remaining_ratio,
+                    remaining_to_time_ratio,
+                    daily_target_percent: computed_daily_slice,
+                    urgency_score: 0.0,
+                    urgency_band: "at_floor".to_string(),
+                    recommended_entropy: QuotaEntropyPosture::Focused,
+                    above_effective_reserve,
+                };
+            }
+            let t_rem = time_remaining_ratio.unwrap_or(0.5);
+            let ratio = remaining_to_time_ratio.unwrap_or(1.0);
+            let cram_secs = (cfg.cram_window_hours.clamp(6, 96) as f64) * 3600.0;
+            let cram_progress = reset_after_secs
+                .map(|s| {
+                    if (s as f64) < cram_secs {
+                        (1.0 - (s as f64 / cram_secs)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
+
+            let ratio_pressure = ((ratio - 1.05) / 1.75).clamp(0.0, 1.0);
+            let time_pressure = (1.0 - t_rem).clamp(0.0, 1.0).powf(1.5);
+            let surplus_scale = (usable_rem / 35.0).clamp(0.15, 1.0);
+            let cram_boost = 0.25 * cram_progress;
+            let urgency = (((0.55 * ratio_pressure + 0.45 * time_pressure) + cram_boost)
+                * surplus_scale)
+                .clamp(0.0, 1.0);
+            let urgency_rounded = (urgency * 100.0).round() / 100.0;
+
+            let urgency_band = if urgency_rounded >= 0.85 {
+                "final_sprint"
+            } else if urgency_rounded >= 0.60 {
+                "cram"
+            } else if urgency_rounded >= 0.30 {
+                "ramp"
+            } else {
+                "calm"
+            }
+            .to_string();
+
+            let raw_entropy = if urgency_rounded >= 0.65 {
+                QuotaEntropyPosture::Liberal
+            } else if urgency_rounded >= 0.30 {
+                QuotaEntropyPosture::Balanced
+            } else {
+                QuotaEntropyPosture::Focused
+            };
+
+            WeeklyPacingAssessment {
+                pacing_mode: cfg.pacing_mode,
+                effective_reserve_floor_percent: effective_floor,
+                time_remaining_ratio,
+                remaining_to_time_ratio,
+                daily_target_percent: computed_daily_slice,
+                urgency_score: urgency_rounded,
+                urgency_band,
+                recommended_entropy: cap_entropy(raw_entropy),
+                above_effective_reserve,
+            }
+        }
+        QuotaPacingMode::SteadyDaily => {
+            let target = cfg
+                .daily_target_percent
+                .map(|v| v.min(usable_rem).max(0.0))
+                .or(computed_daily_slice)
+                .unwrap_or(0.0);
+            let target_rounded = (target * 10.0).round() / 10.0;
+            if !above_effective_reserve || usable_rem <= 0.0 {
+                return WeeklyPacingAssessment {
+                    pacing_mode: cfg.pacing_mode,
+                    effective_reserve_floor_percent: effective_floor,
+                    time_remaining_ratio,
+                    remaining_to_time_ratio,
+                    daily_target_percent: Some(target_rounded),
+                    urgency_score: 0.0,
+                    urgency_band: "at_floor".to_string(),
+                    recommended_entropy: QuotaEntropyPosture::Focused,
+                    above_effective_reserve,
+                };
+            }
+            let daily_deficit = (target_rounded - today_burn_percent.max(0.0)).max(0.0);
+            let (urgency, band, raw_entropy) = if daily_deficit <= 0.5 || target_rounded <= 0.5 {
+                (0.0, "daily_met", QuotaEntropyPosture::Focused)
+            } else {
+                let frac = (daily_deficit / target_rounded.max(1.0)).clamp(0.0, 1.0);
+                let u = (0.15 + 0.55 * frac).clamp(0.15, 0.70);
+                let band = if frac >= 0.65 {
+                    "daily_catchup"
+                } else {
+                    "daily_on_track"
+                };
+                // Dedicated daily quota mode prefers disciplined, lower-entropy requests.
+                let ent = if frac >= 0.85 && daily_deficit >= 8.0 {
+                    QuotaEntropyPosture::Balanced
+                } else {
+                    QuotaEntropyPosture::Focused
+                };
+                (u, band, ent)
+            };
+            WeeklyPacingAssessment {
+                pacing_mode: cfg.pacing_mode,
+                effective_reserve_floor_percent: effective_floor,
+                time_remaining_ratio,
+                remaining_to_time_ratio,
+                daily_target_percent: Some(target_rounded),
+                urgency_score: (urgency * 100.0).round() / 100.0,
+                urgency_band: band.to_string(),
+                recommended_entropy: cap_entropy(raw_entropy),
+                above_effective_reserve,
+            }
+        }
+    }
 }
 
 /// Daily rollup of observed subscription quota burn for one `(date, provider, window_id)`.
@@ -454,6 +923,30 @@ pub struct ProviderPaceInsightDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projected_unspent_at_reset_percent: Option<f64>,
     pub above_reserve_floor: bool,
+    /// Active pacing mode used to evaluate this window.
+    #[serde(default)]
+    pub pacing_mode: QuotaPacingMode,
+    /// Effective reserve floor % for this window (tapers near reset in `reset_ratio_ramp`, full floor for 5h guards).
+    #[serde(default = "default_reserve_floor_percent")]
+    pub effective_reserve_floor_percent: f64,
+    /// Fraction of the 7-day weekly window still remaining (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_remaining_ratio: Option<f64>,
+    /// `remaining_percent / (100 * time_remaining_ratio)` — values >1.0 mean more quota than time left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_to_time_ratio: Option<f64>,
+    /// Daily burn target % (governing target in `steady_daily`, informational in `reset_ratio_ramp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_target_percent: Option<f64>,
+    /// Continuous burn/cram urgency score (`0.0..=1.0`).
+    #[serde(default)]
+    pub urgency_score: f64,
+    /// Human-readable pacing band (`"calm"`, `"ramp"`, `"cram"`, `"final_sprint"`, `"daily_met"`, `"daily_on_track"`, `"daily_catchup"`, `"low_5h_guard"`, `"unmetered_pool"`).
+    #[serde(default)]
+    pub urgency_band: String,
+    /// Recommended exploration/entropy posture for Project Managers receiving this pool's quota.
+    #[serde(default)]
+    pub recommended_entropy: QuotaEntropyPosture,
 }
 
 impl ProviderPaceInsightDto {
@@ -527,6 +1020,15 @@ pub struct ProjectQuotaAllocationInsightDto {
     pub hours_since_last_goal_dispatch: Option<f64>,
     /// Soft priority rank (`1` = highest next priority, combining target deficit + anti-starvation).
     pub priority_rank: usize,
+    /// Per-project surplus absorption tier (`standard`, `high`, or `unlimited` token sink).
+    #[serde(default)]
+    pub absorption: ProjectQuotaAbsorption,
+    /// Optional concise guidance emphasized to the PM when offering surplus quota.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub emphasis: String,
+    /// Whether Goal Director may offer read-only/specialist quota opportunities while coding items are queued.
+    #[serde(default = "default_true")]
+    pub allow_specialist_when_queued: bool,
 }
 
 /// Canonical soft quota allocation & anti-starvation ranker shared by Goal Director, UI, and CLI.
@@ -535,11 +1037,40 @@ pub fn compute_project_quota_allocations(
     configured_shares: &BTreeMap<String, f64>,
     now: DateTime<Utc>,
 ) -> Vec<ProjectQuotaAllocationInsightDto> {
+    compute_project_quota_allocations_with_profiles(
+        projects,
+        configured_shares,
+        &BTreeMap::new(),
+        0.0,
+        now,
+    )
+}
+
+/// Profile- and cram-aware soft quota allocation & anti-starvation ranker.
+///
+/// During calm/steady pacing (`cram_urgency < 0.60`), ranks strictly by soft share deficit +
+/// anti-starvation so every project rotates fairly for granular reviews.
+/// During late-week cram (`cram_urgency >= 0.60`), gently lifts `Unlimited` and `High` absorption
+/// token-sink projects so heavy expiring quota routes into unbounded high-value work (e.g. online
+/// research) instead of forcing busywork on bounded repos, while never starving `Standard` repos.
+pub fn compute_project_quota_allocations_with_profiles(
+    projects: &[ProjectQuotaAllocationInput],
+    configured_shares: &BTreeMap<String, f64>,
+    profiles: &BTreeMap<String, ProjectQuotaProfileDto>,
+    cram_urgency: f64,
+    now: DateTime<Utc>,
+) -> Vec<ProjectQuotaAllocationInsightDto> {
     if projects.is_empty() {
         return Vec::new();
     }
 
     let sanitized = sanitize_project_quota_shares(configured_shares);
+    let sanitized_profiles = sanitize_project_quota_profiles(profiles);
+    let cram_intensity = if cram_urgency >= 0.60 {
+        ((cram_urgency - 0.60) / 0.40).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let n = projects.len();
 
     let configured_vec: Vec<Option<f64>> = projects
@@ -606,6 +1137,8 @@ pub fn compute_project_quota_allocations(
         .iter()
         .enumerate()
         .map(|(idx, p)| {
+            let key = p.project_id.trim().to_ascii_lowercase();
+            let profile = sanitized_profiles.get(&key).cloned().unwrap_or_default();
             let effective_target = effective_targets[idx];
             let actual_goal_share = if total_goal_dispatches > 0 {
                 (((p.recent_goal_dispatches as f64 / total_goal_dispatches as f64) * 1000.0).round())
@@ -630,6 +1163,8 @@ pub fn compute_project_quota_allocations(
 
             // Gentle anti-starvation boost ensures smaller-share projects still rotate in rather
             // than getting starved forever, while 0%-configured projects rank last as soft fallback.
+            // During late-week cram, Unlimited / High absorption projects get a smooth priority lift
+            // so heavy expiring quota routes into high-value token sinks without busywork.
             let rank_score = if effective_target <= 0.0 {
                 deficit - 100.0
             } else {
@@ -642,7 +1177,12 @@ pub fn compute_project_quota_allocations(
                 } else {
                     0.0
                 };
-                deficit + starvation_boost
+                let cram_absorption_boost = match profile.absorption {
+                    ProjectQuotaAbsorption::Unlimited => 28.0 * cram_intensity,
+                    ProjectQuotaAbsorption::High => 12.0 * cram_intensity,
+                    ProjectQuotaAbsorption::Standard => 0.0,
+                };
+                deficit + starvation_boost + cram_absorption_boost
             };
 
             (
@@ -660,6 +1200,9 @@ pub fn compute_project_quota_allocations(
                     deficit_percent: deficit,
                     hours_since_last_goal_dispatch: hours_since,
                     priority_rank: 0,
+                    absorption: profile.absorption,
+                    emphasis: profile.emphasis,
+                    allow_specialist_when_queued: profile.allow_specialist_when_queued,
                 },
             )
         })
@@ -824,5 +1367,111 @@ mod tests {
         assert_eq!(out[0].project_id, "hazy-trade");
         assert_eq!(out[1].project_id, "wishlist");
         assert_eq!(out[1].effective_target_percent, 0.0);
+    }
+
+    #[test]
+    fn reset_ratio_ramp_stays_calm_early_week_and_crams_liberally_near_reset() {
+        let cfg = GoalDirectorConfigDto::default();
+        assert_eq!(cfg.pacing_mode, QuotaPacingMode::ResetRatioRamp);
+
+        // Day 1 (6 days left) with 95% remaining -> calm, focused, full 20% floor (no forced daily burn!).
+        let early = evaluate_weekly_window_pacing(95.0, Some(6 * 86_400), 1.0, &cfg);
+        assert_eq!(early.urgency_band, "calm");
+        assert!(early.urgency_score < 0.20, "early week should stay calm: {early:?}");
+        assert_eq!(early.recommended_entropy, QuotaEntropyPosture::Focused);
+        assert!((early.effective_reserve_floor_percent - 20.0).abs() < 0.01);
+
+        // 41h left with 64.5% remaining (ratio ~2.64x) -> cram / liberal!
+        let approaching = evaluate_weekly_window_pacing(64.5, Some(41 * 3600), 5.0, &cfg);
+        assert!(approaching.urgency_score >= 0.65, "41h w/ 64.5% left should cram: {approaching:?}");
+        assert_eq!(approaching.recommended_entropy, QuotaEntropyPosture::Liberal);
+        assert!(approaching.remaining_to_time_ratio.unwrap() > 2.5);
+
+        // 12h left inside 36h cram window with 45% remaining -> final_sprint, liberal, tapered floor (~10%).
+        let sprint = evaluate_weekly_window_pacing(45.0, Some(12 * 3600), 2.0, &cfg);
+        assert_eq!(sprint.urgency_band, "final_sprint");
+        assert_eq!(sprint.recommended_entropy, QuotaEntropyPosture::Liberal);
+        assert!(
+            sprint.effective_reserve_floor_percent > 9.0
+                && sprint.effective_reserve_floor_percent < 11.0,
+            "12h/36h taper should land around 10%: {}",
+            sprint.effective_reserve_floor_percent
+        );
+    }
+
+    #[test]
+    fn steady_daily_targets_daily_slice_with_low_entropy_and_backs_off_when_met() {
+        let cfg = GoalDirectorConfigDto {
+            pacing_mode: QuotaPacingMode::SteadyDaily,
+            daily_target_percent: Some(12.0),
+            ..GoalDirectorConfigDto::default()
+        };
+
+        // Behind today's 12% target (only 2% burned) -> focused/steady catchup, full 20% floor.
+        let behind = evaluate_weekly_window_pacing(80.0, Some(5 * 86_400), 2.0, &cfg);
+        assert_eq!(behind.urgency_band, "daily_catchup");
+        assert_eq!(behind.recommended_entropy, QuotaEntropyPosture::Focused);
+        assert!((behind.effective_reserve_floor_percent - 20.0).abs() < 0.01);
+        assert_eq!(behind.daily_target_percent, Some(12.0));
+
+        // Met today's 12% target -> urgency 0, daily_met.
+        let met = evaluate_weekly_window_pacing(68.0, Some(5 * 86_400), 12.2, &cfg);
+        assert_eq!(met.urgency_band, "daily_met");
+        assert_eq!(met.urgency_score, 0.0);
+        assert_eq!(met.recommended_entropy, QuotaEntropyPosture::Focused);
+    }
+
+    #[test]
+    fn cram_urgency_lifts_unlimited_token_sink_without_distorting_calm_fairness() {
+        let now = Utc::now();
+        let inputs = vec![
+            proj("world-economy", 2, Some(2), now),
+            proj("hazy-trade", 1, Some(4), now),
+            proj("anvil-agents", 2, Some(2), now),
+        ];
+        let profiles = BTreeMap::from([(
+            "world-economy".to_string(),
+            ProjectQuotaProfileDto {
+                absorption: ProjectQuotaAbsorption::Unlimited,
+                emphasis: "Continuous worldwide online registry & supply-chain research".into(),
+                allow_specialist_when_queued: true,
+            },
+        )]);
+
+        // Calm (urgency 0.1): hazy-trade has lower share (1 vs 2 runs) -> ranks #1.
+        let calm = compute_project_quota_allocations_with_profiles(
+            &inputs,
+            &BTreeMap::new(),
+            &profiles,
+            0.1,
+            now,
+        );
+        assert_eq!(calm[0].project_id, "hazy-trade");
+
+        // Final sprint cram (urgency 0.95): unlimited token sink world-economy rises to #1!
+        let cram = compute_project_quota_allocations_with_profiles(
+            &inputs,
+            &BTreeMap::new(),
+            &profiles,
+            0.95,
+            now,
+        );
+        assert_eq!(cram[0].project_id, "world-economy");
+        assert_eq!(cram[0].absorption, ProjectQuotaAbsorption::Unlimited);
+
+        // Even during final sprint, a completely starved standard project (0 runs) still gets a turn!
+        let with_starved = vec![
+            proj("world-economy", 3, Some(1), now),
+            proj("hazy-trade", 2, Some(2), now),
+            proj("scout", 0, None, now),
+        ];
+        let cram_starved = compute_project_quota_allocations_with_profiles(
+            &with_starved,
+            &BTreeMap::new(),
+            &profiles,
+            0.95,
+            now,
+        );
+        assert_eq!(cram_starved[0].project_id, "scout");
     }
 }

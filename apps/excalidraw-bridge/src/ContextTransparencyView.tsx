@@ -21,6 +21,7 @@ const ROLES = [
   { id: "general_q", label: "General Q&A Responder" },
   { id: "lookback", label: "Unsure / Lookback Responder" },
   { id: "goal_director", label: "Goal Director" },
+  { id: "quota_strategist", label: "Quota Strategist" },
   { id: "outbound_composer", label: "Outbound Chat Composer" },
 ];
 

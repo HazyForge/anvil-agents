@@ -788,7 +788,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                   >
                                     <div className="queue-receipt-head">
                                       <span className="queue-receipt-project-btn">
-                                        Goal Director · {w.goal_title}
+                                        Quota Strategist · {w.goal_title}
                                       </span>
                                       <span className="receipt-pill">{statusLabel}</span>
                                     </div>

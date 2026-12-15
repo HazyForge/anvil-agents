@@ -289,7 +289,8 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
         GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode,
         GoalDirectorConfigDto, GoalDirectorOverviewDto, GoalDispatchDto,
         GoalDispatchNoticeDto, GoalDispatchStatus, GoalProgressNoteDto,
-        ProviderPaceInsightDto, SubscriptionTopic,
+        ProjectQuotaAbsorption, ProjectQuotaProfileDto, ProviderPaceInsightDto,
+        QuotaDispatchMode, QuotaEntropyPosture, QuotaPacingMode, SubscriptionTopic,
     };
 
     let now = Utc::now();
@@ -329,6 +330,17 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
             ("hazy-trade".into(), 45.0),
             ("scout".into(), 25.0),
         ]),
+        pacing_mode: QuotaPacingMode::ResetRatioRamp,
+        cram_window_hours: 36,
+        final_reserve_floor_percent: 5.0,
+        project_quota_profiles: std::collections::BTreeMap::from([(
+            "world-economy".into(),
+            ProjectQuotaProfileDto {
+                absorption: ProjectQuotaAbsorption::Unlimited,
+                emphasis: "Continuous online registry & corporate supply-chain research".into(),
+                allow_specialist_when_queued: true,
+            },
+        )]),
         ..GoalDirectorConfigDto::default()
     };
     let dispatch = GoalDispatchDto {
@@ -353,6 +365,12 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
         work_item_id: None,
         remaining_percent_at_plan: Some(80.2),
         reset_after_secs_at_plan: Some(97_000),
+        pacing_mode: Some(QuotaPacingMode::ResetRatioRamp),
+        urgency_score: Some(0.78),
+        entropy_posture: Some(QuotaEntropyPosture::Liberal),
+        pm_outcome: None,
+        dispatch_mode: QuotaDispatchMode::QaPass,
+        target_agent_profile_id: Some("human-trier".into()),
     };
     let analytics = DailyUsageAnalyticsDto {
         generated_at: now,
@@ -397,6 +415,14 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
             avg_daily_burn_percent_7d: 2.0,
             projected_unspent_at_reset_percent: Some(77.9),
             above_reserve_floor: true,
+            pacing_mode: QuotaPacingMode::ResetRatioRamp,
+            effective_reserve_floor_percent: 16.2,
+            time_remaining_ratio: Some(0.16),
+            remaining_to_time_ratio: Some(5.01),
+            daily_target_percent: Some(57.0),
+            urgency_score: 0.92,
+            urgency_band: "final_sprint".into(),
+            recommended_entropy: QuotaEntropyPosture::Liberal,
         }],
     };
     let overview = GoalDirectorOverviewDto {
@@ -417,6 +443,9 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
             deficit_percent: -35.7,
             hours_since_last_goal_dispatch: Some(0.5),
             priority_rank: 2,
+            absorption: ProjectQuotaAbsorption::Standard,
+            emphasis: String::new(),
+            allow_specialist_when_queued: true,
         }],
         cluster_idle: true,
         idle_secs: 4200,

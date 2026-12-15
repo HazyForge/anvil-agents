@@ -8380,6 +8380,7 @@ impl LiveBridge {
             "agent" => anvil_projects::ProjectSignalSourceKind::Agent,
             "system_ops" => anvil_projects::ProjectSignalSourceKind::SystemOps,
             "goal_director" => anvil_projects::ProjectSignalSourceKind::GoalDirector,
+            "quota_strategist" => anvil_projects::ProjectSignalSourceKind::QuotaStrategist,
             "human_trier" => anvil_projects::ProjectSignalSourceKind::HumanTrier,
             "artifact_producer" => anvil_projects::ProjectSignalSourceKind::ArtifactProducer,
             _ => anvil_projects::ProjectSignalSourceKind::Listener,
@@ -11034,6 +11035,13 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> Option<VizEvent> {
                     None,
                     0,
                     format!("Routed Global Goals request ({topic}) to Goal Director"),
+                ),
+                RouteAction::HandledQuotaStrategist { topic, .. } => (
+                    "quota_strategist".to_string(),
+                    None,
+                    None,
+                    0,
+                    format!("Routed quota strategy request ({topic}) to Quota Strategist"),
                 ),
                 RouteAction::HandledHumanTrier {
                     project_id, topic, ..

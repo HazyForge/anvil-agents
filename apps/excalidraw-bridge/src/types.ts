@@ -2088,6 +2088,17 @@ export interface GlobalGoalDto {
   updated_at: string;
 }
 
+export type QuotaPacingMode = "reset_ratio_ramp" | "steady_daily";
+export type QuotaEntropyPosture = "focused" | "balanced" | "liberal";
+export type ProjectQuotaAbsorption = "standard" | "high" | "unlimited";
+export type QuotaDispatchMode = "pm_review_brief" | "qa_pass" | "specialist_run";
+
+export interface ProjectQuotaProfileDto {
+  absorption: ProjectQuotaAbsorption;
+  emphasis?: string;
+  allow_specialist_when_queued?: boolean;
+}
+
 export interface GoalDispatchDto {
   id: string;
   goal_id: string;
@@ -2110,6 +2121,12 @@ export interface GoalDispatchDto {
   work_item_id?: string | null;
   remaining_percent_at_plan?: number | null;
   reset_after_secs_at_plan?: number | null;
+  pacing_mode?: QuotaPacingMode | null;
+  urgency_score?: number | null;
+  entropy_posture?: QuotaEntropyPosture | null;
+  pm_outcome?: string | null;
+  dispatch_mode?: QuotaDispatchMode;
+  target_agent_profile_id?: string | null;
 }
 
 export interface GoalDirectorConfigDto {
@@ -2125,6 +2142,12 @@ export interface GoalDirectorConfigDto {
   last_evaluation_at?: string | null;
   last_decision_summary?: string | null;
   project_quota_shares?: Record<string, number>;
+  pacing_mode?: QuotaPacingMode;
+  cram_window_hours?: number;
+  final_reserve_floor_percent?: number;
+  daily_target_percent?: number | null;
+  entropy_ceiling?: QuotaEntropyPosture;
+  project_quota_profiles?: Record<string, ProjectQuotaProfileDto>;
 }
 
 export interface ProjectQuotaAllocationInsightDto {
@@ -2140,6 +2163,9 @@ export interface ProjectQuotaAllocationInsightDto {
   deficit_percent: number;
   hours_since_last_goal_dispatch?: number | null;
   priority_rank: number;
+  absorption?: ProjectQuotaAbsorption;
+  emphasis?: string;
+  allow_specialist_when_queued?: boolean;
 }
 
 export interface DailyProviderUsageDto {
@@ -2184,6 +2210,14 @@ export interface ProviderPaceInsightDto {
   avg_daily_burn_percent_7d: number;
   projected_unspent_at_reset_percent?: number | null;
   above_reserve_floor: boolean;
+  pacing_mode?: QuotaPacingMode;
+  effective_reserve_floor_percent?: number;
+  time_remaining_ratio?: number | null;
+  remaining_to_time_ratio?: number | null;
+  daily_target_percent?: number | null;
+  urgency_score?: number;
+  urgency_band?: string;
+  recommended_entropy?: QuotaEntropyPosture;
 }
 
 export interface DailyUsageAnalyticsDto {

@@ -80,6 +80,7 @@ fn lane_to_building_id(lane: &str, project_id: Option<&str>) -> (String, String)
             ("lane_ops".to_string(), "System Ops & Cluster AI".to_string())
         }
         "goal_director" => ("goal_director".to_string(), "Goal Director AI".to_string()),
+        "quota_strategist" => ("quota_strategist".to_string(), "Quota Strategist AI".to_string()),
         "human_trier" => ("human_trier".to_string(), "Human Trier QA".to_string()),
         "project" | "project_manager" => {
             if let Some(pid) = project_id {
@@ -240,6 +241,9 @@ impl AnvilRuntime {
                             }
                             anvil_categorizer::ClauseSubject::GoalDirector { topic } => {
                                 ("goal_director", Some(topic.clone()))
+                            }
+                            anvil_categorizer::ClauseSubject::QuotaStrategist { topic } => {
+                                ("quota_strategist", Some(topic.clone()))
                             }
                             anvil_categorizer::ClauseSubject::HumanTrier { project_ref, topic } => {
                                 ("human_trier", project_ref.clone().or_else(|| Some(topic.clone())))
@@ -1578,6 +1582,7 @@ impl AnvilRuntime {
             "lane_unsure" => "lane_unsure",
             "lane_ops" => "system_ops",
             "goal_director" => "goal_director",
+            "quota_strategist" => "quota_strategist",
             "human_trier" => "human_trier",
             "inbox_steward" => "inbox_steward",
             other => other,
@@ -1859,6 +1864,7 @@ impl AnvilRuntime {
             "general_q" | "lane_q" | "q" => "general_q",
             "lookback" | "lane_unsure" | "unsure" => "lookback",
             "goal_director" => "goal_director",
+            "quota_strategist" => "quota_strategist",
             "outbound_composer" | "outbound_bus" | "outbound" => "outbound_composer",
             "inbox_steward" | "inbox_curator" | "inbox" => "inbox_steward",
             _ => "project_manager",
@@ -1880,6 +1886,7 @@ impl AnvilRuntime {
         let role_injects_history = matches!(
             canonical_role,
             "project_manager" | "builder" | "readonly_pm" | "specialist" | "goal_director"
+                | "quota_strategist"
         );
         let role_injects_root_md = canonical_role == "builder";
         let role_injects_skills = matches!(canonical_role, "builder" | "specialist");
@@ -7576,6 +7583,7 @@ fn parse_building_dimensions(building_id: &str) -> (Option<String>, Option<Strin
         "lane_q" | "general_q" => (None, None, "general_q".to_string()),
         "lane_unsure" | "lookback" => (None, None, "lookback".to_string()),
         "goal_director" => (None, None, "goal_director".to_string()),
+        "quota_strategist" => (None, None, "quota_strategist".to_string()),
         "human_trier" => (None, None, "human_trier".to_string()),
         "inbox_steward" | "inbox_curator" => (None, None, "inbox_steward".to_string()),
         "outbound_bus" | "outbound_composer" => (None, None, "outbound_composer".to_string()),
@@ -7641,10 +7649,16 @@ fn builtin_prompt_metadata(role: &str) -> (&'static str, &'static str, &'static 
             1550,
         ),
         "goal_director" => (
-            "Built-in Goal Director Autopilot prompt",
+            "Built-in Goal Director prompt",
             "anvil-runtime/goal_director",
-            "Evaluates cross-project Global Goals, subscription quota pacing, and stages pre-flight work dispatches with operator veto/approval gates.",
-            2300,
+            "Stewards studio-wide Global Goals (finite milestones and ongoing evergreen initiatives).",
+            1800,
+        ),
+        "quota_strategist" => (
+            "Built-in Quota Strategist Autopilot prompt",
+            "anvil-runtime/quota_strategist",
+            "Dedicated weekly quota maximization brain: evaluates reset-ratio cram vs steady-daily pacing curves, per-project absorption tiers, soft priority shares, and dispatches QA passes, research specialists, and plain-English PM review briefs.",
+            2800,
         ),
         "outbound_composer" => (
             "Built-in Outbound Chat Bus Composer prompt",
@@ -7824,6 +7838,15 @@ fn describe_route_action(
             None,
             format!("Routed to Goal Director: {topic}"),
         ),
+        RouteAction::HandledQuotaStrategist { topic, .. } => (
+            "quota_strategist",
+            "handled_quota_strategist",
+            "quota_strategist".to_string(),
+            "Quota Strategist AI".to_string(),
+            "general".to_string(),
+            None,
+            format!("Routed to Quota Strategist: {topic}"),
+        ),
         RouteAction::HandledHumanTrier {
             project_id, topic, ..
         } => (
@@ -7877,6 +7900,7 @@ fn friendly_building_label(building_id: &str) -> String {
         "global" => "Global Project Context".to_string(),
         "scheduler" => "Global Scheduler".to_string(),
         "goal_director" => "Goal Director AI".to_string(),
+        "quota_strategist" => "Quota Strategist AI".to_string(),
         "human_trier" => "Human Trier QA Station".to_string(),
         "agent_hall" => "Shared Specialist Agent Hall".to_string(),
         "fluff_bin" => "Cancel / Fluff Bin".to_string(),

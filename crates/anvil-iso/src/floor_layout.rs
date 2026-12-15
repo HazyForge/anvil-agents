@@ -98,6 +98,7 @@ pub fn default_core_anchor(node_id: &str) -> IsoCoord {
         "scheduler" => IsoCoord::new(100.0, -24.0, 0.0),
         "agent_hall" => IsoCoord::new(132.0, -26.0, 0.0),
         "goal_director" => IsoCoord::new(132.0, -68.0, 0.0),
+        "quota_strategist" => IsoCoord::new(160.0, -68.0, 0.0),
         "fluff_bin" => IsoCoord::new(-28.0, 26.0, 0.0),
         "lane_unsure" => IsoCoord::new(-28.0, 54.0, 0.0),
         "lane_q" => IsoCoord::new(2.0, 36.0, 0.0),
@@ -293,8 +294,10 @@ pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
         "lane_ops" => IsoBounds::new(0.0, -0.3, 0.0, 13.8, 15.2, 4.6),
         // Global Scheduler station (13.0 x 10.6 + north roadside banner)
         "scheduler" => IsoBounds::new(0.0, -0.9, 0.0, 13.0, 11.5, 4.2),
-        // Goal Director station (13.8 x 13.8 + 3x3 Tool Board)
+        // Goal Director station (13.8 x 13.8 + Tool Board)
         "goal_director" => IsoBounds::new(0.0, -0.9, 0.0, 13.8, 13.8, 4.6),
+        // Dedicated Quota Strategist station (13.8 x 13.8 + 6-tool Tool Board)
+        "quota_strategist" => IsoBounds::new(0.0, -0.9, 0.0, 13.8, 13.8, 4.6),
         // Shared Agent Hall (Specialists, Human Triers & Artifact Producers; grows dynamically)
         "agent_hall" => IsoBounds::new(0.0, 0.0, 0.0, 30.7, AGENT_FLOOR_D, 5.4),
         // Live Cluster Mesh floor pad (Leader + connected peer machines like archlinux)

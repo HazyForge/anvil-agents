@@ -21,9 +21,12 @@ pub enum ClauseSubject {
     /// Internal Anvil Agents configuration, daemon/mesh debugging, and connecting or managing
     /// cluster peer nodes & capabilities (`OPS` / `lane_ops` primitive agent gate).
     SystemOps { topic: String },
-    /// Cross-project Global Goals, quota utilization autopilot, daily usage pacing, and pre-flight
-    /// dispatch veto/run-now management (`goal_director` primitive agent gate).
+    /// Cross-project Global Goals ledger & milestone/evergreen management (`goal_director`).
     GoalDirector { topic: String },
+    /// Dedicated weekly quota pacing, cram/daily strategy, entropy tuning, per-project absorption
+    /// profiles, soft quota shares, and pre-flight QA/research/review dispatch & veto management
+    /// (`quota_strategist`).
+    QuotaStrategist { topic: String },
     /// Exploratory human-like black-box QA software tester (`human_trier` primitive agent gate)
     /// that tests a running app/CLI/UI with human tools and deploys a Feedback Packet back to the
     /// target project's Project Manager Docking Pad.

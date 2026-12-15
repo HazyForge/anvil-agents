@@ -7780,6 +7780,11 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     signal.source_kind == ProjectSignalSourceKind::HumanTrier;
                 let is_artifact_producer_signal =
                     signal.source_kind == ProjectSignalSourceKind::ArtifactProducer;
+                let is_quota_review_brief = matches!(
+                    signal.source_kind,
+                    ProjectSignalSourceKind::QuotaStrategist
+                        | ProjectSignalSourceKind::GoalDirector
+                );
                 let cluster_ctx = self.render_incremental_cluster_context(&project_id, &live_global);
                 let prompt = if is_system_ops_return {
                     format!(
@@ -7874,6 +7879,29 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             signal.summary,
                         )
                     }
+                } else if is_quota_review_brief {
+                    format!(
+                        "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                         ## Scoped Cluster Context\n{cluster_ctx}\n\
+                         ## Trigger: Cross-Project Global Goal Review Brief (`{}` -> `{project_id}` DOCK · source=`{}`)\n\
+                         A studio-wide Global Goal review/improvement brief arrived for `{project_id}`. YOU decide the best concrete move for this project (you do NOT need to track or mention quotas).\n\
+                         - Packet label: {}\n\
+                         {}\
+                         - Required `origin` tag if you enqueue coding/review work: `\"{internal_origin}\"`\n\n\
+                         ## Goal Brief\n{}\n\n\
+                         ## Instructions For Project Manager (YOU Decide Execution)\n\
+                         1. Live stack, leases, and builder state are already embedded above (skip redundant `inspect_working_thread` unless raw logs are needed).\n\
+                         2. Choose the highest-value concrete action for `{project_id}` that honors any pinned `required_harness` / `required_model` above:\n\
+                            - Enqueue & dispatch a concrete review or improvement item via `add_todo(origin=\"{internal_origin}\", ...)` + `feed_builder` (preserving the `[goal_dispatch:...]` tag in the work item prompt so completion reconciles cleanly), OR\n\
+                            - Invoke an appropriate specialized Agent Hall profile (`invoke_agent`, passing `harness_override`/`model_override` matching any pinned harness/model), OR\n\
+                            - If `{project_id}` genuinely has nothing useful to run right now (or active prerequisite work shouldn't be disturbed), call `keep_stack_unchanged` and begin your 1-sentence summary with `DEFERRED_BY_PM: <concise reason>`.\n\
+                         3. Remember: builder dispatch is asynchronous — do NOT poll after `feed_builder`; finish with a concise 1-sentence summary.\n",
+                        signal.source_kind.as_str(),
+                        signal.source_id,
+                        signal.source_label,
+                        req_constraints,
+                        signal.summary,
+                    )
                 } else {
                     format!(
                         "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
