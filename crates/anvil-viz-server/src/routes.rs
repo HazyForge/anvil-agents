@@ -277,6 +277,7 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/artifacts/retention", post(set_artifact_retention_api))
         .route("/api/artifacts/delete", post(delete_project_artifact_api))
         .route("/api/artifacts/purge", post(purge_expired_artifacts_api))
+        .route("/api/artifacts/feedback", post(submit_artifact_feedback_api))
         .route("/api/process-contexts", get(list_process_contexts))
         .route("/api/process-contexts/upsert", post(upsert_composable_context))
         .route("/api/process-contexts/delete", post(delete_composable_context))
@@ -3677,6 +3678,45 @@ async fn purge_expired_artifacts_api(
         ),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmitArtifactFeedbackBody {
+    project_id: String,
+    artifact_id: String,
+    rating: String,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    backing_project_id: Option<String>,
+}
+
+async fn submit_artifact_feedback_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<SubmitArtifactFeedbackBody>,
+) -> impl IntoResponse {
+    match bridge
+        .submit_artifact_feedback(
+            body.project_id,
+            body.artifact_id,
+            body.rating,
+            body.notes,
+            body.backing_project_id,
+        )
+        .await
+    {
+        Ok(data) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "message": data.get("message").cloned(),
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": err })),
         ),
     }

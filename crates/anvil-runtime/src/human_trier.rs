@@ -291,14 +291,16 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             )));
         };
 
-        // If a local loopback `target_url` isn't listening yet and a safe `launch_hint` was
-        // provided, spin up the preview server cleanly for the duration of this black-box test run.
-        let _preview_guard = maybe_start_loopback_preview(
+        // If a local loopback `target_url` isn't serving a healthy HTTP app yet (or its port is
+        // occupied by an unrelated listener returning HTTP 400 Invalid host) and a safe
+        // `launch_hint` was provided, spin up the preview server cleanly on a free loopback port.
+        let (effective_target_url, _preview_guard) = maybe_start_loopback_preview(
             req.target_url.as_deref(),
             req.launch_hint.as_deref(),
             workspace_root,
         )
         .await;
+        let effective_url_ref = effective_target_url.as_deref().or(req.target_url.as_deref());
 
         let mut prompt = String::new();
         prompt.push_str(system_prompt);
@@ -340,7 +342,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             prompt.push('\n');
         }
         prompt.push_str(&format!("- Active Tester Identity: {persona_badge} (`{model_badge}`)\n"));
-        if let Some(ref url) = req.target_url {
+        if let Some(url) = effective_url_ref {
             prompt.push_str(&format!("- Starting URL: `{url}`\n"));
         }
         if let Some(ref hint) = req.launch_hint {
@@ -1899,14 +1901,18 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             .clone()
             .unwrap_or_else(|| active_model.name().trim().to_string());
 
-        // Auto-start a local loopback preview server when `target_url` isn't listening yet so even
-        // small/fast models can immediately call `open_target_app` without wrestling with `setsid`.
-        let _native_preview_guard = maybe_start_loopback_preview(
+        // Auto-start a local loopback preview server when `target_url` isn't serving a healthy app
+        // yet (including falling back to a free loopback port when the default port is occupied by
+        // an unrelated host service).
+        let (native_effective_url, _native_preview_guard) = maybe_start_loopback_preview(
             req.target_url.as_deref(),
             req.launch_hint.as_deref(),
             workspace_root.as_deref(),
         )
         .await;
+        if let Some(resolved_url) = native_effective_url {
+            req.target_url = Some(resolved_url);
+        }
 
         let mut builder = Harness::builder(active_model)
             .system_prompt(system_prompt)
@@ -2721,6 +2727,7 @@ async fn finalize_trier_session_artifacts(
                     caption: Some(caption),
                     source_kind: anvil_projects::ArtifactSourceKind::HumanTrier,
                     source_id: Some(packet_id.to_string()),
+                    backing_project_id: None,
                     work_item_id: work_id.clone(),
                     requested_by_user: false,
                     retention_override: None,
@@ -2767,6 +2774,7 @@ async fn finalize_trier_session_artifacts(
                     caption: Some(format!("Human Trier session `{packet_id}` ({verdict})")),
                     source_kind: anvil_projects::ArtifactSourceKind::HumanTrier,
                     source_id: Some(packet_id.to_string()),
+                    backing_project_id: None,
                     work_item_id: work_id.clone(),
                     requested_by_user: false,
                     retention_override: None,
@@ -3271,36 +3279,107 @@ fn parse_loopback_host_port(raw_url: &str) -> Option<(String, u16)> {
     Some((host_norm, port))
 }
 
+fn rewrite_port_in_launch_hint(hint: &str, old_port: u16, new_port: u16) -> Option<String> {
+    let old_s = old_port.to_string();
+    let new_s = new_port.to_string();
+    for (pat, rep) in [
+        (format!("--port {old_s}"), format!("--port {new_s}")),
+        (format!("--port={old_s}"), format!("--port={new_s}")),
+        (format!("-p {old_s}"), format!("-p {new_s}")),
+        (format!("PORT={old_s}"), format!("PORT={new_s}")),
+        (format!(":{old_s}"), format!(":{new_s}")),
+    ] {
+        if hint.contains(&pat) {
+            return Some(hint.replacen(&pat, &rep, 1));
+        }
+    }
+    None
+}
+
+async fn probe_loopback_http_healthy(url: &str) -> bool {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(600))
+        .no_proxy()
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    match client.get(url).send().await {
+        Ok(resp) => resp.status().is_success() || resp.status().is_redirection(),
+        Err(_) => false,
+    }
+}
+
 async fn maybe_start_loopback_preview(
     target_url: Option<&str>,
     launch_hint: Option<&str>,
     workspace_root: Option<&Path>,
-) -> Option<LoopbackPreviewGuard> {
-    let (host, port) = parse_loopback_host_port(target_url?)?;
-    // Already listening? Reuse it without spawning a second server!
-    if tokio::time::timeout(
+) -> (Option<String>, Option<LoopbackPreviewGuard>) {
+    let Some(raw_url) = target_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    let Some((host, mut port)) = parse_loopback_host_port(raw_url) else {
+        return (None, None);
+    };
+    let tcp_open = tokio::time::timeout(
         Duration::from_millis(350),
         tokio::net::TcpStream::connect((host.as_str(), port)),
     )
     .await
-    .is_ok_and(|r| r.is_ok())
-    {
-        return None;
+    .is_ok_and(|r| r.is_ok());
+
+    if tcp_open && probe_loopback_http_healthy(raw_url).await {
+        // Already serving a healthy HTTP 2xx/3xx app — reuse cleanly without spawning a duplicate!
+        return (None, None);
     }
-    let hint = launch_hint?.trim();
-    if hint.is_empty() || validate_trier_user_command(hint).is_err() {
-        return None;
+
+    let Some(hint_raw) = launch_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    if validate_trier_user_command(hint_raw).is_err() {
+        return (None, None);
     }
-    let ws = workspace_root.filter(|p| p.is_dir())?;
+    let Some(ws) = workspace_root.filter(|p| p.is_dir()) else {
+        return (None, None);
+    };
+
+    let mut effective_hint = hint_raw.to_string();
+    let mut effective_url: Option<String> = None;
+    if tcp_open {
+        // Port is occupied by an unrelated listener (e.g. HTTP 400 Invalid host on :8080).
+        // Pick a free ephemeral loopback port and rewrite the launch hint & target URL cleanly!
+        let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) else {
+            return (None, None);
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return (None, None);
+        };
+        let free_port = addr.port();
+        drop(listener);
+        let Some(rewritten) = rewrite_port_in_launch_hint(hint_raw, port, free_port) else {
+            return (None, None);
+        };
+        effective_hint = rewritten;
+        effective_url = Some(raw_url.replacen(
+            &format!(":{port}"),
+            &format!(":{free_port}"),
+            1,
+        ));
+        port = free_port;
+    }
+
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-lc")
-        .arg(hint)
+        .arg(&effective_hint)
         .current_dir(ws)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let child = cmd.spawn().ok()?;
+    let Ok(child) = cmd.spawn() else {
+        return (None, None);
+    };
     let guard = LoopbackPreviewGuard { child };
     for _ in 0..35 {
         if tokio::time::timeout(
@@ -3314,7 +3393,7 @@ async fn maybe_start_loopback_preview(
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    Some(guard)
+    (effective_url, Some(guard))
 }
 
 #[cfg(test)]

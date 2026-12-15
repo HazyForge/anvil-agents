@@ -895,7 +895,7 @@ export interface StackLeaseSnapshot {
 }
 
 export type AgentOriginSnapshot = "operator" | "project_manager" | "builtin" | string;
-export type AgentKindSnapshot = "specialist" | "human_trier" | string;
+export type AgentKindSnapshot = "specialist" | "human_trier" | "artifact_producer" | string;
 
 export interface AgentProfileSnapshot {
   id: string;
@@ -909,6 +909,8 @@ export interface AgentProfileSnapshot {
   job_instructions: string;
   target_url?: string | null;
   launch_hint?: string | null;
+  backing_project_id?: string | null;
+  auto_debrief_backing_project?: boolean;
   access: "read_write" | "read_only" | string;
   context_policy: "project_only" | "strict" | "host_default" | string;
   skills?: string[];

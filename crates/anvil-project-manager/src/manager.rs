@@ -186,9 +186,22 @@ pub struct ProjectArtifactIngestRequest {
     pub caption: Option<String>,
     pub source_kind: ArtifactSourceKind,
     pub source_id: Option<String>,
+    pub backing_project_id: Option<String>,
     pub work_item_id: Option<String>,
     pub requested_by_user: bool,
     pub retention_override: Option<ArtifactRetentionPolicy>,
+}
+
+/// User quality/taste feedback submitted on a delivered project artifact to loop back into the
+/// backing capability project (e.g. `hazy-media-suite`) so future productions continuously improve.
+#[derive(Debug, Clone)]
+pub struct ProjectArtifactFeedbackRequest {
+    pub project_id: ProjectId,
+    pub artifact_id: String,
+    /// `"worked_well"`, `"needs_work"`, or `"mixed"`.
+    pub rating: String,
+    pub notes: Option<String>,
+    pub backing_project_id: Option<String>,
 }
 
 /// Pluggable bridge connecting a Project Manager (`anvil-project-manager`) to `AnvilRuntime`'s
@@ -217,6 +230,59 @@ pub trait ProjectArtifactPort: Send + Sync {
         &self,
         project_id: Option<&ProjectId>,
     ) -> std::result::Result<ArtifactPurgeSummary, String>;
+
+    async fn submit_artifact_feedback(
+        &self,
+        _req: ProjectArtifactFeedbackRequest,
+    ) -> std::result::Result<String, String> {
+        Err("artifact feedback routing is not wired on this organizer".to_string())
+    }
+}
+
+/// Structured request delegated from a client Project Manager (or Agent Hall UI) to a repo-backed
+/// Artifact Producer (`AgentKind::ArtifactProducer`, e.g. `videographer` backed by
+/// `hazy-media-suite`). Runs strictly read-only against the client repo, writes deliverables into
+/// `<data_dir>/artifacts/<client_project>/`, and feeds production debriefs/escalations back to
+/// the backing capability project's PM Docking Pad.
+#[derive(Debug, Clone)]
+pub struct ProjectArtifactProducerRequest {
+    pub project_id: ProjectId,
+    pub profile_id: String,
+    pub directive: String,
+    pub target_url: Option<String>,
+    pub launch_hint: Option<String>,
+    pub target_node: Option<String>,
+    pub work_ids: Vec<String>,
+    pub requested_by_user: bool,
+    pub harness_override: Option<String>,
+    pub model_override: Option<String>,
+    /// `"async_packet"` (default) or `"sync"`.
+    pub delivery_mode: String,
+}
+
+/// Result returned from [`ProjectArtifactProducerPort::dispatch_artifact_producer`].
+#[derive(Debug, Clone)]
+pub struct ProjectArtifactProducerReport {
+    pub packet_id: String,
+    pub dispatched_async: bool,
+    pub status: String,
+    pub summary: String,
+    pub artifact_ids: Vec<String>,
+    pub backing_project_id: Option<String>,
+    pub debrief_delivered: bool,
+    pub model: Option<String>,
+    pub tool_calls_executed: usize,
+}
+
+/// Pluggable bridge connecting a Project Manager (`anvil-project-manager`) to `AnvilRuntime`'s
+/// repo-backed Artifact Producer engine (`artifact_producer.rs`).
+#[async_trait]
+pub trait ProjectArtifactProducerPort: Send + Sync {
+    async fn dispatch_artifact_producer(
+        &self,
+        req: ProjectArtifactProducerRequest,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> std::result::Result<ProjectArtifactProducerReport, String>;
 }
 
 pub(crate) const ALL_LOCAL_HARNESSES: [HarnessKind; 5] = [
@@ -269,10 +335,12 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s.
    - Optimize throughput via `Live Subscription Quota Pools`: keep `read_write` coding on the preferred/locked builder (`strict_model_lock` respected), while fanning parallel `read_only` research/audits across separate pools with headroom (`antigravity-3p`/`agy`, `google-ai-ultra-external`/`pi`, `openai-codex`/`codex`, `anthropic-claude`/`claude`) and scheduled specialists (`web_search`/`web_fetch`/`browseros`).
    - On milestone settlement (`agent_settled`), check the KB roadmap, update progress (`write_kb_doc`), and proactively queue/dispatch the next highest-leverage tier when open phases remain (unless paused/stopped).
 
-7. Quiet Chat, Artifacts & Truthful Completion Discipline:
+7. Quiet Chat, Artifacts, Repo-Backed Producers & Truthful Completion Discipline:
    - Never call `publish_update` for routine ticks or silent bookkeeping.
    - Call `publish_update(kind="result")` ONLY when YOU transition work to `completed` via `sync_work_status` in THIS run (never re-publish old completions). State executing host and any warnings/caveats verbatim.
-   - Call `share_artifact(action="publish", artifact_ids=[...]|files=[...], ...)` to share interactive video/image cards in Chat on user request or after Human Trier reviews (Feedback Packet lists `artifact_id`s). Ephemeral captures auto-purge after 48h unless Saved/Pinned.
+   - **Media / Video / Artifact Deliverables (NEVER delegate creative recording to System Ops):** When the user asks for a video, walkthrough, demo, or crafted media artifact, invoke an `ARTIFACT_PRODUCER` profile on the Shared Agent Hall (e.g. `invoke_agent(profile_id="videographer", work_id=..., task=..., target_url=..., launch_hint=...)`) rather than `consult_system_ops`! Use `consult_system_ops` ONLY to unblock host/environment prerequisites (starting/verifying the app server on an unused loopback port or installing Chromium/Playwright/FFmpeg/`hazy-media`), then hand recording back to the Artifact Producer.
+   - Call `share_artifact(action="publish", artifact_ids=[...]|files=[...], ...)` to share interactive video/image cards in Chat on user request or after Human Trier / Artifact Producer deliveries (packets list committed `artifact_id`s). Ephemeral captures auto-purge after 48h unless Saved/Pinned.
+   - **User Artifact Feedback Loop:** Whenever the user praises, critiques, or gives style/pacing feedback on a delivered video or artifact in Chat ("loved X, didn't like Y"), call `share_artifact(action="feedback", artifact_id=..., rating="worked_well"|"needs_work"|"mixed", notes=...)` so that taste feedback loops straight back to the backing capability project (e.g. `hazy-media-suite`) for future productions.
 
 Rules: Always call at least one tool reflecting your decision, then reply in 1-2 crisp sentences stating the exact action taken."#;
 
@@ -577,6 +645,7 @@ pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
     human_trier: Option<Arc<dyn ProjectHumanTrierPort>>,
     builder_questions: Option<Arc<dyn ProjectBuilderQuestionPort>>,
     artifacts: Option<Arc<dyn ProjectArtifactPort>>,
+    artifact_producer: Option<Arc<dyn ProjectArtifactProducerPort>>,
     browser_mcp: Option<Arc<dyn SpecialistBrowserMcpPort>>,
     history: Option<Arc<dyn HistoryStore>>,
     last_chat_destination: Mutex<HashMap<ProjectId, String>>,
@@ -597,6 +666,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             human_trier: None,
             builder_questions: None,
             artifacts: None,
+            artifact_producer: None,
             browser_mcp: None,
             history: None,
             last_chat_destination: Mutex::new(HashMap::new()),
@@ -767,6 +837,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
 
     pub fn with_artifacts(mut self, artifacts: Arc<dyn ProjectArtifactPort>) -> Self {
         self.artifacts = Some(artifacts);
+        self
+    }
+
+    pub fn with_artifact_producer(
+        mut self,
+        artifact_producer: Arc<dyn ProjectArtifactProducerPort>,
+    ) -> Self {
+        self.artifact_producer = Some(artifact_producer);
         self
     }
 
@@ -2066,6 +2144,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             let browser_mcp_opt = self.browser_mcp.clone();
             let spec_dest = active_chat_dest.clone();
             let trier_port_for_invoke = self.human_trier.clone();
+            let producer_port_for_invoke = self.artifact_producer.clone();
             let ev_tx = events.clone();
             builder = builder.tool_fn(
                 spec_for(
@@ -2075,11 +2154,27 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "properties": {
                             "profile_id": {
                                 "type": "string",
-                                "description": "Configured Agent Hall profile ID (either a Read-Only Specialist or a Human Trier user persona)"
+                                "description": "Configured Agent Hall profile ID (Specialist, Human Trier persona, or repo-backed Artifact Producer like 'videographer')"
                             },
                             "task": {
                                 "type": "string",
-                                "description": "Focused job request, user journey to try, or question for this agent"
+                                "description": "Focused job request, creative/video deliverable brief, user journey to try, or question for this agent"
+                            },
+                            "work_id": {
+                                "type": ["string", "null"],
+                                "description": "Optional queued stack Work Item ID (e.g. 'wi-12') being fulfilled by this invocation (marked Active automatically for Artifact Producers / Human Triers)."
+                            },
+                            "target_url": {
+                                "type": ["string", "null"],
+                                "description": "Optional live preview URL hint for Human Trier or Artifact Producer runs (e.g. 'http://127.0.0.1:18081/')."
+                            },
+                            "launch_hint": {
+                                "type": ["string", "null"],
+                                "description": "Optional app launch command hint for Human Trier or Artifact Producer runs."
+                            },
+                            "requested_by_user": {
+                                "type": ["boolean", "null"],
+                                "description": "For Artifact Producers: true when the user directly requested this deliverable (30d Retained by default), false for proactive captures (48h Ephemeral)."
                             },
                             "target_harness": {
                                 "type": ["string", "null"],
@@ -2089,11 +2184,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "harness_override": {
                                 "type": ["string", "null"],
                                 "enum": ["native", "codex", "claude", "agy", "pi", "master", null],
-                                "description": "Optional per-run harness override (lets you run a Human Trier or specialist across different models/quota pools)"
+                                "description": "Optional per-run harness override (lets you run a Human Trier, producer, or specialist across different models/quota pools)"
                             },
                             "model_override": {
                                 "type": ["string", "null"],
-                                "description": "Optional per-run model override (e.g. 'gpt-6-luna', 'claude-haiku-5-5', 'gemini-3.5-flash-lite', 'gemini-4-neon-high', 'gpt-6.3-astra', 'local/<model>')"
+                                "description": "Optional per-run model override (e.g. 'gpt-6.3-astra', 'gpt-6-luna', 'claude-haiku-5-5', 'gemini-3.5-flash-lite', 'gemini-4-neon-high', 'local/<model>')"
                             }
                         },
                         "required": ["profile_id", "task"],
@@ -2110,6 +2205,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let browser_mcp_opt = browser_mcp_opt.clone();
                     let spec_dest = spec_dest.clone();
                     let trier_port_for_invoke = trier_port_for_invoke.clone();
+                    let producer_port_for_invoke = producer_port_for_invoke.clone();
                     let ev_tx = ev_tx.clone();
                     async move {
                         let profile_id = args["profile_id"].as_str().unwrap_or("").trim().to_string();
@@ -2152,6 +2248,81 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(ToString::to_string);
+                        let linked_work_ids: Vec<String> = args["work_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| vec![s.to_string()])
+                            .unwrap_or_default();
+                        let arg_target_url = args["target_url"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let arg_launch_hint = args["launch_hint"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let requested_by_user = args["requested_by_user"]
+                            .as_bool()
+                            .unwrap_or(is_user_directive);
+
+                        // Repo-backed Artifact Producers (e.g. Videographer backed by hazy-media-suite)
+                        // route straight into the dedicated Artifact Producer engine with writable
+                        // per-project artifact staging + backing-project debrief loop!
+                        if profile.is_artifact_producer() {
+                            let Some(port) = producer_port_for_invoke else {
+                                return Ok(ToolOutput::error(format!(
+                                    "agent profile `{profile_id}` is an Artifact Producer, but the Artifact Producer bridge is not attached"
+                                )));
+                            };
+                            for wid in &linked_work_ids {
+                                let _ = reg
+                                    .sync_work_status(
+                                        &pid,
+                                        &WorkItemId::new(wid.clone()),
+                                        WorkItemStatus::Active,
+                                        Some(format!("dispatched to artifact_producer `{}`", profile.id)),
+                                    )
+                                    .await;
+                            }
+                            let req = ProjectArtifactProducerRequest {
+                                project_id: pid.clone(),
+                                profile_id: profile.id.clone(),
+                                directive: task,
+                                target_url: arg_target_url.or_else(|| profile.target_url.clone()),
+                                launch_hint: arg_launch_hint.or_else(|| profile.launch_hint.clone()),
+                                target_node: None,
+                                work_ids: linked_work_ids,
+                                requested_by_user,
+                                harness_override: harness_override
+                                    .or_else(|| profile.harness.map(|h| h.as_str().to_string())),
+                                model_override: model_override.or_else(|| profile.model.clone()),
+                                delivery_mode: "async_packet".to_string(),
+                            };
+                            return match port.dispatch_artifact_producer(req, &ev_tx).await {
+                                Ok(report) => Ok(ToolOutput::text(
+                                    serde_json::to_string_pretty(&json!({
+                                        "ok": true,
+                                        "agent_kind": "artifact_producer",
+                                        "origin": profile.origin.as_str(),
+                                        "profile_id": profile.id,
+                                        "backing_project_id": report.backing_project_id,
+                                        "packet_id": report.packet_id,
+                                        "dispatched_async": report.dispatched_async,
+                                        "status": report.status,
+                                        "artifact_ids": report.artifact_ids,
+                                        "model": report.model,
+                                        "summary": report.summary,
+                                    }))
+                                    .unwrap_or(report.summary),
+                                )),
+                                Err(err) => Ok(ToolOutput::error(format!(
+                                    "invoke_agent artifact_producer `{profile_id}` failed: {err}"
+                                ))),
+                            };
+                        }
 
                         // Human Trier personas on the Agent Hall route straight into the real
                         // black-box Human Trier engine so they run the live app like a human user!
@@ -2164,12 +2335,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             let req = ProjectHumanTrierRequest {
                                 project_id: pid.clone(),
                                 goal: task,
-                                target_url: profile.target_url.clone(),
-                                launch_hint: profile.launch_hint.clone(),
+                                target_url: arg_target_url.or_else(|| profile.target_url.clone()),
+                                launch_hint: arg_launch_hint.or_else(|| profile.launch_hint.clone()),
                                 target_node: None,
                                 focus_areas: Vec::new(),
                                 question: None,
-                                work_ids: Vec::new(),
+                                work_ids: linked_work_ids,
                                 harness_override: harness_override
                                     .or_else(|| profile.harness.map(|h| h.as_str().to_string())),
                                 model_override: model_override.or_else(|| profile.model.clone()),
@@ -2293,8 +2464,16 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             },
                             "agent_kind": {
                                 "type": ["string", "null"],
-                                "enum": ["specialist", "human_trier", null],
-                                "description": "'specialist' (default: read-only code/web research agent) or 'human_trier' (black-box user persona that runs the live app/UI/CLI as a real human user on any model and deploys Feedback Packets to your Docking Pad)."
+                                "enum": ["specialist", "human_trier", "artifact_producer", null],
+                                "description": "'specialist' (default: read-only code/web research agent), 'human_trier' (black-box user QA persona), or 'artifact_producer' (repo-backed media/deliverable producer like Videographer backed by hazy-media-suite)."
+                            },
+                            "backing_project_id": {
+                                "type": ["string", "null"],
+                                "description": "Optional backing capability project ID (e.g. 'hazy-media-suite') whose KB, recipes, and tooling this agent draws from and sends debriefs/feedback back to."
+                            },
+                            "auto_debrief_backing_project": {
+                                "type": ["boolean", "null"],
+                                "description": "When true (default) and `backing_project_id` is set, automatically docks a compact Production Debrief at the backing project's PM after each run."
                             },
                             "target_url": {
                                 "type": ["string", "null"],
@@ -2579,6 +2758,9 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     profile.agent_kind = ex.agent_kind;
                                     profile.target_url = ex.target_url.clone();
                                     profile.launch_hint = ex.launch_hint.clone();
+                                    profile.backing_project_id = ex.backing_project_id.clone();
+                                    profile.auto_debrief_backing_project =
+                                        ex.auto_debrief_backing_project;
                                     profile.bound_projects = ex.bound_projects.clone();
                                     profile.skills = ex.skills.clone();
                                     profile.process_contexts = ex.process_contexts.clone();
@@ -2602,9 +2784,22 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         profile.agent_kind = parsed;
                                     } else {
                                         return Ok(ToolOutput::error(format!(
-                                            "unsupported agent_kind `{kind_raw}` (expected specialist|human_trier)"
+                                            "unsupported agent_kind `{kind_raw}` (expected specialist|human_trier|artifact_producer)"
                                         )));
                                     }
+                                }
+                                if let Some(bp_val) = args.get("backing_project_id") {
+                                    profile.backing_project_id = bp_val
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string);
+                                }
+                                if let Some(debrief) = args
+                                    .get("auto_debrief_backing_project")
+                                    .and_then(|v| v.as_bool())
+                                {
+                                    profile.auto_debrief_backing_project = debrief;
                                 }
                                 if let Some(url_val) = args.get("target_url") {
                                     profile.target_url = url_val
@@ -5383,8 +5578,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "properties": {
                                 "action": {
                                     "type": "string",
-                                    "enum": ["publish", "list", "pin", "unpin", "retain", "delete", "purge"],
-                                    "description": "publish: ingest optional files and/or share registered artifact_ids as an interactive media gallery in Chat; list: inspect stored project artifacts; pin/unpin/retain: adjust retention policy; delete: remove one artifact; purge: run expired/quota cleanup now."
+                                    "enum": ["publish", "list", "pin", "unpin", "retain", "delete", "purge", "feedback"],
+                                    "description": "publish: ingest optional files and/or share registered artifact_ids as an interactive media gallery in Chat; list: inspect stored project artifacts; pin/unpin/retain: adjust retention policy; delete: remove one artifact; purge: run expired/quota cleanup now; feedback: route user taste/quality feedback on an artifact back to its backing capability project (e.g. hazy-media-suite)."
                                 },
                                 "artifact_ids": {
                                     "type": ["array", "null"],
@@ -5411,7 +5606,10 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "summary": { "type": ["string", "null"], "description": "Concise context note explaining what the shared artifacts show and whether they auto-purge unless saved/pinned." },
                                 "artifact_id": { "type": ["string", "null"], "description": "Single artifact ID for `pin`, `unpin`, `retain`, or `delete`." },
                                 "ttl_secs": { "type": ["integer", "null"], "description": "Optional TTL in seconds for `retain` (default 30d) or `unpin` (default 48h)." },
-                                "include_purged": { "type": ["boolean", "null"], "description": "For `list`, whether to include already-purged tombstones." }
+                                "include_purged": { "type": ["boolean", "null"], "description": "For `list`, whether to include already-purged tombstones." },
+                                "rating": { "type": ["string", "null"], "enum": ["worked_well", "needs_work", "mixed", null], "description": "For `feedback`, user quality/taste verdict ('worked_well', 'needs_work', or 'mixed')." },
+                                "notes": { "type": ["string", "null"], "description": "For `feedback`, exact user notes about what worked well and what did not." },
+                                "backing_project_id": { "type": ["string", "null"], "description": "Optional override for `feedback` naming the backing capability project (defaults to the artifact's recorded backing_project_id)." }
                             },
                             "required": ["action"],
                             "additionalProperties": false
@@ -5687,6 +5885,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                                     caption,
                                                     source_kind: ArtifactSourceKind::ProjectManager,
                                                     source_id: Some(format!("pm:{pid}")),
+                                                    backing_project_id: None,
                                                     work_item_id: None,
                                                     requested_by_user,
                                                     retention_override,
@@ -5810,8 +6009,55 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         ))),
                                     }
                                 }
+                                "feedback" => {
+                                    let Some(port) = artifacts_port.as_ref() else {
+                                        return Ok(ToolOutput::error(
+                                            "artifact feedback routing requires the runtime artifact backend",
+                                        ));
+                                    };
+                                    let Some(artifact_id) = args["artifact_id"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    else {
+                                        return Ok(ToolOutput::error(
+                                            "share_artifact(feedback) requires `artifact_id`",
+                                        ));
+                                    };
+                                    let rating = args["rating"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("mixed")
+                                        .to_string();
+                                    let notes = args["notes"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string);
+                                    let backing_override = args["backing_project_id"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string);
+                                    match port
+                                        .submit_artifact_feedback(ProjectArtifactFeedbackRequest {
+                                            project_id: pid.clone(),
+                                            artifact_id: artifact_id.to_string(),
+                                            rating,
+                                            notes,
+                                            backing_project_id: backing_override,
+                                        })
+                                        .await
+                                    {
+                                        Ok(msg) => Ok(ToolOutput::text(msg)),
+                                        Err(e) => Ok(ToolOutput::error(format!(
+                                            "share_artifact(feedback) failed: {e}"
+                                        ))),
+                                    }
+                                }
                                 other => Ok(ToolOutput::error(format!(
-                                    "unknown share_artifact action '{other}' (expected publish|list|pin|unpin|retain|delete|purge)"
+                                    "unknown share_artifact action '{other}' (expected publish|list|pin|unpin|retain|delete|purge|feedback)"
                                 ))),
                             }
                         }
@@ -6573,9 +6819,14 @@ pub(crate) async fn render_builder_context_snapshot(
                     AgentOrigin::Builtin => "BUILTIN".to_string(),
                 };
                 let kind_badge = if p.is_human_trier() {
-                    "HUMAN_TRIER · runs app as user"
+                    "HUMAN_TRIER · runs app as user".to_string()
+                } else if p.is_artifact_producer() {
+                    match p.backing_project_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(bp) => format!("ARTIFACT_PRODUCER · backed by `{bp}`"),
+                        None => "ARTIFACT_PRODUCER · creates media/file artifacts".to_string(),
+                    }
                 } else {
-                    "SPECIALIST"
+                    "SPECIALIST".to_string()
                 };
                 let url_part = match p.target_url.as_deref() {
                     Some(u) if !u.trim().is_empty() => format!(" | url={}", u.trim()),
@@ -7466,6 +7717,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     signal.source_kind == ProjectSignalSourceKind::SystemOps;
                 let is_human_trier_return =
                     signal.source_kind == ProjectSignalSourceKind::HumanTrier;
+                let is_artifact_producer_signal =
+                    signal.source_kind == ProjectSignalSourceKind::ArtifactProducer;
                 let cluster_ctx = self.render_incremental_cluster_context(&project_id, &live_global);
                 let prompt = if is_system_ops_return {
                     format!(
@@ -7514,6 +7767,50 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         signal.source_label,
                         signal.summary,
                     )
+                } else if is_artifact_producer_signal {
+                    let is_backing_feedback = signal.trigger_reason == "artifact_producer:debrief"
+                        || signal.trigger_reason == "artifact_producer:user_feedback"
+                        || signal.trigger_reason == "artifact_producer:escalation";
+                    if is_backing_feedback {
+                        format!(
+                            "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                             ## Scoped Cluster Context\n{cluster_ctx}\n\
+                             ## Trigger: Repo-Backed Artifact Producer Improvement Signal (`{}` -> `{project_id}` DOCK · source=`{}`)\n\
+                             `{project_id}` serves as a **backing capability repository** for Artifact Producers (such as Videographer). A production debrief, user taste feedback, or heavy-production escalation just docked!\n\
+                             - Packet label: {}\n\
+                             - Signal Details:\n{}\n\n\
+                             ## Instructions For Backing Capability Project Manager (`{project_id}`)\n\
+                             1. **Always preserve user taste & repeatable lessons in KB (`write_kb_doc`):**\n\
+                                - For `artifact_producer:user_feedback` or `artifact_producer:debrief`: update `taste-and-feedback.md` (recording concrete likes/dislikes and visual standards) and/or `golden-paths.md` (promoting techniques that looked great, documenting traps to avoid) so EVERY future Artifact Producer run automatically gets better!\n\
+                             2. **Curated, anti-churn upgrades:**\n\
+                                - Queue and dispatch repo/CLI/template work (`add_todo` with `origin=\"{internal_origin}\"` + `feed_builder`) ONLY when there is a clear repeatable tooling/recipe win (e.g., adding a reusable capture command, fixing a broken template) OR when `trigger_reason == \"artifact_producer:escalation\"` explicitly requested a heavy multi-scene production on this project's stack.\n\
+                                - If no code change is needed after updating the KB, call `keep_stack_unchanged` and stay quiet in Chat (do NOT spam Chat for routine background debriefs).\n",
+                            signal.trigger_reason,
+                            signal.source_id,
+                            signal.source_label,
+                            signal.summary,
+                        )
+                    } else {
+                        format!(
+                            "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\
+                             ## Scoped Cluster Context\n{cluster_ctx}\n\
+                             ## Trigger: Artifact Producer Delivery Packet (`{}` -> `{project_id}` DOCK · source=`{}`)\n\
+                             The Artifact Producer finished its production run for `{project_id}`.\n\
+                             - Packet label: {}\n\
+                             - Delivery Details:\n{}\n\n\
+                             ## Instructions For Client Project Manager (`{project_id}`)\n\
+                             1. **If `status=delivered` and committed `artifact_id`s are listed above:**\n\
+                                - IMMEDIATELY call `share_artifact(action=\"publish\", artifact_ids=[...], title=..., summary=...)` to deliver the interactive playable media card to Chat (preserving any honest caveats verbatim!).\n\
+                                - Call `sync_work_status(..., status=\"completed\")` for any linked media/walkthrough work item (`wi-*`) fulfilled by these artifacts.\n\
+                             2. **If `status=blocked_env` (missing host tooling, broken app server, or port blocker):**\n\
+                                - Dispatch `consult_system_ops` ONLY to unblock the host/app/tooling prerequisite (never ask System Ops to record the video itself!), then re-invoke the Artifact Producer once System Ops reports `READY:`.\n\
+                             3. **If `status=escalated_to_backing_project`:** inform the user concisely that the heavy production was escalated to the backing capability project's stack.\n",
+                            signal.trigger_reason,
+                            signal.source_id,
+                            signal.source_label,
+                            signal.summary,
+                        )
+                    }
                 } else {
                     format!(
                         "## Current Project Context\n{plinth_text}\n\n{builder_ctx}\

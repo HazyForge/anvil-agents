@@ -154,6 +154,7 @@ impl ArtifactRetentionPolicy {
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactSourceKind {
     HumanTrier,
+    ArtifactProducer,
     ProjectManager,
     Builder,
     Specialist,
@@ -165,6 +166,7 @@ impl ArtifactSourceKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::HumanTrier => "human_trier",
+            Self::ArtifactProducer => "artifact_producer",
             Self::ProjectManager => "project_manager",
             Self::Builder => "builder",
             Self::Specialist => "specialist",
@@ -175,6 +177,9 @@ impl ArtifactSourceKind {
     pub fn parse_loose(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "human_trier" | "trier" | "qa" => Self::HumanTrier,
+            "artifact_producer" | "producer" | "videographer" | "media_producer" => {
+                Self::ArtifactProducer
+            }
             "project_manager" | "pm" => Self::ProjectManager,
             "builder" | "agent" | "coder" => Self::Builder,
             "specialist" | "research" => Self::Specialist,
@@ -233,6 +238,10 @@ pub struct ProjectArtifact {
     pub source_kind: ArtifactSourceKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
+    /// Optional backing capability project ID (e.g. `"hazy-media-suite"`) whose recipes/tooling
+    /// produced this artifact so user feedback/ratings route back automatically to that project's PM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_item_id: Option<String>,
     /// True when produced directly in response to an explicit operator request (defaults to

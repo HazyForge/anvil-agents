@@ -793,6 +793,19 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<String>,
     },
+    /// Submit user quality/taste feedback on a delivered artifact (e.g. "worked_well",
+    /// "needs_work", "mixed" + notes) so the backing capability project (such as
+    /// `hazy-media-suite`) receives a structured learning signal at its PM Docking Pad.
+    SubmitArtifactFeedback {
+        project_id: String,
+        artifact_id: String,
+        /// `"worked_well"`, `"needs_work"`, or `"mixed"`.
+        rating: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notes: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backing_project_id: Option<String>,
+    },
     FireProjectSignal {
         project_id: String,
         /// `"listener"`, `"timer"`, `"scheduler"`, or `"agent"`.

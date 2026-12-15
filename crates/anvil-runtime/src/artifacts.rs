@@ -31,6 +31,7 @@ pub struct NewArtifactInput {
     pub caption: Option<String>,
     pub source_kind: ArtifactSourceKind,
     pub source_id: Option<String>,
+    pub backing_project_id: Option<String>,
     pub work_item_id: Option<String>,
     pub requested_by_user: bool,
     pub retention_override: Option<ArtifactRetentionPolicy>,
@@ -51,6 +52,44 @@ impl ProjectArtifactStore {
 
     pub fn retention_config(&self) -> ProjectArtifactRetentionConfig {
         self.retention_config
+    }
+
+    /// Create an isolated, writable private staging directory inside `<root>/<project_id>/.staging/<run_id>/`
+    /// so Artifact Producers (e.g. Videographer) can write temporary capture scripts, Playwright
+    /// buffers, extracted QA frames, and intermediate renders completely outside the client project's
+    /// git repository without hitting read-only sandbox `EROFS` errors or polluting `/tmp`.
+    pub async fn create_staging_dir(
+        &self,
+        project_id: &ProjectId,
+        run_id: &str,
+    ) -> std::result::Result<PathBuf, String> {
+        let proj_seg = sanitize_profile_id(project_id.as_str());
+        let run_seg = sanitize_profile_id(run_id);
+        let dir = self.root_dir.join(proj_seg).join(".staging").join(run_seg);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| format!("failed creating artifact staging dir '{}': {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(dir)
+    }
+
+    /// Remove a temporary `.staging/<run_id>` directory after artifacts have been committed into
+    /// canonical `<root>/<project_id>/art-*.<ext>` storage.
+    pub async fn cleanup_staging_dir(&self, staging_dir: &Path) {
+        let canon_root = std::fs::canonicalize(&self.root_dir)
+            .unwrap_or_else(|_| self.root_dir.clone());
+        if let Ok(canon_stage) = std::fs::canonicalize(staging_dir)
+            && canon_stage.starts_with(&canon_root)
+            && canon_stage
+                .components()
+                .any(|c| c.as_os_str() == ".staging")
+        {
+            let _ = tokio::fs::remove_dir_all(&canon_stage).await;
+        }
     }
 
     /// Resolve a stored `storage_rel_path` strictly inside `self.root_dir`, rejecting any path
@@ -82,7 +121,7 @@ impl ProjectArtifactStore {
         &self,
         registry: &ProjectRegistry,
         source_path: &Path,
-        input: NewArtifactInput,
+        mut input: NewArtifactInput,
     ) -> std::result::Result<ProjectArtifact, String> {
         let bytes = tokio::fs::read(source_path)
             .await
@@ -92,6 +131,14 @@ impl ProjectArtifactStore {
             .and_then(|e| e.to_str())
             .unwrap_or("bin")
             .to_ascii_lowercase();
+        if input.duration_ms.is_none()
+            && matches!(
+                ext.as_str(),
+                "mp4" | "webm" | "mov" | "mkv" | "m4v" | "mp3" | "wav" | "ogg" | "m4a" | "flac"
+            )
+        {
+            input.duration_ms = probe_media_duration_ms(source_path).await;
+        }
         self.ingest_bytes(registry, &bytes, &ext, None, input).await
     }
 
@@ -177,6 +224,12 @@ impl ProjectArtifactStore {
             duration_ms: input.duration_ms,
             source_kind: input.source_kind,
             source_id: input.source_id,
+            backing_project_id: input
+                .backing_project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
             work_item_id: input.work_item_id,
             requested_by_user: input.requested_by_user,
             retention,
@@ -397,16 +450,51 @@ pub async fn stitch_screenshots_to_mp4(screenshots: &[PathBuf]) -> Option<(Vec<u
     bytes.map(|b| (b, duration_ms))
 }
 
-fn find_ffmpeg() -> Option<PathBuf> {
-    for candidate in ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg"] {
-        let p = PathBuf::from(candidate);
+/// Probe media file duration in milliseconds via `ffprobe` when available.
+pub async fn probe_media_duration_ms(path: &Path) -> Option<u64> {
+    let ffprobe_bin = find_binary("ffprobe")?;
+    let out = tokio::process::Command::new(&ffprobe_bin)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let secs: f64 = text.trim().parse().ok()?;
+    if secs.is_finite() && secs > 0.0 {
+        Some((secs * 1000.0).round() as u64)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn find_ffmpeg() -> Option<PathBuf> {
+    find_binary("ffmpeg")
+}
+
+pub(crate) fn find_binary(name: &str) -> Option<PathBuf> {
+    for dir in ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
+        let p = PathBuf::from(dir).join(name);
         if p.is_file() {
             return Some(p);
         }
     }
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
-            .map(|dir| dir.join("ffmpeg"))
+            .map(|dir| dir.join(name))
             .find(|p| p.is_file())
     })
 }
@@ -474,6 +562,7 @@ mod tests {
                     caption: Some("User pinned this".into()),
                     source_kind: ArtifactSourceKind::HumanTrier,
                     source_id: Some("trier-1".into()),
+                    backing_project_id: None,
                     work_item_id: None,
                     requested_by_user: false,
                     retention_override: None,
@@ -504,6 +593,7 @@ mod tests {
                     caption: None,
                     source_kind: ArtifactSourceKind::HumanTrier,
                     source_id: Some("trier-2".into()),
+                    backing_project_id: None,
                     work_item_id: None,
                     requested_by_user: false,
                     retention_override: None,
@@ -525,6 +615,7 @@ mod tests {
                     caption: None,
                     source_kind: ArtifactSourceKind::ProjectManager,
                     source_id: None,
+                    backing_project_id: None,
                     work_item_id: None,
                     requested_by_user: true,
                     retention_override: None,

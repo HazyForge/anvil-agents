@@ -1111,6 +1111,8 @@ function formatArtifactSource(source: string): string {
   switch (source) {
     case "human_trier":
       return "Human Trier";
+    case "artifact_producer":
+      return "Artifact Producer";
     case "project_manager":
       return "Project Manager";
     case "builder":
@@ -1131,6 +1133,10 @@ interface ArtifactItemLocalState {
   deleted?: boolean;
   busy?: boolean;
   error?: string | null;
+  feedbackOpen?: boolean;
+  feedbackRating?: "worked_well" | "needs_work" | "mixed";
+  feedbackNote?: string;
+  feedbackSent?: string | null;
 }
 
 const ArtifactGalleryCard: React.FC<{ gallery: ArtifactGalleryWidget }> = React.memo(
@@ -1290,6 +1296,54 @@ const ArtifactGalleryCard: React.FC<{ gallery: ArtifactGalleryWidget }> = React.
       });
     };
 
+    const sendFeedback = async (
+      item: ArtifactGalleryItemWidget,
+      rating: "worked_well" | "needs_work" | "mixed",
+      notes?: string
+    ) => {
+      const cur = itemStates[item.artifact_id] ?? {
+        retention: item.retention,
+        expires_at: item.expires_at,
+      };
+      if (cur.busy || cur.purged || cur.deleted) return;
+      setItemStates((prev) => ({
+        ...prev,
+        [item.artifact_id]: { ...cur, busy: true, error: null },
+      }));
+      try {
+        await bridgeApi.submitArtifactFeedback(
+          item.project_id,
+          item.artifact_id,
+          rating,
+          notes
+        );
+        setItemStates((prev) => ({
+          ...prev,
+          [item.artifact_id]: {
+            ...cur,
+            busy: false,
+            error: null,
+            feedbackOpen: false,
+            feedbackRating: rating,
+            feedbackNote: "",
+            feedbackSent:
+              rating === "worked_well"
+                ? "Saved taste feedback (worked well)"
+                : "Sent improvement feedback",
+          },
+        }));
+      } catch (err) {
+        setItemStates((prev) => ({
+          ...prev,
+          [item.artifact_id]: {
+            ...cur,
+            busy: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        }));
+      }
+    };
+
     const renderMetaBar = (item: ArtifactGalleryItemWidget) => {
       const st = itemStates[item.artifact_id] ?? {
         retention: item.retention,
@@ -1332,6 +1386,42 @@ const ArtifactGalleryCard: React.FC<{ gallery: ArtifactGalleryWidget }> = React.
                 >
                   {st.busy ? "…" : st.retention === "pinned" ? "★ Saved" : "☆ Save"}
                 </button>
+                <button
+                  type="button"
+                  className={`artifact-act-btn ${st.feedbackRating === "worked_well" ? "is-pinned" : ""}`}
+                  disabled={st.busy}
+                  onClick={() =>
+                    setItemStates((prev) => ({
+                      ...prev,
+                      [item.artifact_id]: {
+                        ...st,
+                        feedbackOpen: !(st.feedbackOpen && st.feedbackRating === "worked_well"),
+                        feedbackRating: "worked_well",
+                      },
+                    }))
+                  }
+                  title="Send taste feedback: worked well (feeds back into backing capability repo)"
+                >
+                  👍
+                </button>
+                <button
+                  type="button"
+                  className="artifact-act-btn"
+                  disabled={st.busy}
+                  onClick={() =>
+                    setItemStates((prev) => ({
+                      ...prev,
+                      [item.artifact_id]: {
+                        ...st,
+                        feedbackOpen: !(st.feedbackOpen && st.feedbackRating === "needs_work"),
+                        feedbackRating: "needs_work",
+                      },
+                    }))
+                  }
+                  title="Send improvement feedback: what should look better next time"
+                >
+                  👎
+                </button>
                 <a
                   className="artifact-act-btn"
                   href={downloadUrl}
@@ -1352,6 +1442,71 @@ const ArtifactGalleryCard: React.FC<{ gallery: ArtifactGalleryWidget }> = React.
               </>
             )}
           </div>
+          {st.feedbackOpen && !st.deleted && !st.purged && (
+            <div
+              style={{
+                display: "flex",
+                gap: 6,
+                marginTop: 6,
+                width: "100%",
+                alignItems: "center",
+              }}
+            >
+              <input
+                type="text"
+                value={st.feedbackNote ?? ""}
+                onChange={(e) =>
+                  setItemStates((prev) => ({
+                    ...prev,
+                    [item.artifact_id]: { ...st, feedbackNote: e.target.value },
+                  }))
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void sendFeedback(
+                      item,
+                      st.feedbackRating ?? "worked_well",
+                      st.feedbackNote
+                    );
+                  }
+                }}
+                placeholder={
+                  st.feedbackRating === "needs_work"
+                    ? "What didn't work well? (sent to backing media repo)"
+                    : "What looked great? (optional note for backing media repo)"
+                }
+                style={{
+                  flex: 1,
+                  fontSize: 12,
+                  padding: "4px 8px",
+                  borderRadius: 6,
+                  border: "1px solid rgba(148,163,184,0.28)",
+                  background: "rgba(15,23,42,0.55)",
+                  color: "inherit",
+                }}
+              />
+              <button
+                type="button"
+                className="artifact-act-btn is-pinned"
+                disabled={st.busy}
+                onClick={() =>
+                  void sendFeedback(
+                    item,
+                    st.feedbackRating ?? "worked_well",
+                    st.feedbackNote
+                  )
+                }
+              >
+                Send
+              </button>
+            </div>
+          )}
+          {st.feedbackSent && (
+            <div style={{ fontSize: 11, opacity: 0.85, marginTop: 4, color: "#34d399" }}>
+              ✓ {st.feedbackSent}
+            </div>
+          )}
           {st.error && <div className="artifact-item-err">{st.error}</div>}
         </div>
       );

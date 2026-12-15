@@ -7227,6 +7227,32 @@ impl LiveBridge {
         parse_daemon_response_json(frame, "PurgeExpiredArtifacts")
     }
 
+    pub async fn submit_artifact_feedback(
+        &self,
+        project_id: String,
+        artifact_id: String,
+        rating: String,
+        notes: Option<String>,
+        backing_project_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("daemon client not attached".into());
+        };
+        let frame = cli
+            .call(
+                anvil_protocol::ClientRequest::SubmitArtifactFeedback {
+                    project_id,
+                    artifact_id,
+                    rating,
+                    notes,
+                    backing_project_id,
+                },
+                None,
+            )
+            .await?;
+        parse_daemon_response_json(frame, "SubmitArtifactFeedback")
+    }
+
     /// Return all persisted per-building LLM model overrides plus the control-plane default model.
     pub async fn get_building_models(&self) -> Result<(BTreeMap<String, String>, String), String> {
         if let Some(ref cli) = self.daemon_client {
@@ -7706,6 +7732,7 @@ impl LiveBridge {
             "system_ops" => anvil_projects::ProjectSignalSourceKind::SystemOps,
             "goal_director" => anvil_projects::ProjectSignalSourceKind::GoalDirector,
             "human_trier" => anvil_projects::ProjectSignalSourceKind::HumanTrier,
+            "artifact_producer" => anvil_projects::ProjectSignalSourceKind::ArtifactProducer,
             _ => anvil_projects::ProjectSignalSourceKind::Listener,
         };
         let resolved_profile = profile_id

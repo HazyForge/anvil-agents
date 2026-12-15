@@ -38,7 +38,8 @@ use anvil_messages::{
     IngressEvent, MessageIngress, Sender, SqliteHistoryStore, StoredMessage,
 };
 use anvil_project_manager::{
-    HarnessProjectOrganizer, ProjectArtifactIngestRequest, ProjectArtifactPort,
+    HarnessProjectOrganizer, ProjectArtifactFeedbackRequest, ProjectArtifactIngestRequest,
+    ProjectArtifactPort, ProjectArtifactProducerPort, ProjectArtifactProducerRequest,
     ProjectBuilderQuestionAction, ProjectBuilderQuestionPort, ProjectHumanTrierPort,
     ProjectSystemOpsPort, ProjectSystemOpsReport, ProjectSystemOpsRequest,
     compose_project_contexts_with_model, sync_all_projects_stack_contracts,
@@ -94,6 +95,7 @@ use serde_json::json;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::artifact_producer::RuntimeProjectArtifactProducerBridge;
 use crate::browser::{
     BrowserRuntimeManager, build_browser_stack_install_script, parse_install_summary_json,
     sanitize_profile_slug,
@@ -10156,6 +10158,11 @@ impl AnvilRuntime {
                                 "Test `{}` end-to-end as a real human user following your persona instructions and surface every visual, functional, data, or UX issue.",
                                 pid
                             )
+                        } else if profile.is_artifact_producer() {
+                            format!(
+                                "Produce the best-looking media walkthrough / deliverable artifact for `{}` drawing on your backing capability project and accumulated user feedback.",
+                                pid
+                            )
                         } else {
                             format!("Run `{}` on `{}`.", profile.name, pid)
                         }
@@ -10306,6 +10313,83 @@ impl AnvilRuntime {
                             "model": eff_model,
                         })),
                     )
+                } else if profile.is_artifact_producer() {
+                    let run_id = format!(
+                        "prod-run-{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                    );
+                    let rt = self.clone();
+                    let rid = run_id.clone();
+                    let pid_bg = pid.clone();
+                    let prof_clone = profile.clone();
+                    let bm = self.ai_components.building_models.clone();
+                    let eff_url = target_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| profile.target_url.clone());
+                    let eff_hint = launch_hint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| profile.launch_hint.clone());
+                    let eff_node = target_node
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let eff_h_bg = eff_harness.clone();
+                    let eff_m_bg = eff_model.clone();
+                    tokio::spawn(async move {
+                        let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
+                        let rt_fwd = rt.clone();
+                        let fwd_task = tokio::spawn(async move {
+                            while let Ok(ev) = ev_rx.recv().await {
+                                rt_fwd.forward_categorizer_event(ev);
+                            }
+                        });
+                        let req = ProjectArtifactProducerRequest {
+                            project_id: pid_bg.clone(),
+                            profile_id: prof_clone.id.clone(),
+                            directive: effective_directive,
+                            target_url: eff_url,
+                            launch_hint: eff_hint,
+                            target_node: eff_node,
+                            work_ids: Vec::new(),
+                            requested_by_user: true,
+                            harness_override: eff_h_bg,
+                            model_override: eff_m_bg,
+                            delivery_mode: "async_packet".to_string(),
+                        };
+                        let _ = crate::artifact_producer::run_artifact_producer_once(
+                            rt,
+                            bm,
+                            prof_clone,
+                            req,
+                            rid,
+                            true,
+                            ev_tx.clone(),
+                        )
+                        .await;
+                        drop(ev_tx);
+                        let _ = fwd_task.await;
+                    });
+                    DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "dispatched": true,
+                            "run_id": run_id,
+                            "agent_kind": "artifact_producer",
+                            "origin": profile.origin.as_str(),
+                            "backing_project_id": profile.backing_project_id,
+                            "project_id": pid.as_str(),
+                            "profile_id": profile.id,
+                            "harness": eff_harness.unwrap_or_else(|| "native".to_string()),
+                            "model": eff_model,
+                        })),
+                    )
                 } else {
                     let wake_id = format!(
                         "wake-ui-{}",
@@ -10439,6 +10523,7 @@ impl AnvilRuntime {
                             caption,
                             source_kind: parsed_source,
                             source_id,
+                            backing_project_id: None,
                             work_item_id,
                             requested_by_user,
                             retention_override: parsed_retention,
@@ -10527,6 +10612,39 @@ impl AnvilRuntime {
                     ClientResponsePayload::Json(json!({ "summary": summary })),
                 )
             }
+            ClientRequest::SubmitArtifactFeedback {
+                project_id,
+                artifact_id,
+                rating,
+                notes,
+                backing_project_id,
+            } => {
+                let pid = ProjectId::new(project_id);
+                match crate::artifact_producer::dispatch_artifact_feedback(
+                    self,
+                    ProjectArtifactFeedbackRequest {
+                        project_id: pid,
+                        artifact_id,
+                        rating,
+                        notes,
+                        backing_project_id,
+                    },
+                )
+                .await
+                {
+                    Ok(message) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "ok": true,
+                            "message": message,
+                        })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err),
+                    ),
+                }
+            }
             ClientRequest::FireProjectSignal {
                 project_id,
                 source_kind,
@@ -10542,6 +10660,7 @@ impl AnvilRuntime {
                     "system_ops" => ProjectSignalSourceKind::SystemOps,
                     "goal_director" => ProjectSignalSourceKind::GoalDirector,
                     "human_trier" => ProjectSignalSourceKind::HumanTrier,
+                    "artifact_producer" => ProjectSignalSourceKind::ArtifactProducer,
                     _ => ProjectSignalSourceKind::Listener,
                 };
                 let resolved_profile_id = profile_id
@@ -15754,6 +15873,7 @@ impl AnvilRuntime {
                         "system_ops" => "System Ops".to_string(),
                         "goal_director" => "Goal Director".to_string(),
                         "human_trier" => "Human Trier".to_string(),
+                        "artifact_producer" => "Artifact Producer".to_string(),
                         "discovery" => "Project Discovery".to_string(),
                         other => other.to_string(),
                     };
@@ -17396,6 +17516,8 @@ fn build_pipeline_on_existing_bus(
     let pm_builder_q_bridge: Arc<dyn ProjectBuilderQuestionPort> =
         runtime.project_builder_question_bridge();
     let pm_artifact_bridge: Arc<dyn ProjectArtifactPort> = runtime.project_artifact_bridge();
+    let pm_producer_bridge: Arc<dyn ProjectArtifactProducerPort> =
+        runtime.project_artifact_producer_bridge(ai.building_models.clone());
 
     let final_organizer: Option<Arc<dyn ProjectStackOrganizer>> =
         ai.organizer.clone().or_else(|| {
@@ -17409,6 +17531,7 @@ fn build_pipeline_on_existing_bus(
                             .with_history(Arc::clone(&history))
                             .with_builder_questions(Arc::clone(&pm_builder_q_bridge))
                             .with_artifacts(Arc::clone(&pm_artifact_bridge))
+                            .with_artifact_producer(Arc::clone(&pm_producer_bridge))
                             .with_browser_mcp(Arc::new(
                                 crate::browser::RuntimeSpecialistBrowserMcpPort,
                             ))
@@ -17936,7 +18059,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::RegisterProjectArtifact { .. }
         | ClientRequest::SetArtifactRetention { .. }
         | ClientRequest::DeleteProjectArtifact { .. }
-        | ClientRequest::PurgeExpiredArtifacts { .. } => AuthScope::Execute,
+        | ClientRequest::PurgeExpiredArtifacts { .. }
+        | ClientRequest::SubmitArtifactFeedback { .. } => AuthScope::Execute,
 
         // Privileged administrative operations
         ClientRequest::ConnectPeer { .. }
@@ -18053,6 +18177,7 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::SetArtifactRetention { .. }
             | ClientRequest::DeleteProjectArtifact { .. }
             | ClientRequest::PurgeExpiredArtifacts { .. }
+            | ClientRequest::SubmitArtifactFeedback { .. }
             | ClientRequest::FireProjectSignal { .. }
             | ClientRequest::ListScheduledTasks { .. }
             | ClientRequest::UpsertScheduledTask { .. }
@@ -18610,6 +18735,7 @@ impl ProjectArtifactPort for RuntimeProjectArtifactBridge {
                     caption: req.caption,
                     source_kind: req.source_kind,
                     source_id: req.source_id,
+                    backing_project_id: req.backing_project_id,
                     work_item_id: req.work_item_id,
                     requested_by_user: req.requested_by_user,
                     retention_override: req.retention_override,
@@ -18652,6 +18778,13 @@ impl ProjectArtifactPort for RuntimeProjectArtifactBridge {
             .purge_expired_and_over_quota(&self.runtime.registry(), project_id)
             .await)
     }
+
+    async fn submit_artifact_feedback(
+        &self,
+        req: ProjectArtifactFeedbackRequest,
+    ) -> std::result::Result<String, String> {
+        crate::artifact_producer::dispatch_artifact_feedback(&self.runtime, req).await
+    }
 }
 
 impl AnvilRuntime {
@@ -18659,6 +18792,16 @@ impl AnvilRuntime {
         Arc::new(RuntimeProjectArtifactBridge {
             runtime: self.clone(),
         })
+    }
+
+    pub fn project_artifact_producer_bridge(
+        &self,
+        building_models: Option<BuildingModelRegistry>,
+    ) -> Arc<dyn ProjectArtifactProducerPort> {
+        Arc::new(RuntimeProjectArtifactProducerBridge::new(
+            self.clone(),
+            building_models,
+        ))
     }
 
     pub fn project_builder_question_bridge(&self) -> Arc<dyn ProjectBuilderQuestionPort> {

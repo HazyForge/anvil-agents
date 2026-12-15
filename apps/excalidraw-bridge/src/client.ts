@@ -898,6 +898,20 @@ export const bridgeApi = {
     postJson<{ ok: boolean; summary: ArtifactPurgeSummary }>("/api/artifacts/purge", {
       ...(projectId ? { project_id: projectId } : {}),
     }),
+  submitArtifactFeedback: (
+    projectId: string,
+    artifactId: string,
+    rating: "worked_well" | "needs_work" | "mixed",
+    notes?: string,
+    backingProjectId?: string
+  ) =>
+    postJson<{ ok: boolean; message?: string }>("/api/artifacts/feedback", {
+      project_id: projectId,
+      artifact_id: artifactId,
+      rating,
+      ...(notes && notes.trim() ? { notes: notes.trim() } : {}),
+      ...(backingProjectId ? { backing_project_id: backingProjectId } : {}),
+    }),
   listAllWorkItems: (projectId?: string) => {
     const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
     return getJson<{ ok: boolean; items: WorkItemSummaryRow[] }>(`/api/work-items${qs}`);

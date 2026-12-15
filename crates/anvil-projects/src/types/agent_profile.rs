@@ -71,6 +71,10 @@ pub enum ProjectSignalSourceKind {
     /// trace, visual/UX/functional observations, and open questions) back to a project's Docking Pad (`DOCK`)
     /// so the Project Manager decides whether code or UX changes are needed.
     HumanTrier,
+    /// Repo-backed Artifact Producer (e.g. Videographer backed by `hazy-media-suite`) delivering
+    /// finished artifacts to a client project's Docking Pad OR docking production debriefs,
+    /// user feedback, and heavy-production escalations back at its backing capability project's PM.
+    ArtifactProducer,
 }
 
 impl ProjectSignalSourceKind {
@@ -83,6 +87,7 @@ impl ProjectSignalSourceKind {
             Self::SystemOps => "system_ops",
             Self::GoalDirector => "goal_director",
             Self::HumanTrier => "human_trier",
+            Self::ArtifactProducer => "artifact_producer",
         }
     }
 }
@@ -515,6 +520,12 @@ pub enum AgentKind {
     /// (browser/visual inspection, `run_app_as_user`, observations, and Feedback Packet delivery
     /// straight to the PM's Docking Pad) on any chosen model/harness (big or small, smart or dumb).
     HumanTrier,
+    /// Repo-backed Artifact Producer (e.g. Videographer backed by `hazy-media-suite`, or future
+    /// design/marketing/docs producers) that stays read-only on client repos, draws recipes/tools/KB
+    /// from an optional `backing_project_id`, creates verified media/file artifacts directly inside
+    /// `<data_dir>/artifacts/<client_project>/`, and feeds production debriefs & user feedback back
+    /// to its backing project's PM for continuous improvement.
+    ArtifactProducer,
 }
 
 impl AgentKind {
@@ -522,6 +533,7 @@ impl AgentKind {
         match self {
             Self::Specialist => "specialist",
             Self::HumanTrier => "human_trier",
+            Self::ArtifactProducer => "artifact_producer",
         }
     }
 
@@ -531,6 +543,8 @@ impl AgentKind {
             "human_trier" | "trier" | "user_tester" | "qa_user" | "human_user" => {
                 Some(Self::HumanTrier)
             }
+            "artifact_producer" | "producer" | "videographer" | "media_producer" | "creator"
+            | "artifact" => Some(Self::ArtifactProducer),
             _ => None,
         }
     }
@@ -576,6 +590,17 @@ pub struct AgentProfile {
     /// Optional default launch command hint when `agent_kind == HumanTrier` (e.g. `"./scripts/serve-dist.py --host 127.0.0.1 --port 8080"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_hint: Option<String>,
+    /// Optional backing capability project ID (e.g. `"hazy-media-suite"`) whose KB, playbooks,
+    /// recipes, skills, and CLI tooling this agent draws from when producing artifacts for any
+    /// client project — and whose PM Docking Pad receives production debriefs, user feedback, and
+    /// escalations for continuous improvement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_project_id: Option<String>,
+    /// When `true` (default) and `backing_project_id` is set, each completed production run
+    /// automatically docks a compact Production Debrief signal at the backing project's PM so
+    /// reusable techniques, taste/feedback rules, and CLI templates improve over time.
+    #[serde(default = "default_true")]
+    pub auto_debrief_backing_project: bool,
     /// Lease/workspace access mode (`ReadOnly` by default so it runs concurrently with builders).
     #[serde(default = "default_profile_access")]
     pub access: LeaseAccess,
@@ -661,6 +686,8 @@ impl AgentProfile {
             job_instructions: job_instructions.into().trim().to_string(),
             target_url: None,
             launch_hint: None,
+            backing_project_id: None,
+            auto_debrief_backing_project: true,
             access: LeaseAccess::ReadOnly,
             context_policy: ContextPolicy::Strict,
             skills: Vec::new(),
@@ -822,6 +849,23 @@ impl AgentProfile {
 
     pub fn is_human_trier(&self) -> bool {
         self.agent_kind == AgentKind::HumanTrier
+    }
+
+    pub fn is_artifact_producer(&self) -> bool {
+        self.agent_kind == AgentKind::ArtifactProducer
+    }
+
+    pub fn with_backing_project(
+        mut self,
+        backing_project_id: Option<String>,
+        auto_debrief: bool,
+    ) -> Self {
+        self.backing_project_id = backing_project_id.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+        self.auto_debrief_backing_project = auto_debrief;
+        self
     }
 
     pub fn is_operator_authored(&self) -> bool {

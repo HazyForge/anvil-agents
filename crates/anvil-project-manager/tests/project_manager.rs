@@ -5568,6 +5568,7 @@ async fn pm_share_artifact_publishes_interactive_gallery_pins_and_purges() {
                 duration_ms: None,
                 source_kind: req.source_kind,
                 source_id: req.source_id,
+                backing_project_id: req.backing_project_id,
                 work_item_id: req.work_item_id,
                 requested_by_user: req.requested_by_user,
                 retention: policy,
@@ -5660,6 +5661,7 @@ async fn pm_share_artifact_publishes_interactive_gallery_pins_and_purges() {
         duration_ms: Some(9000),
         source_kind: ArtifactSourceKind::HumanTrier,
         source_id: Some("trier-pkt-123".to_string()),
+        backing_project_id: None,
         work_item_id: None,
         requested_by_user: false,
         retention: ephem,
@@ -5948,4 +5950,194 @@ async fn review_checkpoint_instructs_and_allows_auto_queue_and_dispatch_for_clea
         .find(|w| w.title.contains("Fix stale Studio Builders data"))
         .expect("concrete fix work item must be immediately queued on the stack");
     assert_eq!(fix_item.origin, "internal:review-followup");
+}
+
+#[tokio::test]
+async fn pm_invokes_repo_backed_artifact_producer_and_routes_user_feedback() {
+    use anvil_categorizer::{OutboundItem, OutboundPublisher};
+    use anvil_project_manager::{
+        ProjectArtifactFeedbackRequest, ProjectArtifactIngestRequest, ProjectArtifactPort,
+        ProjectArtifactProducerPort, ProjectArtifactProducerReport, ProjectArtifactProducerRequest,
+    };
+    use anvil_projects::{
+        AgentKind, AgentOrigin, AgentProfile, ArtifactPurgeSummary, ArtifactRetentionPolicy,
+        ProjectArtifact,
+    };
+
+    struct CaptureOutbound(std::sync::Mutex<Vec<OutboundItem>>);
+    #[async_trait::async_trait]
+    impl OutboundPublisher for CaptureOutbound {
+        async fn publish(&self, item: OutboundItem) -> anvil_categorizer::Result<String> {
+            self.0.lock().unwrap().push(item);
+            Ok("out-prod-1".to_string())
+        }
+    }
+
+    struct StubProducerPort {
+        dispatched: std::sync::Mutex<Vec<ProjectArtifactProducerRequest>>,
+    }
+    #[async_trait::async_trait]
+    impl ProjectArtifactProducerPort for StubProducerPort {
+        async fn dispatch_artifact_producer(
+            &self,
+            req: ProjectArtifactProducerRequest,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> std::result::Result<ProjectArtifactProducerReport, String> {
+            self.dispatched.lock().unwrap().push(req.clone());
+            Ok(ProjectArtifactProducerReport {
+                packet_id: "prod-pkt-test01".to_string(),
+                dispatched_async: true,
+                status: "running".to_string(),
+                summary: "Dispatched Videographer backed by hazy-media-suite".to_string(),
+                artifact_ids: Vec::new(),
+                backing_project_id: Some("hazy-media-suite".to_string()),
+                debrief_delivered: false,
+                model: Some("gpt-6.3-astra".to_string()),
+                tool_calls_executed: 0,
+            })
+        }
+    }
+
+    struct StubFeedbackArtifactPort {
+        feedbacks: std::sync::Mutex<Vec<ProjectArtifactFeedbackRequest>>,
+    }
+    #[async_trait::async_trait]
+    impl ProjectArtifactPort for StubFeedbackArtifactPort {
+        async fn ingest_file_artifact(
+            &self,
+            _req: ProjectArtifactIngestRequest,
+        ) -> std::result::Result<ProjectArtifact, String> {
+            Err("unused".into())
+        }
+        async fn set_artifact_retention(
+            &self,
+            _project_id: &ProjectId,
+            _artifact_id: &str,
+            _policy: ArtifactRetentionPolicy,
+        ) -> std::result::Result<ProjectArtifact, String> {
+            Err("unused".into())
+        }
+        async fn delete_artifact(
+            &self,
+            _project_id: &ProjectId,
+            _artifact_id: &str,
+        ) -> std::result::Result<bool, String> {
+            Ok(false)
+        }
+        async fn purge_expired_artifacts(
+            &self,
+            _project_id: Option<&ProjectId>,
+        ) -> std::result::Result<ArtifactPurgeSummary, String> {
+            Ok(ArtifactPurgeSummary::default())
+        }
+        async fn submit_artifact_feedback(
+            &self,
+            req: ProjectArtifactFeedbackRequest,
+        ) -> std::result::Result<String, String> {
+            self.feedbacks.lock().unwrap().push(req);
+            Ok("Delivered user feedback to hazy-media-suite".into())
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(anvil_projects::NoopGitLogReader),
+    );
+    let pid = ProjectId::new("world-economy");
+    registry
+        .register_project(Project::new(pid.clone(), "World Economy"))
+        .await
+        .unwrap();
+
+    let videographer = AgentProfile::new_global(
+        "videographer",
+        "Videographer",
+        "Produces polished app walkthroughs and promo videos backed by Hazy Media Suite.",
+        "Choose the best-looking technique incorporating accumulated user feedback.",
+    )
+    .with_origin(AgentOrigin::Operator, None)
+    .with_agent_kind(AgentKind::ArtifactProducer)
+    .with_backing_project(Some("hazy-media-suite".into()), true)
+    .with_model("gpt-6.3-astra");
+    registry.upsert_agent_profile(videographer).await.unwrap();
+
+    let producer_port = Arc::new(StubProducerPort {
+        dispatched: std::sync::Mutex::new(Vec::new()),
+    });
+    let artifact_port = Arc::new(StubFeedbackArtifactPort {
+        feedbacks: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let mock = MockModel::new()
+        .with_tool_call(
+            "tc-prod-1",
+            "invoke_agent",
+            json!({
+                "profile_id": "videographer",
+                "task": "Record a smooth 45-second walkthrough of World Economy showing the 3D globe and TSMC supply chain.",
+                "requested_by_user": true
+            }),
+        )
+        .with_tool_call(
+            "tc-fb-1",
+            "share_artifact",
+            json!({
+                "action": "feedback",
+                "artifact_id": "art-e47e92ec6c",
+                "rating": "worked_well",
+                "notes": "Loved the pacing and Taiwan zoom; make sure the ending resets to the full globe."
+            }),
+        )
+        .with_text("Dispatched Videographer and routed your feedback to Hazy Media Suite.");
+
+    let outbound = Arc::new(CaptureOutbound(std::sync::Mutex::new(Vec::new())));
+    let organizer = HarnessProjectOrganizer::new(mock.clone())
+        .with_outbound(Arc::clone(&outbound) as Arc<dyn OutboundPublisher>)
+        .with_artifacts(Arc::clone(&artifact_port) as Arc<dyn ProjectArtifactPort>)
+        .with_artifact_producer(Arc::clone(&producer_port) as Arc<dyn ProjectArtifactProducerPort>);
+
+    let (ev_tx, _) = broadcast::channel(64);
+    let _out = organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-prod-1".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::NewWork,
+                title: "Record World Economy walkthrough video".into(),
+                directive: "Record a walkthrough video and remember what worked well on art-e47e92ec6c".into(),
+                priority: 0,
+                target_work_id: None,
+                source_message_ids: Vec::new(),
+                history_tail: Vec::new(),
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("organize succeeded");
+
+    let dispatched = producer_port.dispatched.lock().unwrap();
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(dispatched[0].profile_id, "videographer");
+    assert_eq!(dispatched[0].project_id, pid);
+    assert!(dispatched[0].requested_by_user);
+
+    let fbs = artifact_port.feedbacks.lock().unwrap();
+    assert_eq!(fbs.len(), 1);
+    assert_eq!(fbs[0].artifact_id, "art-e47e92ec6c");
+    assert_eq!(fbs[0].rating, "worked_well");
+
+    // Verify the PM prompt surfaced the ARTIFACT_PRODUCER badge with its backing project!
+    let recorded = mock.recorded_requests();
+    let prompt_text: String = recorded[0]
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(prompt_text.contains("ARTIFACT_PRODUCER · backed by `hazy-media-suite`"));
 }

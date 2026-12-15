@@ -88,8 +88,10 @@ interface AgentDraft {
   id: string;
   name: string;
   description: string;
-  agent_kind: "human_trier" | "specialist";
+  agent_kind: "human_trier" | "specialist" | "artifact_producer";
   bound_project: string;
+  backing_project_id: string;
+  auto_debrief_backing_project: boolean;
   harness: string;
   model: string;
   target_url: string;
@@ -105,6 +107,8 @@ const emptyDraft = (defaultProject: string): AgentDraft => ({
   description: "",
   agent_kind: "human_trier",
   bound_project: defaultProject,
+  backing_project_id: "",
+  auto_debrief_backing_project: true,
   harness: "native",
   model: "gpt-6-luna",
   target_url: "",
@@ -188,9 +192,31 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
     [profiles],
   );
 
-  const applyTemplate = (kind: "novice_trier" | "analyst_trier" | "web_researcher") => {
+  const applyTemplate = (
+    kind: "novice_trier" | "analyst_trier" | "web_researcher" | "videographer",
+  ) => {
     const firstProj = projects.find((p) => p.project.id === "world-economy")?.project.id ?? defaultProj;
-    if (kind === "novice_trier") {
+    const mediaProj = projects.find((p) => p.project.id === "hazy-media-suite")?.project.id ?? "hazy-media-suite";
+    if (kind === "videographer") {
+      setDraft({
+        id: "videographer",
+        name: "Videographer",
+        description:
+          "Produces polished app walkthroughs, product demos, and motion videos for any project using Hazy Media Suite techniques and accumulated user taste feedback.",
+        agent_kind: "artifact_producer",
+        bound_project: "",
+        backing_project_id: mediaProj,
+        auto_debrief_backing_project: true,
+        harness: "native",
+        model: "gpt-6.3-astra",
+        target_url: "",
+        launch_hint: "",
+        job_instructions:
+          "Produce the best-looking video deliverable for the client project while strictly keeping the client repo read-only. Always read `taste-and-feedback.md` and `golden-paths.md` from `hazy-media-suite` first, rehearse interactions before capture, visually inspect key frames with `inspect_media_frame`, commit verified H.264 MP4 deliverables directly to the client project's Artifact Store, and debrief `hazy-media-suite` with what worked well and what can improve.",
+        allowed_tools: [],
+        enabled: true,
+      });
+    } else if (kind === "novice_trier") {
       setDraft({
         id: firstProj ? `${firstProj}-curious-user` : "curious-first-time-user",
         name: "Curious First-Time User (Human Trier)",
@@ -198,6 +224,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
           "Tries the live app like a brand-new non-technical user to surface confusing UX, broken controls, or unclear labels — runnable on small or big models.",
         agent_kind: "human_trier",
         bound_project: firstProj,
+        backing_project_id: "",
+        auto_debrief_backing_project: true,
         harness: "native",
         model: "gpt-6-luna",
         target_url: firstProj === "world-economy" ? "http://127.0.0.1:8080/" : "",
@@ -218,6 +246,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
           "Exercises deep data accuracy, edge-case filtering, simulations, console/network errors, and end-to-end workflows as an expert user.",
         agent_kind: "human_trier",
         bound_project: firstProj,
+        backing_project_id: "",
+        auto_debrief_backing_project: true,
         harness: "agy",
         model: "gemini-4-neon-high",
         target_url: firstProj === "world-economy" ? "http://127.0.0.1:8080/" : "",
@@ -238,6 +268,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
           "Read-only research specialist using public web search, web fetch, and BrowserOS neo MCP to feed verified findings to the Project Manager.",
         agent_kind: "specialist",
         bound_project: firstProj,
+        backing_project_id: "",
+        auto_debrief_backing_project: true,
         harness: "pi",
         model: "google-ai-ultra/gemini-3.5-flash-lite",
         target_url: "",
@@ -258,8 +290,15 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
       id: p.id,
       name: p.name,
       description: p.description ?? "",
-      agent_kind: p.agent_kind === "human_trier" ? "human_trier" : "specialist",
+      agent_kind:
+        p.agent_kind === "human_trier"
+          ? "human_trier"
+          : p.agent_kind === "artifact_producer"
+            ? "artifact_producer"
+            : "specialist",
       bound_project: p.bound_projects && p.bound_projects.length > 0 ? p.bound_projects[0] : "",
+      backing_project_id: p.backing_project_id || "",
+      auto_debrief_backing_project: p.auto_debrief_backing_project ?? true,
       harness: p.harness || "native",
       model: p.model || "",
       target_url: p.target_url || "",
@@ -294,6 +333,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         job_instructions: draft.job_instructions.trim(),
         target_url: draft.target_url.trim() || null,
         launch_hint: draft.launch_hint.trim() || null,
+        backing_project_id: draft.backing_project_id.trim() || null,
+        auto_debrief_backing_project: draft.auto_debrief_backing_project,
         harness: draft.harness && draft.harness !== "native" ? draft.harness : null,
         model: draft.model.trim() || null,
         allowed_tools: draft.agent_kind === "specialist" ? draft.allowed_tools : [],
@@ -389,6 +430,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
   const renderAgentCard = (p: AgentProfileSnapshot) => {
     const isOperator = !p.origin || p.origin === "operator";
     const isTrier = p.agent_kind === "human_trier";
+    const isProducer = p.agent_kind === "artifact_producer";
     const selectedProj =
       runProjectByCard[p.id] ??
       (p.bound_projects && p.bound_projects[0]) ??
@@ -452,14 +494,28 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
                   letterSpacing: "0.04em",
                   padding: "2px 7px",
                   borderRadius: 999,
-                  background: isTrier
-                    ? "rgba(245, 158, 11, 0.16)"
-                    : "rgba(148, 163, 184, 0.16)",
-                  color: isTrier ? "#fbbf24" : "#cbd5e1",
-                  border: `1px solid ${isTrier ? "rgba(245,158,11,0.45)" : "rgba(148,163,184,0.35)"}`,
+                  background: isProducer
+                    ? "rgba(168, 85, 247, 0.18)"
+                    : isTrier
+                      ? "rgba(245, 158, 11, 0.16)"
+                      : "rgba(148, 163, 184, 0.16)",
+                  color: isProducer ? "#d8b4fe" : isTrier ? "#fbbf24" : "#cbd5e1",
+                  border: `1px solid ${
+                    isProducer
+                      ? "rgba(168,85,247,0.45)"
+                      : isTrier
+                        ? "rgba(245,158,11,0.45)"
+                        : "rgba(148,163,184,0.35)"
+                  }`,
                 }}
               >
-                {isTrier ? "HUMAN TRIER · RUNS APP AS USER" : "READ-ONLY SPECIALIST"}
+                {isProducer
+                  ? p.backing_project_id
+                    ? `ARTIFACT PRODUCER · BACKED BY ${p.backing_project_id}`
+                    : "ARTIFACT PRODUCER"
+                  : isTrier
+                    ? "HUMAN TRIER · RUNS APP AS USER"
+                    : "READ-ONLY SPECIALIST"}
               </span>
               <span
                 style={{
@@ -485,6 +541,12 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
                     : "All projects (*)"}
                 </strong>
               </span>
+              {p.backing_project_id && (
+                <span>
+                  Backing repo: <code>{p.backing_project_id}</code>
+                  {p.auto_debrief_backing_project !== false ? " (auto-debrief on)" : ""}
+                </span>
+              )}
               {p.target_url && (
                 <span>
                   URL: <code>{p.target_url}</code>
@@ -658,6 +720,9 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         <span className="wb-muted" style={{ fontSize: 12 }}>
           Quick hand-tailored templates:
         </span>
+        <button type="button" className="btn" onClick={() => applyTemplate("videographer")}>
+          + Videographer (Backed by Hazy Media Suite)
+        </button>
         <button type="button" className="btn" onClick={() => applyTemplate("novice_trier")}>
           + Novice User Trier (Small/Fast Model)
         </button>
@@ -683,10 +748,17 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
                   setDraft((d) => ({
                     ...d,
                     agent_kind:
-                      e.target.value === "human_trier" ? "human_trier" : "specialist",
+                      e.target.value === "human_trier"
+                        ? "human_trier"
+                        : e.target.value === "artifact_producer"
+                          ? "artifact_producer"
+                          : "specialist",
                   }))
                 }
               >
+                <option value="artifact_producer">
+                  Artifact Producer (repo-backed creator like Videographer → client Artifact Store + debrief loop)
+                </option>
                 <option value="human_trier">
                   Human Trier Persona (runs live app as a real human user → PM Feedback Packet)
                 </option>
@@ -761,7 +833,44 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             </label>
           </div>
 
-          {draft.agent_kind === "human_trier" && (
+          {draft.agent_kind === "artifact_producer" && (
+            <div className="ctx-form-grid">
+              <label className="ctx-field">
+                <span>Backing Capability Project (draws recipes/KB &amp; receives debriefs)</span>
+                <select
+                  value={draft.backing_project_id}
+                  onChange={(e) =>
+                    setDraft((d) => ({ ...d, backing_project_id: e.target.value }))
+                  }
+                >
+                  <option value="">(None — standalone producer)</option>
+                  {projects.map((p) => (
+                    <option key={p.project.id} value={p.project.id}>
+                      {p.project.id} ({p.project.name})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label
+                className="ctx-field"
+                style={{ justifyContent: "center", flexDirection: "row", alignItems: "center", gap: 8 }}
+              >
+                <input
+                  type="checkbox"
+                  checked={draft.auto_debrief_backing_project}
+                  onChange={(e) =>
+                    setDraft((d) => ({
+                      ...d,
+                      auto_debrief_backing_project: e.target.checked,
+                    }))
+                  }
+                />
+                <span>Auto-dock production debriefs &amp; improvements to backing project PM</span>
+              </label>
+            </div>
+          )}
+
+          {(draft.agent_kind === "human_trier" || draft.agent_kind === "artifact_producer") && (
             <div className="ctx-form-grid">
               <label className="ctx-field">
                 <span>Starting App URL (optional)</span>
@@ -826,7 +935,9 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             <span>
               {draft.agent_kind === "human_trier"
                 ? "User Persona & Testing Mindset Instructions"
-                : "Specialist Job Instructions"}
+                : draft.agent_kind === "artifact_producer"
+                  ? "Artifact Producer Direction & Quality Standards"
+                  : "Specialist Job Instructions"}
             </span>
             <textarea
               rows={4}
