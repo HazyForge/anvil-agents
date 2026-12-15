@@ -111,6 +111,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const streamContentRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const pendingSendScrollRef = useRef(false);
   const prevDestRef = useRef(snapshot.active_destination);
   const prevProfileIdRef = useRef(
     snapshot.health?.active_profile_id ?? snapshot.profile_catalog?.active_profile_id ?? ""
@@ -239,6 +240,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const handleChatScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    if (pendingSendScrollRef.current) {
+      stickToBottomRef.current = true;
+      return;
+    }
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     stickToBottomRef.current = distFromBottom <= 80;
   };
@@ -300,6 +305,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
     prependAnchorRef.current = null;
 
+    const appendedNewTail = curCount > prevCount || curLastId !== prevLastId;
+    if (pendingSendScrollRef.current && appendedNewTail) {
+      pendingSendScrollRef.current = false;
+      stickToBottomRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+
     if ((prevCount === 0 && curCount > 0) || stickToBottomRef.current) {
       stickToBottomRef.current = true;
       el.scrollTop = el.scrollHeight;
@@ -339,6 +352,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     if (!text || sending) return;
     const activeReply = overrideText === undefined ? replyTarget : null;
     stickToBottomRef.current = true;
+    pendingSendScrollRef.current = true;
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
     setSending(true);
     setSendError(null);
     if (overrideText === undefined) {
@@ -347,10 +364,16 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
     try {
       await onSendMessage(text, activeReply);
+      if (scrollRef.current) {
+        stickToBottomRef.current = true;
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      }
     } catch (err) {
+      pendingSendScrollRef.current = false;
       setSendError(String(err));
       if (activeReply) onSetReplyTarget(activeReply);
     } finally {
+      pendingSendScrollRef.current = false;
       setSending(false);
       textareaRef.current?.focus({ preventScroll: true });
     }

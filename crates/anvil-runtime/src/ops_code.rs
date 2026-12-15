@@ -1075,6 +1075,10 @@ impl Drop for TempScriptFile {
     }
 }
 
+/// Maximum UTF-8 bytes of the full Ops script/command stored in `OpsCodeStarted` audit events.
+/// Large enough to capture full multi-line scripts and long shell invocations while bounding log size.
+pub const MAX_OPS_AUDIT_CODE_BYTES: usize = 32 * 1024;
+
 /// Produce a single-line human-readable preview of a script for durable audit logs & Studio.
 pub fn preview_code_snippet(code: &str, max_chars: usize) -> String {
     let first_meaningful = code
@@ -1089,6 +1093,20 @@ pub fn preview_code_snippet(code: &str, max_chars: usize) -> String {
     } else {
         compact
     }
+}
+
+/// Capture the full script/command for durable Ops inspection, bounding cleanly on a UTF-8 char
+/// boundary only when the script exceeds `max_bytes`.
+pub fn capture_ops_code_for_audit(code: &str, max_bytes: usize) -> String {
+    let trimmed = code.trim_matches(['\r', '\n']);
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… [truncated at {} KiB]", &trimmed[..end], max_bytes / 1024)
 }
 
 #[cfg(test)]
@@ -1385,5 +1403,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn capture_ops_code_for_audit_preserves_multiline_and_bounds_utf8() {
+        let script = "\nline 1\n  line 2 with emoji 🚀\n";
+        assert_eq!(
+            capture_ops_code_for_audit(script, MAX_OPS_AUDIT_CODE_BYTES),
+            "line 1\n  line 2 with emoji 🚀"
+        );
+
+        let long_utf8 = "🚀".repeat(500);
+        let bounded = capture_ops_code_for_audit(&long_utf8, 1024);
+        assert!(bounded.ends_with("\n… [truncated at 1 KiB]"));
+        let prefix = bounded.strip_suffix("\n… [truncated at 1 KiB]").unwrap();
+        assert!(prefix.len() <= 1024);
+        assert!(prefix.chars().all(|c| c == '🚀'));
     }
 }

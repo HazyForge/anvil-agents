@@ -148,6 +148,8 @@ pub struct DesktopOpsRun {
     pub caller: String,
     pub code_preview: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -604,14 +606,13 @@ impl DesktopStateStore {
         local_id: &str,
         idem: &str,
         message_id: String,
-        history_seq: u64,
         cursor: EventCursor,
     ) {
         self.advance_cursor(cursor);
         let tl = self.timelines.entry(destination.to_string()).or_default();
         if let Some(canon) = tl.messages_by_id.get_mut(&message_id) {
-            if history_seq > 0 {
-                canon.seq = history_seq;
+            if cursor.seq > 0 {
+                canon.seq = canon.seq.max(cursor.seq);
             }
             canon.delivery_state = DeliveryState::Sent;
             if local_id != message_id {
@@ -622,7 +623,7 @@ impl DesktopStateStore {
         }
         if let Some(mut local) = tl.messages_by_id.remove(local_id) {
             local.id = message_id.clone();
-            local.seq = history_seq;
+            local.seq = cursor.seq;
             local.delivery_state = DeliveryState::Sent;
             tl.idempotency_to_id
                 .insert(idem.to_string(), message_id.clone());
@@ -683,6 +684,7 @@ impl DesktopStateStore {
     pub fn apply_envelope(&mut self, env: DaemonEventEnvelope) -> Vec<NotificationEvent> {
         let mut notifications = Vec::new();
         let live = self.replay_complete;
+        let event_seq = env.cursor.seq;
         self.advance_cursor(env.cursor);
         let ts_ms = env.timestamp.timestamp_millis();
         let origin_node = env.origin_node.to_string();
@@ -699,10 +701,19 @@ impl DesktopStateStore {
                 reply_context,
                 ..
             } => {
+                // `/v1/chat/timeline` entries & `oldest_seq` are indexed by daemon event log
+                // cursor seq (`env.cursor.seq`), NOT chat-history seq (`history_seq`). Keeping all
+                // timeline messages in the event-cursor seq space prevents newly sent messages
+                // (small `history_seq`) from sorting above hydrated timeline entries.
+                let msg_seq = if event_seq > 0 {
+                    event_seq
+                } else {
+                    history_seq
+                };
                 let tl = self.timelines.entry(destination.clone()).or_default();
                 let outside_hydrated_window = !live
-                    && history_seq > 0
-                    && tl.oldest_seq.is_some_and(|oldest| history_seq < oldest);
+                    && msg_seq > 0
+                    && tl.oldest_seq.is_some_and(|oldest| msg_seq < oldest);
                 let already_hydrated = !live && tl.messages_by_id.contains_key(&message_id);
                 if let Some(ref idem) = idempotency_key
                     && let Some(prev_id) = tl.idempotency_to_id.get(idem).cloned()
@@ -722,7 +733,7 @@ impl DesktopStateStore {
                         message_id.clone(),
                         DesktopChatMessage {
                             id: message_id,
-                            seq: history_seq,
+                            seq: msg_seq,
                             destination: destination.clone(),
                             sender_kind,
                             sender_label: if sender_kind == SenderKind::User {
@@ -761,14 +772,19 @@ impl DesktopStateStore {
                 requires_reply,
                 ..
             } => {
+                let msg_seq = if event_seq > 0 {
+                    event_seq
+                } else {
+                    history_seq
+                };
                 let question_prompt = widgets.iter().find_map(|w| match w {
                     ChatWidgetDto::QuestionPrompt(p) => Some(p.clone()),
                     _ => None,
                 });
                 let tl = self.timelines.entry(destination.clone()).or_default();
                 let outside_hydrated_window = !live
-                    && history_seq > 0
-                    && tl.oldest_seq.is_some_and(|oldest| history_seq < oldest);
+                    && msg_seq > 0
+                    && tl.oldest_seq.is_some_and(|oldest| msg_seq < oldest);
                 let already_hydrated = !live && tl.messages_by_id.contains_key(&message_id);
                 tl.activity = ChatActivityState::Idle;
                 if !outside_hydrated_window && !already_hydrated {
@@ -776,7 +792,7 @@ impl DesktopStateStore {
                         message_id.clone(),
                         DesktopChatMessage {
                             id: message_id.clone(),
-                            seq: history_seq,
+                            seq: msg_seq,
                             destination: destination.clone(),
                             sender_kind: SenderKind::Assistant,
                             sender_label: "Anvil".to_string(),
@@ -834,7 +850,7 @@ impl DesktopStateStore {
                     self.pending_replies.insert(
                         message_id.clone(),
                         PendingReplyItem {
-                            seq: history_seq,
+                            seq: msg_seq,
                             message_id: message_id.clone(),
                             destination: destination.clone(),
                             project_id: project_id.clone(),
@@ -1214,6 +1230,7 @@ impl DesktopStateStore {
                 language,
                 caller,
                 code_preview,
+                code,
                 cwd,
             } => {
                 let key = format!("{exec_id}:{target_node_id}");
@@ -1222,6 +1239,7 @@ impl DesktopStateStore {
                     existing.language = language.as_str().to_string();
                     existing.caller = caller;
                     existing.code_preview = code_preview;
+                    existing.code = code;
                     existing.cwd = cwd;
                     existing.started_at_ms = ts_ms;
                 } else {
@@ -1233,6 +1251,7 @@ impl DesktopStateStore {
                         language: language.as_str().to_string(),
                         caller,
                         code_preview,
+                        code,
                         cwd,
                         status: "running".to_string(),
                         exit_code: None,
@@ -1277,6 +1296,7 @@ impl DesktopStateStore {
                         language: "script".to_string(),
                         caller: "ops".to_string(),
                         code_preview: String::new(),
+                        code: None,
                         cwd: None,
                         status: "running".to_string(),
                         exit_code: None,
@@ -1350,6 +1370,7 @@ impl DesktopStateStore {
                         language: language.as_str().to_string(),
                         caller: "ops".to_string(),
                         code_preview: String::new(),
+                        code: None,
                         cwd: None,
                         status,
                         exit_code: Some(exit_code),
@@ -2139,7 +2160,6 @@ mod tests {
             &local_id,
             &idem,
             "msg-server-10".into(),
-            10,
             EventCursor::new(1, 10),
         );
         let snap = store.snapshot();
@@ -2293,7 +2313,6 @@ mod tests {
             &local_id,
             &idem,
             "msg-server-22".into(),
-            22,
             EventCursor::new(1, 22),
         );
         let snap = store.snapshot();
@@ -2303,14 +2322,88 @@ mod tests {
     }
 
     #[test]
-    fn mark_send_accepted_uses_history_seq_not_event_cursor_seq() {
+    fn sent_message_stays_at_bottom_after_hydrated_timeline_using_event_cursor_seq() {
         let mut store = DesktopStateStore::new(DesktopConfig::default());
+        let now = Utc::now();
+        store.set_chats(vec![ChatStackSummaryDto {
+            destination: "local_chat".into(),
+            title: "Main Chat".into(),
+            message_count: 116,
+            first_seq: 1,
+            last_seq: 116,
+            last_preview: "Previous reply".into(),
+            created_at: now,
+            updated_at: now,
+        }]);
+        // `/v1/chat/timeline` returns entries keyed by event-log cursor seq (e.g. 4950..5000).
+        store.apply_timeline_page(ChatTimelinePage {
+            destination: "local_chat".into(),
+            entries: vec![
+                ChatTimelineEntry {
+                    message_id: "msg-prev-115".into(),
+                    seq: 4950,
+                    term: 1,
+                    sender: "user".into(),
+                    destination: "local_chat".into(),
+                    content: "Earlier prompt".into(),
+                    project_id: None,
+                    lane: None,
+                    widgets: vec![],
+                    requires_reply: false,
+                    kind: Some("user_message".into()),
+                    source_surface: None,
+                    reply_context: None,
+                    origin_node: NodeId::from("node-1".to_string()),
+                    created_at: now,
+                },
+                ChatTimelineEntry {
+                    message_id: "msg-prev-116".into(),
+                    seq: 5000,
+                    term: 1,
+                    sender: "assistant".into(),
+                    destination: "local_chat".into(),
+                    content: "Previous reply".into(),
+                    project_id: None,
+                    lane: Some("general".into()),
+                    widgets: vec![],
+                    requires_reply: false,
+                    kind: None,
+                    source_surface: None,
+                    reply_context: None,
+                    origin_node: NodeId::from("node-1".to_string()),
+                    created_at: now,
+                },
+            ],
+            has_more: true,
+            oldest_seq: Some(4950),
+            newest_seq: Some(5000),
+            head_cursor: EventCursor::new(1, 5000),
+        });
         store.mark_replay_complete(EventCursor::new(1, 5000));
 
+        // 1. Optimistic send immediately appends at bottom.
         let (local_id, idem) =
             store.begin_optimistic_send("local_chat", "status please".into(), None);
+        let snap_opt = store.snapshot();
+        assert_eq!(snap_opt.messages.len(), 3);
+        assert_eq!(snap_opt.messages[2].id, local_id);
+        assert_eq!(snap_opt.messages[2].delivery_state, DeliveryState::Sending);
 
-        // Live event arrives with chat history_seq=117 while event log cursor is 5001.
+        // 2. RPC acceptance returns history_seq=117 and cursor=5001 BEFORE or AFTER WS echo.
+        store.mark_send_accepted(
+            "local_chat",
+            &local_id,
+            &idem,
+            "msg-user-117".into(),
+            EventCursor::new(1, 5001),
+        );
+        let snap_rpc = store.snapshot();
+        assert_eq!(snap_rpc.messages.len(), 3);
+        assert_eq!(snap_rpc.messages[2].id, "msg-user-117");
+        assert_eq!(snap_rpc.messages[2].seq, 5001);
+        assert_eq!(snap_rpc.messages[2].delivery_state, DeliveryState::Sent);
+
+        // 3. Live WS UserMessageAccepted arrives with history_seq=117, event cursor=5001.
         let _ = store.apply_envelope(make_env(
             5001,
             DaemonEvent::UserMessageAccepted {
@@ -2325,16 +2418,14 @@ mod tests {
                 reply_context: None,
             },
         ));
-        store.mark_send_accepted(
-            "local_chat",
-            &local_id,
-            &idem,
-            "msg-user-117".into(),
-            117,
-            EventCursor::new(1, 5001),
-        );
+        let snap_ws = store.snapshot();
+        assert_eq!(snap_ws.messages.len(), 3);
+        assert_eq!(snap_ws.messages[2].id, "msg-user-117");
+        assert_eq!(snap_ws.messages[2].seq, 5001);
+        assert_eq!(snap_ws.chats[0].last_seq, 117);
+        assert_eq!(snap_ws.chats[0].last_preview, "status please");
 
-        // Subsequent assistant reply has history_seq=118 and MUST sort after the user message.
+        // 4. Subsequent assistant reply has history_seq=118, event cursor=5002 -> sorts last.
         let _ = store.apply_envelope(make_env(
             5002,
             DaemonEvent::OutboundDelivered {
@@ -2358,11 +2449,14 @@ mod tests {
         ));
 
         let snap = store.snapshot();
-        assert_eq!(snap.messages.len(), 2);
-        assert_eq!(snap.messages[0].id, "msg-user-117");
-        assert_eq!(snap.messages[0].seq, 117);
-        assert_eq!(snap.messages[1].id, "msg-asst-118");
-        assert_eq!(snap.messages[1].seq, 118);
+        assert_eq!(snap.messages.len(), 4);
+        assert_eq!(snap.messages[0].id, "msg-prev-115");
+        assert_eq!(snap.messages[1].id, "msg-prev-116");
+        assert_eq!(snap.messages[2].id, "msg-user-117");
+        assert_eq!(snap.messages[2].seq, 5001);
+        assert_eq!(snap.messages[3].id, "msg-asst-118");
+        assert_eq!(snap.messages[3].seq, 5002);
+        assert_eq!(snap.chats[0].last_seq, 118);
     }
 
     #[test]

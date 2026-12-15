@@ -41,6 +41,8 @@ pub enum OpsCodeStreamEventDto {
         caller: String,
         code_preview: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         timestamp_ms: i64,
     },
@@ -1374,6 +1376,7 @@ where
                                         language,
                                         caller,
                                         code_preview,
+                                        code,
                                         cwd,
                                     } => {
                                         reload_ops_events.push(OpsCodeStreamEventDto::Started {
@@ -1383,6 +1386,7 @@ where
                                             language: language.as_str().to_string(),
                                             caller: caller.clone(),
                                             code_preview: code_preview.clone(),
+                                            code: code.clone(),
                                             cwd: cwd.clone(),
                                             timestamp_ms: envelope.timestamp.timestamp_millis(),
                                         });
@@ -1564,6 +1568,7 @@ where
                                     language,
                                     caller,
                                     code_preview,
+                                    code,
                                     cwd,
                                 } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
@@ -1577,6 +1582,7 @@ where
                                             language: language.as_str().to_string(),
                                             caller: caller.clone(),
                                             code_preview: code_preview.clone(),
+                                            code: code.clone(),
                                             cwd: cwd.clone(),
                                             timestamp_ms: envelope.timestamp.timestamp_millis(),
                                         },

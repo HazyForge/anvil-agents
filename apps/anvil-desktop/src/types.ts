@@ -416,6 +416,7 @@ export interface DesktopOpsRun {
   language: string;
   caller: string;
   code_preview: string;
+  code?: string | null;
   cwd?: string | null;
   status: string;
   exit_code?: number | null;

@@ -181,8 +181,21 @@ fn ops_code_frames_and_events_roundtrip() {
         language: OpsCodeLanguage::Python,
         caller: "sub-1".into(),
         code_preview: "print('ok')".into(),
+        code: Some("print('ok')\nprint('line 2')".into()),
         cwd: Some("/tmp".into()),
     };
+    let ev_start_json = serde_json::to_string(&ev_start).expect("encode OpsCodeStarted");
+    let ev_start_back: DaemonEvent =
+        serde_json::from_str(&ev_start_json).expect("decode OpsCodeStarted");
+    assert_eq!(ev_start_back, ev_start);
+
+    // Backwards-compatibility: persisted events written before `code` existed still decode cleanly.
+    let legacy_json = r#"{"event":"ops_code_started","exec_id":"ops-old","target_node_id":"node-arch","target_node_label":"archlinux","language":"bash","caller":"ops","code_preview":"echo hi"}"#;
+    let legacy: DaemonEvent = serde_json::from_str(legacy_json).expect("decode legacy OpsCodeStarted");
+    assert!(matches!(
+        legacy,
+        DaemonEvent::OpsCodeStarted { code: None, .. }
+    ));
     let ev_chunk = DaemonEvent::OpsCodeChunk {
         exec_id: "ops-rt-1".into(),
         target_node_id: NodeId::new("node-arch"),

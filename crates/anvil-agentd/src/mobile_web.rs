@@ -325,10 +325,33 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     .ops-run-status { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; color: var(--muted); }
     .ops-run-status.running { color: #4ade80; font-weight: 700; }
     .ops-run-status.failed, .ops-run-status.timed_out { color: #f87171; font-weight: 700; }
+    .ops-run-preview-wrap {
+      border-bottom: 1px solid rgba(148,163,184,0.1);
+      background: #0a101d;
+    }
+    .ops-run-preview-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 4px 8px;
+    }
     .ops-run-preview {
-      padding: 4px 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 10.5px; color: #94a3b8; border-bottom: 1px solid rgba(148,163,184,0.08);
+      flex: 1; min-width: 0; background: transparent; border: 0; padding: 0;
+      text-align: left; cursor: pointer;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px; color: #94a3b8;
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .ops-run-preview-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .ops-run-preview-btn {
+      border: 1px solid rgba(148,163,184,0.28); background: rgba(30,41,59,0.75);
+      color: #cbd5e1; border-radius: 5px; padding: 1px 6px; font-size: 10px;
+      font-weight: 600; cursor: pointer;
+    }
+    .ops-run-preview-full {
+      margin: 0; padding: 6px 8px 8px; border-top: 1px solid rgba(148,163,184,0.08);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px; line-height: 1.45; color: #e2e8f0;
+      max-height: 180px; overflow-y: auto;
+      white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
     }
     .ops-run-out {
       margin: 0; padding: 7px 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -671,6 +694,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     loadingOlder: false,
     entries: new Map(), // key -> normalized message
     opsRuns: new Map(), // `${exec_id}:${node_id}` -> live ops stream
+    opsExpandedCmdKeys: new Set(),
     opsDismissedBeforeMs: 0,
     handoffs: new Map(), // session_id -> BrowserHandoffSessionDto
     goalDispatches: new Map(), // dispatch_id -> GoalDispatchDto
@@ -1797,11 +1821,58 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       }
       card.appendChild(rhead);
 
-      if (r.codePreview) {
-        const prev = document.createElement("div");
+      const fullCmd = (r.code && r.code.trim()) ? r.code : (r.codePreview || "");
+      const singleCmd = r.codePreview || (fullCmd.split(/\r?\n/)[0] || "");
+      if (fullCmd) {
+        const isExpanded = state.opsExpandedCmdKeys.has(r.key);
+        const wrap = document.createElement("div");
+        wrap.className = "ops-run-preview-wrap";
+        const barRow = document.createElement("div");
+        barRow.className = "ops-run-preview-bar";
+
+        const prev = document.createElement("button");
+        prev.type = "button";
         prev.className = "ops-run-preview";
-        prev.textContent = "$ " + r.codePreview;
-        card.appendChild(prev);
+        prev.textContent = isExpanded ? "$ Full command" : ("$ " + singleCmd);
+        prev.onclick = () => {
+          if (state.opsExpandedCmdKeys.has(r.key)) state.opsExpandedCmdKeys.delete(r.key);
+          else state.opsExpandedCmdKeys.add(r.key);
+          renderOpsStreams();
+        };
+        barRow.appendChild(prev);
+
+        const acts = document.createElement("div");
+        acts.className = "ops-run-preview-actions";
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "ops-run-preview-btn";
+        toggleBtn.textContent = isExpanded ? "Hide ▴" : "Full ▾";
+        toggleBtn.onclick = prev.onclick;
+        acts.appendChild(toggleBtn);
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "ops-run-preview-btn";
+        copyBtn.textContent = "Copy";
+        copyBtn.onclick = () => {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(fullCmd).then(() => {
+              copyBtn.textContent = "Copied";
+              setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+            }).catch(() => {});
+          }
+        };
+        acts.appendChild(copyBtn);
+        barRow.appendChild(acts);
+        wrap.appendChild(barRow);
+
+        if (isExpanded) {
+          const fullPre = document.createElement("pre");
+          fullPre.className = "ops-run-preview-full";
+          fullPre.textContent = fullCmd;
+          wrap.appendChild(fullPre);
+        }
+        card.appendChild(wrap);
       }
 
       const out = document.createElement("pre");
@@ -1906,6 +1977,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       if (inp) inp.value = state.draftsByProfile.get(nextProfile) || "";
       state.entries.clear();
       state.opsRuns.clear();
+      state.opsExpandedCmdKeys.clear();
       state.handoffs.clear();
       state.goalDispatches.clear();
       state.pendingReplies = [];
@@ -1924,6 +1996,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         nodeLabel: ev.target_node_label || ev.target_node_id,
         language: ev.language || "python",
         codePreview: ev.code_preview || "",
+        code: ev.code || "",
         status: "running",
         exitCode: null,
         durationMs: null,
@@ -1998,6 +2071,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     } else if (ev.event === "runtime_reset") {
       state.entries.clear();
       state.opsRuns.clear();
+      state.opsExpandedCmdKeys.clear();
       state.handoffs.clear();
       state.goalDispatches.clear();
       closeHandoffModal();

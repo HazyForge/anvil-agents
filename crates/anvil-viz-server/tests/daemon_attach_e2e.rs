@@ -263,8 +263,15 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_seeds_and_resets() {
             Ok(Ok(ServerWireMsg::OpsCodeEvent { event })) => match event {
                 anvil_viz_server::daemon_attach::OpsCodeStreamEventDto::Started {
                     exec_id,
+                    code,
                     ..
-                } if exec_id == "viz-ops-e2e-1" => saw_ops_start = true,
+                } if exec_id == "viz-ops-e2e-1"
+                    && code
+                        .as_deref()
+                        .is_some_and(|c| c.contains("STUDIO_LIVE_LINE_1") && c.contains("STUDIO_LIVE_LINE_2")) =>
+                {
+                    saw_ops_start = true;
+                }
                 anvil_viz_server::daemon_attach::OpsCodeStreamEventDto::Chunk {
                     exec_id,
                     data,
@@ -289,10 +296,15 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_seeds_and_resets() {
 
     let snap_runs = bridge.ops_runs_snapshot().await;
     assert!(
-        snap_runs
-            .iter()
-            .any(|r| r.exec_id == "viz-ops-e2e-1" && r.status == "ok" && !r.chunks.is_empty()),
-        "ops_runs snapshot must retain streamed output: {snap_runs:?}"
+        snap_runs.iter().any(|r| {
+            r.exec_id == "viz-ops-e2e-1"
+                && r.status == "ok"
+                && !r.chunks.is_empty()
+                && r.code
+                    .as_deref()
+                    .is_some_and(|c| c.contains("STUDIO_LIVE_LINE_1") && c.contains("STUDIO_LIVE_LINE_2"))
+        }),
+        "ops_runs snapshot must retain full command & streamed output: {snap_runs:?}"
     );
 
     daemon.shutdown().await;

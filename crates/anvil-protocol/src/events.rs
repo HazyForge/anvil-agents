@@ -602,6 +602,10 @@ pub enum DaemonEvent {
         language: OpsCodeLanguage,
         caller: String,
         code_preview: String,
+        /// Full (bounded) script/command text so Studio, Desktop, and Mobile operators can inspect
+        /// or copy long commands in full rather than only the 140-char single-line preview.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
     },

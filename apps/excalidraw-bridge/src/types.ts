@@ -1446,6 +1446,7 @@ export interface OpsCodeRunDto {
   language: string;
   caller: string;
   code_preview: string;
+  code?: string;
   cwd?: string;
   status: "running" | "ok" | "failed" | "timed_out" | "cancelled" | string;
   exit_code?: number;
@@ -1466,6 +1467,7 @@ export type OpsCodeStreamEventDto =
       language: string;
       caller: string;
       code_preview: string;
+      code?: string;
       cwd?: string;
       timestamp_ms: number;
     }

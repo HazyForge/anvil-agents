@@ -109,7 +109,10 @@ use crate::identity::load_or_create_node_identity;
 use crate::leadership::LeadershipController;
 use crate::mesh::{MeshNetworkAdapter, build_mesh_adapter};
 use crate::notifications::dispatch_notification_hooks;
-use crate::ops_code::{OpsCodeAuthorizer, OpsCodePolicy, OpsCodeRunner, preview_code_snippet};
+use crate::ops_code::{
+    MAX_OPS_AUDIT_CODE_BYTES, OpsCodeAuthorizer, OpsCodePolicy, OpsCodeRunner,
+    capture_ops_code_for_audit, preview_code_snippet,
+};
 use crate::profiles::{
     ProfileCatalogStore, build_empty_snapshot, build_seeded_fixtures_snapshot,
     verify_snapshot_completeness,
@@ -5853,6 +5856,7 @@ impl AnvilRuntime {
 
         let cancel_rx = self.ops_runner.register_cancel_handle(&batch_exec_id);
         let code_preview = preview_code_snippet(&request.code, 140);
+        let captured_code = capture_ops_code_for_audit(&request.code, MAX_OPS_AUDIT_CODE_BYTES);
         let mut join_set = tokio::task::JoinSet::new();
 
         for (idx, target) in targets.into_iter().enumerate() {
@@ -5860,6 +5864,7 @@ impl AnvilRuntime {
             let req = request.clone();
             let batch_id = batch_exec_id.clone();
             let preview = code_preview.clone();
+            let full_code = captured_code.clone();
             let c_rx = cancel_rx.clone();
 
             join_set.spawn(async move {
@@ -5892,6 +5897,7 @@ impl AnvilRuntime {
                             language: req.language,
                             caller: req.principal.subject.clone(),
                             code_preview: preview,
+                            code: Some(full_code),
                             cwd: req.cwd.clone(),
                         });
 
@@ -5959,6 +5965,7 @@ impl AnvilRuntime {
                             language: req.language,
                             caller: req.principal.subject.clone(),
                             code_preview: preview,
+                            code: Some(full_code),
                             cwd: req.cwd.clone(),
                         });
 

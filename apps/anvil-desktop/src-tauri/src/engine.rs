@@ -531,7 +531,6 @@ impl DesktopEngine {
         match res {
             Ok(ClientResponsePayload::MessageAccepted {
                 message_id,
-                history_seq,
                 cursor,
                 ..
             }) => {
@@ -540,7 +539,6 @@ impl DesktopEngine {
                     &local_id,
                     &idem,
                     message_id,
-                    history_seq,
                     cursor,
                 );
                 self.emit_and_sync_tray(app);
@@ -636,7 +634,6 @@ impl DesktopEngine {
         {
             Ok(ClientResponsePayload::MessageAccepted {
                 message_id: canon_id,
-                history_seq,
                 cursor,
                 ..
             }) => {
@@ -645,7 +642,6 @@ impl DesktopEngine {
                     &message_id,
                     &idem,
                     canon_id,
-                    history_seq,
                     cursor,
                 );
                 self.emit_and_sync_tray(app);

@@ -101,6 +101,8 @@ pub struct OpsCodeRunDto {
     pub caller: String,
     pub code_preview: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// `"running"`, `"ok"`, `"failed"`, `"timed_out"`, or `"cancelled"`.
     pub status: String,
@@ -136,6 +138,7 @@ fn apply_ops_code_event(
             language,
             caller,
             code_preview,
+            code,
             cwd,
             timestamp_ms,
         } => {
@@ -145,6 +148,7 @@ fn apply_ops_code_event(
                 existing.language = language.clone();
                 existing.caller = caller.clone();
                 existing.code_preview = code_preview.clone();
+                existing.code = code.clone();
                 existing.cwd = cwd.clone();
             } else {
                 runs.push(OpsCodeRunDto {
@@ -155,6 +159,7 @@ fn apply_ops_code_event(
                     language: language.clone(),
                     caller: caller.clone(),
                     code_preview: code_preview.clone(),
+                    code: code.clone(),
                     cwd: cwd.clone(),
                     status: "running".to_string(),
                     exit_code: None,
@@ -192,6 +197,7 @@ fn apply_ops_code_event(
                         language: "python".to_string(),
                         caller: "ops".to_string(),
                         code_preview: String::new(),
+                        code: None,
                         cwd: None,
                         status: "running".to_string(),
                         exit_code: None,
@@ -258,6 +264,7 @@ fn apply_ops_code_event(
                         language: language.clone(),
                         caller: "ops".to_string(),
                         code_preview: String::new(),
+                        code: None,
                         cwd: None,
                         status: status.clone(),
                         exit_code: Some(*exit_code),
