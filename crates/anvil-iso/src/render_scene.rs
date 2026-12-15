@@ -6517,7 +6517,109 @@ impl IsoSceneEngine {
             }),
         });
 
-        // 2. Fluff / Discard narrow chute (west exit -> north wall of Cancel/Fluff Bin)
+        // 2. System Ops & Cluster Gate branch belt (easternmost straight drop: route FIRST among
+        //    the four splitter branch belts so it claims the eastern column `x ≈ 42` into IN·OPS).
+        belt_router.add_belt(BeltSpec {
+            id: "belt_branch_ops".into(),
+            node_id: "router_splitter".into(),
+            route_key: "system_ops".into(),
+            shared_group: None,
+            width: 1.55,
+            palette: IsoPalette::Blue,
+            rail_style: BeltRailStyle::Solid,
+            chevron_style: BeltChevronStyle::Double,
+            active_flow: !ops_clauses.is_empty() || ops_thinking,
+            label: Some("OPS".into()),
+            start: BeltTerminal {
+                anchor: exit_ops_pt,
+                dir: IsoDir::PosY,
+                stub_len: 4.0,
+            },
+            end: BeltTerminal {
+                anchor: IsoCoord::new(lane_ops_cell.x + 2.75, lane_ops_cell.y - 0.3, 0.0),
+                dir: IsoDir::NegY,
+                stub_len: 1.5,
+            },
+            inspect: Some(InspectInfo {
+                title: "System Ops & Cluster Gate Branch Belt".into(),
+                badge: format!("{} routed", ops_clauses.len()),
+                accent: "#0284c7".into(),
+                subtitle: Some(
+                    "Routes internal configuration, debugging, and node-connection clauses directly to the System Ops Gate".into(),
+                ),
+                body: None,
+                fields: vec![],
+            }),
+        });
+
+        // 3. Q / General Question AI branch belt (innermost south west-bound shelf: route BEFORE
+        //    `?` and `fluff` so it reserves `y ≈ 24`, keeping concentric planar lanes with 0 crossings).
+        belt_router.add_belt(BeltSpec {
+            id: "belt_branch_q".into(),
+            node_id: "router_splitter".into(),
+            route_key: "general".into(),
+            shared_group: None,
+            width: 1.55,
+            palette: IsoPalette::Cyan,
+            rail_style: BeltRailStyle::Dotted,
+            chevron_style: BeltChevronStyle::Double,
+            active_flow: !general_clauses.is_empty() || q_thinking,
+            label: Some("Q".into()),
+            start: BeltTerminal {
+                anchor: exit_q_pt,
+                dir: IsoDir::PosY,
+                stub_len: 13.6,
+            },
+            end: BeltTerminal {
+                anchor: IsoCoord::new(lane_q_cell.x + 2.75, lane_q_cell.y - 0.3, 0.0),
+                dir: IsoDir::NegY,
+                stub_len: 1.5,
+            },
+            inspect: Some(InspectInfo {
+                title: "Q / General AI Branch Belt".into(),
+                badge: format!("{} routed", general_clauses.len()),
+                accent: "#0e7490".into(),
+                subtitle: Some("Procedural dotted-rail lane routing around obstacles into Q AI input dock".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+
+        // 4. ? Lookback AI branch belt (middle planar west-bound shelf at `y ≈ 19`, running cleanly
+        //    above Q AI and turning south down the open boulevard between Fluff Bin and Q AI).
+        belt_router.add_belt(BeltSpec {
+            id: "belt_branch_unsure".into(),
+            node_id: "router_splitter".into(),
+            route_key: "unsure".into(),
+            shared_group: None,
+            width: 1.55,
+            palette: IsoPalette::Yellow,
+            rail_style: BeltRailStyle::Dashed,
+            chevron_style: BeltChevronStyle::Bracketed,
+            active_flow: !unsure_clauses.is_empty() || unsure_thinking,
+            label: Some("?".into()),
+            start: BeltTerminal {
+                anchor: exit_unsure_pt,
+                dir: IsoDir::PosY,
+                stub_len: 8.6,
+            },
+            end: BeltTerminal {
+                anchor: IsoCoord::new(lane_unsure_cell.x + 2.75, lane_unsure_cell.y - 0.3, 0.0),
+                dir: IsoDir::NegY,
+                stub_len: 1.5,
+            },
+            inspect: Some(InspectInfo {
+                title: "? Lookback AI Branch Belt".into(),
+                badge: format!("{} routed", unsure_clauses.len()),
+                accent: "#b45309".into(),
+                subtitle: Some("Procedural dashed-rail lane routing cleanly into ? Lookback AI input dock".into()),
+                body: None,
+                fields: vec![],
+            }),
+        });
+
+        // 4b. Fluff / Discard narrow chute (outermost north west-bound shelf: route AFTER `?` and
+        //     `Q` so it naturally rides the north corridor below Categorizer straight into Fluff Bin).
         belt_router.add_belt(BeltSpec {
             id: "belt_branch_fluff".into(),
             node_id: "router_splitter".into(),
@@ -6544,104 +6646,6 @@ impl IsoSceneEngine {
                 badge: format!("{} dropped", self.bin_entries.len()),
                 accent: "#64748b".into(),
                 subtitle: Some("Procedural narrow chute dropping conversational fluff into the bin (zero LLM calls)".into()),
-                body: None,
-                fields: vec![],
-            }),
-        });
-
-        // 3. ? Lookback AI branch belt (middle planar lane: exits west-side +y port -> runs past Q AI -> drops cleanly into ? Lookback)
-        belt_router.add_belt(BeltSpec {
-            id: "belt_branch_unsure".into(),
-            node_id: "router_splitter".into(),
-            route_key: "unsure".into(),
-            shared_group: None,
-            width: 1.55,
-            palette: IsoPalette::Yellow,
-            rail_style: BeltRailStyle::Dashed,
-            chevron_style: BeltChevronStyle::Bracketed,
-            active_flow: !unsure_clauses.is_empty() || unsure_thinking,
-            label: Some("?".into()),
-            start: BeltTerminal {
-                anchor: exit_unsure_pt,
-                dir: IsoDir::PosY,
-                stub_len: 4.6,
-            },
-            end: BeltTerminal {
-                anchor: IsoCoord::new(lane_unsure_cell.x + 2.75, lane_unsure_cell.y - 0.3, 0.0),
-                dir: IsoDir::NegY,
-                stub_len: 1.5,
-            },
-            inspect: Some(InspectInfo {
-                title: "? Lookback AI Branch Belt".into(),
-                badge: format!("{} routed", unsure_clauses.len()),
-                accent: "#b45309".into(),
-                subtitle: Some("Procedural dashed-rail lane routing cleanly into ? Lookback AI input dock".into()),
-                body: None,
-                fields: vec![],
-            }),
-        });
-
-        // 4. Q / General Question AI branch belt (middle planar lane: runs cleanly between ? and OPS with 0 crossings)
-        belt_router.add_belt(BeltSpec {
-            id: "belt_branch_q".into(),
-            node_id: "router_splitter".into(),
-            route_key: "general".into(),
-            shared_group: None,
-            width: 1.55,
-            palette: IsoPalette::Cyan,
-            rail_style: BeltRailStyle::Dotted,
-            chevron_style: BeltChevronStyle::Double,
-            active_flow: !general_clauses.is_empty() || q_thinking,
-            label: Some("Q".into()),
-            start: BeltTerminal {
-                anchor: exit_q_pt,
-                dir: IsoDir::PosY,
-                stub_len: 7.6,
-            },
-            end: BeltTerminal {
-                anchor: IsoCoord::new(lane_q_cell.x + 2.75, lane_q_cell.y - 0.3, 0.0),
-                dir: IsoDir::NegY,
-                stub_len: 1.5,
-            },
-            inspect: Some(InspectInfo {
-                title: "Q / General AI Branch Belt".into(),
-                badge: format!("{} routed", general_clauses.len()),
-                accent: "#0e7490".into(),
-                subtitle: Some("Procedural dotted-rail lane routing around obstacles into Q AI input dock".into()),
-                body: None,
-                fields: vec![],
-            }),
-        });
-
-        // 4b. System Ops & Cluster Gate branch belt (inner planar lane: exits east-most +y port straight into IN·OPS)
-        belt_router.add_belt(BeltSpec {
-            id: "belt_branch_ops".into(),
-            node_id: "router_splitter".into(),
-            route_key: "system_ops".into(),
-            shared_group: None,
-            width: 1.55,
-            palette: IsoPalette::Blue,
-            rail_style: BeltRailStyle::Solid,
-            chevron_style: BeltChevronStyle::Double,
-            active_flow: !ops_clauses.is_empty() || ops_thinking,
-            label: Some("OPS".into()),
-            start: BeltTerminal {
-                anchor: exit_ops_pt,
-                dir: IsoDir::PosY,
-                stub_len: 10.6,
-            },
-            end: BeltTerminal {
-                anchor: IsoCoord::new(lane_ops_cell.x + 2.75, lane_ops_cell.y - 0.3, 0.0),
-                dir: IsoDir::NegY,
-                stub_len: 1.5,
-            },
-            inspect: Some(InspectInfo {
-                title: "System Ops & Cluster Gate Branch Belt".into(),
-                badge: format!("{} routed", ops_clauses.len()),
-                accent: "#0284c7".into(),
-                subtitle: Some(
-                    "Routes internal configuration, debugging, and node-connection clauses directly to the System Ops Gate".into(),
-                ),
                 body: None,
                 fields: vec![],
             }),

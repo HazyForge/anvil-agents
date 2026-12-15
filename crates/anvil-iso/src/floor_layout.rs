@@ -26,83 +26,83 @@ pub const MAX_VISIBLE_WORKTREES: usize = 5;
 /// Isometric width (along `+x`) of the 3D Worktrees Board attached to the west edge of a Node Island.
 pub const WT_BOARD_W: f64 = 10.8;
 /// Bridge channel width between the 3D Worktrees Board and the staged FS Tree plinth.
-pub const WT_BOARD_GAP: f64 = 2.4;
+pub const WT_BOARD_GAP: f64 = 3.4;
 /// Vertical row pitch (along `+y`) between consecutive rows in the staged isometric FS Tree.
-pub const FS_TREE_ROW_PITCH: f64 = 1.56;
+pub const FS_TREE_ROW_PITCH: f64 = 1.68;
 /// Header rail height (along `+y`) at the north edge of every Per-Node Platform Island.
 pub const NODE_ISLAND_HEADER_H: f64 = 2.85;
 /// Gap between the Node Platform header and the mounted Worker / Builder Bay strip.
-pub const NODE_ISLAND_WORKER_GAP: f64 = 1.65;
+pub const NODE_ISLAND_WORKER_GAP: f64 = 2.4;
 /// Depth (along `+y`) of an active Builder Bay row mounted on a Node Platform Island.
 pub const NODE_ISLAND_ACTIVE_WORKER_D: f64 = 5.15;
 /// Depth (along `+y`) of a slim standby worker pad when a node has no active builder slots yet.
 pub const NODE_ISLAND_STANDBY_WORKER_D: f64 = 2.25;
 /// Isometric width (along `+x`) of each Builder Bay when 2+ builders share a Node Platform Island.
-pub const MULTI_BUILDER_BAY_W: f64 = 9.2;
+pub const MULTI_BUILDER_BAY_W: f64 = 10.2;
 /// Aisle gap (along `+x`) between sibling Builder Bays mounted on the same Node Platform Island.
-pub const MULTI_BUILDER_BAY_GAP: f64 = 2.6;
+pub const MULTI_BUILDER_BAY_GAP: f64 = 4.2;
 /// Gap between the mounted Worker strip and the Worktrees + Filesystem Tree wing below it.
-pub const NODE_ISLAND_FS_GAP: f64 = 1.85;
+pub const NODE_ISLAND_FS_GAP: f64 = 2.8;
 /// Horizontal outer deck trim padding on left & right of a Node Platform Island.
-pub const NODE_ISLAND_PAD_X: f64 = 1.15;
+pub const NODE_ISLAND_PAD_X: f64 = 1.6;
 /// South edge outer deck trim padding of a Node Platform Island.
-pub const NODE_ISLAND_PAD_BOTTOM: f64 = 1.15;
+pub const NODE_ISLAND_PAD_BOTTOM: f64 = 1.6;
 /// Isometric width (along `+x`) of one Shared Agent Mini LLM Factory bay on `agent_hall`.
 pub const AGENT_BAY_W: f64 = 10.6;
 /// Generous aisle gap between side-by-side Shared Agent Mini LLM Factory bays.
-pub const AGENT_BAY_GAP: f64 = 5.0;
+pub const AGENT_BAY_GAP: f64 = 7.5;
 /// Total depth (along `+y`) of the Shared Agent Hall (includes front nameplate marquee apron).
 pub const AGENT_FLOOR_D: f64 = 14.8;
 /// Isometric width (along `+x`) of one Cluster Mesh machine bay (`ubuntu-wsl`, `archlinux`, etc.).
 pub const CLUSTER_NODE_BAY_W: f64 = 11.6;
 /// Generous gap between side-by-side machine bays on the Cluster Mesh floor pad so host tags & badges breathe.
-pub const CLUSTER_NODE_BAY_GAP: f64 = 5.2;
+pub const CLUSTER_NODE_BAY_GAP: f64 = 9.0;
 /// Total depth (along `+y`) of the Cluster Mesh floor pad (including north roadside banner + harness apron).
-pub const CLUSTER_MESH_D: f64 = 12.2;
+pub const CLUSTER_MESH_D: f64 = 13.0;
 /// Isometric width (along `+x`) of one Composable Context slab on `contexts_hub`.
 pub const CONTEXT_SLAB_W: f64 = 4.6;
 /// Gap between side-by-side Composable Context slabs on `contexts_hub`.
-pub const CONTEXT_SLAB_GAP: f64 = 1.8;
+pub const CONTEXT_SLAB_GAP: f64 = 2.6;
 /// Total depth (along `+y`) of the Composable Contexts Deck (`contexts_hub`).
 pub const CONTEXTS_HUB_D: f64 = 6.4;
 
-/// Canonical origin `(x, y)` of the Project Factory zone (east of Splitter / System Ops Gate,
-/// south of Global Context / Scheduler / Agent Hall with wide boulevard clearance).
-pub const PROJECT_ZONE_ORIGIN_X: f64 = 58.0;
-pub const PROJECT_ZONE_ORIGIN_Y: f64 = 14.0;
+/// Canonical origin `(x, y)` of the Project Factory campus (distinct open district south-east
+/// of the Core Control Plane, designed to grow across a pannable factory floor).
+pub const PROJECT_ZONE_ORIGIN_X: f64 = 76.0;
+pub const PROJECT_ZONE_ORIGIN_Y: f64 = 30.0;
 /// Bridge corridor width between a Leader Project mat's east edge and its first Node Platform Island.
-pub const PROJECT_TO_ISLAND_GAP: f64 = 7.5;
+pub const PROJECT_TO_ISLAND_GAP: f64 = 14.0;
 /// Sync-conduit aisle width between sibling Node Platform Islands belonging to the same project.
-pub const SIBLING_ISLAND_GAP: f64 = 8.5;
+pub const SIBLING_ISLAND_GAP: f64 = 16.0;
 /// Vertical offset (along `+y`) of a project's Node Platform Islands relative to its parent project anchor.
 pub const NODE_ISLAND_OFFSET_Y: f64 = 2.0;
 /// Avenue width (along `+x`) between adjacent project compounds sharing a horizontal row.
-pub const COMPOUND_COL_GAP: f64 = 14.0;
+pub const COMPOUND_COL_GAP: f64 = 28.0;
 /// Boulevard height (along `+y`) between consecutive rows of project compounds.
-pub const COMPOUND_ROW_GAP: f64 = 14.0;
+pub const COMPOUND_ROW_GAP: f64 = 28.0;
 /// Minimum clearance (in iso cells) preserved by [`FloorPlacer`] around obstacles and dragged nodes.
-pub const FLOOR_COLLISION_GAP: f64 = 7.0;
+pub const FLOOR_COLLISION_GAP: f64 = 12.0;
 /// Minimum clearance (in iso cells) when dynamic north-deck stations widen eastward toward neighbor stations.
-pub const CORE_OVERFLOW_GAP: f64 = 10.0;
+pub const CORE_OVERFLOW_GAP: f64 = 18.0;
 
 /// Single-source-of-truth default floor anchor for every core static station.
 pub fn default_core_anchor(node_id: &str) -> IsoCoord {
     match node_id {
-        "history" => IsoCoord::new(-22.0, 0.0, 0.0),
-        "belt" => IsoCoord::new(12.0, 0.0, 0.0),
-        "router_splitter" => IsoCoord::new(34.0, 6.0, 0.0),
-        "outbound_bus" => IsoCoord::new(8.0, -34.0, 0.0),
-        "cluster_mesh" => IsoCoord::new(40.0, -64.0, 0.0),
-        "contexts_hub" => IsoCoord::new(54.0, -38.0, 0.0),
-        "global" => IsoCoord::new(54.0, -20.0, 0.0),
-        "scheduler" => IsoCoord::new(80.0, -20.0, 0.0),
-        "agent_hall" => IsoCoord::new(104.0, -22.0, 0.0),
-        "goal_director" => IsoCoord::new(104.0, -50.0, 0.0),
-        "human_trier" => IsoCoord::new(128.0, -50.0, 0.0),
-        "fluff_bin" => IsoCoord::new(-14.0, 18.0, 0.0),
-        "lane_unsure" => IsoCoord::new(-14.0, 36.0, 0.0),
-        "lane_q" => IsoCoord::new(8.0, 26.0, 0.0),
-        "lane_ops" => IsoCoord::new(30.0, 28.0, 0.0),
+        "history" => IsoCoord::new(-34.0, 0.0, 0.0),
+        "belt" => IsoCoord::new(8.0, 0.0, 0.0),
+        "router_splitter" => IsoCoord::new(38.0, 6.0, 0.0),
+        "outbound_bus" => IsoCoord::new(0.0, -44.0, 0.0),
+        "cluster_mesh" => IsoCoord::new(44.0, -86.0, 0.0),
+        "contexts_hub" => IsoCoord::new(64.0, -52.0, 0.0),
+        "global" => IsoCoord::new(64.0, -24.0, 0.0),
+        "scheduler" => IsoCoord::new(100.0, -24.0, 0.0),
+        "agent_hall" => IsoCoord::new(132.0, -26.0, 0.0),
+        "goal_director" => IsoCoord::new(132.0, -68.0, 0.0),
+        "human_trier" => IsoCoord::new(166.0, -68.0, 0.0),
+        "fluff_bin" => IsoCoord::new(-28.0, 26.0, 0.0),
+        "lane_unsure" => IsoCoord::new(-28.0, 54.0, 0.0),
+        "lane_q" => IsoCoord::new(2.0, 36.0, 0.0),
+        "lane_ops" => IsoCoord::new(40.0, 38.0, 0.0),
         _ => IsoCoord::new(0.0, 0.0, 0.0),
     }
 }
@@ -299,9 +299,9 @@ pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
         // Human Trier QA station (14.4 x 14.2 + 3-row 11-tool Human QA Board)
         "human_trier" => IsoBounds::new(0.0, -0.9, 0.0, 14.4, 14.2, 4.6),
         // Shared Read-Only Agent Hall (minimum 2-bay width; grows dynamically with registered shared agents)
-        "agent_hall" => IsoBounds::new(0.0, 0.0, 0.0, 28.2, AGENT_FLOOR_D, 5.4),
+        "agent_hall" => IsoBounds::new(0.0, 0.0, 0.0, 30.7, AGENT_FLOOR_D, 5.4),
         // Live Cluster Mesh floor pad (Leader + connected peer machines like archlinux)
-        "cluster_mesh" => IsoBounds::new(0.0, -1.2, 0.0, 30.4, CLUSTER_MESH_D, 5.4),
+        "cluster_mesh" => IsoBounds::new(0.0, -1.2, 0.0, 34.2, CLUSTER_MESH_D, 5.4),
         // Composable Contexts & Standing Laws Deck (connects via overhead ContextWires to harnesses)
         "contexts_hub" => IsoBounds::new(0.0, -0.9, 0.0, 15.0, CONTEXTS_HUB_D, 4.4),
         _ => IsoBounds::new(0.0, 0.0, 0.0, 12.0, 10.0, 3.0),
@@ -335,8 +335,8 @@ pub fn preferred_project_slot(pidx: usize) -> IsoCoord {
     let col = (pidx % 2) as f64;
     let row = (pidx / 2) as f64;
     IsoCoord::new(
-        PROJECT_ZONE_ORIGIN_X + col * 54.0,
-        PROJECT_ZONE_ORIGIN_Y + row * 48.0,
+        PROJECT_ZONE_ORIGIN_X + col * 68.0,
+        PROJECT_ZONE_ORIGIN_Y + row * 64.0,
         0.0,
     )
 }

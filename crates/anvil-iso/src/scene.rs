@@ -1022,21 +1022,21 @@ pub struct SceneTelemetry {
 /// so newly spawned groups never start overlapped with existing or user-dragged buildings.
 pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
     iso_graph! {
-        node "history"         @ (-22,   0, 0),
-        node "belt"            @ ( 12,   0, 0),
-        node "router_splitter" @ ( 34,   6, 0),
-        node "outbound_bus"    @ (  8, -34, 0),
-        node "cluster_mesh"    @ ( 40, -64, 0),
-        node "contexts_hub"    @ ( 54, -38, 0),
-        node "global"          @ ( 54, -20, 0),
-        node "scheduler"       @ ( 80, -20, 0),
-        node "agent_hall"      @ (104, -22, 0),
-        node "goal_director"   @ (104, -50, 0),
-        node "human_trier"     @ (128, -50, 0),
-        node "fluff_bin"       @ (-14,  18, 0),
-        node "lane_unsure"     @ (-14,  36, 0),
-        node "lane_q"          @ (  8,  26, 0),
-        node "lane_ops"        @ ( 30,  28, 0),
+        node "history"         @ (-34,   0, 0),
+        node "belt"            @ (  8,   0, 0),
+        node "router_splitter" @ ( 38,   6, 0),
+        node "outbound_bus"    @ (  0, -44, 0),
+        node "cluster_mesh"    @ ( 44, -86, 0),
+        node "contexts_hub"    @ ( 64, -52, 0),
+        node "global"          @ ( 64, -24, 0),
+        node "scheduler"       @ (100, -24, 0),
+        node "agent_hall"      @ (132, -26, 0),
+        node "goal_director"   @ (132, -68, 0),
+        node "human_trier"     @ (166, -68, 0),
+        node "fluff_bin"       @ (-28,  26, 0),
+        node "lane_unsure"     @ (-28,  54, 0),
+        node "lane_q"          @ (  2,  36, 0),
+        node "lane_ops"        @ ( 40,  38, 0),
     }
 }
 

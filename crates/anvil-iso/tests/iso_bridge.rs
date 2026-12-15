@@ -6137,7 +6137,7 @@ fn compound_spacing_engine_keeps_six_multi_node_multi_builder_projects_and_core_
     };
 
     let scene = engine.render_scene();
-    assert_all_well_spaced(&scene, "full-6-project-unfolded", 6.0);
+    assert_all_well_spaced(&scene, "full-6-project-unfolded", 12.0);
 
     // 4. Verify every project's node island(s) sit directly east of their parent project (cohesive compounds!)
     for (pidx, (pid, _, node_count, _, _)) in proj_defs.iter().enumerate() {
@@ -6204,7 +6204,7 @@ fn compound_spacing_engine_keeps_six_multi_node_multi_builder_projects_and_core_
     engine.set_fs_fold_all_for("hazy-trade", Some("node-ubuntu"), true);
     engine.set_fs_fold_all_for("hazy-trade", Some("node-arch"), true);
     let folded_scene = engine.render_scene();
-    assert_all_well_spaced(&folded_scene, "after-fold-row0", 6.0);
+    assert_all_well_spaced(&folded_scene, "after-fold-row0", 12.0);
     let scout_y_folded = folded_scene
         .nodes
         .iter()
@@ -6219,30 +6219,31 @@ fn compound_spacing_engine_keeps_six_multi_node_multi_builder_projects_and_core_
     engine.set_fs_fold_all_for("hazy-trade", Some("node-ubuntu"), false);
     engine.set_fs_fold_all_for("hazy-trade", Some("node-arch"), false);
     let refolded_scene = engine.render_scene();
-    assert_all_well_spaced(&refolded_scene, "after-unfold-row0", 6.0);
+    assert_all_well_spaced(&refolded_scene, "after-unfold-row0", 12.0);
 
     // 7. Toggling `show_fs_tree` OFF & ON keeps zero overlap
     engine.set_show_fs_tree(false);
-    assert_all_well_spaced(&engine.render_scene(), "fs-tree-off", 6.0);
+    assert_all_well_spaced(&engine.render_scene(), "fs-tree-off", 12.0);
     engine.set_show_fs_tree(true);
-    assert_all_well_spaced(&engine.render_scene(), "fs-tree-on", 6.0);
+    assert_all_well_spaced(&engine.render_scene(), "fs-tree-on", 12.0);
 
     // 8. Focusing a single project brings it cleanly to the front of the project zone (keeping its
     //    wide 5-builder west bridge completely clear of System Ops); Show All restores all 6 cleanly.
     engine.focus_only_project("world-economy");
     let solo = engine.render_scene();
-    assert_all_well_spaced(&solo, "solo-world-economy", 6.0);
+    assert_all_well_spaced(&solo, "solo-world-economy", 12.0);
     let we_solo = solo.nodes.iter().find(|n| n.node_id == "project:5").unwrap();
+    let expected_zone_min_x = anvil_iso::PROJECT_ZONE_ORIGIN_X - 2.1;
     assert!(
-        we_solo.bounds.min_x >= 55.5
-            && we_solo.bounds.min_x <= 58.0
-            && (we_solo.anchor.y - 14.0).abs() < 1e-3,
+        we_solo.bounds.min_x >= expected_zone_min_x - 0.5
+            && we_solo.bounds.min_x <= expected_zone_min_x + 2.0
+            && (we_solo.anchor.y - anvil_iso::PROJECT_ZONE_ORIGIN_Y).abs() < 1e-3,
         "solo focused project should compact cleanly to the front of the project zone while keeping its west bridge clear, got anchor={:?} bounds={:?}",
         we_solo.anchor,
         we_solo.bounds
     );
     engine.show_all_projects();
-    assert_all_well_spaced(&engine.render_scene(), "show-all-restored", 6.0);
+    assert_all_well_spaced(&engine.render_scene(), "show-all-restored", 12.0);
 
     // 9. Adding 5 cluster peers widens `cluster_mesh` eastward and slides `goal_director` & `human_trier` clear!
     engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
@@ -6267,9 +6268,9 @@ fn compound_spacing_engine_keeps_six_multi_node_multi_builder_projects_and_core_
             .collect(),
         ..Default::default()
     }));
-    assert_all_well_spaced(&engine.render_scene(), "wide-6-node-cluster-mesh", 6.0);
+    assert_all_well_spaced(&engine.render_scene(), "wide-6-node-cluster-mesh", 12.0);
 
     // 10. `reset_layout()` preserves full zero-overlap compound cohesion
     engine.reset_layout();
-    assert_all_well_spaced(&engine.render_scene(), "after-reset-layout", 6.0);
+    assert_all_well_spaced(&engine.render_scene(), "after-reset-layout", 12.0);
 }

@@ -46,11 +46,11 @@ pub use floor_layout::{
     AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, COMPOUND_COL_GAP, COMPOUND_ROW_GAP,
     CONTEXT_SLAB_GAP, CONTEXT_SLAB_W, CONTEXTS_HUB_D, FLOOR_COLLISION_GAP, FS_TREE_ROW_PITCH,
     FloorPlacer, MULTI_BUILDER_BAY_GAP, MULTI_BUILDER_BAY_W, OccupiedGroup, PROJECT_TO_ISLAND_GAP,
-    PlacementBias, SIBLING_ISLAND_GAP, WT_BOARD_GAP, WT_BOARD_W, agent_hall_dimensions,
-    compound_columns_for_count, contexts_hub_dimensions, core_group_local_bounds,
-    default_core_anchor, fs_island_dimensions, fs_island_local_bounds, fs_tree_plinth_dimensions,
-    preferred_project_slot, project_group_local_bounds, structural_primitive_bounds,
-    sync_node_group_bounds, worktree_board_dimensions,
+    PROJECT_ZONE_ORIGIN_X, PROJECT_ZONE_ORIGIN_Y, PlacementBias, SIBLING_ISLAND_GAP, WT_BOARD_GAP,
+    WT_BOARD_W, agent_hall_dimensions, compound_columns_for_count, contexts_hub_dimensions,
+    core_group_local_bounds, default_core_anchor, fs_island_dimensions, fs_island_local_bounds,
+    fs_tree_plinth_dimensions, preferred_project_slot, project_group_local_bounds,
+    structural_primitive_bounds, sync_node_group_bounds, worktree_board_dimensions,
 };
 pub use grid::{IsoCoord, ScreenPoint};
 pub use library::{IsoError, IsoLibrary, Result};

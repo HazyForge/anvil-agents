@@ -643,7 +643,7 @@ impl IsoSceneEngine {
         // D1. Either Coupled Subordinate Reactor Tower (when `harness == "master"`, visually showing
         //     Master + Subordinate working together inside one native bay!) OR standard Role/Scope Module.
         let (scope_x, scope_y, scope_w, scope_d): (f64, f64, f64, f64) = if multi_bay {
-            (bay_x + 4.35, bay_y + 0.40, (bay_w - 4.9).clamp(3.6, 4.4), 1.7)
+            (bay_x + 4.35, bay_y + 0.40, (bay_w - 4.9).clamp(3.6, 5.1), 1.7)
         } else {
             (bay_x + 4.7, bay_y + 0.55, 4.1, 2.65)
         };
@@ -900,7 +900,7 @@ impl IsoSceneEngine {
 
         // D2. Git Workspace / Worktree Dock Module
         let (ws_x, ws_y, ws_w, ws_d) = if multi_bay {
-            (bay_x + 4.35, bay_y + 2.40, (bay_w - 4.9).clamp(3.6, 4.4), 1.65)
+            (bay_x + 4.35, bay_y + 2.40, (bay_w - 4.9).clamp(3.6, 5.1), 1.65)
         } else {
             (bay_x + 9.4, bay_y + 0.55, 4.2, 2.65)
         };

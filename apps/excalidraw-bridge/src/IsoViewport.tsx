@@ -797,7 +797,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       const worldH = Math.max(200, maxY - minY);
       const scaleX = (rect.width - pad * 2) / worldW;
       const scaleY = (rect.height - pad * 2 - 48) / worldH;
-      const zoom = Math.max(0.20, Math.min(1.65, Math.min(scaleX, scaleY)));
+      const zoom = Math.max(0.12, Math.min(1.65, Math.min(scaleX, scaleY)));
       const cx = (minX + maxX) * 0.5;
       const cy = (minY + maxY) * 0.5;
 
@@ -807,6 +807,61 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         panY: rect.height * 0.5 - cy * zoom,
       };
     }, []);
+
+    // Comfortable initial camera on load: fits small factories outright, and for large growing
+    // multi-project campuses opens at a crisp, readable working zoom centered on the core hub +
+    // front project boulevard so the user can pan naturally (while `Fit` always shows 100%).
+    const computeInitialCamera = useCallback((): IsoCamera | null => {
+      const fit = computeFitCamera();
+      if (!fit || fit.zoom >= 0.48) return fit;
+      const el = containerRef.current;
+      const sc = sceneRef.current;
+      if (!el || !sc) return fit;
+
+      const anchorIds = new Set(["belt", "router_splitter", "global", "scheduler", "project:0"]);
+      const hubNodes = sc.nodes.filter((n) => anchorIds.has(n.node_id));
+      if (hubNodes.length === 0) return fit;
+
+      const rect = el.getBoundingClientRect();
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const n of hubNodes) {
+        const b = n.bounds ?? {
+          min_x: n.anchor.x,
+          min_y: n.anchor.y,
+          min_z: 0,
+          max_x: n.anchor.x + n.width,
+          max_y: n.anchor.y + n.depth,
+          max_z: 9,
+        };
+        for (const c of [
+          isoToWorld(b.min_x, b.min_y, 0),
+          isoToWorld(b.max_x, b.min_y, 0),
+          isoToWorld(b.max_x, b.max_y, 0),
+          isoToWorld(b.min_x, b.max_y, 0),
+        ]) {
+          minX = Math.min(minX, c.x);
+          maxX = Math.max(maxX, c.x);
+          minY = Math.min(minY, c.y);
+          maxY = Math.max(maxY, c.y);
+        }
+      }
+      const pad = 72;
+      const hubZoom = Math.min(
+        (rect.width - pad * 2) / Math.max(200, maxX - minX),
+        (rect.height - pad * 2 - 48) / Math.max(200, maxY - minY)
+      );
+      const zoom = Math.max(0.46, Math.min(0.68, hubZoom));
+      const cx = (minX + maxX) * 0.5;
+      const cy = (minY + maxY) * 0.5;
+      return {
+        zoom,
+        panX: rect.width * 0.5 - cx * zoom,
+        panY: rect.height * 0.46 - cy * zoom,
+      };
+    }, [computeFitCamera]);
 
     const setCamera = useCallback((cam: IsoCamera) => {
       cameraRef.current = { panX: cam.panX, panY: cam.panY, zoom: cam.zoom };
@@ -889,7 +944,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       const cx = rect.width * 0.5;
       const cy = rect.height * 0.5;
       const cam = cameraRef.current;
-      const nextZoom = Math.max(0.18, Math.min(2.4, cam.zoom * factor));
+      const nextZoom = Math.max(0.12, Math.min(2.4, cam.zoom * factor));
       const worldX = (cx - cam.panX) / cam.zoom;
       const worldY = (cy - cam.panY) / cam.zoom;
       cameraRef.current = {
@@ -953,13 +1008,16 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       ]
     );
 
-    // Auto-fit once initial scene arrives
+    // Frame once initial scene arrives (fits small factories; opens growing campuses at working zoom)
     useEffect(() => {
       if (scene && scene.nodes.length > 0 && !initialFittedRef.current) {
         initialFittedRef.current = true;
-        window.requestAnimationFrame(() => fitView());
+        window.requestAnimationFrame(() => {
+          const cam = computeInitialCamera();
+          if (cam) setCamera(cam);
+        });
       }
-    }, [scene, fitView]);
+    }, [scene, computeInitialCamera, setCamera]);
 
     // Track Spacebar for pan override & Escape to unpin inspector
     useEffect(() => {
@@ -3103,7 +3161,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         const rect = el ? el.getBoundingClientRect() : { left: 0, top: 0 };
         const midX = (pts[0].x + pts[1].x) * 0.5 - rect.left;
         const midY = (pts[0].y + pts[1].y) * 0.5 - rect.top;
-        const nextZoom = Math.max(0.18, Math.min(2.4, pinch.startZoom * (dist / pinch.startDist)));
+        const nextZoom = Math.max(0.12, Math.min(2.4, pinch.startZoom * (dist / pinch.startDist)));
         const wx = (pinch.startMidX - pinch.startPanX) / pinch.startZoom;
         const wy = (pinch.startMidY - pinch.startPanY) / pinch.startZoom;
         cameraRef.current = {
@@ -3361,7 +3419,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       const my = e.clientY - rect.top;
 
       const factor = e.deltaY < 0 ? 1.1 : 0.91;
-      const nextZoom = Math.max(0.18, Math.min(2.4, cam.zoom * factor));
+      const nextZoom = Math.max(0.12, Math.min(2.4, cam.zoom * factor));
       const wx = (mx - cam.panX) / cam.zoom;
       const wy = (my - cam.panY) / cam.zoom;
       cameraRef.current = {
