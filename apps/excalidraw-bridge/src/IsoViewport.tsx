@@ -792,19 +792,23 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         }
       }
 
-      const pad = 64;
+      const sidePad = 64;
+      const topPad = 60;
+      const bottomPad = 104;
       const worldW = Math.max(200, maxX - minX);
       const worldH = Math.max(200, maxY - minY);
-      const scaleX = (rect.width - pad * 2) / worldW;
-      const scaleY = (rect.height - pad * 2 - 48) / worldH;
+      const availW = Math.max(200, rect.width - sidePad * 2);
+      const availH = Math.max(200, rect.height - topPad - bottomPad);
+      const scaleX = availW / worldW;
+      const scaleY = availH / worldH;
       const zoom = Math.max(0.12, Math.min(1.65, Math.min(scaleX, scaleY)));
       const cx = (minX + maxX) * 0.5;
       const cy = (minY + maxY) * 0.5;
 
       return {
         zoom,
-        panX: rect.width * 0.52 - cx * zoom,
-        panY: rect.height * 0.5 - cy * zoom,
+        panX: rect.width * 0.5 - cx * zoom,
+        panY: topPad + availH * 0.5 - cy * zoom,
       };
     }, []);
 
@@ -1948,7 +1952,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               ? bottomCorner.y - 74 * cam.zoom
               : bottomCorner.y + captionOffsetY;
             const titleW = measureTextCached(cctx, titleFont, cap.title);
-            const metricStr = cap.metric ? ` · ${cap.metric}` : "";
+            const metricStr = cam.zoom >= 0.26 && cap.metric ? ` · ${cap.metric}` : "";
             const metricW = metricStr ? measureTextCached(cctx, metricFont, metricStr) : 0;
             const pillW = titleW + metricW + padX * 2;
             // Outbound Chat Bus exits its south `OUT` dock down-left onto `belt_outbound_to_history`;
@@ -2108,11 +2112,21 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           });
         };
 
-        // Pre-compute non-overlapping screen rectangles for ALL ModelTags across static & dynamic
-        // layers so multi-builder islands and dense control-plane rows never paint pills over one another.
+        const overviewMapMode = cam.zoom < 0.26;
+        const visibleModelTags = overviewMapMode
+          ? modelTags.filter(
+              (mt) =>
+                hoveredIdRef.current === mt.id ||
+                mt.status === "calling" ||
+                mt.status === "failed"
+            )
+          : modelTags;
+
+        // Pre-compute non-overlapping screen rectangles for ALL visible ModelTags across static &
+        // dynamic layers so multi-builder islands and dense control-plane rows never paint pills over one another.
         const modelTagLayouts = computeModelTagLayouts(
           ctx,
-          modelTags,
+          visibleModelTags,
           (mt) => {
             const isDragged = activeDrag?.nodeId === mt.node_id;
             const ox = isDragged ? dragIsoDelta.x : 0;
@@ -2132,6 +2146,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           mt: Extract<RenderPrimitive, { kind: "model_tag" }>,
           outHits: HitRegion[]
         ) => {
+          if (overviewMapMode && !modelTagLayouts.has(mt.id)) return;
           const dimmedByTrace = activeTrace !== null && !isTraceNodeHighlighted(mt.node_id);
           if (dimmedByTrace) {
             mctx.save();
@@ -2185,6 +2200,13 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             const tw = measureTextCached(bctx, badgeFont, badge.text);
             const pw = tw + padX * 2;
             const isFileBadge = badge.id.startsWith("fs_file_badge_");
+            if (
+              overviewMapMode &&
+              !badge.pulse &&
+              (isFileBadge || badge.id.startsWith("node_plat_cap_badge_"))
+            ) {
+              continue;
+            }
 
             let drawX = pt.x;
             let drawY = pt.y;
@@ -2237,6 +2259,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         };
 
         const renderActionChips = (actx: CanvasRenderingContext2D, outHits: HitRegion[]) => {
+          if (overviewMapMode) return;
           const placedChips: ScreenRect[] = [];
           for (const chip of actionChips) {
             const dimmedByTrace = activeTrace !== null && !isTraceNodeHighlighted(chip.node_id);
@@ -5187,9 +5210,12 @@ function drawFsNode(
     ctx.restore();
   }
 
-  const label = prim.is_dir
-    ? `${prim.folded ? "▸" : "▾"} ${prim.name}`
-    : prim.name;
+  const label =
+    zoom >= 0.34 || isHovered
+      ? prim.is_dir
+        ? `${prim.folded ? "▸" : "▾"} ${prim.name}`
+        : prim.name
+      : undefined;
 
   const poly = drawIsoBox(
     ctx,
