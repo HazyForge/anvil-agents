@@ -903,6 +903,21 @@ impl SubscriptionQuotaDto {
         }
     }
 
+    /// Return the most depleted metered window violating `reserve_floor_percent`, if any.
+    ///
+    /// Evaluates ALL metered windows on the subscription (both weekly/long-horizon quotas and
+    /// short-burst `5h` rate-limit guardrails) so a healthy window can never mask depletion in
+    /// another applicable reserve window.
+    pub fn lowest_window_below_reserve_floor(
+        &self,
+        reserve_floor_percent: f64,
+    ) -> Option<&QuotaWindowDto> {
+        self.windows
+            .iter()
+            .filter(|w| w.metered && w.remaining_percent < reserve_floor_percent)
+            .min_by(|a, b| a.remaining_percent.total_cmp(&b.remaining_percent))
+    }
+
     /// Whether this subscription currently has consumable headroom for Goal Director dispatches.
     ///
     /// Requires `status == "ok"`, ALL metered windows (weekly AND 5h burst guards) at or above
@@ -914,9 +929,8 @@ impl SubscriptionQuotaDto {
             return false;
         }
         if self
-            .windows
-            .iter()
-            .any(|w| w.metered && w.remaining_percent < reserve_floor_percent)
+            .lowest_window_below_reserve_floor(reserve_floor_percent)
+            .is_some()
         {
             return false;
         }
@@ -1596,5 +1610,48 @@ mod quota_window_tests {
         // Unmetered separate monthly pool remains eligible.
         let unmetered = mk_sub(vec![mk_win("ultra-external-monthly", "monthly", 100.0, false)]);
         assert!(unmetered.has_consumable_headroom(20.0));
+    }
+
+    #[test]
+    fn lowest_window_below_reserve_floor_evaluates_all_metered_windows() {
+        // 5h healthy (90%) + weekly depleted (19%) at 20% floor -> flags weekly window.
+        let weekly_depleted = mk_sub(vec![
+            mk_win("claude-five_hour", "5h", 90.0, true),
+            mk_win("claude-seven_day", "weekly", 19.0, true),
+        ]);
+        let depleted = weekly_depleted
+            .lowest_window_below_reserve_floor(20.0)
+            .expect("depleted weekly window must be detected");
+        assert_eq!(depleted.id, "claude-seven_day");
+        assert_eq!(depleted.remaining_percent, 19.0);
+
+        // Inverse: 5h depleted (19%) + weekly healthy (90%) at 20% floor -> flags 5h window.
+        let burst_depleted = mk_sub(vec![
+            mk_win("claude-five_hour", "5h", 19.0, true),
+            mk_win("claude-seven_day", "weekly", 90.0, true),
+        ]);
+        let depleted = burst_depleted
+            .lowest_window_below_reserve_floor(20.0)
+            .expect("depleted 5h window must be detected");
+        assert_eq!(depleted.id, "claude-five_hour");
+        assert_eq!(depleted.remaining_percent, 19.0);
+
+        // Both depleted -> returns the most depleted window.
+        let both_depleted = mk_sub(vec![
+            mk_win("claude-five_hour", "5h", 15.0, true),
+            mk_win("claude-seven_day", "weekly", 10.0, true),
+        ]);
+        let depleted = both_depleted
+            .lowest_window_below_reserve_floor(20.0)
+            .expect("most depleted window must be detected");
+        assert_eq!(depleted.id, "claude-seven_day");
+
+        // All healthy (including exact boundary == floor) + low unmetered window -> None.
+        let all_healthy = mk_sub(vec![
+            mk_win("claude-five_hour", "5h", 90.0, true),
+            mk_win("claude-seven_day", "weekly", 20.0, true),
+            mk_win("unmetered-pool", "monthly", 0.0, false),
+        ]);
+        assert!(all_healthy.lowest_window_below_reserve_floor(20.0).is_none());
     }
 }

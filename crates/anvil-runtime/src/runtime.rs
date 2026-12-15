@@ -4181,15 +4181,7 @@ impl AnvilRuntime {
             )));
         }
         if let Some(sub) = matching_sub
-            && let Some(depleted) = sub
-                .windows
-                .iter()
-                .filter(|w| w.metered && w.remaining_percent < cfg.reserve_floor_percent)
-                .min_by(|a, b| {
-                    a.remaining_percent
-                        .partial_cmp(&b.remaining_percent)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
+            && let Some(depleted) = sub.lowest_window_below_reserve_floor(cfg.reserve_floor_percent)
         {
             if depleted.is_short_burst_window() {
                 return Err(RuntimeError::InvalidArgument(format!(
@@ -4438,6 +4430,26 @@ impl AnvilRuntime {
         self.dispatch_goal_to_project(dispatch, true).await
     }
 
+    /// Execute any `PendingVeto` Goal Director dispatches whose countdown has expired
+    /// (`execute_at <= now`), re-checking project idle state and all applicable provider
+    /// quota reserve windows immediately before dispatching.
+    pub async fn process_due_pending_veto_dispatches(
+        &self,
+        now: chrono::DateTime<Utc>,
+    ) -> Vec<GoalDispatchDto> {
+        let due = self
+            .daemon_store
+            .due_pending_veto_dispatches(now)
+            .unwrap_or_default();
+        let mut results = Vec::with_capacity(due.len());
+        for dispatch in due {
+            if let Ok(updated) = self.dispatch_goal_to_project(dispatch, false).await {
+                results.push(updated);
+            }
+        }
+        results
+    }
+
     /// Final pre-execution safety check + atomic authorization CAS + delivery of a Goal Director
     /// packet to the project's Docking Pad (`ANV-06`).
     pub async fn dispatch_goal_to_project(
@@ -4509,15 +4521,8 @@ impl AnvilRuntime {
                 .subscriptions
                 .iter()
                 .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&latest.provider))
-                && let Some(depleted) = sub
-                    .windows
-                    .iter()
-                    .filter(|w| w.metered && w.remaining_percent < cfg.reserve_floor_percent)
-                    .min_by(|a, b| {
-                        a.remaining_percent
-                            .partial_cmp(&b.remaining_percent)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
+                && let Some(depleted) =
+                    sub.lowest_window_below_reserve_floor(cfg.reserve_floor_percent)
             {
                 let skip_msg = if depleted.is_short_burst_window() {
                     format!(
@@ -15887,13 +15892,7 @@ impl AnvilRuntime {
                     if !rt.leadership.is_writable_leader() {
                         continue;
                     }
-                    let due = rt
-                        .daemon_store
-                        .due_pending_veto_dispatches(Utc::now())
-                        .unwrap_or_default();
-                    for dispatch in due {
-                        let _ = rt.dispatch_goal_to_project(dispatch, false).await;
-                    }
+                    let _ = rt.process_due_pending_veto_dispatches(Utc::now()).await;
                 }
             }));
         }
@@ -21483,6 +21482,223 @@ mod builder_error_tests {
 
         let resumable = rt.collect_failover_resumable_projects().await;
         assert_eq!(resumable, vec![ProjectId::new("proj-resume")]);
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn veto_expiry_rechecks_all_applicable_quota_windows_against_reserve_policy() {
+        use anvil_protocol::{
+            GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode, GoalDispatchDto,
+            GoalDispatchStatus, QuotaWindowDto, SubscriptionQuotaDto, SubscriptionQuotasSnapshot,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-veto-quota-recheck-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-veto-quota-test".into()),
+            node_label: Some("test-host".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let pid = ProjectId::new("anvil-agents");
+        rt.registry()
+            .register_project(Project::new(pid, "Anvil Agents"))
+            .await
+            .unwrap();
+
+        let goal = rt
+            .upsert_global_goal(GlobalGoalDto {
+                id: "goal-veto-quota".into(),
+                title: "Evergreen quota reserve check".into(),
+                description: "Verify veto expiry enforces all metered reserve windows".into(),
+                kind: GlobalGoalKind::Evergreen,
+                status: GlobalGoalStatus::Active,
+                priority: 5,
+                target_projects: vec!["anvil-agents".into()],
+                excluded_projects: Vec::new(),
+                preferred_providers: Vec::new(),
+                preferred_harnesses: Vec::new(),
+                autonomy: GoalAutonomyMode::PreFlightVeto,
+                cooldown_secs: 600,
+                last_dispatched_at: None,
+                dispatch_count: 0,
+                completed_count: 0,
+                vetoed_count: 0,
+                progress_notes: Vec::new(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .expect("upsert goal");
+
+        // Explicitly pin reserve floor to 20.0%.
+        let mut cfg = rt.goal_director_config();
+        cfg.reserve_floor_percent = 20.0;
+        let _ = rt.update_goal_director_config(cfg);
+
+        let mk_snap = |five_h_rem: f64, weekly_rem: f64| SubscriptionQuotasSnapshot {
+            fetched_at: Utc::now().to_rfc3339(),
+            cached: false,
+            subscriptions: vec![SubscriptionQuotaDto {
+                provider: "anthropic-claude".into(),
+                display_name: "Anthropic Claude".into(),
+                harnesses: vec!["claude".into()],
+                plan: Some("max".into()),
+                account: None,
+                source_node: "test-host".into(),
+                status: "ok".into(),
+                windows: vec![
+                    QuotaWindowDto {
+                        id: "claude-five_hour".into(),
+                        label: "5-Hour Session Limit".into(),
+                        window: "5h".into(),
+                        remaining_percent: five_h_rem,
+                        used_percent: 100.0 - five_h_rem,
+                        metered: true,
+                        resets_at: Some((Utc::now() + chrono::Duration::hours(3)).to_rfc3339()),
+                        reset_after_secs: Some(10_800),
+                        limit_dollars: None,
+                        used_dollars: None,
+                        remaining_dollars: None,
+                        note: None,
+                    },
+                    QuotaWindowDto {
+                        id: "claude-seven_day".into(),
+                        label: "7-Day All Models".into(),
+                        window: "weekly".into(),
+                        remaining_percent: weekly_rem,
+                        used_percent: 100.0 - weekly_rem,
+                        metered: true,
+                        resets_at: Some((Utc::now() + chrono::Duration::days(2)).to_rfc3339()),
+                        reset_after_secs: Some(172_800),
+                        limit_dollars: None,
+                        used_dollars: None,
+                        remaining_dollars: None,
+                        note: None,
+                    },
+                ],
+                credits_balance: None,
+                model_availability: BTreeMap::new(),
+                pool_note: None,
+                error: None,
+                fetched_at: Utc::now().to_rfc3339(),
+            }],
+        };
+
+        let mk_expired_dispatch = |id: &str, window_id: Option<&str>| GoalDispatchDto {
+            id: id.into(),
+            goal_id: goal.id.clone(),
+            goal_title: goal.title.clone(),
+            project_id: "anvil-agents".into(),
+            title: format!("Dispatch {id}"),
+            prompt: "Run quota-guarded audit".into(),
+            provider: "anthropic-claude".into(),
+            window_id: window_id.map(str::to_string),
+            required_harness: "claude".into(),
+            required_model: None,
+            rationale: "Testing veto expiry quota recheck".into(),
+            status: GoalDispatchStatus::PendingVeto,
+            created_at: Utc::now() - chrono::Duration::minutes(6),
+            execute_at: Some(Utc::now() - chrono::Duration::seconds(5)),
+            dispatched_at: None,
+            resolved_at: None,
+            resolution_note: None,
+            signal_id: None,
+            work_item_id: None,
+            remaining_percent_at_plan: Some(90.0),
+            reset_after_secs_at_plan: Some(10_800),
+        };
+
+        // 1. wi-4 regression: 5h = 90%, weekly = 19%, floor = 20% with triggering window set to
+        //    the healthy 5h window. Must BLOCK dispatch (Skipped) due to depleted weekly window.
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), mk_snap(90.0, 19.0)));
+        rt.daemon_store
+            .upsert_goal_dispatch(&mk_expired_dispatch(
+                "gd-veto-5h90-wk19",
+                Some("claude-five_hour"),
+            ))
+            .unwrap();
+        let out = rt.process_due_pending_veto_dispatches(Utc::now()).await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "gd-veto-5h90-wk19");
+        assert_eq!(out[0].status, GoalDispatchStatus::Skipped);
+        assert!(out[0].signal_id.is_none());
+        let note = out[0].resolution_note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("claude-seven_day") && note.contains("19.0%"),
+            "expected depleted weekly window in skip note, got: {note}"
+        );
+
+        // 2. Inverse: 5h = 19%, weekly = 90%, floor = 20% with triggering window set to the
+        //    healthy weekly window. Must BLOCK dispatch (Skipped) due to depleted 5h window.
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), mk_snap(19.0, 90.0)));
+        rt.daemon_store
+            .upsert_goal_dispatch(&mk_expired_dispatch(
+                "gd-veto-5h19-wk90",
+                Some("claude-seven_day"),
+            ))
+            .unwrap();
+        let out = rt.process_due_pending_veto_dispatches(Utc::now()).await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "gd-veto-5h19-wk90");
+        assert_eq!(out[0].status, GoalDispatchStatus::Skipped);
+        assert!(out[0].signal_id.is_none());
+        let note = out[0].resolution_note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("claude-five_hour")
+                && note.contains("19.0%")
+                && note.contains("switch to another provider"),
+            "expected depleted 5h guardrail in skip note, got: {note}"
+        );
+
+        // 3. Dynamic policy change during veto countdown: weekly = 25%, 5h = 90%, floor raised to
+        //    30% before veto expiry -> must re-evaluate against current 30% policy and SKIP.
+        let mut raised_cfg = rt.goal_director_config();
+        raised_cfg.reserve_floor_percent = 30.0;
+        let _ = rt.update_goal_director_config(raised_cfg);
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), mk_snap(90.0, 25.0)));
+        rt.daemon_store
+            .upsert_goal_dispatch(&mk_expired_dispatch(
+                "gd-veto-raised-floor",
+                Some("claude-seven_day"),
+            ))
+            .unwrap();
+        let out = rt.process_due_pending_veto_dispatches(Utc::now()).await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, GoalDispatchStatus::Skipped);
+        let note = out[0].resolution_note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("claude-seven_day") && note.contains("30.0%"),
+            "expected current 30% reserve floor in skip note, got: {note}"
+        );
+
+        // 4. All healthy: 5h = 90%, weekly = 90% with 20% floor -> must PERMIT dispatch.
+        let mut reset_cfg = rt.goal_director_config();
+        reset_cfg.reserve_floor_percent = 20.0;
+        let _ = rt.update_goal_director_config(reset_cfg);
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), mk_snap(90.0, 90.0)));
+        rt.daemon_store
+            .upsert_goal_dispatch(&mk_expired_dispatch(
+                "gd-veto-all-healthy",
+                Some("claude-seven_day"),
+            ))
+            .unwrap();
+        let out = rt.process_due_pending_veto_dispatches(Utc::now()).await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "gd-veto-all-healthy");
+        assert_eq!(out[0].status, GoalDispatchStatus::Dispatched);
+        assert!(
+            out[0].signal_id.is_some(),
+            "healthy dispatch should claim and emit a signal"
+        );
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
