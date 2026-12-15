@@ -48,10 +48,10 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::artifacts::{NewArtifactInput, find_binary, find_ffmpeg};
-use crate::human_trier::{is_allowed_user_doc_path, validate_trier_user_command};
+use crate::human_trier::is_allowed_user_doc_path;
 use crate::runtime::AnvilRuntime;
 
-const ARTIFACT_PRODUCER_MAX_TURNS: usize = 24;
+const ARTIFACT_PRODUCER_MAX_TURNS: usize = 40;
 const MAX_BACKING_READ_BYTES: usize = 20_000;
 const MAX_CMD_OUTPUT_CHARS: usize = 10_000;
 
@@ -624,39 +624,6 @@ pub async fn run_artifact_producer_once(
         .cleanup_staging_dir(&staging_dir)
         .await;
 
-    let out = match run_res {
-        Ok(o) => o,
-        Err(err) => {
-            let err_msg = format!("Artifact Producer `{}` failed: {err}", profile.id);
-            let _ = events.send(CategorizerEvent::ResponderFailed {
-                call_id,
-                burst_id,
-                lane: "artifact_producer".to_string(),
-                project_id: Some(client_pid.to_string()),
-                model: configured_model.clone(),
-                error: err_msg.clone(),
-                destination: None,
-                message_ids: Vec::new(),
-            });
-            let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
-                project_id: client_pid.to_string(),
-                profile_id: profile.id.clone(),
-                profile_name: profile.name.clone(),
-                trigger: "artifact_producer".to_string(),
-                access: "read_only".to_string(),
-                status: "error".to_string(),
-                target_harness: req.harness_override.clone(),
-                skills: profile.skills.clone(),
-                summary: err_msg.clone(),
-                findings: Vec::new(),
-                model: configured_model,
-                input_tokens: 0,
-                output_tokens: 0,
-            });
-            return Err(err_msg);
-        }
-    };
-
     let artifacts_snap = committed_artifacts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -665,6 +632,62 @@ pub async fn run_artifact_producer_once(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+
+    let (final_msg_content, run_usage, run_model, run_err_caveat) = match run_res {
+        Ok(o) => (
+            o.final_message.content.clone(),
+            o.usage,
+            response_model(&o.final_message)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            None,
+        ),
+        Err(err) => {
+            if artifacts_snap.is_empty() && submitted.is_none() {
+                let err_msg = format!("Artifact Producer `{}` failed: {err}", profile.id);
+                let _ = events.send(CategorizerEvent::ResponderFailed {
+                    call_id,
+                    burst_id,
+                    lane: "artifact_producer".to_string(),
+                    project_id: Some(client_pid.to_string()),
+                    model: configured_model.clone(),
+                    error: err_msg.clone(),
+                    destination: None,
+                    message_ids: Vec::new(),
+                });
+                let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
+                    project_id: client_pid.to_string(),
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
+                    trigger: "artifact_producer".to_string(),
+                    access: "read_only".to_string(),
+                    status: "error".to_string(),
+                    target_harness: req.harness_override.clone(),
+                    skills: profile.skills.clone(),
+                    summary: err_msg.clone(),
+                    findings: Vec::new(),
+                    model: configured_model,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                });
+                return Err(err_msg);
+            }
+            // Deliverables were already verified & committed before hitting turn limit / harness
+            // error: gracefully auto-dock them to the client PM + debrief the backing suite rather
+            // than discarding completed artifacts as an error!
+            let caveat = format!(
+                "Committed {} verified artifact(s) before harness stopped early ({err}); auto-delivered and debriefed.",
+                artifacts_snap.len()
+            );
+            (
+                caveat.clone(),
+                harness::Usage::default(),
+                None,
+                Some(caveat),
+            )
+        }
+    };
 
     let (status, summary, debrief_delivered) = match submitted {
         Some(s) => (s.status, s.summary, s.debrief_delivered),
@@ -675,7 +698,7 @@ pub async fn run_artifact_producer_once(
                 "failed".to_string()
             };
             let fallback_summary = {
-                let trimmed = out.final_message.content.trim();
+                let trimmed = final_msg_content.trim();
                 if trimmed.is_empty() {
                     format!(
                         "Artifact Producer `{}` finished with {} committed artifact(s).",
@@ -686,6 +709,7 @@ pub async fn run_artifact_producer_once(
                     truncate_chars(trimmed, 900)
                 }
             };
+            let caveats: Vec<String> = run_err_caveat.into_iter().collect();
             let mut debrief_ok = false;
             if auto_dock_client_signal && !client_docked.load(Ordering::SeqCst) {
                 let client_md = render_client_delivery_markdown(
@@ -694,7 +718,7 @@ pub async fn run_artifact_producer_once(
                     &inferred_status,
                     &fallback_summary,
                     None,
-                    &[],
+                    &caveats,
                     &artifacts_snap,
                     &req.work_ids,
                     &req.directive,
@@ -727,7 +751,7 @@ pub async fn run_artifact_producer_once(
                     &inferred_status,
                     &fallback_summary,
                     None,
-                    &[],
+                    &caveats,
                     &[],
                     false,
                     None,
@@ -739,11 +763,7 @@ pub async fn run_artifact_producer_once(
         }
     };
 
-    let resolved_model = response_model(&out.final_message)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or(configured_model);
+    let resolved_model = run_model.or(configured_model);
 
     let _ = events.send(CategorizerEvent::ResponderCompleted {
         call_id,
@@ -751,8 +771,8 @@ pub async fn run_artifact_producer_once(
         lane: "artifact_producer".to_string(),
         project_id: Some(client_pid.to_string()),
         model: resolved_model.clone(),
-        input_tokens: out.usage.input_tokens,
-        output_tokens: out.usage.output_tokens,
+        input_tokens: run_usage.input_tokens,
+        output_tokens: run_usage.output_tokens,
         output_preview: summary.clone(),
     });
     let bay_status = match status.as_str() {
@@ -776,8 +796,8 @@ pub async fn run_artifact_producer_once(
             .map(|a| format!("{} ({})", a.title, a.id))
             .collect(),
         model: resolved_model.clone(),
-        input_tokens: out.usage.input_tokens,
-        output_tokens: out.usage.output_tokens,
+        input_tokens: run_usage.input_tokens,
+        output_tokens: run_usage.output_tokens,
     });
 
     Ok(ProjectArtifactProducerReport {
@@ -1253,7 +1273,9 @@ fn build_producer_tools(
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
                     let raw_cmd = args["command"].as_str().unwrap_or("").trim();
-                    if let Err(reason) = validate_producer_command(raw_cmd, cws.as_deref()) {
+                    if let Err(reason) =
+                        validate_producer_command(raw_cmd, cws.as_deref(), bws.as_deref())
+                    {
                         return Ok(ToolOutput::error(reason));
                     }
                     let timeout_secs = args["timeout_secs"]
@@ -2216,31 +2238,90 @@ pub fn render_backing_improvement_note_markdown(
     )
 }
 
-/// Strict boundary guard for `run_production_command`: forbids git mutations, in-place edits,
-/// destructive root removals, and writes directed at the client project repository while allowing
-/// full script/capture/render work inside the writable staging directory.
+/// Strict boundary guard for `run_production_command`: forbids git write mutations, source
+/// auto-formatters, destructive root removals, and writes/in-place edits targeting the read-only
+/// client or backing repositories while allowing full script/capture/render work (including
+/// staging-local `sed -i`) inside the isolated writable `$ANVIL_ARTIFACT_STAGING_DIR`.
 pub fn validate_producer_command(
     raw: &str,
     client_workspace: Option<&Path>,
+    backing_workspace: Option<&Path>,
 ) -> std::result::Result<(), String> {
-    validate_trier_user_command(raw)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("run_production_command requires a non-empty `command`".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const FORBIDDEN_PATTERNS: &[(&str, &str)] = &[
+        ("git commit", "git commit is forbidden for Artifact Producer"),
+        ("git push", "git push is forbidden for Artifact Producer"),
+        ("git reset", "git reset is forbidden for Artifact Producer"),
+        ("git checkout", "git checkout is forbidden for Artifact Producer"),
+        ("git apply", "git apply is forbidden for Artifact Producer"),
+        ("git rebase", "git rebase is forbidden for Artifact Producer"),
+        ("git merge", "git merge is forbidden for Artifact Producer"),
+        ("rm -rf /", "destructive rm -rf is forbidden"),
+        ("rm -rf .", "destructive rm -rf is forbidden"),
+        ("cargo fmt", "source formatting/editing is forbidden for Artifact Producer"),
+        ("cargo fix", "source auto-fixing is forbidden for Artifact Producer"),
+    ];
+    for (needle, reason) in FORBIDDEN_PATTERNS {
+        if lower.contains(needle) {
+            return Err(format!("Artifact Producer read-only workspace policy: {reason}"));
+        }
+    }
+
+    let mut protected_refs: Vec<(String, String)> = vec![
+        ("$anvil_client_workspace".to_string(), "client workspace".to_string()),
+        ("${anvil_client_workspace}".to_string(), "client workspace".to_string()),
+        ("$anvil_backing_workspace".to_string(), "backing workspace".to_string()),
+        ("${anvil_backing_workspace}".to_string(), "backing workspace".to_string()),
+    ];
     if let Some(ws) = client_workspace {
-        let ws_str = ws.to_string_lossy();
-        let lower = raw.to_ascii_lowercase();
-        let ws_lower = ws_str.to_ascii_lowercase();
-        // Block obvious file-write redirections or rm/mv/cp-into against the client repo path.
+        let s = ws.to_string_lossy().trim().to_ascii_lowercase();
+        if !s.is_empty() {
+            protected_refs.push((s, format!("client workspace `{}`", ws.display())));
+        }
+    }
+    if let Some(ws) = backing_workspace {
+        let s = ws.to_string_lossy().trim().to_ascii_lowercase();
+        if !s.is_empty() {
+            protected_refs.push((s, format!("backing workspace `{}`", ws.display())));
+        }
+    }
+
+    let has_in_place_edit = lower.contains("sed -i")
+        || lower.contains("perl -i")
+        || lower.contains("perl -pi");
+
+    for (target_ref, label) in &protected_refs {
+        if !lower.contains(target_ref) {
+            continue;
+        }
+        if has_in_place_edit {
+            return Err(format!(
+                "Artifact Producer read-only workspace policy: refusing in-place edit (sed/perl -i) referencing read-only {label}"
+            ));
+        }
         for pat in [
-            format!("> {ws_lower}"),
-            format!(">{ws_lower}"),
-            format!(">> {ws_lower}"),
-            format!(">>{ws_lower}"),
-            format!("rm -rf {ws_lower}"),
-            format!("rm -f {ws_lower}"),
-            "git -c".to_string(),
+            format!("> {target_ref}"),
+            format!(">{target_ref}"),
+            format!(">> {target_ref}"),
+            format!(">>{target_ref}"),
+            format!("> \"{target_ref}"),
+            format!(">\"{target_ref}"),
+            format!(">> \"{target_ref}"),
+            format!(">>\"{target_ref}"),
+            format!("tee {target_ref}"),
+            format!("tee \"{target_ref}"),
+            format!("rm -rf {target_ref}"),
+            format!("rm -rf \"{target_ref}"),
+            format!("rm -f {target_ref}"),
+            format!("rm -f \"{target_ref}"),
         ] {
-            if !ws_lower.is_empty() && lower.contains(&pat) && pat != "git -c" {
+            if lower.contains(&pat) {
                 return Err(format!(
-                    "Artifact Producer policy: refusing command that appears to write or delete inside read-only client workspace `{ws_str}`"
+                    "Artifact Producer read-only workspace policy: refusing command that appears to write or delete inside read-only {label}"
                 ));
             }
         }
@@ -2316,15 +2397,73 @@ mod tests {
     #[test]
     fn producer_command_guard_blocks_client_repo_writes_and_allows_staging() {
         let client_ws = Path::new("/home/user/workspaces/world-economy");
-        assert!(validate_producer_command("node tour.js record && ffmpeg -i raw.webm out.mp4", Some(client_ws)).is_ok());
-        assert!(validate_producer_command("git commit -m hack", Some(client_ws)).is_err());
+        let backing_ws = Path::new("/home/user/workspaces/hazy-media-suite");
+        assert!(
+            validate_producer_command(
+                "node tour.js record && ffmpeg -i raw.webm out.mp4",
+                Some(client_ws),
+                Some(backing_ws),
+            )
+            .is_ok()
+        );
+        // Staging-local script edits (`sed -i`) are allowed inside `$ANVIL_ARTIFACT_STAGING_DIR`!
+        assert!(
+            validate_producer_command(
+                "sed -i 's/foo/bar/' capture.mjs && node capture.mjs",
+                Some(client_ws),
+                Some(backing_ws),
+            )
+            .is_ok()
+        );
+        let git_err = validate_producer_command("git commit -m hack", Some(client_ws), Some(backing_ws))
+            .expect_err("must block git commit");
+        assert!(git_err.contains("Artifact Producer"));
+        assert!(!git_err.contains("Human Trier"));
         assert!(
             validate_producer_command(
                 "echo bad > /home/user/workspaces/world-economy/index.html",
-                Some(client_ws)
+                Some(client_ws),
+                Some(backing_ws),
             )
             .is_err()
         );
+        assert!(
+            validate_producer_command(
+                "sed -i 's/a/b/' \"$ANVIL_CLIENT_WORKSPACE/README.md\"",
+                Some(client_ws),
+                Some(backing_ws),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_producer_command(
+                "echo bad >> \"$ANVIL_BACKING_WORKSPACE/workflows/motion-design.md\"",
+                Some(client_ws),
+                Some(backing_ws),
+            )
+            .is_err()
+        );
+
+        let backing_note = ProjectSignalPacket::new(
+            "imp-1",
+            ProjectId::new("hazy-media-suite"),
+            ProjectSignalSourceKind::ArtifactProducer,
+            "videographer",
+            "Videographer · Improvement Note",
+            "artifact_producer:improvement_note",
+            "test",
+        );
+        assert!(backing_note.allows_delivery_while_builder_paused());
+        let sched_ping = ProjectSignalPacket::new(
+            "sched-1",
+            ProjectId::new("hazy-media-suite"),
+            ProjectSignalSourceKind::Scheduler,
+            "task-1",
+            "Scheduler",
+            "scheduled_interval",
+            "test",
+        );
+        assert!(!sched_ping.allows_delivery_while_builder_paused());
     }
 
     #[tokio::test]

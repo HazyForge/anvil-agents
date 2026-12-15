@@ -6404,7 +6404,7 @@ fn shared_agent_hall_renders_kind_aware_tool_decks_for_trier_producer_and_specia
     assert!(!box_ids.contains(&"spec_tool_global_human-trier_submit_report"));
 
     // Videographer (artifact_producer) bay shows media studio & backing improvement tools!
-    assert!(box_ids.contains(&"spec_tool_global_videographer_read_backing_file"));
+    assert!(box_ids.contains(&"spec_tool_global_videographer_read_backing_repo"));
     assert!(box_ids.contains(&"spec_tool_global_videographer_run_production_command"));
     assert!(box_ids.contains(&"spec_tool_global_videographer_send_backing_improvement_note"));
     assert!(box_ids.contains(&"spec_tool_global_videographer_submit_production_result"));

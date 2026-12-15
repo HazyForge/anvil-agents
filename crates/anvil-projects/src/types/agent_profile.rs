@@ -479,6 +479,19 @@ impl ProjectSignalPacket {
             created_at: Utc::now(),
         }
     }
+
+    /// Returns `true` when this internal signal should still reach the Project Manager even while
+    /// coding builders are paused (`builder_paused == true`) — specifically Artifact Producer
+    /// deliveries, backing-suite debriefs, proactive improvement notes, user artifact feedback,
+    /// escalations, and explicit Human Trier QA packets. Coding builder dispatch remains strictly
+    /// blocked by `builder_paused`, while the PM can still record KB memory (`write_kb_doc`) and
+    /// queue concrete work (`add_todo`) without unpausing builders.
+    pub fn allows_delivery_while_builder_paused(&self) -> bool {
+        matches!(
+            self.source_kind,
+            ProjectSignalSourceKind::ArtifactProducer | ProjectSignalSourceKind::HumanTrier
+        )
+    }
 }
 
 /// Who authored and owns an [`AgentProfile`] on the Agent Hall.

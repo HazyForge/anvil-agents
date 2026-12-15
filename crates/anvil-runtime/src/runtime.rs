@@ -11239,6 +11239,22 @@ impl AnvilRuntime {
                     .map(ToString::to_string)
                     .or_else(|| profile.model.clone());
 
+                let target_project_record = self.registry().get_project(&pid).await.ok().flatten();
+                if let Some(ref proj_rec) = target_project_record
+                    && proj_rec.properties.is_agent_disabled(&profile.id)
+                {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            format!(
+                                "agent profile `{}` is disabled for project `{pid}` in per-project tuning",
+                                profile.id
+                            ),
+                        ),
+                    );
+                }
+
                 if profile.is_human_trier() {
                     let Some(trier_agent) = self.resolve_human_trier_agent() else {
                         return DaemonWireFrame::err(
@@ -11257,18 +11273,18 @@ impl AnvilRuntime {
                     let rid = run_id.clone();
                     let pid_bg = pid.clone();
                     let prof_clone = profile.clone();
+                    // Pass only explicit per-call overrides so `HarnessHumanTrierAgent` applies
+                    // canonical precedence: call override -> per-project tuning -> project preview_url/launch_hint -> profile default.
                     let eff_url = target_url
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                        .or_else(|| profile.target_url.clone());
+                        .map(ToString::to_string);
                     let eff_hint = launch_hint
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                        .or_else(|| profile.launch_hint.clone());
+                        .map(ToString::to_string);
                     let eff_node = target_node
                         .as_deref()
                         .map(str::trim)
@@ -11284,11 +11300,14 @@ impl AnvilRuntime {
                                 rt_fwd.forward_categorizer_event(ev);
                             }
                         });
-                        let mut global_context =
+                        // Strictly scope Human Trier context to the target project only (zero cross-project bleed!).
+                        let mut scoped_context =
                             rt.registry().global_context().await.unwrap_or_default();
-                        global_context.nodes = rt.cluster_node_summaries().await;
-                        global_context.quota_summary = rt.cached_quota_summary_line().await;
-                        let history_tail = rt.history().recent(6).await.unwrap_or_default();
+                        scoped_context
+                            .projects
+                            .retain(|p| p.project.id.as_str().eq_ignore_ascii_case(pid_bg.as_str()));
+                        scoped_context.nodes = rt.cluster_node_summaries().await;
+                        scoped_context.quota_summary = None;
                         let burst_id = anvil_messages::BurstId::generate();
                         let configured_model = eff_m_bg
                             .clone()
@@ -11299,14 +11318,14 @@ impl AnvilRuntime {
                             lane: "human_trier".to_string(),
                             project_id: Some(pid_bg.to_string()),
                             model: configured_model.clone(),
-                            uses_global_context: true,
+                            uses_global_context: false,
                             input_preview: format!(
                                 "[Agent Hall Trier: {} ({})] {}",
                                 prof_clone.name,
                                 prof_clone.origin.as_str(),
                                 effective_directive
                             ),
-                            context_preview: global_context.render_for_prompt(),
+                            context_preview: scoped_context.render_for_prompt(),
                         });
                         let req = anvil_categorizer::HumanTrierRequest {
                             call_id: rid.clone(),
@@ -11327,8 +11346,8 @@ impl AnvilRuntime {
                             persona_instructions: Some(prof_clone.job_instructions.clone()),
                             origin: Some(prof_clone.origin.as_str().to_string()),
                             auto_deploy_feedback_packet: true,
-                            history_tail,
-                            global_context,
+                            history_tail: Vec::new(),
+                            global_context: scoped_context,
                         };
                         match trier_agent.handle(req, Some(&ev_tx)).await {
                             Ok(out) => {
@@ -11373,6 +11392,24 @@ impl AnvilRuntime {
                         })),
                     )
                 } else if profile.is_artifact_producer() {
+                    if let Some(ref backing) = profile
+                        .backing_project_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && backing.eq_ignore_ascii_case(pid.as_str())
+                    {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::InvalidRequest,
+                                format!(
+                                    "`{pid}` is the backing capability suite for `{}` — backing suites supply tools/style and receive improvement notes from client runs rather than filming themselves",
+                                    profile.id
+                                ),
+                            ),
+                        );
+                    }
                     let run_id = format!(
                         "prod-run-{}",
                         &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -11382,18 +11419,18 @@ impl AnvilRuntime {
                     let pid_bg = pid.clone();
                     let prof_clone = profile.clone();
                     let bm = self.ai_components.building_models.clone();
+                    // Pass only explicit per-call overrides so `run_artifact_producer_once` applies
+                    // canonical precedence: call override -> per-project tuning -> project preview_url/launch_hint -> profile default.
                     let eff_url = target_url
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                        .or_else(|| profile.target_url.clone());
+                        .map(ToString::to_string);
                     let eff_hint = launch_hint
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                        .or_else(|| profile.launch_hint.clone());
+                        .map(ToString::to_string);
                     let eff_node = target_node
                         .as_deref()
                         .map(str::trim)
@@ -14511,11 +14548,13 @@ impl AnvilRuntime {
                                     .required_model
                                     .clone()
                                     .or_else(|| profile.model.clone());
-                                let mut global_context =
+                                let mut scoped_context =
                                     rt.registry().global_context().await.unwrap_or_default();
-                                global_context.nodes = rt.cluster_node_summaries().await;
-                                global_context.quota_summary = rt.cached_quota_summary_line().await;
-                                let history_tail = rt.history().recent(6).await.unwrap_or_default();
+                                scoped_context
+                                    .projects
+                                    .retain(|p| p.project.id.as_str().eq_ignore_ascii_case(pid.as_str()));
+                                scoped_context.nodes = rt.cluster_node_summaries().await;
+                                scoped_context.quota_summary = None;
                                 let burst_id = anvil_messages::BurstId::generate();
                                 let configured_model = eff_m
                                     .clone()
@@ -14538,14 +14577,8 @@ impl AnvilRuntime {
                                     project_id: Some(pid.to_string()),
                                     topic: wake_req.source_label.clone(),
                                     directive: wake_req.context_prompt.clone(),
-                                    target_url: wake_req
-                                        .target_url
-                                        .clone()
-                                        .or_else(|| profile.target_url.clone()),
-                                    launch_hint: wake_req
-                                        .launch_hint
-                                        .clone()
-                                        .or_else(|| profile.launch_hint.clone()),
+                                    target_url: wake_req.target_url.clone(),
+                                    launch_hint: wake_req.launch_hint.clone(),
                                     target_node: wake_req.target_node.clone(),
                                     focus_areas: Vec::new(),
                                     question: None,
@@ -14557,8 +14590,8 @@ impl AnvilRuntime {
                                     persona_instructions: Some(profile.job_instructions.clone()),
                                     origin: Some(profile.origin.as_str().to_string()),
                                     auto_deploy_feedback_packet: true,
-                                    history_tail,
-                                    global_context,
+                                    history_tail: Vec::new(),
+                                    global_context: scoped_context,
                                 };
                                 match trier_agent.handle(req, Some(&ev_tx)).await {
                                     Ok(out) => {
@@ -14654,14 +14687,8 @@ impl AnvilRuntime {
                                 project_id: pid.clone(),
                                 profile_id: profile.id.clone(),
                                 directive: wake_req.context_prompt.clone(),
-                                target_url: wake_req
-                                    .target_url
-                                    .clone()
-                                    .or_else(|| profile.target_url.clone()),
-                                launch_hint: wake_req
-                                    .launch_hint
-                                    .clone()
-                                    .or_else(|| profile.launch_hint.clone()),
+                                target_url: wake_req.target_url.clone(),
+                                launch_hint: wake_req.launch_hint.clone(),
                                 target_node: wake_req.target_node.clone(),
                                 work_ids: wake_req.completed_work_ids.clone(),
                                 requested_by_user: false,
@@ -14845,6 +14872,7 @@ impl AnvilRuntime {
                         ProjectFloorTrigger::InternalSignal { signal, .. } => {
                             if let Ok(Some(proj)) = rt.registry().get_project(&pid).await
                                 && proj.properties.builder_paused
+                                && !signal.allows_delivery_while_builder_paused()
                             {
                                 continue;
                             }

@@ -2383,13 +2383,16 @@ impl RuntimeProjectHumanTrierBridge {
         auto_deploy_feedback_packet: bool,
         events: broadcast::Sender<CategorizerEvent>,
     ) -> std::result::Result<HumanTrierOutput, String> {
-        let mut global_context = runtime
+        let mut scoped_context = runtime
             .registry()
             .global_context()
             .await
             .unwrap_or_default();
-        global_context.nodes = runtime.cluster_node_summaries().await;
-        let history_tail = runtime.history().recent(6).await.unwrap_or_default();
+        scoped_context
+            .projects
+            .retain(|p| p.project.id.as_str().eq_ignore_ascii_case(req.project_id.as_str()));
+        scoped_context.nodes = runtime.cluster_node_summaries().await;
+        scoped_context.quota_summary = None;
         let burst_id = anvil_messages::BurstId::generate();
         let call_id = format!(
             "trier-pm-{}-{}",
@@ -2406,9 +2409,9 @@ impl RuntimeProjectHumanTrierBridge {
             lane: "human_trier".to_string(),
             project_id: Some(req.project_id.to_string()),
             model: configured_model.clone(),
-            uses_global_context: true,
+            uses_global_context: false,
             input_preview: format!("[PM:{} -> TRIER] {}", req.project_id, req.goal),
-            context_preview: global_context.render_for_prompt(),
+            context_preview: scoped_context.render_for_prompt(),
         });
 
         let trier_req = HumanTrierRequest {
@@ -2430,8 +2433,8 @@ impl RuntimeProjectHumanTrierBridge {
             persona_instructions: req.persona_instructions,
             origin: req.origin,
             auto_deploy_feedback_packet,
-            history_tail,
-            global_context,
+            history_tail: Vec::new(),
+            global_context: scoped_context,
         };
 
         match trier_agent.handle(trier_req, Some(&events)).await {

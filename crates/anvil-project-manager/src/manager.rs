@@ -7630,7 +7630,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 let Some(proj) = registry.get_project(&project_id).await? else {
                     return Ok(None);
                 };
-                if proj.properties.builder_paused {
+                if proj.properties.builder_paused && !signal.allows_delivery_while_builder_paused() {
                     return Ok(None);
                 }
 
@@ -7715,7 +7715,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 let Some(proj) = registry.get_project(&project_id).await? else {
                     return Ok(None);
                 };
-                if proj.properties.builder_paused {
+                if proj.properties.builder_paused && !signal.allows_delivery_while_builder_paused() {
                     return Ok(None);
                 }
 
@@ -7780,6 +7780,11 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     signal.source_kind == ProjectSignalSourceKind::HumanTrier;
                 let is_artifact_producer_signal =
                     signal.source_kind == ProjectSignalSourceKind::ArtifactProducer;
+                let paused_builder_notice = if proj.properties.builder_paused {
+                    "- **Builder Status:** PAUSED (`builder_paused=true`) — record KB learnings (`write_kb_doc`) and queue concrete improvement/fix items (`add_todo`) as appropriate, and do **NOT** call `feed_builder` while builders are paused.\n"
+                } else {
+                    ""
+                };
                 let is_quota_review_brief = matches!(
                     signal.source_kind,
                     ProjectSignalSourceKind::QuotaStrategist
@@ -7817,6 +7822,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                          ## Trigger: Human Trier QA Feedback Packet (`human_trier` -> `{project_id}` DOCK · {} · source=`{}`)\n\
                          The **Human Trier** finished black-box QA on `{project_id}` and recorded structured `human_trier` QA observation evidence.\n\
                          - Packet label: {}\n\
+                         {paused_builder_notice}\
                          - Linked stack item(s) actually marked Completed: `{completed_trier_ids}`\n\
                          - IMPORTANT (ANV-31): A transient QA observation alone NEVER satisfies a coding/test-delivery requirement. If any linked coding item remains OPEN with 0 delivered files, dispatch a coding builder (`feed_builder`) to write and verify the permanent code/test changes before completing it!\n\
                          - Required `origin` tag if you enqueue follow-up changes from this packet: `\"{internal_origin}\"`\n\n\
@@ -7845,6 +7851,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                              ## Trigger: Repo-Backed Artifact Producer Improvement Signal (`{}` -> `{project_id}` DOCK · source=`{}`)\n\
                              `{project_id}` serves as a **backing capability suite** for Artifact Producers (such as Videographer). An improvement note, production debrief, user taste rating, or heavy-production escalation just docked!\n\
                              - Packet label: {}\n\
+                             {paused_builder_notice}\
                              - Signal Details:\n{}\n\n\
                              ## Instructions For Backing Capability Suite Project Manager (`{project_id}`)\n\
                              1. **Maintain Structured Suite Memory in KB (`write_kb_doc`):**\n\
