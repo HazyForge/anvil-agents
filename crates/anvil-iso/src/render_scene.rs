@@ -10616,16 +10616,34 @@ impl IsoSceneEngine {
                 .rev()
                 .find(|c| c.capability_name == "llm_turn")
                 .copied();
+            let is_real_llm_model = |s: &str| {
+                let t = s.trim();
+                !t.is_empty()
+                    && !t.eq_ignore_ascii_case("unknown")
+                    && !t.eq_ignore_ascii_case("none")
+                    && !t.to_ascii_lowercase().starts_with("deterministic-")
+            };
             let pm_fallback_model = agent
                 .active_project_id
                 .as_deref()
                 .and_then(|pid| self.project_calls.get(pid))
                 .and_then(|c| c.model.clone())
-                .or_else(|| self.categorizer_call.model.clone());
+                .filter(|m| is_real_llm_model(m))
+                .or_else(|| {
+                    self.default_llm_model
+                        .clone()
+                        .filter(|m| is_real_llm_model(m))
+                })
+                .or_else(|| {
+                    self.categorizer_call
+                        .model
+                        .clone()
+                        .filter(|m| is_real_llm_model(m))
+                });
             let explicit_agent_model = agent
                 .model
                 .clone()
-                .filter(|m| !m.trim().is_empty());
+                .filter(|m| is_real_llm_model(m));
             let resolved_model = explicit_agent_model
                 .clone()
                 .or_else(|| {
@@ -10633,11 +10651,10 @@ impl IsoSceneEngine {
                         .and_then(|c| c.result_summary.as_deref())
                         .and_then(|s| s.split(" · ").next())
                         .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != "model")
+                        .filter(|s| is_real_llm_model(s) && *s != "model")
                         .map(str::to_string)
                 })
-                .or(pm_fallback_model)
-                .or_else(|| self.default_llm_model.clone());
+                .or(pm_fallback_model);
 
             let llm_status = if is_running {
                 "calling"

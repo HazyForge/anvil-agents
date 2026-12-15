@@ -483,10 +483,20 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
     const isProtected = isBuiltin || isOperator;
     const isTrier = p.agent_kind === "human_trier";
     const isProducer = p.agent_kind === "artifact_producer";
-    const selectedProj =
+    const backingLower = p.backing_project_id?.trim().toLowerCase() || "";
+    const eligibleProjects =
+      isProducer && backingLower
+        ? projects.filter((proj) => proj.project.id.toLowerCase() !== backingLower)
+        : projects;
+    const firstEligibleProj = eligibleProjects[0]?.project.id ?? defaultProj;
+    const rawSelected =
       runProjectByCard[p.id] ??
       (p.bound_projects && p.bound_projects[0]) ??
-      defaultProj;
+      firstEligibleProj;
+    const selectedProj =
+      isProducer && backingLower && rawSelected.toLowerCase() === backingLower
+        ? firstEligibleProj
+        : rawSelected;
     const selectedPreset = runPresetByCard[p.id] ?? "profile_default";
     const modelLabel = p.model
       ? `${p.harness || "native"}:${p.model}`
@@ -690,7 +700,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             }
             style={{ minWidth: 145 }}
           >
-            {projects.map((proj) => (
+            {eligibleProjects.map((proj) => (
               <option key={proj.project.id} value={proj.project.id}>
                 {proj.project.id}
               </option>
