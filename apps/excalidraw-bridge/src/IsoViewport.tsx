@@ -797,7 +797,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       const worldH = Math.max(200, maxY - minY);
       const scaleX = (rect.width - pad * 2) / worldW;
       const scaleY = (rect.height - pad * 2 - 48) / worldH;
-      const zoom = Math.max(0.45, Math.min(1.65, Math.min(scaleX, scaleY)));
+      const zoom = Math.max(0.20, Math.min(1.65, Math.min(scaleX, scaleY)));
       const cx = (minX + maxX) * 0.5;
       const cy = (minY + maxY) * 0.5;
 
@@ -889,7 +889,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       const cx = rect.width * 0.5;
       const cy = rect.height * 0.5;
       const cam = cameraRef.current;
-      const nextZoom = Math.max(0.35, Math.min(2.4, cam.zoom * factor));
+      const nextZoom = Math.max(0.18, Math.min(2.4, cam.zoom * factor));
       const worldX = (cx - cam.panX) / cam.zoom;
       const worldY = (cy - cam.panY) / cam.zoom;
       cameraRef.current = {
@@ -1862,6 +1862,13 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         };
 
         const renderFloorCaptions = (cctx: CanvasRenderingContext2D) => {
+          const placedCaptions: ScreenRect[] = [];
+          const fs = Math.max(8.0, Math.min(11, 9.8 * cam.zoom));
+          const titleFont = `800 ${fs}px ui-sans-serif, system-ui, sans-serif`;
+          const metricFont = `600 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+          const padX = cam.zoom < 0.5 ? 6 : 8;
+          const pillH = fs + (cam.zoom < 0.5 ? 6 : 8);
+
           for (const cap of captions) {
             const node = nodeMap.get(cap.node_id);
             if (!node) continue;
@@ -1878,18 +1885,14 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                   isDragged ? 0.5 : 0
                 );
             const isOutboundBus = cap.node_id === "outbound_bus";
-            const cy = isExplicitAt
+            const captionOffsetY = Math.max(7, Math.min(15, (isOutboundBus ? 13 : 14) * cam.zoom));
+            const baseCy = isExplicitAt
               ? bottomCorner.y - 74 * cam.zoom
-              : bottomCorner.y + (isOutboundBus ? 14 : 15);
-            const fs = Math.max(9, Math.min(11, 9.5 * cam.zoom));
-            const titleFont = `800 ${fs}px ui-sans-serif, system-ui, sans-serif`;
-            const metricFont = `600 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+              : bottomCorner.y + captionOffsetY;
             const titleW = measureTextCached(cctx, titleFont, cap.title);
             const metricStr = cap.metric ? ` · ${cap.metric}` : "";
             const metricW = metricStr ? measureTextCached(cctx, metricFont, metricStr) : 0;
-            const padX = 8;
             const pillW = titleW + metricW + padX * 2;
-            const pillH = fs + 8;
             // Outbound Chat Bus exits its south `OUT` dock down-left onto `belt_outbound_to_history`;
             // anchor its floor caption slightly east of the corner so it sits cleanly clear of the green belt.
             const left = isExplicitAt
@@ -1897,7 +1900,15 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               : isOutboundBus
                 ? bottomCorner.x - 8 * cam.zoom
                 : bottomCorner.x - pillW * 0.5;
-            const top = cy - pillH * 0.5;
+            let top = baseCy - pillH * 0.5;
+            for (let attempt = 0; attempt < 4; attempt++) {
+              const cand: ScreenRect = { left, top, right: left + pillW, bottom: top + pillH };
+              const hit = placedCaptions.find((r) => rectsOverlap(cand, r, 4, 3));
+              if (!hit) break;
+              top = hit.bottom + 3;
+            }
+            const cy = top + pillH * 0.5;
+            placedCaptions.push({ left, top, right: left + pillW, bottom: top + pillH });
 
             cctx.save();
             if (dimmedByTrace) cctx.globalAlpha = 0.22;
@@ -2039,6 +2050,25 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           });
         };
 
+        // Pre-compute non-overlapping screen rectangles for ALL ModelTags across static & dynamic
+        // layers so multi-builder islands and dense control-plane rows never paint pills over one another.
+        const modelTagLayouts = computeModelTagLayouts(
+          ctx,
+          modelTags,
+          (mt) => {
+            const isDragged = activeDrag?.nodeId === mt.node_id;
+            const ox = isDragged ? dragIsoDelta.x : 0;
+            const oy = isDragged ? dragIsoDelta.y : 0;
+            return toScreen(
+              mt.at.x + ox,
+              mt.at.y + oy,
+              mt.at.z + (isDragged ? 0.5 : 0)
+            );
+          },
+          hoveredIdRef.current,
+          cam.zoom
+        );
+
         const renderOneModelTag = (
           mctx: CanvasRenderingContext2D,
           mt: Extract<RenderPrimitive, { kind: "model_tag" }>,
@@ -2049,16 +2079,15 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             mctx.save();
             mctx.globalAlpha = 0.18;
           }
+          const isHovered = hoveredIdRef.current === mt.id;
+          const layout = modelTagLayouts.get(mt.id);
           const isDragged = activeDrag?.nodeId === mt.node_id;
           const ox = isDragged ? dragIsoDelta.x : 0;
           const oy = isDragged ? dragIsoDelta.y : 0;
-          const anchorPt = toScreen(
-            mt.at.x + ox,
-            mt.at.y + oy,
-            mt.at.z + (isDragged ? 0.5 : 0)
-          );
-          const isHovered = hoveredIdRef.current === mt.id;
-          const pillPoly = drawModelTag(mctx, anchorPt, mt, now, cam.zoom, isHovered);
+          const anchorPt =
+            layout?.anchor ??
+            toScreen(mt.at.x + ox, mt.at.y + oy, mt.at.z + (isDragged ? 0.5 : 0));
+          const pillPoly = drawModelTag(mctx, anchorPt, mt, now, cam.zoom, isHovered, layout);
           outHits.push({
             id: mt.id,
             nodeId: mt.node_id,
@@ -2076,7 +2105,81 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           }
         };
 
+        const renderIsoBadges = (bctx: CanvasRenderingContext2D, pulsingOnly: boolean) => {
+          const placedBadges: ScreenRect[] = [];
+          const placedFileBadges: ScreenRect[] = [];
+          const fs = Math.max(7.4, Math.min(10.5, 9.2 * cam.zoom));
+          const badgeFont = `800 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+          const padX = cam.zoom < 0.5 ? 4.5 : 5.5;
+          const ph = fs + (cam.zoom < 0.5 ? 4.5 : 6);
+
+          for (const badge of badges) {
+            if (Boolean(badge.pulse) !== pulsingOnly) continue;
+            const badgeDimmed = activeTrace !== null && !isTraceNodeHighlighted(badge.node_id);
+            const isDragged = activeDrag?.nodeId === badge.node_id;
+            const ox = isDragged ? dragIsoDelta.x : 0;
+            const oy = isDragged ? dragIsoDelta.y : 0;
+            const pt = toScreen(
+              badge.at.x + ox,
+              badge.at.y + oy,
+              badge.at.z + (isDragged ? 0.5 : 0)
+            );
+            const tw = measureTextCached(bctx, badgeFont, badge.text);
+            const pw = tw + padX * 2;
+            const isFileBadge = badge.id.startsWith("fs_file_badge_");
+
+            let drawX = pt.x;
+            let drawY = pt.y;
+            if (isFileBadge && cam.zoom < 0.55) {
+              const cand: ScreenRect = {
+                left: drawX - pw * 0.5,
+                top: drawY - ph * 0.5,
+                right: drawX + pw * 0.5,
+                bottom: drawY + ph * 0.5,
+              };
+              if (placedFileBadges.some((r) => rectsOverlap(cand, r, 2, 1.5))) {
+                continue;
+              }
+              placedFileBadges.push(cand);
+            } else if (!isFileBadge) {
+              for (let attempt = 0; attempt < 4; attempt++) {
+                const cand: ScreenRect = {
+                  left: drawX - pw * 0.5,
+                  top: drawY - ph * 0.5,
+                  right: drawX + pw * 0.5,
+                  bottom: drawY + ph * 0.5,
+                };
+                const hit = placedBadges.find((r) => rectsOverlap(cand, r, 4, 3));
+                if (!hit) break;
+                if (badge.id.startsWith("node_plat_cap_badge_")) {
+                  drawX = hit.left - pw * 0.5 - 5;
+                } else if (badge.id.startsWith("node_plat_badge_")) {
+                  drawX = hit.right + pw * 0.5 + 5;
+                } else {
+                  drawY = hit.bottom + ph * 0.5 + 3;
+                }
+              }
+              placedBadges.push({
+                left: drawX - pw * 0.5,
+                top: drawY - ph * 0.5,
+                right: drawX + pw * 0.5,
+                bottom: drawY + ph * 0.5,
+              });
+            }
+
+            if (badgeDimmed) {
+              bctx.save();
+              bctx.globalAlpha = 0.17;
+            }
+            drawIsoBadge(bctx, { x: drawX, y: drawY }, badge, now, cam.zoom);
+            if (badgeDimmed) {
+              bctx.restore();
+            }
+          }
+        };
+
         const renderActionChips = (actx: CanvasRenderingContext2D, outHits: HitRegion[]) => {
+          const placedChips: ScreenRect[] = [];
           for (const chip of actionChips) {
             const dimmedByTrace = activeTrace !== null && !isTraceNodeHighlighted(chip.node_id);
             if (dimmedByTrace) {
@@ -2092,7 +2195,42 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               chip.at.z + (isDragged ? 0.5 : 0)
             );
             const isHovered = hoveredIdRef.current === chip.id;
-            const poly = drawIsoActionChip(actx, pt, chip, isHovered, cam.zoom);
+            const isWtArrow = chip.action === "wt_nav_up" || chip.action === "wt_nav_down";
+            const fs = isWtArrow
+              ? Math.max(8.5, Math.min(13, 10.8 * cam.zoom))
+              : Math.max(7.8, Math.min(11, 9.4 * cam.zoom));
+            const chipFont = `700 ${fs}px ui-sans-serif, system-ui, sans-serif`;
+            const icon =
+              chip.action === "fs_unfold_all" ? "▾ " : chip.action === "fs_fold_all" ? "▸ " : "";
+            const tw = measureTextCached(actx, chipFont, `${icon}${chip.label}`);
+            const padX = isWtArrow ? 7.5 : cam.zoom < 0.5 ? 5.5 : 7;
+            const pw = isWtArrow ? Math.max(22, tw + padX * 2) : tw + padX * 2;
+            const ph = isWtArrow ? Math.max(18, fs + 8) : fs + (cam.zoom < 0.5 ? 6 : 8);
+
+            let drawX = pt.x;
+            const drawY = pt.y;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const cand: ScreenRect = {
+                left: drawX - pw * 0.5,
+                top: drawY - ph * 0.5,
+                right: drawX + pw * 0.5,
+                bottom: drawY + ph * 0.5,
+              };
+              const hit = placedChips.find((r) => rectsOverlap(cand, r, 4, 2));
+              if (!hit) break;
+              drawX =
+                chip.action === "fs_unfold_all"
+                  ? hit.left - pw * 0.5 - 5
+                  : hit.right + pw * 0.5 + 5;
+            }
+            placedChips.push({
+              left: drawX - pw * 0.5,
+              top: drawY - ph * 0.5,
+              right: drawX + pw * 0.5,
+              bottom: drawY + ph * 0.5,
+            });
+
+            const poly = drawIsoActionChip(actx, { x: drawX, y: drawY }, chip, isHovered, cam.zoom);
             if (dimmedByTrace) {
               actx.restore();
             }
@@ -2315,19 +2453,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               }
 
               // Non-pulsing badges
-              for (const badge of badges) {
-                if (badge.pulse) continue;
-                const badgeDimmed = activeTrace !== null && !isTraceNodeHighlighted(badge.node_id);
-                if (badgeDimmed) {
-                  sctx.save();
-                  sctx.globalAlpha = 0.17;
-                }
-                const pt = toScreen(badge.at.x, badge.at.y, badge.at.z);
-                drawIsoBadge(sctx, pt, badge, now, cam.zoom);
-                if (badgeDimmed) {
-                  sctx.restore();
-                }
-              }
+              renderIsoBadges(sctx, false);
 
               renderActionChips(sctx, staticHits);
             }
@@ -2661,26 +2787,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             renderOneModelTag(ctx, mt, hitRegions);
           }
 
-          for (const badge of badges) {
-            if (badge.pulse) continue;
-            const badgeDimmed = activeTrace !== null && !isTraceNodeHighlighted(badge.node_id);
-            if (badgeDimmed) {
-              ctx.save();
-              ctx.globalAlpha = 0.17;
-            }
-            const isDragged = activeDrag?.nodeId === badge.node_id;
-            const ox = isDragged ? dragIsoDelta.x : 0;
-            const oy = isDragged ? dragIsoDelta.y : 0;
-            const pt = toScreen(
-              badge.at.x + ox,
-              badge.at.y + oy,
-              badge.at.z + (isDragged ? 0.5 : 0)
-            );
-            drawIsoBadge(ctx, pt, badge, now, cam.zoom);
-            if (badgeDimmed) {
-              ctx.restore();
-            }
-          }
+          renderIsoBadges(ctx, false);
 
           renderActionChips(ctx, hitRegions);
         }
@@ -2856,26 +2963,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         }
 
         // Pulsing notification badges on top
-        for (const badge of badges) {
-          if (!badge.pulse) continue;
-          const badgeDimmed = activeTrace !== null && !isTraceNodeHighlighted(badge.node_id);
-          if (badgeDimmed) {
-            ctx.save();
-            ctx.globalAlpha = 0.17;
-          }
-          const isDragged = activeDrag?.nodeId === badge.node_id;
-          const ox = isDragged ? dragIsoDelta.x : 0;
-          const oy = isDragged ? dragIsoDelta.y : 0;
-          const pt = toScreen(
-            badge.at.x + ox,
-            badge.at.y + oy,
-            badge.at.z + (isDragged ? 0.5 : 0)
-          );
-          drawIsoBadge(ctx, pt, badge, now, cam.zoom);
-          if (badgeDimmed) {
-            ctx.restore();
-          }
-        }
+        renderIsoBadges(ctx, true);
 
         hitRegionsRef.current = hitRegions;
 
@@ -3015,7 +3103,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         const rect = el ? el.getBoundingClientRect() : { left: 0, top: 0 };
         const midX = (pts[0].x + pts[1].x) * 0.5 - rect.left;
         const midY = (pts[0].y + pts[1].y) * 0.5 - rect.top;
-        const nextZoom = Math.max(0.35, Math.min(2.4, pinch.startZoom * (dist / pinch.startDist)));
+        const nextZoom = Math.max(0.18, Math.min(2.4, pinch.startZoom * (dist / pinch.startDist)));
         const wx = (pinch.startMidX - pinch.startPanX) / pinch.startZoom;
         const wy = (pinch.startMidY - pinch.startPanY) / pinch.startZoom;
         cameraRef.current = {
@@ -3273,7 +3361,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       const my = e.clientY - rect.top;
 
       const factor = e.deltaY < 0 ? 1.1 : 0.91;
-      const nextZoom = Math.max(0.35, Math.min(2.4, cam.zoom * factor));
+      const nextZoom = Math.max(0.18, Math.min(2.4, cam.zoom * factor));
       const wx = (mx - cam.panX) / cam.zoom;
       const wy = (my - cam.panY) / cam.zoom;
       cameraRef.current = {
@@ -4679,39 +4767,233 @@ function drawRoutingArc(
   }
 }
 
+interface ScreenRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+interface ModelTagLayout {
+  anchor: Pt;
+  left: number;
+  top: number;
+  pw: number;
+  ph: number;
+  fs: number;
+  padX: number;
+  dotSpace: number;
+  modelText: string;
+  detailText: string;
+  modelW: number;
+}
+
+function rectsOverlap(a: ScreenRect, b: ScreenRect, padX = 4, padY = 3): boolean {
+  return (
+    a.left < b.right + padX &&
+    a.right + padX > b.left &&
+    a.top < b.bottom + padY &&
+    a.bottom + padY > b.top
+  );
+}
+
+/**
+ * Compact verbose ModelTag labels when zoomed out so wide multi-builder or host telemetry pills
+ * don't blanket adjacent bays; hovered tags and zoomed-in views (>= 0.72) always show full text.
+ */
+function formatModelTagText(
+  tag: Extract<RenderPrimitive, { kind: "model_tag" }>,
+  zoom: number,
+  isHovered: boolean
+): { modelText: string; detailText: string } {
+  const fullModel = tag.model_label;
+  const fullDetail = tag.detail ? ` · ${tag.detail}` : "";
+  if (isHovered || zoom >= 0.72) {
+    return { modelText: fullModel, detailText: fullDetail };
+  }
+
+  const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
+
+  let rawDetail = tag.detail ?? "";
+  if (tag.node_id.startsWith("fs:")) {
+    const atIdx = rawDetail.lastIndexOf(" @ ");
+    if (atIdx > 0) rawDetail = rawDetail.slice(0, atIdx).trim();
+  }
+
+  if (zoom < 0.42) {
+    const modelMax = tag.id.startsWith("pbuilder_model_tag_") ? 20 : 18;
+    const shortStatus =
+      tag.status === "calling"
+        ? "busy"
+        : tag.status === "failed"
+          ? "err"
+          : tag.status === "waiting"
+            ? "wait"
+            : "";
+    return {
+      modelText: clip(fullModel, modelMax),
+      detailText: shortStatus ? ` · ${shortStatus}` : "",
+    };
+  }
+
+  const modelMax = tag.id.startsWith("pbuilder_model_tag_") ? 26 : 24;
+  const detailMax = 20;
+  return {
+    modelText: clip(fullModel, modelMax),
+    detailText: rawDetail ? ` · ${clip(rawDetail, detailMax)}` : "",
+  };
+}
+
+function computeModelTagLayouts(
+  ctx: CanvasRenderingContext2D,
+  tags: Extract<RenderPrimitive, { kind: "model_tag" }>[],
+  getAnchor: (tag: Extract<RenderPrimitive, { kind: "model_tag" }>) => Pt,
+  hoveredId: string | null,
+  zoom: number
+): Map<string, ModelTagLayout> {
+  const layouts = new Map<string, ModelTagLayout>();
+  if (tags.length === 0) return layouts;
+
+  const fs = Math.max(8.0, Math.min(12, 11.0 * zoom));
+  const compact = zoom < 0.55;
+  const dotSpace = compact ? 11 : 13;
+  const padX = compact ? 6 : 8;
+  const ph = fs + (compact ? 6 : 9);
+  const stemH = Math.max(8, 13 * zoom);
+  const modelFont = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  const detailFont = `600 ${fs * 0.92}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+
+  const items = tags.map((tag) => {
+    const isHovered = hoveredId === tag.id;
+    const anchor = getAnchor(tag);
+    const { modelText, detailText } = formatModelTagText(tag, zoom, isHovered);
+    const modelW = measureTextCached(ctx, modelFont, modelText);
+    const detailW = detailText ? measureTextCached(ctx, detailFont, detailText) : 0;
+    const pw = dotSpace + modelW + detailW + padX * 2;
+    const priority = isHovered ? 0 : tag.status === "calling" ? 1 : tag.status === "failed" ? 2 : 3;
+    return { tag, anchor, modelText, detailText, modelW, pw, priority };
+  });
+
+  // Active/hovered tags claim their exact ideal spot first; remaining tags pack cleanly top-to-bottom.
+  items.sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (Math.abs(a.anchor.y - b.anchor.y) > 4) return a.anchor.y - b.anchor.y;
+    return a.anchor.x - b.anchor.x;
+  });
+
+  const placed: ScreenRect[] = [];
+  const maxLift = compact ? 54 : 68;
+
+  for (const item of items) {
+    const idealLeft = item.anchor.x - item.pw * 0.5;
+    const idealTop = item.anchor.y - stemH - ph;
+    let left = idealLeft;
+    let top = idealTop;
+
+    // 1. Lift straight up along the anchor stem to clear overlapping neighbor pills first.
+    let cleared = false;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const cand: ScreenRect = { left, top, right: left + item.pw, bottom: top + ph };
+      const blocker = placed.find((r) => rectsOverlap(cand, r, 4, 3));
+      if (!blocker) {
+        cleared = true;
+        break;
+      }
+      const nextTop = blocker.top - 4 - ph;
+      if (idealTop - nextTop <= maxLift) {
+        top = nextTop;
+      } else {
+        break;
+      }
+    }
+
+    // 2. If lifting straight up would stretch the stem too far, slide cleanly to the nearest clear side.
+    if (!cleared) {
+      top = idealTop;
+      for (const offset of [1, -1, 2, -2]) {
+        const candLeft = idealLeft + offset * (item.pw * 0.55 + 10);
+        const cand: ScreenRect = {
+          left: candLeft,
+          top,
+          right: candLeft + item.pw,
+          bottom: top + ph,
+        };
+        if (!placed.some((r) => rectsOverlap(cand, r, 4, 3))) {
+          left = candLeft;
+          cleared = true;
+          break;
+        }
+      }
+    }
+
+    placed.push({ left, top, right: left + item.pw, bottom: top + ph });
+    layouts.set(item.tag.id, {
+      anchor: item.anchor,
+      left,
+      top,
+      pw: item.pw,
+      ph,
+      fs,
+      padX,
+      dotSpace,
+      modelText: item.modelText,
+      detailText: item.detailText,
+      modelW: item.modelW,
+    });
+  }
+
+  return layouts;
+}
+
 function drawModelTag(
   ctx: CanvasRenderingContext2D,
   anchor: Pt,
   tag: Extract<RenderPrimitive, { kind: "model_tag" }>,
   now: number,
   zoom: number,
-  isHovered: boolean
+  isHovered: boolean,
+  precomputed?: ModelTagLayout
 ): Pt[] {
   const isCalling = tag.status === "calling";
   const isCompleted = tag.status === "completed";
   const isFailed = tag.status === "failed";
 
-  const fs = Math.max(9.5, Math.min(12, 10.5 * zoom));
-  const detailText = tag.detail ? ` · ${tag.detail}` : "";
+  const compact = zoom < 0.55;
+  const fs = precomputed?.fs ?? Math.max(8.0, Math.min(12, 11.0 * zoom));
+  const formatted = precomputed
+    ? { modelText: precomputed.modelText, detailText: precomputed.detailText }
+    : formatModelTagText(tag, zoom, isHovered);
+  const { modelText, detailText } = formatted;
 
   ctx.save();
   const modelFont = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
   const detailFont = `600 ${fs * 0.92}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-  const modelW = measureTextCached(ctx, modelFont, tag.model_label);
-  const detailW = detailText ? measureTextCached(ctx, detailFont, detailText) : 0;
+  const modelW = precomputed?.modelW ?? measureTextCached(ctx, modelFont, modelText);
+  const detailW = precomputed
+    ? 0
+    : detailText
+      ? measureTextCached(ctx, detailFont, detailText)
+      : 0;
 
-  const dotSpace = 13;
-  const padX = 8;
-  const pw = dotSpace + modelW + detailW + padX * 2;
-  const ph = fs + 9;
-  const stemH = Math.max(10, 13 * zoom);
-  const left = anchor.x - pw * 0.5;
-  const top = anchor.y - stemH - ph;
+  const dotSpace = precomputed?.dotSpace ?? (compact ? 11 : 13);
+  const padX = precomputed?.padX ?? (compact ? 6 : 8);
+  const pw = precomputed?.pw ?? dotSpace + modelW + detailW + padX * 2;
+  const ph = precomputed?.ph ?? fs + (compact ? 6 : 9);
+  const stemH = Math.max(8, 13 * zoom);
+  const left = precomputed?.left ?? anchor.x - pw * 0.5;
+  const top = precomputed?.top ?? anchor.y - stemH - ph;
 
-  // Vertical anchor stem connecting tag directly onto the distinct green Model Box
+  // Anchor stem connecting pill cleanly onto its building / reactor (vertical or neat leader elbow)
+  const pillAttachX = Math.max(left + 10, Math.min(left + pw - 10, anchor.x));
   ctx.beginPath();
   ctx.moveTo(anchor.x, anchor.y);
-  ctx.lineTo(anchor.x, top + ph);
+  if (Math.abs(pillAttachX - anchor.x) > 1.5) {
+    const midY = top + ph + Math.min(8, Math.max(4, (anchor.y - (top + ph)) * 0.35));
+    ctx.lineTo(anchor.x, midY);
+    ctx.lineTo(pillAttachX, top + ph);
+  } else {
+    ctx.lineTo(anchor.x, top + ph);
+  }
   ctx.strokeStyle = isCalling
     ? "#15803d"
     : isFailed
@@ -4756,10 +5038,10 @@ function drawModelTag(
   ctx.stroke();
 
   // Live status indicator dot
-  const dotX = left + padX + 4;
+  const dotX = left + padX + 3.5;
   const dotY = top + ph * 0.5;
   ctx.beginPath();
-  ctx.arc(dotX, dotY, isCalling ? 3.5 : 3.0, 0, Math.PI * 2);
+  ctx.arc(dotX, dotY, isCalling ? 3.2 : 2.7, 0, Math.PI * 2);
   ctx.fillStyle = isCalling
     ? "#bbf7d0"
     : isFailed
@@ -4774,7 +5056,7 @@ function drawModelTag(
   ctx.textAlign = "left";
   ctx.font = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
   ctx.fillStyle = isCalling ? "#ffffff" : isFailed ? "#991b1b" : "#0f172a";
-  ctx.fillText(tag.model_label, left + padX + dotSpace, dotY + 0.5);
+  ctx.fillText(modelText, left + padX + dotSpace, dotY + 0.5);
 
   if (detailText) {
     ctx.font = `600 ${fs * 0.92}px ui-monospace, SFMono-Regular, Menlo, monospace`;
@@ -5072,17 +5354,17 @@ function drawIsoActionChip(
 ): Pt[] {
   const isWtArrow = chip.action === "wt_nav_up" || chip.action === "wt_nav_down";
   const fs = isWtArrow
-    ? Math.max(9.5, Math.min(13, 10.8 * zoom))
-    : Math.max(8.5, Math.min(11, 9.4 * zoom));
+    ? Math.max(8.5, Math.min(13, 10.8 * zoom))
+    : Math.max(7.8, Math.min(11, 9.4 * zoom));
   ctx.save();
   const chipFont = `700 ${fs}px ui-sans-serif, system-ui, sans-serif`;
   const icon = chip.action === "fs_unfold_all" ? "▾ " : chip.action === "fs_fold_all" ? "▸ " : "";
   const fullLabel = `${icon}${chip.label}`;
   const tw = measureTextCached(ctx, chipFont, fullLabel);
   ctx.font = chipFont;
-  const padX = isWtArrow ? 7.5 : 7;
-  const pw = isWtArrow ? Math.max(24, tw + padX * 2) : tw + padX * 2;
-  const ph = isWtArrow ? Math.max(20, fs + 9) : fs + 8;
+  const padX = isWtArrow ? 7.5 : zoom < 0.5 ? 5.5 : 7;
+  const pw = isWtArrow ? Math.max(22, tw + padX * 2) : tw + padX * 2;
+  const ph = isWtArrow ? Math.max(18, fs + 8) : fs + (zoom < 0.5 ? 6 : 8);
   const left = anchor.x - pw * 0.5;
   const top = anchor.y - ph * 0.5;
 
@@ -5120,14 +5402,14 @@ function drawIsoBadge(
   now: number,
   zoom: number
 ) {
-  const fs = Math.max(8, Math.min(10.5, 8.8 * zoom));
+  const fs = Math.max(7.4, Math.min(10.5, 9.2 * zoom));
   ctx.save();
   const badgeFont = `800 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
   const tw = measureTextCached(ctx, badgeFont, badge.text);
   ctx.font = badgeFont;
-  const padX = 5.5;
+  const padX = zoom < 0.5 ? 4.5 : 5.5;
   const pw = tw + padX * 2;
-  const ph = fs + 6;
+  const ph = fs + (zoom < 0.5 ? 4.5 : 6);
   const left = anchor.x - pw * 0.5;
   const top = anchor.y - ph * 0.5;
 

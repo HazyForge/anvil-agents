@@ -1640,13 +1640,13 @@ fn grouped_objects_track_true_aggregate_bounds_and_new_spawns_never_start_overla
         }
     }
 
-    // 3. Now test dragging a core building (`global`) right onto `project:0`'s default slot (48, 2)
+    // 3. Now test dragging a core building (`global`) right onto `project:0`'s default slot
     //    BEFORE any project exists — newly spawned `project:0` MUST NOT overlap the dragged `global`!
     engine.reset_state();
-    let global_before = *engine.node_anchors().get("global").unwrap(); // (48, -17)
-    // Move `global` from (48, -17) down to (48, 2) (dy = +19 cells)
+    let global_before = *engine.node_anchors().get("global").unwrap();
+    let default_p0 = anvil_iso::preferred_project_slot(0);
     let from_s = global_before.project_from(anvil_iso::WORLD_ORIGIN);
-    let to_s = anvil_iso::IsoCoord::new(48.0, 2.0, 0.0).project_from(anvil_iso::WORLD_ORIGIN);
+    let to_s = default_p0.project_from(anvil_iso::WORLD_ORIGIN);
     engine.snap_node_delta("global", to_s.x - from_s.x, to_s.y - from_s.y);
 
     iso_emit!(
@@ -5966,4 +5966,310 @@ fn durable_replay_consumes_bursts_and_evicts_bypassed_crate_messages() {
     let tokens = engine.telemetry().run_tokens;
     assert_eq!(tokens.total.input_tokens, 1100);
     assert_eq!(tokens.total.output_tokens, 310);
+}
+
+#[test]
+fn compound_spacing_engine_keeps_six_multi_node_multi_builder_projects_and_core_deck_well_spaced() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+
+    // 1. Live 2-node cluster + 4 starter composable contexts + 3 shared agents
+    engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
+        attached: true,
+        role: "leader".into(),
+        term: 5,
+        node_id: "node-ubuntu".into(),
+        node_label: "ubuntu-wsl".into(),
+        mesh_provider: "static".into(),
+        self_os: "linux".into(),
+        self_environment: "wsl".into(),
+        self_harnesses: vec!["agy".into(), "claude".into(), "codex".into(), "pi".into()],
+        peers: vec![anvil_iso::DaemonPeerViz {
+            node_id: "node-arch".into(),
+            label: "archlinux".into(),
+            role: "follower".into(),
+            online: true,
+            os: "linux".into(),
+            environment: "archlinux".into(),
+            harnesses: vec!["claude".into(), "codex".into(), "pi".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    engine.set_composable_contexts(anvil_tools::starter_context_templates());
+    for (aid, aname) in [
+        ("drift-watch", "Drift Watch"),
+        ("grill-me-scout", "Grill-Me Scout"),
+        ("web-research", "Web Research"),
+    ] {
+        engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
+            project_id: "*".into(),
+            profile_id: aid.into(),
+            profile_name: aname.into(),
+            enabled: true,
+            action: "upserted".into(),
+            has_stack_drained_listener: false,
+            has_agent_settled_listener: false,
+            timer_interval_secs: None,
+            description: format!("Shared agent {aname}"),
+            access: "read_only".into(),
+            skills: vec![],
+            process_contexts: vec![],
+            allowed_tools: vec![],
+            model: None,
+        });
+    }
+
+    // 2. Register 6 realistic projects FIRST (before files/builders arrive — simulating real startup!)
+    let proj_defs = [
+        ("hazy-trade", "HazyTrade", 2usize, 2usize, 40usize),
+        ("metric-vault", "MetricVault", 1, 1, 0),
+        ("scout", "HazyForge Scout", 1, 1, 40),
+        ("anvil-agents", "Anvil Agents", 1, 3, 40),
+        ("wishlist", "Wishlist Site", 1, 2, 40),
+        ("world-economy", "World Economy", 2, 5, 40),
+    ];
+    for (pid, name, _, _, _) in proj_defs {
+        iso_emit!(
+            engine,
+            ProjectUpserted {
+                project_id: pid.into(),
+                name: name.into(),
+                summary: format!("Project {name}"),
+                default_agent: "codex".into(),
+            }
+        );
+    }
+
+    // 3. Stream workspaces, replicas, multiple builders (up to 5 on world-economy!), and 40-file trees
+    let harnesses = ["master", "codex", "claude", "agy", "pi"];
+    for (pid, _, node_count, builder_count, file_count) in proj_defs {
+        let nodes_for_proj: &[&str] = if node_count >= 2 {
+            &["node-ubuntu", "node-arch"]
+        } else {
+            &["node-ubuntu"]
+        };
+        for &wid in nodes_for_proj {
+            iso_emit!(
+                engine,
+                ProjectPropertiesUpdated {
+                    project_id: pid.into(),
+                    git_repo_state: "acquired".into(),
+                    worker_id: wid.into(),
+                    workspace_path: Some(format!("/ws/{wid}/{pid}")),
+                    verified_git: true,
+                    preferred_harness: "codex".into(),
+                    preferred_model: "gpt-6.3-astra".into(),
+                    builder_paused: false,
+                    desired_worktree_limit: 3,
+                }
+            );
+            if file_count > 0 {
+                let mut entries = vec![anvil_iso::FsTreeEntryViz {
+                    path: "src".into(),
+                    is_dir: true,
+                    status: "modified".into(),
+                    added_lines: 0,
+                    removed_lines: 0,
+                }];
+                for i in 0..file_count {
+                    entries.push(anvil_iso::FsTreeEntryViz {
+                        path: format!("src/mod_{i}/file_{i}.rs"),
+                        is_dir: false,
+                        status: if i % 3 == 0 { "modified".into() } else { "clean".into() },
+                        added_lines: (i as u32) % 10,
+                        removed_lines: 1,
+                    });
+                }
+                iso_emit!(
+                    engine,
+                    WorkspaceTreeSnapshot {
+                        project_id: pid.into(),
+                        worker_id: Some(wid.into()),
+                        workspace_path: format!("/ws/{wid}/{pid}"),
+                        entries: entries,
+                    }
+                );
+            }
+        }
+        for bidx in 0..builder_count {
+            let h = harnesses[bidx];
+            iso_emit!(
+                engine,
+                BuilderThreadUpdated {
+                    project_id: pid.into(),
+                    thread_id: format!("tid-{pid}-{h}"),
+                    worker_id: "node-ubuntu".into(),
+                    harness: h.into(),
+                    model: "gpt-6.3-astra".into(),
+                    requested_model: None,
+                    effective_access: None,
+                    effective_sandbox: None,
+                    ownership: "managed".into(),
+                    status: if bidx == 0 { "busy".into() } else { "idle".into() },
+                    active_tool: None,
+                    active_turn_id: None,
+                    backoff_reason: None,
+                    backoff_attempt: None,
+                    backoff_max_attempts: None,
+                    backoff_next_retry_at: None,
+                    paired_state: None,
+                    rolling_summary: String::new(),
+                }
+            );
+        }
+    }
+
+    let assert_all_well_spaced = |scene: &anvil_iso::RenderScene, label: &str, min_gap: f64| {
+        for i in 0..scene.nodes.len() {
+            for j in (i + 1)..scene.nodes.len() {
+                let a = &scene.nodes[i];
+                let b = &scene.nodes[j];
+                assert!(
+                    !a.bounds.intersects_xy(&b.bounds, min_gap),
+                    "[{label}] `{}` ({:?}) and `{}` ({:?}) violate min_gap={min_gap}",
+                    a.node_id,
+                    a.bounds,
+                    b.node_id,
+                    b.bounds
+                );
+            }
+        }
+    };
+
+    let scene = engine.render_scene();
+    assert_all_well_spaced(&scene, "full-6-project-unfolded", 6.0);
+
+    // 4. Verify every project's node island(s) sit directly east of their parent project (cohesive compounds!)
+    for (pidx, (pid, _, node_count, _, _)) in proj_defs.iter().enumerate() {
+        let pnode = scene
+            .nodes
+            .iter()
+            .find(|n| n.node_id == format!("project:{pidx}"))
+            .unwrap_or_else(|| panic!("missing project:{pidx}"));
+        let u_island = scene
+            .nodes
+            .iter()
+            .find(|n| n.node_id == format!("fs:{pid}@node-ubuntu"))
+            .unwrap_or_else(|| panic!("missing ubuntu island for {pid}"));
+        assert!(
+            u_island.anchor.x >= pnode.anchor.x + 16.0 + anvil_iso::PROJECT_TO_ISLAND_GAP - 0.1,
+            "{pid}: primary island ({:?}) must sit directly east of parent project ({:?})",
+            u_island.anchor,
+            pnode.anchor
+        );
+        assert!(
+            (u_island.anchor.y - pnode.anchor.y).abs() <= 4.0,
+            "{pid}: primary island ({:?}) must stay vertically aligned with parent project ({:?})",
+            u_island.anchor,
+            pnode.anchor
+        );
+        if *node_count >= 2 {
+            let a_island = scene
+                .nodes
+                .iter()
+                .find(|n| n.node_id == format!("fs:{pid}@node-arch"))
+                .unwrap_or_else(|| panic!("missing arch island for {pid}"));
+            assert!(
+                a_island.anchor.x >= u_island.bounds.max_x + anvil_iso::SIBLING_ISLAND_GAP - 0.1,
+                "{pid}: replica island ({:?}) must sit directly east of primary island ({:?})",
+                a_island.anchor,
+                u_island.bounds
+            );
+            assert!(
+                (a_island.anchor.y - u_island.anchor.y).abs() <= 1.0,
+                "{pid}: sibling islands must share row alignment"
+            );
+        }
+    }
+
+    // 5. Verify ALL belts across the full 6-project multi-node campus are 100% planar (0 crossings)!
+    for prim in &scene.primitives {
+        if let anvil_iso::RenderPrimitive::BeltRun { id, waypoints, .. } = prim {
+            assert!(
+                waypoints.iter().all(|w| w.z <= 0.1),
+                "belt `{id}` unexpectedly required a crossing bridge: {waypoints:?}"
+            );
+        }
+    }
+
+    // 6. Folding Row 0 (`hazy-trade` on both nodes) smoothly tightens Row 1 (`scout`) upward;
+    //    unfolding restores generous non-overlapping spacing!
+    let scout_y_unfolded = scene
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "project:2")
+        .unwrap()
+        .anchor
+        .y;
+    engine.set_fs_fold_all_for("hazy-trade", Some("node-ubuntu"), true);
+    engine.set_fs_fold_all_for("hazy-trade", Some("node-arch"), true);
+    let folded_scene = engine.render_scene();
+    assert_all_well_spaced(&folded_scene, "after-fold-row0", 6.0);
+    let scout_y_folded = folded_scene
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "project:2")
+        .unwrap()
+        .anchor
+        .y;
+    assert!(
+        scout_y_folded < scout_y_unfolded - 20.0,
+        "folding Row 0 should pull Row 1 upward cleanly (unfolded={scout_y_unfolded}, folded={scout_y_folded})"
+    );
+    engine.set_fs_fold_all_for("hazy-trade", Some("node-ubuntu"), false);
+    engine.set_fs_fold_all_for("hazy-trade", Some("node-arch"), false);
+    let refolded_scene = engine.render_scene();
+    assert_all_well_spaced(&refolded_scene, "after-unfold-row0", 6.0);
+
+    // 7. Toggling `show_fs_tree` OFF & ON keeps zero overlap
+    engine.set_show_fs_tree(false);
+    assert_all_well_spaced(&engine.render_scene(), "fs-tree-off", 6.0);
+    engine.set_show_fs_tree(true);
+    assert_all_well_spaced(&engine.render_scene(), "fs-tree-on", 6.0);
+
+    // 8. Focusing a single project brings it cleanly to the front of the project zone (keeping its
+    //    wide 5-builder west bridge completely clear of System Ops); Show All restores all 6 cleanly.
+    engine.focus_only_project("world-economy");
+    let solo = engine.render_scene();
+    assert_all_well_spaced(&solo, "solo-world-economy", 6.0);
+    let we_solo = solo.nodes.iter().find(|n| n.node_id == "project:5").unwrap();
+    assert!(
+        we_solo.bounds.min_x >= 55.5
+            && we_solo.bounds.min_x <= 58.0
+            && (we_solo.anchor.y - 14.0).abs() < 1e-3,
+        "solo focused project should compact cleanly to the front of the project zone while keeping its west bridge clear, got anchor={:?} bounds={:?}",
+        we_solo.anchor,
+        we_solo.bounds
+    );
+    engine.show_all_projects();
+    assert_all_well_spaced(&engine.render_scene(), "show-all-restored", 6.0);
+
+    // 9. Adding 5 cluster peers widens `cluster_mesh` eastward and slides `goal_director` & `human_trier` clear!
+    engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
+        attached: true,
+        role: "leader".into(),
+        term: 5,
+        node_id: "node-ubuntu".into(),
+        node_label: "ubuntu-wsl".into(),
+        mesh_provider: "static".into(),
+        self_os: "linux".into(),
+        self_environment: "wsl".into(),
+        peers: (1..=5)
+            .map(|i| anvil_iso::DaemonPeerViz {
+                node_id: format!("node-peer-{i}"),
+                label: format!("peer-{i}"),
+                role: "follower".into(),
+                online: true,
+                os: "linux".into(),
+                environment: "linux".into(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }));
+    assert_all_well_spaced(&engine.render_scene(), "wide-6-node-cluster-mesh", 6.0);
+
+    // 10. `reset_layout()` preserves full zero-overlap compound cohesion
+    engine.reset_layout();
+    assert_all_well_spaced(&engine.render_scene(), "after-reset-layout", 6.0);
 }

@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use anvil_tools::CompositionRole;
 
 use crate::floor_layout::{
-    MAX_VISIBLE_WORKTREES, NODE_ISLAND_HEADER_H, NODE_ISLAND_PAD_X, NODE_ISLAND_STANDBY_WORKER_D,
-    NODE_ISLAND_WORKER_GAP, WT_BOARD_GAP, fs_tree_plinth_dimensions_for, node_island_dimensions,
+    FS_TREE_ROW_PITCH, MAX_VISIBLE_WORKTREES, MULTI_BUILDER_BAY_GAP, MULTI_BUILDER_BAY_W,
+    NODE_ISLAND_HEADER_H, NODE_ISLAND_PAD_X, NODE_ISLAND_STANDBY_WORKER_D, NODE_ISLAND_WORKER_GAP,
+    WT_BOARD_GAP, fs_tree_plinth_dimensions_for, node_island_dimensions,
     node_worker_strip_dimensions, worktree_board_dimensions_for,
 };
 use crate::grid::IsoCoord;
@@ -642,7 +643,7 @@ impl IsoSceneEngine {
         // D1. Either Coupled Subordinate Reactor Tower (when `harness == "master"`, visually showing
         //     Master + Subordinate working together inside one native bay!) OR standard Role/Scope Module.
         let (scope_x, scope_y, scope_w, scope_d): (f64, f64, f64, f64) = if multi_bay {
-            (bay_x + 4.35, bay_y + 0.40, 3.9, 1.7)
+            (bay_x + 4.35, bay_y + 0.40, (bay_w - 4.9).clamp(3.6, 4.4), 1.7)
         } else {
             (bay_x + 4.7, bay_y + 0.55, 4.1, 2.65)
         };
@@ -899,7 +900,7 @@ impl IsoSceneEngine {
 
         // D2. Git Workspace / Worktree Dock Module
         let (ws_x, ws_y, ws_w, ws_d) = if multi_bay {
-            (bay_x + 4.35, bay_y + 2.40, 3.9, 1.65)
+            (bay_x + 4.35, bay_y + 2.40, (bay_w - 4.9).clamp(3.6, 4.4), 1.65)
         } else {
             (bay_x + 9.4, bay_y + 0.55, 4.2, 2.65)
         };
@@ -1296,7 +1297,11 @@ impl IsoSceneEngine {
             primitives.push(RenderPrimitive::IsoBadge {
                 id: format!("node_plat_cap_badge_{id_suffix}"),
                 node_id: fs_node_id.clone(),
-                at: IsoCoord::new(island_cell.x + total_w * 0.42, island_cell.y + 1.15, 1.32),
+                at: IsoCoord::new(
+                    island_cell.x + (total_w * 0.34).clamp(4.8, (total_w - 6.8).max(4.8)),
+                    island_cell.y + 1.05,
+                    1.32,
+                ),
                 text: parts.join(" · "),
                 bg: cap_bg.into(),
                 fg: cap_fg.into(),
@@ -1315,7 +1320,7 @@ impl IsoSceneEngine {
         primitives.push(RenderPrimitive::IsoBadge {
             id: format!("node_plat_badge_{id_suffix}"),
             node_id: fs_node_id.clone(),
-            at: IsoCoord::new(island_cell.x + total_w - 2.6, island_cell.y + 1.1, 1.32),
+            at: IsoCoord::new(island_cell.x + total_w - 2.3, island_cell.y + 1.35, 1.32),
             text: role_pill.to_string(),
             bg: badge_bg.into(),
             fg: "#ffffff".into(),
@@ -1377,8 +1382,12 @@ impl IsoSceneEngine {
             });
         } else {
             let multi_on_node = node_slots.len() >= 2;
-            let bay_w = if multi_on_node { 8.8 } else { 14.4 };
-            let bay_gap = 1.6;
+            let bay_w = if multi_on_node {
+                MULTI_BUILDER_BAY_W
+            } else {
+                14.4
+            };
+            let bay_gap = MULTI_BUILDER_BAY_GAP;
             for (local_idx, slot) in node_slots.iter().enumerate() {
                 let global_slot_idx = all_builder_slots
                     .iter()
@@ -1494,7 +1503,7 @@ impl IsoSceneEngine {
         } else {
             fs_x
         };
-        let row_pitch = 1.48;
+        let row_pitch = FS_TREE_ROW_PITCH;
 
         // Build visible hierarchical rows respecting this island's folded directories
         let mut visible: Vec<VisibleFsRow<'_>> = Vec::new();
@@ -2008,7 +2017,7 @@ impl IsoSceneEngine {
         primitives.push(RenderPrimitive::IsoActionChip {
             id: format!("fs_btn_unfold_{id_suffix}"),
             node_id: fs_node_id.clone(),
-            at: IsoCoord::new(tree_origin_x + plinth_w - 5.4, fs_y + 1.05, fs_base_z + 0.82),
+            at: IsoCoord::new(tree_origin_x + plinth_w - 6.8, fs_y + 1.05, fs_base_z + 0.82),
             label: "Unfold All".into(),
             action: "fs_unfold_all".into(),
             project_id: proj.id.clone(),
@@ -2020,7 +2029,7 @@ impl IsoSceneEngine {
         primitives.push(RenderPrimitive::IsoActionChip {
             id: format!("fs_btn_fold_{id_suffix}"),
             node_id: fs_node_id.clone(),
-            at: IsoCoord::new(tree_origin_x + plinth_w - 1.65, fs_y + 1.05, fs_base_z + 0.82),
+            at: IsoCoord::new(tree_origin_x + plinth_w - 1.8, fs_y + 1.05, fs_base_z + 0.82),
             label: "Fold All".into(),
             action: "fs_fold_all".into(),
             project_id: proj.id.clone(),

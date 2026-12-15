@@ -26,39 +26,98 @@ pub const MAX_VISIBLE_WORKTREES: usize = 5;
 /// Isometric width (along `+x`) of the 3D Worktrees Board attached to the west edge of a Node Island.
 pub const WT_BOARD_W: f64 = 10.8;
 /// Bridge channel width between the 3D Worktrees Board and the staged FS Tree plinth.
-pub const WT_BOARD_GAP: f64 = 1.6;
+pub const WT_BOARD_GAP: f64 = 2.4;
+/// Vertical row pitch (along `+y`) between consecutive rows in the staged isometric FS Tree.
+pub const FS_TREE_ROW_PITCH: f64 = 1.56;
 /// Header rail height (along `+y`) at the north edge of every Per-Node Platform Island.
 pub const NODE_ISLAND_HEADER_H: f64 = 2.85;
 /// Gap between the Node Platform header and the mounted Worker / Builder Bay strip.
-pub const NODE_ISLAND_WORKER_GAP: f64 = 0.85;
+pub const NODE_ISLAND_WORKER_GAP: f64 = 1.65;
 /// Depth (along `+y`) of an active Builder Bay row mounted on a Node Platform Island.
 pub const NODE_ISLAND_ACTIVE_WORKER_D: f64 = 5.15;
 /// Depth (along `+y`) of a slim standby worker pad when a node has no active builder slots yet.
 pub const NODE_ISLAND_STANDBY_WORKER_D: f64 = 2.25;
+/// Isometric width (along `+x`) of each Builder Bay when 2+ builders share a Node Platform Island.
+pub const MULTI_BUILDER_BAY_W: f64 = 9.2;
+/// Aisle gap (along `+x`) between sibling Builder Bays mounted on the same Node Platform Island.
+pub const MULTI_BUILDER_BAY_GAP: f64 = 2.6;
 /// Gap between the mounted Worker strip and the Worktrees + Filesystem Tree wing below it.
-pub const NODE_ISLAND_FS_GAP: f64 = 0.85;
+pub const NODE_ISLAND_FS_GAP: f64 = 1.85;
 /// Horizontal outer deck trim padding on left & right of a Node Platform Island.
-pub const NODE_ISLAND_PAD_X: f64 = 0.70;
+pub const NODE_ISLAND_PAD_X: f64 = 1.15;
 /// South edge outer deck trim padding of a Node Platform Island.
-pub const NODE_ISLAND_PAD_BOTTOM: f64 = 0.75;
+pub const NODE_ISLAND_PAD_BOTTOM: f64 = 1.15;
 /// Isometric width (along `+x`) of one Shared Agent Mini LLM Factory bay on `agent_hall`.
 pub const AGENT_BAY_W: f64 = 10.6;
 /// Generous aisle gap between side-by-side Shared Agent Mini LLM Factory bays.
-pub const AGENT_BAY_GAP: f64 = 3.8;
+pub const AGENT_BAY_GAP: f64 = 5.0;
 /// Total depth (along `+y`) of the Shared Agent Hall (includes front nameplate marquee apron).
 pub const AGENT_FLOOR_D: f64 = 14.8;
 /// Isometric width (along `+x`) of one Cluster Mesh machine bay (`ubuntu-wsl`, `archlinux`, etc.).
 pub const CLUSTER_NODE_BAY_W: f64 = 11.6;
-/// Gap between side-by-side machine bays on the Cluster Mesh floor pad.
-pub const CLUSTER_NODE_BAY_GAP: f64 = 3.0;
+/// Generous gap between side-by-side machine bays on the Cluster Mesh floor pad so host tags & badges breathe.
+pub const CLUSTER_NODE_BAY_GAP: f64 = 5.2;
 /// Total depth (along `+y`) of the Cluster Mesh floor pad (including north roadside banner + harness apron).
-pub const CLUSTER_MESH_D: f64 = 11.6;
+pub const CLUSTER_MESH_D: f64 = 12.2;
 /// Isometric width (along `+x`) of one Composable Context slab on `contexts_hub`.
 pub const CONTEXT_SLAB_W: f64 = 4.6;
 /// Gap between side-by-side Composable Context slabs on `contexts_hub`.
-pub const CONTEXT_SLAB_GAP: f64 = 1.2;
+pub const CONTEXT_SLAB_GAP: f64 = 1.8;
 /// Total depth (along `+y`) of the Composable Contexts Deck (`contexts_hub`).
 pub const CONTEXTS_HUB_D: f64 = 6.4;
+
+/// Canonical origin `(x, y)` of the Project Factory zone (east of Splitter / System Ops Gate,
+/// south of Global Context / Scheduler / Agent Hall with wide boulevard clearance).
+pub const PROJECT_ZONE_ORIGIN_X: f64 = 58.0;
+pub const PROJECT_ZONE_ORIGIN_Y: f64 = 14.0;
+/// Bridge corridor width between a Leader Project mat's east edge and its first Node Platform Island.
+pub const PROJECT_TO_ISLAND_GAP: f64 = 7.5;
+/// Sync-conduit aisle width between sibling Node Platform Islands belonging to the same project.
+pub const SIBLING_ISLAND_GAP: f64 = 8.5;
+/// Vertical offset (along `+y`) of a project's Node Platform Islands relative to its parent project anchor.
+pub const NODE_ISLAND_OFFSET_Y: f64 = 2.0;
+/// Avenue width (along `+x`) between adjacent project compounds sharing a horizontal row.
+pub const COMPOUND_COL_GAP: f64 = 14.0;
+/// Boulevard height (along `+y`) between consecutive rows of project compounds.
+pub const COMPOUND_ROW_GAP: f64 = 14.0;
+/// Minimum clearance (in iso cells) preserved by [`FloorPlacer`] around obstacles and dragged nodes.
+pub const FLOOR_COLLISION_GAP: f64 = 7.0;
+/// Minimum clearance (in iso cells) when dynamic north-deck stations widen eastward toward neighbor stations.
+pub const CORE_OVERFLOW_GAP: f64 = 10.0;
+
+/// Single-source-of-truth default floor anchor for every core static station.
+pub fn default_core_anchor(node_id: &str) -> IsoCoord {
+    match node_id {
+        "history" => IsoCoord::new(-22.0, 0.0, 0.0),
+        "belt" => IsoCoord::new(12.0, 0.0, 0.0),
+        "router_splitter" => IsoCoord::new(34.0, 6.0, 0.0),
+        "outbound_bus" => IsoCoord::new(8.0, -34.0, 0.0),
+        "cluster_mesh" => IsoCoord::new(40.0, -64.0, 0.0),
+        "contexts_hub" => IsoCoord::new(54.0, -38.0, 0.0),
+        "global" => IsoCoord::new(54.0, -20.0, 0.0),
+        "scheduler" => IsoCoord::new(80.0, -20.0, 0.0),
+        "agent_hall" => IsoCoord::new(104.0, -22.0, 0.0),
+        "goal_director" => IsoCoord::new(104.0, -50.0, 0.0),
+        "human_trier" => IsoCoord::new(128.0, -50.0, 0.0),
+        "fluff_bin" => IsoCoord::new(-14.0, 18.0, 0.0),
+        "lane_unsure" => IsoCoord::new(-14.0, 36.0, 0.0),
+        "lane_q" => IsoCoord::new(8.0, 26.0, 0.0),
+        "lane_ops" => IsoCoord::new(30.0, 28.0, 0.0),
+        _ => IsoCoord::new(0.0, 0.0, 0.0),
+    }
+}
+
+/// Choose how many project compounds share each horizontal row so the isometric diamond stays
+/// balanced and spatially stable without collapsing into a narrow vertical column.
+pub const fn compound_columns_for_count(visible_count: usize) -> usize {
+    if visible_count <= 1 {
+        1
+    } else if visible_count <= 6 {
+        2
+    } else {
+        3
+    }
+}
 
 /// Compute the 3D bounding box of a single structural primitive, returning `(node_id, bounds)`.
 /// Cross-node edges (`Connector`, `BeltRun`, `ConveyorParcel`, `FileEditBeam`) and floating HUD
@@ -240,27 +299,46 @@ pub fn core_group_local_bounds(node_id: &str) -> IsoBounds {
         // Human Trier QA station (14.4 x 14.2 + 3-row 11-tool Human QA Board)
         "human_trier" => IsoBounds::new(0.0, -0.9, 0.0, 14.4, 14.2, 4.6),
         // Shared Read-Only Agent Hall (minimum 2-bay width; grows dynamically with registered shared agents)
-        "agent_hall" => IsoBounds::new(0.0, 0.0, 0.0, 27.0, AGENT_FLOOR_D, 5.4),
+        "agent_hall" => IsoBounds::new(0.0, 0.0, 0.0, 28.2, AGENT_FLOOR_D, 5.4),
         // Live Cluster Mesh floor pad (Leader + connected peer machines like archlinux)
-        "cluster_mesh" => IsoBounds::new(0.0, -1.2, 0.0, 28.2, CLUSTER_MESH_D + 1.2, 5.4),
+        "cluster_mesh" => IsoBounds::new(0.0, -1.2, 0.0, 30.4, CLUSTER_MESH_D, 5.4),
         // Composable Contexts & Standing Laws Deck (connects via overhead ContextWires to harnesses)
-        "contexts_hub" => IsoBounds::new(0.0, -0.9, 0.0, 15.0, CONTEXTS_HUB_D + 0.9, 4.4),
+        "contexts_hub" => IsoBounds::new(0.0, -0.9, 0.0, 15.0, CONTEXTS_HUB_D, 4.4),
         _ => IsoBounds::new(0.0, 0.0, 0.0, 12.0, 10.0, 3.0),
     }
 }
 
-/// True aggregate local bounds (relative to `project:{idx}` anchor), including the protruding
-/// west conveyor input dock (`p_in_dock_*` at `x = -2.1`), north Courier Docking Pad (`y = -2.6`),
-/// project pad, tool deck, and Leader 3-Party Protocol Bridge (workers live on Node Platform Islands).
+/// True aggregate local bounds (relative to `project:{idx}` anchor) for a single-slot project,
+/// including the protruding west conveyor input dock (`p_in_dock_*` at `x = -2.1`), north Courier
+/// Docking Pad (`y = -2.6`), project pad, tool deck, and Leader 3-Party Protocol Bridge.
 pub const fn project_group_local_bounds() -> IsoBounds {
     IsoBounds::new(-2.1, -2.6, 0.0, 16.0, 27.0, 5.5)
 }
 
-/// Preferred default slot coordinate for project index `pidx` before collision resolution.
+/// True aggregate local bounds (relative to `project:{idx}` anchor) accounting for multi-builder
+/// Protocol Bridge manifold expansion westward (`min_x = min(-2.1, 15.6 - bridge_total_w)`).
+pub fn project_group_local_bounds_for(builder_slot_count: usize) -> IsoBounds {
+    let min_x = if builder_slot_count <= 1 {
+        -2.1
+    } else {
+        let bay_w = 8.8;
+        let gap = 1.6;
+        let total_w =
+            (builder_slot_count as f64) * bay_w + ((builder_slot_count - 1) as f64) * gap;
+        (-2.1_f64).min(15.6 - total_w)
+    };
+    IsoBounds::new(min_x, -2.6, 0.0, 16.0, 27.0, 5.5)
+}
+
+/// Preferred default slot coordinate for project index `pidx` before dynamic compound reflow / collision resolution.
 pub fn preferred_project_slot(pidx: usize) -> IsoCoord {
-    let col = (pidx / 2) as f64;
-    let row = (pidx % 2) as f64;
-    IsoCoord::new(48.0 + col * 36.0, 2.0 + row * 35.0, 0.0)
+    let col = (pidx % 2) as f64;
+    let row = (pidx / 2) as f64;
+    IsoCoord::new(
+        PROJECT_ZONE_ORIGIN_X + col * 54.0,
+        PROJECT_ZONE_ORIGIN_Y + row * 48.0,
+        0.0,
+    )
 }
 
 /// Dimensions `(worker_w, worker_d)` of the Worker / Builder Bay strip on a Node Platform Island.
@@ -270,10 +348,8 @@ pub fn node_worker_strip_dimensions(worker_slot_count: usize) -> (f64, f64) {
     } else if worker_slot_count == 1 {
         (14.4, NODE_ISLAND_ACTIVE_WORKER_D)
     } else {
-        let bay_w = 8.8;
-        let gap = 1.6;
-        let total_w =
-            (worker_slot_count as f64) * bay_w + ((worker_slot_count - 1) as f64) * gap;
+        let total_w = (worker_slot_count as f64) * MULTI_BUILDER_BAY_W
+            + ((worker_slot_count - 1) as f64) * MULTI_BUILDER_BAY_GAP;
         (total_w, NODE_ISLAND_ACTIVE_WORKER_D)
     }
 }
@@ -319,9 +395,8 @@ pub fn fs_tree_plinth_dimensions_for(
     }
 
     let clamped_depth = max_depth.clamp(1, 5);
-    let plinth_w = (11.2 + (clamped_depth as f64) * 1.45).clamp(13.0, 19.0);
-    let row_pitch = 1.48;
-    let plinth_d = (3.4 + (visible_count as f64) * row_pitch).max(6.2);
+    let plinth_w = (11.8 + (clamped_depth as f64) * 1.45).clamp(14.5, 20.5);
+    let plinth_d = (3.6 + (visible_count as f64) * FS_TREE_ROW_PITCH).max(6.4);
     (plinth_w, plinth_d)
 }
 
@@ -420,9 +495,8 @@ pub fn fs_tree_plinth_dimensions(
     }
 
     let clamped_depth = max_depth.clamp(1, 5);
-    let plinth_w = (11.2 + (clamped_depth as f64) * 1.45).clamp(13.0, 19.0);
-    let row_pitch = 1.48;
-    let plinth_d = (3.4 + (visible_count as f64) * row_pitch).max(6.2);
+    let plinth_w = (11.8 + (clamped_depth as f64) * 1.45).clamp(14.5, 20.5);
+    let plinth_d = (3.6 + (visible_count as f64) * FS_TREE_ROW_PITCH).max(6.4);
     (plinth_w, plinth_d)
 }
 
@@ -607,10 +681,10 @@ impl FloorPlacer {
             let dist = dx.hypot(dy);
             match bias {
                 PlacementBias::EastSouth => {
-                    // Gently prefer sliding east/south into open factory expansion space rather
-                    // than crowding west back toward the splitter/core bus or far north.
-                    let west_pen = if dx < -0.5 { (-dx) * 0.65 } else { 0.0 };
-                    let north_pen = if dy < -0.5 { (-dy) * 0.35 } else { 0.0 };
+                    // Strongly prefer sliding east/south into open factory expansion space rather
+                    // than crowding west back toward the splitter/core bus or north into the control deck.
+                    let west_pen = if dx < -0.5 { (-dx) * 1.5 } else { 0.0 };
+                    let north_pen = if dy < -0.5 { (-dy) * 1.0 } else { 0.0 };
                     dist + west_pen + north_pen
                 }
                 PlacementBias::NearestRadial => {

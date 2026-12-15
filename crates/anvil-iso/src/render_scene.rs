@@ -10,7 +10,7 @@ use crate::events::VizEventKind;
 use crate::floor_layout::{
     AGENT_BAY_GAP, AGENT_BAY_W, AGENT_FLOOR_D, CLUSTER_NODE_BAY_GAP, CLUSTER_NODE_BAY_W,
     CONTEXT_SLAB_GAP, CONTEXT_SLAB_W, agent_hall_dimensions, cluster_mesh_dimensions,
-    contexts_hub_dimensions, preferred_project_slot, sync_node_group_bounds,
+    contexts_hub_dimensions, default_core_anchor, preferred_project_slot, sync_node_group_bounds,
 };
 use crate::grid::IsoCoord;
 use crate::parts::IsoPart;
@@ -439,21 +439,21 @@ impl IsoSceneEngine {
         let mut courier_missions: Vec<CourierMissionViz> = Vec::new();
         let mut building_models: Vec<BuildingModelTarget> = Vec::new();
 
-        let history_cell = self.anchor("history", IsoCoord::new(-13.0, 0.0, 0.0));
-        let belt_cell = self.anchor("belt", IsoCoord::new(19.0, 0.0, 0.0));
-        let splitter_cell = self.anchor("router_splitter", IsoCoord::new(35.0, 6.0, 0.0));
-        let outbound_bus_cell = self.anchor("outbound_bus", IsoCoord::new(18.0, -24.0, 0.0));
-        let global_cell = self.anchor("global", IsoCoord::new(48.0, -17.0, 0.0));
-        let scheduler_cell = self.anchor("scheduler", IsoCoord::new(68.0, -17.0, 0.0));
-        let goal_director_cell = self.anchor("goal_director", IsoCoord::new(85.0, -38.0, 0.0));
-        let human_trier_cell = self.anchor("human_trier", IsoCoord::new(103.0, -38.0, 0.0));
-        let agent_hall_cell = self.anchor("agent_hall", IsoCoord::new(85.0, -19.0, 0.0));
-        let bin_cell = self.anchor("fluff_bin", IsoCoord::new(-6.0, 16.0, 0.0));
-        let lane_q_cell = self.anchor("lane_q", IsoCoord::new(10.0, 23.0, 0.0));
-        let lane_unsure_cell = self.anchor("lane_unsure", IsoCoord::new(-6.0, 33.0, 0.0));
-        let lane_ops_cell = self.anchor("lane_ops", IsoCoord::new(28.0, 24.0, 0.0));
-        let cluster_mesh_cell = self.anchor("cluster_mesh", IsoCoord::new(36.0, -42.0, 0.0));
-        let contexts_hub_cell = self.anchor("contexts_hub", IsoCoord::new(48.0, -28.0, 0.0));
+        let history_cell = self.anchor("history", default_core_anchor("history"));
+        let belt_cell = self.anchor("belt", default_core_anchor("belt"));
+        let splitter_cell = self.anchor("router_splitter", default_core_anchor("router_splitter"));
+        let outbound_bus_cell = self.anchor("outbound_bus", default_core_anchor("outbound_bus"));
+        let global_cell = self.anchor("global", default_core_anchor("global"));
+        let scheduler_cell = self.anchor("scheduler", default_core_anchor("scheduler"));
+        let goal_director_cell = self.anchor("goal_director", default_core_anchor("goal_director"));
+        let human_trier_cell = self.anchor("human_trier", default_core_anchor("human_trier"));
+        let agent_hall_cell = self.anchor("agent_hall", default_core_anchor("agent_hall"));
+        let bin_cell = self.anchor("fluff_bin", default_core_anchor("fluff_bin"));
+        let lane_q_cell = self.anchor("lane_q", default_core_anchor("lane_q"));
+        let lane_unsure_cell = self.anchor("lane_unsure", default_core_anchor("lane_unsure"));
+        let lane_ops_cell = self.anchor("lane_ops", default_core_anchor("lane_ops"));
+        let cluster_mesh_cell = self.anchor("cluster_mesh", default_core_anchor("cluster_mesh"));
+        let contexts_hub_cell = self.anchor("contexts_hub", default_core_anchor("contexts_hub"));
 
         // Stable sorted bay ordering for the Shared Read-Only Agent Hall (`agent_hall`).
         let mut agent_hall_ids: Vec<String> = self.global_agents.keys().cloned().collect();
@@ -6366,14 +6366,41 @@ impl IsoSceneEngine {
                 "history" | "belt" | "outbound_bus" | "lane_q" | "lane_unsure" | "lane_ops" => 0.50,
                 _ => 0.65,
             };
-            belt_router.add_obstacle(ObstacleRect {
-                id: node.node_id.clone(),
-                x: node.bounds.min_x,
-                y: node.bounds.min_y,
-                w: node.bounds.width(),
-                d: node.bounds.depth(),
-                pad,
-            });
+            // Multi-builder projects have a south Protocol Bridge wing (`y >= anchor.y + 20.6`)
+            // extending west of `anchor.x - 2.1`. Split into two exact rects so the west `p_in_dock`
+            // (at `x = anchor.x - 2.1, y = anchor.y + 6.2`) stays flush on the outer face and
+            // completely reachable without trapping A* inside a single union bounding box!
+            if node.node_id.starts_with("project:") && node.bounds.min_x < node.anchor.x - 2.5 {
+                let main_min_x = node.anchor.x - 2.1;
+                belt_router.add_obstacle(ObstacleRect {
+                    id: node.node_id.clone(),
+                    x: main_min_x,
+                    y: node.bounds.min_y,
+                    w: (node.bounds.max_x - main_min_x).max(1.0),
+                    d: node.bounds.depth(),
+                    pad,
+                });
+                let bridge_min_y = (node.anchor.y + 20.2).max(node.bounds.min_y);
+                let bridge_w = (main_min_x - node.bounds.min_x).max(0.5);
+                let bridge_d = (node.bounds.max_y - bridge_min_y).max(1.0);
+                belt_router.add_obstacle(ObstacleRect {
+                    id: format!("{}_bridge_wing", node.node_id),
+                    x: node.bounds.min_x,
+                    y: bridge_min_y,
+                    w: bridge_w,
+                    d: bridge_d,
+                    pad,
+                });
+            } else {
+                belt_router.add_obstacle(ObstacleRect {
+                    id: node.node_id.clone(),
+                    x: node.bounds.min_x,
+                    y: node.bounds.min_y,
+                    w: node.bounds.width(),
+                    d: node.bounds.depth(),
+                    pad,
+                });
+            }
         }
 
         // 0. Burst Bundle Intake Belt: History Stack `out` dock -> Categorizer `in` dock

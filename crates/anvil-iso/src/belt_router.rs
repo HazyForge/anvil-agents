@@ -295,7 +295,6 @@ impl BeltRouter {
         let mut occ_h = vec![0u16; total_cells];
         let mut occ_v = vec![0u16; total_cells];
         let mut occ_corner = vec![0u16; total_cells];
-        let mut group_has_cells: HashMap<u16, bool> = HashMap::new();
 
         // Pre-allocate A* scratch buffers reused across all nets (zero per-net allocation churn).
         let num_states = total_cells * 4;
@@ -307,7 +306,7 @@ impl BeltRouter {
 
         for (req_idx, spec) in self.requests.into_iter().enumerate() {
             let my_group = req_groups[req_idx];
-            let has_group_tracks = *group_has_cells.get(&my_group).unwrap_or(&false);
+            let _ = req_idx;
 
             let start_tip = terminal_tip(spec.start);
             let end_tip = terminal_tip(spec.end);
@@ -349,18 +348,16 @@ impl BeltRouter {
             let mut heap: BinaryHeap<AStarNode> = BinaryHeap::new();
             let s_cell = ((sy - gy_min) as usize) * gw + ((sx - gx_min) as usize);
             let s_state = s_cell * 4 + start_dir;
-            // Admissible lower-bound step cost for A* heuristic:
-            //   - Same-group shared spine step = 4
-            //   - Bus-aligned parallel step (exact 3-cell pitch from another net) = 10
-            //   - Normal free-floor step = 12
-            let min_step: u32 = if has_group_tracks {
-                4
-            } else if req_idx > 0 {
-                10
-            } else {
-                12
+            // Free-floor-calibrated Manhattan heuristic (`12` per cell = exact normal step cost):
+            //   - Same-group shared spine steps cost `8` (cheaper than `12`, so A* eagerly rides
+            //     existing shared spines to the nearest branch point)
+            //   - Bus-aligned parallel steps cost `10`
+            //   - Normal free-floor steps cost `12`, so across wide open boulevards A* marches
+            //     straight to the target without flooding the entire floor grid!
+            let heuristic = |x: i32, y: i32| -> u32 {
+                (((x - tx).abs() + (y - ty).abs()) as u32).saturating_mul(12)
             };
-            let init_h = ((sx - tx).abs() + (sy - ty).abs()) as u32 * min_step;
+            let init_h = heuristic(sx, sy);
             g_score[s_state] = 0;
             touched.push(s_state);
             heap.push(AStarNode {
@@ -424,7 +421,7 @@ impl BeltRouter {
                         continue;
                     }
 
-                    let mut step_cost: u32 = if same_axis_occ == my_group { 4 } else { 12 };
+                    let mut step_cost: u32 = if same_axis_occ == my_group { 8 } else { 12 };
 
                     // Strong bend penalty keeps corridors architectural and eliminates staircase zig-zags.
                     if turning {
@@ -494,7 +491,7 @@ impl BeltRouter {
                         }
                         g_score[nstate] = ng;
                         parent[nstate] = st as u32;
-                        let h = ((nx - tx).abs() + (ny - ty).abs()) as u32 * min_step;
+                        let h = heuristic(nx, ny);
                         heap.push(AStarNode {
                             f: ng.saturating_add(h),
                             g: ng,
@@ -578,7 +575,6 @@ impl BeltRouter {
                     }
                 }
             }
-            group_has_cells.insert(my_group, true);
 
             // Convert grid cells into exact world-space orthogonal waypoints stitched seamlessly to start & end ports,
             // with 3D bridge elevation (`z = BRIDGE_LIFT_Z`) across any unavoidable perpendicular crossing!

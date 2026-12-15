@@ -1022,21 +1022,21 @@ pub struct SceneTelemetry {
 /// so newly spawned groups never start overlapped with existing or user-dragged buildings.
 pub fn default_node_anchors() -> BTreeMap<String, IsoCoord> {
     iso_graph! {
-        node "history"         @ (-13,   0, 0),
-        node "belt"            @ ( 19,   0, 0),
-        node "router_splitter" @ ( 35,   6, 0),
-        node "outbound_bus"    @ ( 19, -28, 0),
-        node "global"          @ ( 48, -17, 0),
-        node "scheduler"       @ ( 68, -17, 0),
-        node "goal_director"   @ ( 85, -38, 0),
-        node "human_trier"     @ (103, -38, 0),
-        node "agent_hall"      @ ( 85, -19, 0),
-        node "fluff_bin"       @ ( -6,  16, 0),
-        node "lane_q"          @ ( 10,  23, 0),
-        node "lane_unsure"     @ ( -6,  33, 0),
-        node "lane_ops"        @ ( 28,  24, 0),
-        node "cluster_mesh"    @ ( 36, -42, 0),
-        node "contexts_hub"    @ ( 48, -28, 0),
+        node "history"         @ (-22,   0, 0),
+        node "belt"            @ ( 12,   0, 0),
+        node "router_splitter" @ ( 34,   6, 0),
+        node "outbound_bus"    @ (  8, -34, 0),
+        node "cluster_mesh"    @ ( 40, -64, 0),
+        node "contexts_hub"    @ ( 54, -38, 0),
+        node "global"          @ ( 54, -20, 0),
+        node "scheduler"       @ ( 80, -20, 0),
+        node "agent_hall"      @ (104, -22, 0),
+        node "goal_director"   @ (104, -50, 0),
+        node "human_trier"     @ (128, -50, 0),
+        node "fluff_bin"       @ (-14,  18, 0),
+        node "lane_unsure"     @ (-14,  36, 0),
+        node "lane_q"          @ (  8,  26, 0),
+        node "lane_ops"        @ ( 30,  28, 0),
     }
 }
 
@@ -1286,6 +1286,9 @@ pub struct IsoSceneEngine {
     pub(crate) node_anchors: BTreeMap<String, IsoCoord>,
     /// Nodes explicitly moved by the user via `snap_node_delta` (never auto-nudged on growth).
     pub(crate) manually_dragged_nodes: BTreeSet<String>,
+    /// Cached footprint signature of the last automatic compound floor reflow so high-frequency
+    /// status/token events short-circuit in O(projects) without re-running `FloorPlacer`.
+    pub(crate) last_layout_signature: Vec<(String, i32, i32)>,
     pub(crate) event_count: u64,
     pub(crate) history_messages: Vec<StoredMessageViz>,
     pub(crate) open_crate_seqs: Vec<u64>,
@@ -1368,6 +1371,7 @@ impl IsoSceneEngine {
             snap_step: 1.0,
             node_anchors: default_node_anchors(),
             manually_dragged_nodes: BTreeSet::new(),
+            last_layout_signature: Vec::new(),
             event_count: 0,
             history_messages: Vec::new(),
             open_crate_seqs: Vec::new(),
@@ -1430,6 +1434,7 @@ impl IsoSceneEngine {
     pub fn set_daemon_topology(&mut self, topology: Option<DaemonTopologyViz>) {
         self.daemon_topology = topology.filter(|t| t.attached);
         self.reconcile_topology_node_workspaces();
+        self.reflow_auto_layout(false);
     }
 
     /// Canonicalize any raw `worker_id` (`"local"`, node label, or node ID) against live topology.
@@ -1718,11 +1723,13 @@ impl IsoSceneEngine {
     pub fn set_composable_contexts_state(&mut self, state: ComposableContextsStateViz) {
         self.composable_contexts = state.contexts;
         self.project_context_overrides = state.project_overrides;
+        self.reflow_auto_layout(false);
     }
 
     /// Convenience helper for setting application-level Composable Contexts with no project overrides.
     pub fn set_composable_contexts(&mut self, contexts: Vec<anvil_tools::ComposableContext>) {
         self.composable_contexts = contexts;
+        self.reflow_auto_layout(false);
     }
 
     /// Read the active Composable Contexts currently synced into this scene engine.
@@ -1777,7 +1784,10 @@ impl IsoSceneEngine {
     }
 
     pub fn set_show_fs_tree(&mut self, show: bool) {
-        self.show_fs_tree = show;
+        if self.show_fs_tree != show {
+            self.show_fs_tree = show;
+            self.reflow_auto_layout(false);
+        }
     }
 
     pub fn hidden_projects(&self) -> Vec<String> {
@@ -1794,6 +1804,7 @@ impl IsoSceneEngine {
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty())
             .collect();
+        self.reflow_auto_layout(false);
     }
 
     /// Toggle visual visibility for one project mat on the isometric floor.
@@ -1803,12 +1814,14 @@ impl IsoSceneEngine {
         if id.is_empty() {
             return false;
         }
-        if self.hidden_projects.remove(id) {
+        let now_hidden = if self.hidden_projects.remove(id) {
             false
         } else {
             self.hidden_projects.insert(id.to_string());
             true
-        }
+        };
+        self.reflow_auto_layout(false);
+        now_hidden
     }
 
     /// Focus visually on a single project mat by hiding all other tracked/pending projects.
@@ -1829,11 +1842,13 @@ impl IsoSceneEngine {
             }
         }
         self.hidden_projects = next;
+        self.reflow_auto_layout(false);
     }
 
     /// Unhide every project mat on the isometric floor.
     pub fn show_all_projects(&mut self) {
         self.hidden_projects.clear();
+        self.reflow_auto_layout(false);
     }
 
     pub fn toggle_fs_folder(&mut self, project_id: &str, folder_path: &str) {
@@ -1858,6 +1873,7 @@ impl IsoSceneEngine {
         if !set.remove(&norm) {
             set.insert(norm);
         }
+        self.reflow_auto_layout(false);
     }
 
     pub fn set_fs_fold_all(&mut self, project_id: &str, folded: bool) {
@@ -1899,6 +1915,7 @@ impl IsoSceneEngine {
                 }
             }
         }
+        self.reflow_auto_layout(false);
     }
 
     pub fn fs_diff_preview(&self, project_id: &str, path: &str) -> Option<&FileDiffPreviewViz> {
@@ -2055,17 +2072,13 @@ impl IsoSceneEngine {
         self.select_worktree_for(project_id, Some(&wkey), &target_path)
     }
 
-    /// Build a [`crate::FloorPlacer`] populated with the true aggregate [`crate::IsoBounds`] of
-    /// every currently active grouped object on the floor (core stations, registered/pending
-    /// projects, and active filesystem islands).
-    pub(crate) fn build_floor_placer(
+    /// Add all active core control-plane stations (with live dynamic widths for `agent_hall`,
+    /// `cluster_mesh`, and `contexts_hub`) into a [`crate::FloorPlacer`].
+    fn add_core_stations_to_placer(
         &self,
+        placer: &mut crate::floor_layout::FloorPlacer,
         exclude_node_id: Option<&str>,
-        tight_parent_id: Option<&str>,
-    ) -> crate::floor_layout::FloorPlacer {
-        let mut placer = crate::floor_layout::FloorPlacer::new();
-
-        // 1. Always-present core stations (base pad + attached wings + docks + tool decks)
+    ) {
         const CORE_IDS: [&str; 12] = [
             "history",
             "belt",
@@ -2080,7 +2093,6 @@ impl IsoSceneEngine {
             "lane_unsure",
             "lane_ops",
         ];
-        let defaults = default_node_anchors();
         for cid in CORE_IDS {
             if exclude_node_id == Some(cid) {
                 continue;
@@ -2089,8 +2101,7 @@ impl IsoSceneEngine {
                 .node_anchors
                 .get(cid)
                 .copied()
-                .or_else(|| defaults.get(cid).copied())
-                .unwrap_or_else(|| IsoCoord::new(0.0, 0.0, 0.0));
+                .unwrap_or_else(|| crate::floor_layout::default_core_anchor(cid));
             let bounds = crate::floor_layout::core_group_local_bounds(cid).at_anchor(anchor);
             placer.add_occupied(cid, bounds);
         }
@@ -2099,10 +2110,9 @@ impl IsoSceneEngine {
                 .node_anchors
                 .get("agent_hall")
                 .copied()
-                .or_else(|| defaults.get("agent_hall").copied())
-                .unwrap_or_else(|| IsoCoord::new(84.0, -17.0, 0.0));
+                .unwrap_or_else(|| crate::floor_layout::default_core_anchor("agent_hall"));
             let (w, d) = crate::floor_layout::agent_hall_dimensions(self.global_agents.len());
-            let bounds = crate::render_ir::IsoBounds::new(0.0, 0.0, 0.0, w, d, 5.2).at_anchor(anchor);
+            let bounds = crate::render_ir::IsoBounds::from_box(anchor.x, anchor.y, anchor.z, w, d, 5.2);
             placer.add_occupied("agent_hall", bounds);
         }
         if let Some(topo) = self.daemon_topology.as_ref().filter(|t| t.attached)
@@ -2112,11 +2122,16 @@ impl IsoSceneEngine {
                 .node_anchors
                 .get("cluster_mesh")
                 .copied()
-                .or_else(|| defaults.get("cluster_mesh").copied())
-                .unwrap_or_else(|| IsoCoord::new(36.0, -42.0, 0.0));
+                .unwrap_or_else(|| crate::floor_layout::default_core_anchor("cluster_mesh"));
             let (w, d) = crate::floor_layout::cluster_mesh_dimensions(1 + topo.peers.len());
-            let bounds =
-                crate::render_ir::IsoBounds::new(0.0, -1.2, 0.0, w, d + 1.2, 5.4).at_anchor(anchor);
+            let bounds = crate::render_ir::IsoBounds::from_box(
+                anchor.x,
+                anchor.y - 1.2,
+                anchor.z,
+                w,
+                d + 1.2,
+                5.4,
+            );
             placer.add_occupied("cluster_mesh", bounds);
         }
         if !self.composable_contexts.is_empty() && exclude_node_id != Some("contexts_hub") {
@@ -2124,18 +2139,59 @@ impl IsoSceneEngine {
                 .node_anchors
                 .get("contexts_hub")
                 .copied()
-                .or_else(|| defaults.get("contexts_hub").copied())
-                .unwrap_or_else(|| IsoCoord::new(48.0, -28.0, 0.0));
+                .unwrap_or_else(|| crate::floor_layout::default_core_anchor("contexts_hub"));
             let (w, d) = crate::floor_layout::contexts_hub_dimensions(self.composable_contexts.len());
-            let bounds =
-                crate::render_ir::IsoBounds::new(0.0, -0.9, 0.0, w, d + 0.9, 4.4).at_anchor(anchor);
+            let bounds = crate::render_ir::IsoBounds::from_box(
+                anchor.x,
+                anchor.y - 0.9,
+                anchor.z,
+                w,
+                d + 0.9,
+                4.4,
+            );
             placer.add_occupied("contexts_hub", bounds);
         }
+    }
 
-        // 2. Active registered projects + pending reserved slots
-        let proj_local = crate::floor_layout::project_group_local_bounds();
+    fn slot_project_id(&self, slot_idx: usize) -> Option<&str> {
+        if slot_idx < self.projects.len() {
+            Some(self.projects[slot_idx].id.as_str())
+        } else {
+            self.pending_project_slots
+                .get(slot_idx - self.projects.len())
+                .map(String::as_str)
+        }
+    }
+
+    fn project_local_bounds_for_slot(&self, slot_idx: usize) -> crate::render_ir::IsoBounds {
+        let slot_count = self
+            .projects
+            .get(slot_idx)
+            .map(|p| effective_builder_slots(p).len())
+            .unwrap_or(1);
+        crate::floor_layout::project_group_local_bounds_for(slot_count)
+    }
+
+    /// Build a [`crate::FloorPlacer`] populated with the true aggregate [`crate::IsoBounds`] of
+    /// every currently active grouped object on the floor (core stations, visible registered/pending
+    /// projects, and active filesystem islands).
+    pub(crate) fn build_floor_placer(
+        &self,
+        exclude_node_id: Option<&str>,
+        tight_parent_id: Option<&str>,
+    ) -> crate::floor_layout::FloorPlacer {
+        let mut placer = crate::floor_layout::FloorPlacer::new();
+        self.add_core_stations_to_placer(&mut placer, exclude_node_id);
+
+        // 2. Visible registered projects + pending reserved slots
         let total_slots = self.projects.len() + self.pending_project_slots.len();
         for slot_idx in 0..total_slots {
+            if self
+                .slot_project_id(slot_idx)
+                .is_some_and(|pid| self.is_project_hidden(pid))
+            {
+                continue;
+            }
             let key = format!("project:{slot_idx}");
             if exclude_node_id == Some(key.as_str()) {
                 continue;
@@ -2145,18 +2201,25 @@ impl IsoSceneEngine {
                 .get(&key)
                 .copied()
                 .unwrap_or_else(|| crate::floor_layout::preferred_project_slot(slot_idx));
+            let proj_local = self.project_local_bounds_for_slot(slot_idx);
             let bounds = proj_local.at_anchor(anchor);
             if tight_parent_id == Some(key.as_str()) {
-                placer.add_occupied_with_gap(key, bounds, 4.5);
+                placer.add_occupied_with_gap(
+                    key,
+                    bounds,
+                    crate::floor_layout::PROJECT_TO_ISLAND_GAP - 0.5,
+                );
             } else {
                 placer.add_occupied(key, bounds);
             }
         }
 
-        // 3. Active Per-Node Platform Islands (each node gets its own equivalent island with
-        //    mounted workers + optional unfolded FS tree depth!)
+        // 3. Active Per-Node Platform Islands for visible projects
         let empty_folded = BTreeSet::new();
         for (slot_idx, proj) in self.projects.iter().enumerate() {
+            if self.is_project_hidden(&proj.id) {
+                continue;
+            }
             let node_keys = self.sorted_project_node_keys(proj);
             for (island_idx, wkey) in node_keys.iter().enumerate() {
                 let Some(node_ws) = proj.node_workspaces.get(wkey) else {
@@ -2186,6 +2249,324 @@ impl IsoSceneEngine {
         placer
     }
 
+    /// Compact structural signature capturing every live dimension that affects automatic floor spacing.
+    fn compute_layout_signature(&self) -> Vec<(String, i32, i32)> {
+        let mut sig: Vec<(String, i32, i32)> = Vec::new();
+        sig.push((
+            "__meta__".to_string(),
+            if self.show_fs_tree { 1 } else { 0 },
+            (self.snap_step * 10.0).round() as i32,
+        ));
+        if !self.global_agents.is_empty() {
+            let (w, d) = crate::floor_layout::agent_hall_dimensions(self.global_agents.len());
+            sig.push((
+                "agent_hall".to_string(),
+                (w * 10.0).round() as i32,
+                (d * 10.0).round() as i32,
+            ));
+        }
+        if let Some(topo) = self.daemon_topology.as_ref().filter(|t| t.attached) {
+            let (w, d) = crate::floor_layout::cluster_mesh_dimensions(1 + topo.peers.len());
+            sig.push((
+                "cluster_mesh".to_string(),
+                (w * 10.0).round() as i32,
+                (d * 10.0).round() as i32,
+            ));
+        }
+        if !self.composable_contexts.is_empty() {
+            let (w, d) = crate::floor_layout::contexts_hub_dimensions(self.composable_contexts.len());
+            sig.push((
+                "contexts_hub".to_string(),
+                (w * 10.0).round() as i32,
+                (d * 10.0).round() as i32,
+            ));
+        }
+
+        let empty_folded = BTreeSet::new();
+        let total_slots = self.projects.len() + self.pending_project_slots.len();
+        for slot_idx in 0..total_slots {
+            if self
+                .slot_project_id(slot_idx)
+                .is_some_and(|pid| self.is_project_hidden(pid))
+            {
+                continue;
+            }
+            let key = format!("project:{slot_idx}");
+            let plocal = self.project_local_bounds_for_slot(slot_idx);
+            sig.push((
+                key,
+                (plocal.width() * 10.0).round() as i32,
+                (plocal.depth() * 10.0).round() as i32,
+            ));
+            if let Some(proj) = self.projects.get(slot_idx) {
+                for wkey in self.sorted_project_node_keys(proj) {
+                    let Some(node_ws) = proj.node_workspaces.get(&wkey) else {
+                        continue;
+                    };
+                    let fs_key = Self::fs_island_node_id(&proj.id, &wkey);
+                    let folded = self
+                        .fs_folded_by_project
+                        .get(&fs_key)
+                        .unwrap_or(&empty_folded);
+                    let worker_count = self.builder_slots_for_node(proj, &wkey).len();
+                    let local = crate::floor_layout::node_island_local_bounds(
+                        &proj.id,
+                        node_ws,
+                        worker_count,
+                        folded,
+                        self.show_fs_tree,
+                    );
+                    sig.push((
+                        fs_key,
+                        (local.width() * 10.0).round() as i32,
+                        (local.depth() * 10.0).round() as i32,
+                    ));
+                }
+            }
+        }
+        sig
+    }
+
+    /// Canonical compound-aware automatic floor layout engine.
+    ///
+    /// Keeps every non-manually-dragged Project mat tightly paired with its own Per-Node Platform
+    /// Island(s) side-by-side in spacious, boulevard-separated rows & columns using exact live
+    /// footprints (workers, worktrees, unfolded/folded FS trees, cluster replicas), while strictly
+    /// respecting any user-dragged nodes and dynamically sliding north-deck stations if `cluster_mesh`
+    /// or `contexts_hub` widens.
+    pub(crate) fn reflow_auto_layout(&mut self, force: bool) {
+        let sig = self.compute_layout_signature();
+        if !force && sig == self.last_layout_signature {
+            return;
+        }
+        self.last_layout_signature = sig;
+
+        let step = self.snap_step.max(1.0);
+
+        // 1. Dynamic north-deck overflow guard: if `cluster_mesh` (many peers) or `contexts_hub`
+        //    (many laws/contexts) expands eastward, keep non-dragged `goal_director` & `human_trier`
+        //    comfortably clear.
+        let mut north_west_max_x = f64::NEG_INFINITY;
+        if let Some(topo) = self.daemon_topology.as_ref().filter(|t| t.attached) {
+            let anchor = self
+                .node_anchors
+                .get("cluster_mesh")
+                .copied()
+                .unwrap_or_else(|| crate::floor_layout::default_core_anchor("cluster_mesh"));
+            let (w, _) = crate::floor_layout::cluster_mesh_dimensions(1 + topo.peers.len());
+            north_west_max_x = north_west_max_x.max(anchor.x + w);
+        }
+        if !self.composable_contexts.is_empty() {
+            let anchor = self
+                .node_anchors
+                .get("contexts_hub")
+                .copied()
+                .unwrap_or_else(|| crate::floor_layout::default_core_anchor("contexts_hub"));
+            let (w, _) = crate::floor_layout::contexts_hub_dimensions(self.composable_contexts.len());
+            north_west_max_x = north_west_max_x.max(anchor.x + w);
+        }
+        if !self.manually_dragged_nodes.contains("goal_director") {
+            let def_gd = crate::floor_layout::default_core_anchor("goal_director");
+            let gd_x = if north_west_max_x.is_finite() {
+                def_gd.x.max(
+                    ((north_west_max_x + crate::floor_layout::CORE_OVERFLOW_GAP) / step).ceil()
+                        * step,
+                )
+            } else {
+                def_gd.x
+            };
+            self.node_anchors
+                .insert("goal_director".to_string(), IsoCoord::new(gd_x, def_gd.y, 0.0));
+        }
+        if !self.manually_dragged_nodes.contains("human_trier") {
+            let def_ht = crate::floor_layout::default_core_anchor("human_trier");
+            let gd_anchor = self
+                .node_anchors
+                .get("goal_director")
+                .copied()
+                .unwrap_or_else(|| crate::floor_layout::default_core_anchor("goal_director"));
+            let gd_bounds = crate::floor_layout::core_group_local_bounds("goal_director")
+                .at_anchor(gd_anchor);
+            let ht_x = def_ht.x.max(
+                ((gd_bounds.max_x + crate::floor_layout::CORE_OVERFLOW_GAP) / step).ceil() * step,
+            );
+            self.node_anchors
+                .insert("human_trier".to_string(), IsoCoord::new(ht_x, def_ht.y, 0.0));
+        }
+
+        // 2. Seed a clean `FloorPlacer` with all active core stations + all visible manually-dragged
+        //    project/island nodes so automatic compound layout never overlaps user-placed buildings.
+        let mut placer = crate::floor_layout::FloorPlacer::new();
+        self.add_core_stations_to_placer(&mut placer, None);
+
+        let base_proj_local = crate::floor_layout::project_group_local_bounds();
+        let total_slots = self.projects.len() + self.pending_project_slots.len();
+        let visible_slots: Vec<usize> = (0..total_slots)
+            .filter(|&slot_idx| {
+                !self
+                    .slot_project_id(slot_idx)
+                    .is_some_and(|pid| self.is_project_hidden(pid))
+            })
+            .collect();
+
+        let empty_folded = BTreeSet::new();
+        for &slot_idx in &visible_slots {
+            let proj_key = format!("project:{slot_idx}");
+            if self.manually_dragged_nodes.contains(&proj_key)
+                && let Some(dragged) = self.node_anchors.get(&proj_key).copied()
+            {
+                let plocal = self.project_local_bounds_for_slot(slot_idx);
+                placer.add_occupied(proj_key, plocal.at_anchor(dragged));
+            }
+            if let Some(proj) = self.projects.get(slot_idx) {
+                for wkey in self.sorted_project_node_keys(proj) {
+                    let Some(node_ws) = proj.node_workspaces.get(&wkey) else {
+                        continue;
+                    };
+                    let fs_key = Self::fs_island_node_id(&proj.id, &wkey);
+                    if self.manually_dragged_nodes.contains(&fs_key)
+                        && let Some(dragged) = self.node_anchors.get(&fs_key).copied()
+                    {
+                        let folded = self
+                            .fs_folded_by_project
+                            .get(&fs_key)
+                            .unwrap_or(&empty_folded);
+                        let worker_count = self.builder_slots_for_node(proj, &wkey).len();
+                        let local = crate::floor_layout::node_island_local_bounds(
+                            &proj.id,
+                            node_ws,
+                            worker_count,
+                            folded,
+                            self.show_fs_tree,
+                        );
+                        placer.add_occupied(fs_key, local.at_anchor(dragged));
+                    }
+                }
+            }
+        }
+
+        // 3. Lay out every visible project compound (Leader Project mat + its non-dragged sibling
+        //    Node Platform Islands) in clean horizontal rows separated by wide avenues & boulevards.
+        let cols = crate::floor_layout::compound_columns_for_count(visible_slots.len());
+        let mut row_anchor_y = crate::floor_layout::PROJECT_ZONE_ORIGIN_Y;
+        let zone_min_x = crate::floor_layout::PROJECT_ZONE_ORIGIN_X + base_proj_local.min_x;
+
+        for row_chunk in visible_slots.chunks(cols.max(1)) {
+            let mut col_min_x = zone_min_x;
+            let mut row_max_y = row_anchor_y + base_proj_local.max_y;
+            let mut placed_any_auto_in_row = false;
+
+            for &slot_idx in row_chunk {
+                let proj_key = format!("project:{slot_idx}");
+                let proj_dragged = self.manually_dragged_nodes.contains(&proj_key);
+                let proj_local = self.project_local_bounds_for_slot(slot_idx);
+
+                // Compute relative side-by-side offsets for all non-dragged sibling node islands.
+                let mut auto_islands: Vec<(String, f64, f64, crate::render_ir::IsoBounds)> =
+                    Vec::new();
+                if let Some(proj) = self.projects.get(slot_idx) {
+                    let mut rel_x = proj_local.max_x + crate::floor_layout::PROJECT_TO_ISLAND_GAP;
+                    for wkey in self.sorted_project_node_keys(proj) {
+                        let Some(node_ws) = proj.node_workspaces.get(&wkey) else {
+                            continue;
+                        };
+                        let fs_key = Self::fs_island_node_id(&proj.id, &wkey);
+                        if self.manually_dragged_nodes.contains(&fs_key) {
+                            continue;
+                        }
+                        let folded = self
+                            .fs_folded_by_project
+                            .get(&fs_key)
+                            .unwrap_or(&empty_folded);
+                        let worker_count = self.builder_slots_for_node(proj, &wkey).len();
+                        let island_local = crate::floor_layout::node_island_local_bounds(
+                            &proj.id,
+                            node_ws,
+                            worker_count,
+                            folded,
+                            self.show_fs_tree,
+                        );
+                        let snapped_rel_x = (rel_x / step).ceil() * step;
+                        rel_x = snapped_rel_x
+                            + island_local.max_x
+                            + crate::floor_layout::SIBLING_ISLAND_GAP;
+                        auto_islands.push((
+                            fs_key,
+                            snapped_rel_x,
+                            crate::floor_layout::NODE_ISLAND_OFFSET_Y,
+                            island_local,
+                        ));
+                    }
+                }
+
+                if !proj_dragged {
+                    // Aggregate local footprint of the entire compound (project + sibling islands).
+                    let mut compound_local = proj_local;
+                    for (_, rx, ry, ilocal) in &auto_islands {
+                        compound_local = compound_local
+                            .union(ilocal.at_anchor(IsoCoord::new(*rx, *ry, 0.0)));
+                    }
+
+                    let pref_x = ((col_min_x - compound_local.min_x) / step).ceil() * step;
+                    let preferred = IsoCoord::new(pref_x, row_anchor_y, 0.0);
+                    let chosen = placer.place(
+                        preferred,
+                        compound_local,
+                        crate::floor_layout::FLOOR_COLLISION_GAP,
+                        step,
+                        crate::floor_layout::PlacementBias::EastSouth,
+                    );
+                    self.node_anchors.insert(proj_key.clone(), chosen);
+
+                    let proj_world = proj_local.at_anchor(chosen);
+                    placer.add_occupied(proj_key, proj_world);
+                    let mut compound_world = proj_world;
+
+                    for (fs_key, rx, ry, island_local) in auto_islands {
+                        let island_anchor = IsoCoord::new(chosen.x + rx, chosen.y + ry, 0.0);
+                        self.node_anchors.insert(fs_key.clone(), island_anchor);
+                        let island_world = island_local.at_anchor(island_anchor);
+                        placer.add_occupied(fs_key, island_world);
+                        compound_world = compound_world.union(island_world);
+                    }
+
+                    col_min_x = compound_world.max_x + crate::floor_layout::COMPOUND_COL_GAP;
+                    row_max_y = row_max_y.max(compound_world.max_y);
+                    placed_any_auto_in_row = true;
+                } else {
+                    // Project mat was manually dragged by the user — keep it pinned and dock any
+                    // non-dragged sibling islands neatly beside it without overlapping anything.
+                    let pcell = self
+                        .node_anchors
+                        .get(&proj_key)
+                        .copied()
+                        .unwrap_or_else(|| crate::floor_layout::preferred_project_slot(slot_idx));
+                    for (fs_key, rx, ry, island_local) in auto_islands {
+                        let preferred = IsoCoord::new(pcell.x + rx, pcell.y + ry, 0.0);
+                        let chosen = placer.place(
+                            preferred,
+                            island_local,
+                            crate::floor_layout::FLOOR_COLLISION_GAP,
+                            step,
+                            crate::floor_layout::PlacementBias::NearestRadial,
+                        );
+                        self.node_anchors.insert(fs_key.clone(), chosen);
+                        placer.add_occupied(fs_key, island_local.at_anchor(chosen));
+                    }
+                }
+            }
+
+            if placed_any_auto_in_row {
+                row_anchor_y = ((row_max_y
+                    + crate::floor_layout::COMPOUND_ROW_GAP
+                    - base_proj_local.min_y)
+                    / step)
+                    .ceil()
+                    * step;
+            }
+        }
+    }
+
     /// Place any grouped node onto the closest snapped anchor that does not overlap any existing
     /// grouped object on the floor, and persist the anchor in `self.node_anchors`.
     pub fn place_node_without_overlap(
@@ -2199,142 +2580,45 @@ impl IsoSceneEngine {
         let placer = self.build_floor_placer(Some(node_id), None);
         let chosen = placer.place(preferred, local_bounds, clearance, self.snap_step, bias);
         self.node_anchors.insert(node_id.to_string(), chosen);
+        self.last_layout_signature.clear();
         chosen
     }
 
     /// Ensure `project:{slot_idx}` has a persisted, non-overlapping anchor in `self.node_anchors`.
     pub(crate) fn ensure_project_anchor(&mut self, slot_idx: usize) -> IsoCoord {
+        self.reflow_auto_layout(false);
         let key = format!("project:{slot_idx}");
-        if let Some(existing) = self.node_anchors.get(&key).copied() {
-            return existing;
-        }
-        let preferred = crate::floor_layout::preferred_project_slot(slot_idx);
-        let local = crate::floor_layout::project_group_local_bounds();
-        let placer = self.build_floor_placer(Some(&key), None);
-        let chosen = placer.place(
-            preferred,
-            local,
-            4.0,
-            self.snap_step,
-            crate::floor_layout::PlacementBias::EastSouth,
-        );
-        self.node_anchors.insert(key, chosen);
-        chosen
+        self.node_anchors
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| crate::floor_layout::preferred_project_slot(slot_idx))
     }
 
     /// Ensure `fs:{project_id}@{worker_key}` has a persisted, non-overlapping anchor beside its parent project.
-    /// Places sibling node islands cleanly side-by-side along `+x` so each node's FS tree can fold/unfold
-    /// independently downward along `+y` without crowding sibling node islands!
+    /// Delegates to the canonical compound floor reflow engine so sibling node islands stay cleanly
+    /// paired beside their parent project and neighboring compounds slide apart smoothly on growth.
     pub(crate) fn ensure_node_fs_anchor(
         &mut self,
         slot_idx: usize,
         project_id: &str,
         worker_key: &str,
     ) -> IsoCoord {
+        self.reflow_auto_layout(false);
         let fs_key = Self::fs_island_node_id(project_id, worker_key);
-        let parent_key = format!("project:{slot_idx}");
-        let empty_folded = BTreeSet::new();
-        let (local, island_idx, sibling_right_edge) = if let Some(proj) = self.projects.get(slot_idx) {
-            let sorted_keys = self.sorted_project_node_keys(proj);
-            let idx = sorted_keys
-                .iter()
-                .position(|k| k == worker_key)
-                .unwrap_or(0);
-            let local_b = proj
-                .node_workspaces
-                .get(worker_key)
-                .map(|nw| {
-                    let folded = self
-                        .fs_folded_by_project
-                        .get(&fs_key)
-                        .unwrap_or(&empty_folded);
-                    let worker_count = self.builder_slots_for_node(proj, worker_key).len();
-                    crate::floor_layout::node_island_local_bounds(
-                        &proj.id,
-                        nw,
-                        worker_count,
-                        folded,
-                        self.show_fs_tree,
-                    )
-                })
-                .unwrap_or_else(|| crate::render_ir::IsoBounds::new(0.0, 0.0, 0.0, 22.0, 14.0, 4.6));
-            let prev_right = if idx > 0 {
-                let prev_wkey = &sorted_keys[idx - 1];
-                let prev_fs_key = Self::fs_island_node_id(project_id, prev_wkey);
-                self.node_anchors.get(&prev_fs_key).copied().map(|pa| {
-                    let prev_w = proj
-                        .node_workspaces
-                        .get(prev_wkey)
-                        .map(|pnw| {
-                            let pf = self
-                                .fs_folded_by_project
-                                .get(&prev_fs_key)
-                                .unwrap_or(&empty_folded);
-                            let pwc = self.builder_slots_for_node(proj, prev_wkey).len();
-                            let (pw, _, _) = crate::floor_layout::node_island_dimensions(
-                                &proj.id,
-                                pnw,
-                                pwc,
-                                pf,
-                                self.show_fs_tree,
-                            );
-                            pw
-                        })
-                        .unwrap_or(26.0);
-                    IsoCoord::new(pa.x + prev_w + 6.0, pa.y, 0.0)
-                })
-            } else {
-                None
-            };
-            (local_b, idx, prev_right)
-        } else {
-            (
-                crate::render_ir::IsoBounds::new(0.0, 0.0, 0.0, 22.0, 14.0, 4.6),
-                0,
-                None,
-            )
-        };
-
-        if let Some(existing) = self.node_anchors.get(&fs_key).copied() {
-            if self.manually_dragged_nodes.contains(&fs_key) {
-                return existing;
-            }
-            let placer = self.build_floor_placer(Some(&fs_key), Some(&parent_key));
-            if placer.is_free(existing, local, 3.5) {
-                return existing;
-            }
-            let chosen = placer.place(
-                existing,
-                local,
-                5.5,
-                self.snap_step,
-                crate::floor_layout::PlacementBias::NearestRadial,
-            );
-            self.node_anchors.insert(fs_key, chosen);
-            return chosen;
+        if let Some(coord) = self.node_anchors.get(&fs_key).copied() {
+            return coord;
         }
-
-        let pcell = self.anchor(
-            &parent_key,
-            crate::floor_layout::preferred_project_slot(slot_idx),
-        );
-        let preferred = sibling_right_edge.unwrap_or_else(|| {
-            IsoCoord::new(
-                pcell.x + 20.5 + (island_idx as f64) * 34.0,
-                pcell.y + 3.0,
-                0.0,
-            )
-        });
-        let placer = self.build_floor_placer(Some(&fs_key), Some(&parent_key));
-        let chosen = placer.place(
-            preferred,
-            local,
-            5.5,
-            self.snap_step,
-            crate::floor_layout::PlacementBias::NearestRadial,
-        );
-        self.node_anchors.insert(fs_key, chosen);
-        chosen
+        let island_idx = self
+            .projects
+            .get(slot_idx)
+            .map(|p| {
+                self.sorted_project_node_keys(p)
+                    .iter()
+                    .position(|k| k == worker_key)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        self.node_fs_anchor_for(slot_idx, project_id, worker_key, island_idx)
     }
 
     pub(crate) fn node_fs_anchor_for(
@@ -2354,8 +2638,8 @@ impl IsoSceneEngine {
             crate::floor_layout::preferred_project_slot(slot_idx),
         );
         IsoCoord::new(
-            pcell.x + 18.5 + (island_idx as f64) * 30.0,
-            pcell.y + 3.0,
+            pcell.x + 16.0 + crate::floor_layout::PROJECT_TO_ISLAND_GAP + (island_idx as f64) * 38.0,
+            pcell.y + crate::floor_layout::NODE_ISLAND_OFFSET_Y,
             0.0,
         )
     }
@@ -2375,23 +2659,8 @@ impl IsoSceneEngine {
     pub fn reset_layout(&mut self) {
         self.node_anchors = default_node_anchors();
         self.manually_dragged_nodes.clear();
-        let total_slots = self.projects.len() + self.pending_project_slots.len();
-        for slot_idx in 0..total_slots {
-            self.ensure_project_anchor(slot_idx);
-        }
-        let fs_targets: Vec<(usize, String, String)> = self
-            .projects
-            .iter()
-            .enumerate()
-            .flat_map(|(idx, p)| {
-                self.sorted_project_node_keys(p)
-                    .into_iter()
-                    .map(move |wkey| (idx, p.id.clone(), wkey))
-            })
-            .collect();
-        for (slot_idx, pid, wkey) in fs_targets {
-            self.ensure_node_fs_anchor(slot_idx, &pid, &wkey);
-        }
+        self.last_layout_signature.clear();
+        self.reflow_auto_layout(true);
     }
 
     /// Snap a dragged node onto the exact isometric lattice after Excalidraw drag end!
@@ -2428,6 +2697,7 @@ impl IsoSceneEngine {
             IsoCoord::unproject_from(moved_screen, WORLD_ORIGIN, current.z).snap_xy(self.snap_step);
         self.node_anchors.insert(node_id.to_string(), snapped);
         self.manually_dragged_nodes.insert(node_id.to_string());
+        self.last_layout_signature.clear();
         Some(snapped)
     }
 
@@ -2504,6 +2774,7 @@ impl IsoSceneEngine {
             .retain(|k, _| !k.starts_with("project:") && !k.starts_with("fs:"));
         self.manually_dragged_nodes
             .retain(|k| !k.starts_with("project:") && !k.starts_with("fs:"));
+        self.last_layout_signature.clear();
     }
 
     pub fn telemetry(&self) -> SceneTelemetry {
@@ -4535,6 +4806,7 @@ impl IsoSceneEngine {
                         proj.last_touched_tick = tick;
                     }
                 }
+                self.reflow_auto_layout(false);
             }
             VizEvent::ScheduledTaskChanged {
                 task_id,
