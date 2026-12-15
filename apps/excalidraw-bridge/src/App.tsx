@@ -2089,20 +2089,35 @@ export default function App() {
     setLiveGoalDispatchStatuses(statuses);
   }, []);
 
+  const goalsSyncInFlightRef = useRef(false);
+  const goalsSyncQueuedRef = useRef(false);
   const syncGoalsBadge = useCallback(async () => {
+    if (goalsSyncInFlightRef.current) {
+      goalsSyncQueuedRef.current = true;
+      return;
+    }
+    goalsSyncInFlightRef.current = true;
     try {
-      const res = await bridgeApi.getGoalsOverview(7);
-      if (res?.overview) {
-        applyGoalsOverviewState(res.overview);
-      }
+      do {
+        goalsSyncQueuedRef.current = false;
+        const res = await bridgeApi.getGoalsOverview(7);
+        if (res?.overview) {
+          applyGoalsOverviewState(res.overview);
+        }
+      } while (goalsSyncQueuedRef.current);
     } catch {
       // ignore offline
+    } finally {
+      goalsSyncInFlightRef.current = false;
     }
   }, [applyGoalsOverviewState]);
 
   useEffect(() => {
     if (!connectedToRustServer) return;
-    void syncGoalsBadge();
+    const timer = window.setTimeout(() => {
+      void syncGoalsBadge();
+    }, goalsRefreshNonce === 0 ? 0 : 350);
+    return () => window.clearTimeout(timer);
   }, [connectedToRustServer, goalsRefreshNonce, syncGoalsBadge]);
 
   const loadQuotasAndResources = useCallback(async (forceRefresh = false) => {
@@ -2135,29 +2150,57 @@ export default function App() {
     }
   }, []);
 
+  const inboxRefreshInFlightRef = useRef(false);
+  const inboxRefreshQueuedRef = useRef(false);
   const refreshExecutionInbox = useCallback(async () => {
     if (!connectedToRustServer || showcaseMode) return;
+    if (inboxRefreshInFlightRef.current) {
+      inboxRefreshQueuedRef.current = true;
+      return;
+    }
+    inboxRefreshInFlightRef.current = true;
     setInboxLoading(true);
     try {
-      const res = await bridgeApi.getExecutionInbox();
-      setExecutionInbox(res.inbox);
+      do {
+        inboxRefreshQueuedRef.current = false;
+        const res = await bridgeApi.getExecutionInbox();
+        setExecutionInbox(res.inbox);
+      } while (inboxRefreshQueuedRef.current);
     } catch {
       // ignore transient network errors
     } finally {
+      inboxRefreshInFlightRef.current = false;
       setInboxLoading(false);
     }
   }, [connectedToRustServer, showcaseMode]);
 
+  const capacityRefreshInFlightRef = useRef(false);
+  const capacityRefreshQueuedRef = useRef<"none" | "cached" | "force">("none");
   const refreshCapacityReport = useCallback(
     async (force = false) => {
       if (!connectedToRustServer || showcaseMode) return;
+      if (capacityRefreshInFlightRef.current) {
+        if (force || capacityRefreshQueuedRef.current === "none") {
+          capacityRefreshQueuedRef.current = force ? "force" : "cached";
+        }
+        return;
+      }
+      capacityRefreshInFlightRef.current = true;
       setCapacityLoading(true);
+      let nextForce = force;
       try {
-        const res = await bridgeApi.getClusterCapacityReport(force);
-        setCapacityReport(res.report);
+        while (true) {
+          capacityRefreshQueuedRef.current = "none";
+          const res = await bridgeApi.getClusterCapacityReport(nextForce);
+          setCapacityReport(res.report);
+          const queued = capacityRefreshQueuedRef.current;
+          if (queued === "none") break;
+          nextForce = queued === "force";
+        }
       } catch {
         // ignore transient network errors
       } finally {
+        capacityRefreshInFlightRef.current = false;
         setCapacityLoading(false);
       }
     },
@@ -2183,18 +2226,41 @@ export default function App() {
     };
   }, [adminMenuOpen]);
 
-  // Refresh Inbox & Cluster Capacity on connect, workbench updates, and periodic 20s cadence
+  // Refresh Inbox & Cluster Capacity on connect and debounced workbench updates
+  // (never fire unthrottled per-event HTTP storms that starve browser HTTP/1.1 slots).
+  const activeViewRef = useRef(activeView);
+  activeViewRef.current = activeView;
+  const hasCapacityReportRef = useRef(false);
+  hasCapacityReportRef.current = capacityReport !== null;
+
   useEffect(() => {
     if (!connectedToRustServer || showcaseMode) return;
-    void refreshExecutionInbox();
-    void refreshCapacityReport(false);
+    const inboxDelay = workbenchEpoch === 0 ? 0 : 350;
+    const inboxTimer = window.setTimeout(() => {
+      void refreshExecutionInbox();
+    }, inboxDelay);
+    const shouldRefreshCap =
+      workbenchEpoch === 0 ||
+      !hasCapacityReportRef.current ||
+      activeViewRef.current === "resources";
+    const capTimer = shouldRefreshCap
+      ? window.setTimeout(() => {
+          void refreshCapacityReport(false);
+        }, workbenchEpoch === 0 ? 0 : 1000)
+      : null;
+    return () => {
+      window.clearTimeout(inboxTimer);
+      if (capTimer !== null) window.clearTimeout(capTimer);
+    };
   }, [connectedToRustServer, showcaseMode, workbenchEpoch, refreshExecutionInbox, refreshCapacityReport]);
 
   useEffect(() => {
     if (!connectedToRustServer || showcaseMode) return;
     const timer = window.setInterval(() => {
       void refreshExecutionInbox();
-      void refreshCapacityReport(false);
+      if (activeViewRef.current === "resources") {
+        void refreshCapacityReport(false);
+      }
     }, 20_000);
     return () => window.clearInterval(timer);
   }, [connectedToRustServer, showcaseMode, refreshExecutionInbox, refreshCapacityReport]);

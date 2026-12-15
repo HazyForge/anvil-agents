@@ -889,6 +889,7 @@ impl PeerMeshManager {
             self.runtime.leadership().set_takeover_reconciliation(false);
             self.runtime.emit_cluster_quorum_changed();
             self.broadcast_heartbeats(peers).await;
+            let _ = self.runtime.resume_failover_requeued_projects().await;
         } else {
             self.runtime.leadership().set_takeover_reconciliation(false);
             self.runtime.emit_cluster_quorum_changed();

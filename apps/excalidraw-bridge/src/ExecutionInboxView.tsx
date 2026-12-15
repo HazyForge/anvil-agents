@@ -81,6 +81,10 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   const [addressedCount, setAddressedCount] = useState(0);
   const [batchBusy, setBatchBusy] = useState(false);
   const [busyEntryId, setBusyEntryId] = useState<string | null>(null);
+  const [busyActionKind, setBusyActionKind] = useState<string | null>(null);
+  const [optimisticallyResolvedIds, setOptimisticallyResolvedIds] = useState<
+    Record<string, true>
+  >({});
   const [questionDrafts, setQuestionDrafts] = useState<
     Record<string, Record<string, QuestionDraftAnswer>>
   >({});
@@ -115,6 +119,12 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     setRestoringId(entryId);
     try {
       await bridgeApi.restoreInboxCuration(entryId);
+      setOptimisticallyResolvedIds((prev) => {
+        if (!prev[entryId]) return prev;
+        const next = { ...prev };
+        delete next[entryId];
+        return next;
+      });
       onNotify("Restored entry to Execution Inbox (pinned against Steward auto-hiding).");
       onRefresh();
     } catch (err) {
@@ -154,6 +164,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   };
 
   const submitPendingInlineReply = async (entry: InboxEntryDto, answerText: string) => {
+    if (busyEntryId === entry.id) return;
     const trimmed = answerText.trim();
     if (!trimmed) return;
     const md = (entry.metadata ?? {}) as Record<string, unknown>;
@@ -161,6 +172,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     const messageId = md.message_id ? String(md.message_id) : "";
     const replyContext = buildPendingReplyContext(entry);
     setBusyEntryId(entry.id);
+    setBusyActionKind("inline_pending_reply");
     try {
       await bridgeApi.sendMessage(
         trimmed,
@@ -180,6 +192,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
         delete next[entry.id];
         return next;
       });
+      setOptimisticallyResolvedIds((prev) => ({ ...prev, [entry.id]: true }));
       onNotify("Reply sent with routing metadata.");
       setAddressedCount((c) => c + 1);
       onRefresh();
@@ -190,6 +203,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
       );
     } finally {
       setBusyEntryId(null);
+      setBusyActionKind(null);
     }
   };
 
@@ -242,11 +256,30 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     });
   };
 
+  // Prune optimistic tombstones once server-refreshed inbox no longer returns those entries.
+  useEffect(() => {
+    const liveIds = new Set((inbox?.entries ?? []).map((e) => e.id));
+    setOptimisticallyResolvedIds((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, true> = {};
+      for (const k of keys) {
+        if (liveIds.has(k)) {
+          next[k] = true;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [inbox]);
+
   const filteredEntries = useMemo(() => {
-    const entries = inbox?.entries ?? [];
+    const entries = (inbox?.entries ?? []).filter((e) => !optimisticallyResolvedIds[e.id]);
     if (filter === "all") return entries;
     return entries.filter((e) => e.category === filter);
-  }, [inbox, filter]);
+  }, [inbox, filter, optimisticallyResolvedIds]);
 
   const reviewableInFilter = useMemo(
     () =>
@@ -318,8 +351,11 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   };
 
   const executeAction = async (entry: InboxEntryDto, action: InboxActionDto) => {
+    if (busyEntryId === entry.id) return;
     const p = action.payload ?? {};
     setBusyEntryId(entry.id);
+    setBusyActionKind(action.kind);
+    let optimisticallyResolve = false;
     try {
       switch (action.kind) {
         case "answer_question": {
@@ -349,11 +385,13 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
             delete next[entry.id];
             return next;
           });
+          optimisticallyResolve = true;
           onNotify("Answer submitted.");
           break;
         }
         case "dismiss_question": {
           await bridgeApi.dismissQuestion(String(p.prompt_id ?? ""), "Dismissed from Execution Inbox");
+          optimisticallyResolve = true;
           onNotify("Question dismissed.");
           break;
         }
@@ -603,6 +641,27 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           return;
         }
       }
+      if (
+        optimisticallyResolve ||
+        [
+          "resolve_pending_reply",
+          "complete_browser_handoff",
+          "close_browser_handoff",
+          "cancel_work",
+          "ask_ops_disk_cleanup",
+          "dismiss_inbox_entry",
+          "resolve_conflict",
+          "approve_goal_dispatch",
+          "veto_goal_dispatch",
+          "approve_work",
+          "approve_bundle",
+          "dismiss_bundle",
+          "unbundle_entries",
+          "reopen_work",
+        ].includes(action.kind)
+      ) {
+        setOptimisticallyResolvedIds((prev) => ({ ...prev, [entry.id]: true }));
+      }
       setAddressedCount((c) => c + 1);
       onRefresh();
     } catch (err) {
@@ -612,6 +671,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
       );
     } finally {
       setBusyEntryId(null);
+      setBusyActionKind(null);
     }
   };
 
@@ -767,6 +827,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                           <button
                             key={opt.id || optVal}
                             type="button"
+                            disabled={busy}
                             className={isPicked ? "btn-primary-sm" : "btn-link-chip"}
                             title={opt.description || optVal}
                             onClick={() =>
@@ -795,6 +856,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                   <input
                     type={q.is_secret ? "password" : "text"}
                     className="wb-input"
+                    disabled={busy}
                     autoComplete={q.is_secret ? "off" : undefined}
                     value={qDraft.other_text}
                     onChange={(e) =>
@@ -804,7 +866,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                       }))
                     }
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && parsedQuestions.length === 1 && answerAction) {
+                      if (e.key === "Enter" && !busy && parsedQuestions.length === 1 && answerAction) {
                         e.preventDefault();
                         void executeAction(entry, answerAction);
                       }
@@ -845,6 +907,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                 type="text"
                 className="wb-input"
                 style={{ flex: 1 }}
+                disabled={busy}
                 value={pendingReplyDrafts[entry.id] ?? ""}
                 onChange={(e) =>
                   setPendingReplyDrafts((prev) => ({
@@ -853,7 +916,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                   }))
                 }
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") {
+                  if (e.key === "Enter" && !busy) {
                     e.preventDefault();
                     void submitPendingInlineReply(entry, pendingReplyDrafts[entry.id] ?? "");
                   }
@@ -872,7 +935,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                   void submitPendingInlineReply(entry, pendingReplyDrafts[entry.id] ?? "")
                 }
               >
-                Send
+                {busy && busyActionKind === "inline_pending_reply" ? "Sending…" : "Send"}
               </button>
             </div>
           </div>
@@ -910,9 +973,19 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
               }
               onClick={() => void executeAction(entry, act)}
             >
-              {act.kind === "reopen_work" && reopenOpenId === entry.id
-                ? "Confirm Reopen"
-                : act.label}
+              {busy && busyActionKind === act.kind
+                ? act.kind === "answer_question"
+                  ? "Submitting…"
+                  : act.kind.startsWith("dismiss_")
+                    ? "Dismissing…"
+                    : act.kind.startsWith("approve_")
+                      ? "Approving…"
+                      : act.kind === "resolve_conflict" || act.kind === "resolve_pending_reply"
+                        ? "Resolving…"
+                        : "Working…"
+                : act.kind === "reopen_work" && reopenOpenId === entry.id
+                  ? "Confirm Reopen"
+                  : act.label}
             </button>
           ))}
           {entry.iso_node_id && (
@@ -992,7 +1065,10 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           <button
             type="button"
             className="btn-secondary-sm"
-            onClick={onRefresh}
+            onClick={() => {
+              setOptimisticallyResolvedIds({});
+              onRefresh();
+            }}
             disabled={loading}
           >
             {loading ? "Refreshing…" : "↻ Refresh"}

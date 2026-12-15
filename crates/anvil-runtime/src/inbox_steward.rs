@@ -17,11 +17,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use anvil_categorizer::{CategorizerEvent, DynamicModel, SLOT_INBOX_STEWARD};
+use anvil_categorizer::{
+    CategorizerEvent, ClauseIntent, DynamicModel, ProjectFloorTrigger, ProjectOrganizeRequest,
+    SLOT_INBOX_STEWARD,
+};
+use anvil_projects::ProjectId;
 use anvil_protocol::{
     DaemonEvent, ExecutionSpanDto, ExecutionToolCallDto, InboxActionDto, InboxCategory,
     InboxCurationDecisionKind, InboxCurationRecordDto, InboxEntryDto, InboxSeverity,
-    InboxStewardConfigDto, InboxStewardStatusDto, QuestionPromptStatus,
+    InboxStewardConfigDto, InboxStewardStatusDto, QuestionPromptDto, QuestionPromptStatus,
 };
 use anvil_tools::{
     CapabilityKind, CompositionRole, HarnessFactoryId, InboxStewardTool,
@@ -1221,17 +1225,18 @@ async fn run_steward_harness(
                             continue;
                         }
 
-                        // Transition duplicate open `question_prompts` row to `Superseded`.
+                        // Transition duplicate open `question_prompts` / `pending_replies` rows cleanly.
+                        let keep_ref = keep_id
+                            .strip_prefix("question:")
+                            .or_else(|| keep_id.strip_prefix("pending_reply:"))
+                            .unwrap_or(&keep_id)
+                            .to_string();
                         if let Some(pid) = did.strip_prefix("question:")
                             && let Ok(Some(mut qp)) = rt.store().get_question_prompt(pid)
                             && qp.status.is_open()
                         {
-                            let keep_prompt_id = keep_id
-                                .strip_prefix("question:")
-                                .unwrap_or(&keep_id)
-                                .to_string();
                             qp.status = QuestionPromptStatus::Superseded;
-                            qp.superseded_by = Some(keep_prompt_id);
+                            qp.superseded_by = Some(keep_ref.clone());
                             qp.resolved_by = Some("inbox_steward".to_string());
                             qp.resolved_at = Some(now);
                             let _ = rt.store().upsert_question_prompt(&qp, None);
@@ -1251,6 +1256,31 @@ async fn run_steward_harness(
                                     .unwrap_or_else(|| "local_chat".to_string()),
                                 prompt: qp,
                             });
+                        } else if let Some(mid) = did.strip_prefix("pending_reply:") {
+                            if let Ok(Some(pdest)) = rt.store().resolve_pending_reply(mid) {
+                                let _ = rt.emit_event(DaemonEvent::PendingReplyResolved {
+                                    message_id: mid.to_string(),
+                                    destination: pdest,
+                                    resolved_by_seq: rt.head_cursor().seq + 1,
+                                });
+                            }
+                            if let Ok(Some(mut qp)) =
+                                rt.store().find_question_prompt_by_message_id(mid)
+                                && qp.status.is_open()
+                            {
+                                qp.status = QuestionPromptStatus::Superseded;
+                                qp.superseded_by = Some(keep_ref);
+                                qp.resolved_by = Some("inbox_steward".to_string());
+                                qp.resolved_at = Some(now);
+                                let _ = rt.store().upsert_question_prompt(&qp, None);
+                                let _ = rt.emit_event(DaemonEvent::QuestionPromptUpdated {
+                                    destination: qp
+                                        .destination
+                                        .clone()
+                                        .unwrap_or_else(|| "local_chat".to_string()),
+                                    prompt: qp,
+                                });
+                            }
                         }
 
                         let rec = InboxCurationRecordDto {
@@ -1386,10 +1416,25 @@ async fn run_steward_harness(
                         )));
                     }
                     let now = Utc::now();
+                    let mut closed_open_prompt = false;
+                    let mut resolved_dest = "local_chat".to_string();
+                    let mut resolved_project_id = entry.project_id.clone();
+                    let mut resolved_created_at = entry.created_at;
+                    let mut resolved_title = entry.title.clone();
+
                     if let Some(pid) = eid.strip_prefix("question:")
                         && let Ok(Some(mut qp)) = rt.store().get_question_prompt(pid)
                         && qp.status.is_open()
                     {
+                        closed_open_prompt = true;
+                        resolved_created_at = qp.created_at;
+                        resolved_title = qp.title.clone();
+                        if qp.project_id.is_some() {
+                            resolved_project_id = qp.project_id.clone();
+                        }
+                        if let Some(d) = qp.destination.clone().filter(|s| !s.trim().is_empty()) {
+                            resolved_dest = d;
+                        }
                         qp.status = QuestionPromptStatus::Superseded;
                         qp.superseded_by = Some(answer_ref.clone());
                         qp.resolved_by = Some("inbox_steward".to_string());
@@ -1405,20 +1450,73 @@ async fn run_steward_harness(
                             });
                         }
                         let _ = rt.emit_event(DaemonEvent::QuestionPromptUpdated {
-                            destination: qp
-                                .destination
-                                .clone()
-                                .unwrap_or_else(|| "local_chat".to_string()),
+                            destination: resolved_dest.clone(),
                             prompt: qp,
                         });
-                    } else if let Some(mid) = eid.strip_prefix("pending_reply:")
-                        && let Ok(Some(dest)) = rt.store().resolve_pending_reply(mid)
+                    } else if let Some(mid) = eid.strip_prefix("pending_reply:") {
+                        let paired_prompt = rt
+                            .store()
+                            .find_question_prompt_by_message_id(mid)
+                            .ok()
+                            .flatten();
+                        let paired_already_closed = paired_prompt
+                            .as_ref()
+                            .is_some_and(|qp| !qp.status.is_open());
+                        if let Ok(Some(dest)) = rt.store().resolve_pending_reply(mid) {
+                            resolved_dest = dest.clone();
+                            // Only treat as freshly closing an open prompt when no paired
+                            // QuestionPrompt was already closed (avoids double-waking PM).
+                            if !paired_already_closed {
+                                closed_open_prompt = true;
+                            }
+                            let _ = rt.emit_event(DaemonEvent::PendingReplyResolved {
+                                message_id: mid.to_string(),
+                                destination: dest,
+                                resolved_by_seq: rt.head_cursor().seq + 1,
+                            });
+                        }
+                        if let Some(mut qp) = paired_prompt
+                            && qp.status.is_open()
+                        {
+                            closed_open_prompt = true;
+                            resolved_created_at = qp.created_at;
+                            resolved_title = qp.title.clone();
+                            if qp.project_id.is_some() {
+                                resolved_project_id = qp.project_id.clone();
+                            }
+                            qp.status = QuestionPromptStatus::Superseded;
+                            qp.superseded_by = Some(answer_ref.clone());
+                            qp.resolved_by = Some("inbox_steward".to_string());
+                            qp.resolved_at = Some(now);
+                            let _ = rt.store().upsert_question_prompt(&qp, None);
+                            let _ = rt.emit_event(DaemonEvent::QuestionPromptUpdated {
+                                destination: resolved_dest.clone(),
+                                prompt: qp,
+                            });
+                        }
+                    }
+
+                    // If the project PM re-asked a confirmation *after* the operator already
+                    // answered `answer_ref`, forward that prior operator approval to the waiting
+                    // PM so approved work actually executes instead of stalling silently.
+                    let mut forwarded_to_pm = false;
+                    if closed_open_prompt
+                        && let Some(ref pid_str) = resolved_project_id
+                        && let Ok(Some(ref_prompt)) = rt.store().get_question_prompt(&answer_ref)
+                        && should_forward_auto_resolved_answer(
+                            &ref_prompt,
+                            resolved_created_at,
+                        )
                     {
-                        let _ = rt.emit_event(DaemonEvent::PendingReplyResolved {
-                            message_id: mid.to_string(),
-                            destination: dest,
-                            resolved_by_seq: rt.head_cursor().seq + 1,
-                        });
+                        forwarded_to_pm = forward_auto_resolved_answer_to_pm(
+                            &rt,
+                            pid_str,
+                            &resolved_dest,
+                            &resolved_title,
+                            &ref_prompt,
+                            &reason,
+                        )
+                        .await;
                     }
 
                     let rec = InboxCurationRecordDto {
@@ -1445,9 +1543,15 @@ async fn run_steward_harness(
                         .upsert_inbox_curation(&rec)
                         .map_err(|e| HarnessError::custom(std::io::Error::other(e.to_string())))?;
                     muts.fetch_add(1, Ordering::SeqCst);
-                    Ok(ToolOutput::text(format!(
-                        "Auto-resolved redundant entry {eid} based on operator answer {answer_ref}."
-                    )))
+                    Ok(ToolOutput::text(if forwarded_to_pm {
+                        format!(
+                            "Auto-resolved redundant entry {eid} based on operator answer {answer_ref} and forwarded the prior approval to the project PM."
+                        )
+                    } else {
+                        format!(
+                            "Auto-resolved redundant entry {eid} based on operator answer {answer_ref}."
+                        )
+                    }))
                 }
             },
         );
@@ -1909,4 +2013,162 @@ pub fn spawn_inbox_steward_loop(runtime: AnvilRuntime) -> tokio::task::JoinHandl
             }
         }
     })
+}
+
+/// Returns `true` when Inbox Steward's `resolve_from_answer` should wake the asking project's PM
+/// with the operator's prior answer: specifically when `ref_prompt` was affirmatively answered by
+/// the operator (`Answered` with non-empty answer text) AND the newly closed follow-up prompt was
+/// created *after* `ref_prompt` was resolved (meaning the PM re-asked for confirmation after the
+/// operator already gave the decision and is waiting before acting, rather than being a pre-answer
+/// duplicate sibling).
+pub(crate) fn should_forward_auto_resolved_answer(
+    ref_prompt: &QuestionPromptDto,
+    resolved_entry_created_at: DateTime<Utc>,
+) -> bool {
+    if ref_prompt.status != QuestionPromptStatus::Answered {
+        return false;
+    }
+    if format_prompt_answer_summary(ref_prompt).trim().is_empty() {
+        return false;
+    }
+    let Some(ref_resolved_at) = ref_prompt.resolved_at else {
+        return false;
+    };
+    resolved_entry_created_at > ref_resolved_at
+}
+
+async fn forward_auto_resolved_answer_to_pm(
+    rt: &AnvilRuntime,
+    project_id: &str,
+    dest: &str,
+    resolved_title: &str,
+    ref_prompt: &QuestionPromptDto,
+    steward_reason: &str,
+) -> bool {
+    let pid = ProjectId::new(project_id);
+    if rt
+        .registry()
+        .get_project(&pid)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return false;
+    }
+    let answer_summary = format_prompt_answer_summary(ref_prompt);
+    if answer_summary.trim().is_empty() {
+        return false;
+    }
+    let directive = format!(
+        "Operator's prior decision (from prompt `{}` — \"{}\") already answers \"{}\":\n\
+         {}\n\n\
+         Inbox Steward auto-resolved the duplicate confirmation ({}). \
+         Proceed directly with executing the operator-approved action now without asking the operator again.",
+        ref_prompt.prompt_id,
+        ref_prompt.title,
+        resolved_title,
+        answer_summary,
+        steward_reason.trim()
+    );
+    let history_tail = rt
+        .history()
+        .recent_for_destination(dest, 12)
+        .await
+        .unwrap_or_default();
+    let global_context = rt.registry().global_context().await.unwrap_or_default();
+    let project_context = match rt.registry().project_plinth(&pid, 1500, 3).await {
+        Ok(plinth) => {
+            let mut s = plinth.snapshot.render_compact();
+            if !plinth.kb_summary.trim().is_empty() {
+                s.push_str("\nKB:\n");
+                s.push_str(plinth.kb_summary.trim());
+            }
+            s
+        }
+        Err(_) => String::new(),
+    };
+    let organize_req = ProjectOrganizeRequest {
+        call_id: format!("stans-{}", &Uuid::new_v4().simple().to_string()[..10]),
+        burst_id: anvil_messages::BurstId::generate(),
+        project_id: pid,
+        intent: ClauseIntent::Steer,
+        title: format!("Prior approval: {resolved_title}"),
+        directive,
+        priority: 10,
+        source_message_ids: Vec::new(),
+        target_work_id: None,
+        history_tail,
+        global_context,
+        project_context,
+    };
+    rt.floor_tx()
+        .send(ProjectFloorTrigger::UserDirective(Box::new(organize_req)))
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anvil_protocol::{QuestionAnswerDto, QuestionPromptSource, StructuredQuestionDto};
+
+    fn make_prompt(status: QuestionPromptStatus, resolved_at: Option<DateTime<Utc>>) -> QuestionPromptDto {
+        QuestionPromptDto {
+            prompt_id: "qprompt-ref".to_string(),
+            source: QuestionPromptSource::AnvilAgent,
+            title: "Remove the two backed-up worktrees?".to_string(),
+            summary: None,
+            project_id: Some("hazy-trade".to_string()),
+            harness: None,
+            thread_id: None,
+            worker_id: None,
+            destination: Some("local_chat".to_string()),
+            topic_key: None,
+            fingerprint: None,
+            superseded_by: None,
+            questions: vec![StructuredQuestionDto {
+                id: "q1".to_string(),
+                header: Some("Cleanup".to_string()),
+                question: "Remove both?".to_string(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_other: true,
+                is_secret: false,
+            }],
+            status,
+            answers: vec![QuestionAnswerDto {
+                question_id: "q1".to_string(),
+                selected: vec!["Remove both detached worktrees after rechecking backups".to_string()],
+                other_text: None,
+            }],
+            resolved_by: Some("user".to_string()),
+            created_at: Utc::now() - ChronoDuration::hours(2),
+            resolved_at,
+        }
+    }
+
+    #[test]
+    fn forward_auto_resolved_answer_only_for_post_answer_reasks() {
+        let answered_at = Utc::now() - ChronoDuration::minutes(30);
+        let ref_prompt = make_prompt(QuestionPromptStatus::Answered, Some(answered_at));
+
+        // Follow-up confirmation asked AFTER the operator answered -> MUST wake PM!
+        assert!(should_forward_auto_resolved_answer(
+            &ref_prompt,
+            answered_at + ChronoDuration::minutes(20),
+        ));
+
+        // Older duplicate asked BEFORE the operator answered -> PM already received the answer.
+        assert!(!should_forward_auto_resolved_answer(
+            &ref_prompt,
+            answered_at - ChronoDuration::minutes(20),
+        ));
+
+        // Dismissed prompt -> never auto-executes work.
+        let dismissed = make_prompt(QuestionPromptStatus::Dismissed, Some(answered_at));
+        assert!(!should_forward_auto_resolved_answer(
+            &dismissed,
+            answered_at + ChronoDuration::minutes(5),
+        ));
+    }
 }

@@ -272,7 +272,20 @@ pub struct AnvilRuntime {
     in_flight_schedules: Arc<Mutex<HashSet<String>>>,
     chat_activity_cache: Arc<std::sync::RwLock<HashMap<String, PeerChatActivity>>>,
     quota_cache: Arc<tokio::sync::RwLock<Option<(std::time::Instant, SubscriptionQuotasSnapshot)>>>,
+    per_node_quota_cache: Arc<
+        tokio::sync::RwLock<
+            Option<(
+                std::time::Instant,
+                HashMap<String, Vec<anvil_protocol::SubscriptionQuotaDto>>,
+            )>,
+        >,
+    >,
+    local_quota_cache: Arc<
+        tokio::sync::RwLock<Option<(std::time::Instant, Vec<anvil_protocol::SubscriptionQuotaDto>)>>,
+    >,
+    quota_refresh_lock: Arc<Mutex<()>>,
     resource_cache: Arc<tokio::sync::RwLock<Option<(std::time::Instant, ClusterResourcesSnapshot)>>>,
+    resource_refresh_lock: Arc<Mutex<()>>,
     telemetry_watch_config: Arc<std::sync::RwLock<TelemetryWatchConfig>>,
     goal_director_config: Arc<std::sync::RwLock<GoalDirectorConfigDto>>,
     inbox_steward: crate::inbox_steward::InboxStewardCoordinator,
@@ -598,7 +611,11 @@ impl AnvilRuntime {
             in_flight_schedules: Arc::new(Mutex::new(HashSet::new())),
             chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            per_node_quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            local_quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            quota_refresh_lock: Arc::new(Mutex::new(())),
             resource_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            resource_refresh_lock: Arc::new(Mutex::new(())),
             telemetry_watch_config: Arc::new(std::sync::RwLock::new(persisted_telemetry_watch)),
             goal_director_config: Arc::new(std::sync::RwLock::new(persisted_goal_director)),
             inbox_steward: crate::inbox_steward::InboxStewardCoordinator::new(
@@ -640,6 +657,7 @@ impl AnvilRuntime {
             && runtime.leadership.is_leader_for_takeover_reconciliation()
         {
             runtime.reconcile_workers_on_leadership_takeover().await;
+            runtime.reconcile_stale_pending_replies_and_emit();
         }
 
         // Idempotently seed built-in Shared Agent Hall profiles (`human-trier`, `videographer`)
@@ -669,6 +687,10 @@ impl AnvilRuntime {
                 config.checkpoint_interval_secs,
             )
             .await;
+
+        if config.static_peers.is_empty() && runtime.leadership.is_writable_leader() {
+            let _ = runtime.resume_failover_requeued_projects().await;
+        }
 
         Ok(runtime)
     }
@@ -3107,7 +3129,25 @@ impl AnvilRuntime {
         };
 
         let subscriptions = if req.include_quotas {
-            crate::telemetry::probe_local_subscription_quotas(&self.identity.label).await
+            const LOCAL_QUOTA_CACHE_TTL: Duration = Duration::from_secs(25);
+            let cached = if !req.refresh_quotas {
+                let guard = self.local_quota_cache.read().await;
+                guard
+                    .as_ref()
+                    .filter(|(at, _)| at.elapsed() < LOCAL_QUOTA_CACHE_TTL)
+                    .map(|(_, subs)| subs.clone())
+            } else {
+                None
+            };
+            if let Some(subs) = cached {
+                subs
+            } else {
+                let subs =
+                    crate::telemetry::probe_local_subscription_quotas(&self.identity.label).await;
+                *self.local_quota_cache.write().await =
+                    Some((std::time::Instant::now(), subs.clone()));
+                subs
+            }
         } else {
             Vec::new()
         };
@@ -3132,6 +3172,8 @@ impl AnvilRuntime {
     /// Inspect live read-only remaining quota percentages across all configured AI subscriptions
     /// on this node and all online cluster peers, returning BOTH the cluster-merged summary AND
     /// truthful per-node subscription probe results (`ANV-22`).
+    ///
+    /// Honors the 25s TTL cache and single-flights concurrent refreshes unless `refresh == true`.
     pub async fn inspect_subscription_quotas_with_per_node(
         &self,
         refresh: bool,
@@ -3139,12 +3181,44 @@ impl AnvilRuntime {
         SubscriptionQuotasSnapshot,
         std::collections::HashMap<String, Vec<anvil_protocol::SubscriptionQuotaDto>>,
     ) {
+        const QUOTA_CACHE_TTL: Duration = Duration::from_secs(25);
+        if !refresh {
+            let q_guard = self.quota_cache.read().await;
+            let p_guard = self.per_node_quota_cache.read().await;
+            if let (Some((q_at, snap)), Some((p_at, per_node))) =
+                (q_guard.as_ref(), p_guard.as_ref())
+                && q_at.elapsed() < QUOTA_CACHE_TTL
+                && p_at.elapsed() < QUOTA_CACHE_TTL
+            {
+                let mut cached = snap.clone();
+                cached.cached = true;
+                return (cached, per_node.clone());
+            }
+        }
+
+        let _refresh_guard = self.quota_refresh_lock.lock().await;
+        if !refresh {
+            let q_guard = self.quota_cache.read().await;
+            let p_guard = self.per_node_quota_cache.read().await;
+            if let (Some((q_at, snap)), Some((p_at, per_node))) =
+                (q_guard.as_ref(), p_guard.as_ref())
+                && q_at.elapsed() < QUOTA_CACHE_TTL
+                && p_at.elapsed() < QUOTA_CACHE_TTL
+            {
+                let mut cached = snap.clone();
+                cached.cached = true;
+                return (cached, per_node.clone());
+            }
+        }
+
         let mut per_node: std::collections::HashMap<
             String,
             Vec<anvil_protocol::SubscriptionQuotaDto>,
         > = std::collections::HashMap::new();
         let local_subs =
             crate::telemetry::probe_local_subscription_quotas(&self.identity.label).await;
+        *self.local_quota_cache.write().await =
+            Some((std::time::Instant::now(), local_subs.clone()));
         per_node.insert(
             self.identity.node_id.as_str().to_ascii_lowercase(),
             local_subs.clone(),
@@ -3195,8 +3269,116 @@ impl AnvilRuntime {
         };
         let retention = self.goal_director_config().daily_usage_retention_days;
         let _ = self.daemon_store.record_quota_snapshot(&snap, retention);
-        *self.quota_cache.write().await = Some((std::time::Instant::now(), snap.clone()));
+        let now_inst = std::time::Instant::now();
+        *self.quota_cache.write().await = Some((now_inst, snap.clone()));
+        *self.per_node_quota_cache.write().await = Some((now_inst, per_node.clone()));
         (snap, per_node)
+    }
+
+    /// Non-blocking stale-while-revalidate quota read for latency-sensitive UI paths
+    /// (`GET /api/inbox`, `GET /api/goals`, cached `GET /api/capacity`). Returns cached data in
+    /// `<1ms` and spawns at most one background refresh when stale.
+    pub async fn inspect_subscription_quotas_nonblocking(&self) -> SubscriptionQuotasSnapshot {
+        const QUOTA_CACHE_TTL: Duration = Duration::from_secs(25);
+        let (cached_snap, needs_bg_refresh) = {
+            let guard = self.quota_cache.read().await;
+            match guard.as_ref() {
+                Some((at, snap)) if at.elapsed() < QUOTA_CACHE_TTL => {
+                    let mut c = snap.clone();
+                    c.cached = true;
+                    (c, false)
+                }
+                Some((_, snap)) => {
+                    let mut c = snap.clone();
+                    c.cached = true;
+                    (c, true)
+                }
+                None => (
+                    SubscriptionQuotasSnapshot {
+                        fetched_at: Utc::now().to_rfc3339(),
+                        cached: true,
+                        subscriptions: Vec::new(),
+                    },
+                    true,
+                ),
+            }
+        };
+        if needs_bg_refresh && self.enable_live_llm && self.quota_refresh_lock.try_lock().is_ok() {
+            let rt_bg = self.clone();
+            tokio::spawn(async move {
+                let _ = rt_bg.inspect_subscription_quotas_with_per_node(false).await;
+            });
+        }
+        cached_snap
+    }
+
+    /// Non-blocking stale-while-revalidate per-node quota read for `get_cluster_capacity_report(false)`.
+    pub async fn inspect_subscription_quotas_with_per_node_nonblocking(
+        &self,
+    ) -> (
+        SubscriptionQuotasSnapshot,
+        std::collections::HashMap<String, Vec<anvil_protocol::SubscriptionQuotaDto>>,
+    ) {
+        const QUOTA_CACHE_TTL: Duration = Duration::from_secs(25);
+        let cached = {
+            let q_guard = self.quota_cache.read().await;
+            let p_guard = self.per_node_quota_cache.read().await;
+            match (q_guard.as_ref(), p_guard.as_ref()) {
+                (Some((q_at, snap)), Some((p_at, per_node))) => {
+                    let mut c = snap.clone();
+                    c.cached = true;
+                    let stale = q_at.elapsed() >= QUOTA_CACHE_TTL || p_at.elapsed() >= QUOTA_CACHE_TTL;
+                    Some((c, per_node.clone(), stale))
+                }
+                _ => None,
+            }
+        };
+        if let Some((snap, per_node, stale)) = cached {
+            if stale && self.enable_live_llm && self.quota_refresh_lock.try_lock().is_ok() {
+                let rt_bg = self.clone();
+                tokio::spawn(async move {
+                    let _ = rt_bg.inspect_subscription_quotas_with_per_node(false).await;
+                });
+            }
+            return (snap, per_node);
+        }
+        self.inspect_subscription_quotas_with_per_node(false).await
+    }
+
+    /// Cached & single-flight cluster node resource read for high-frequency `GET /api/capacity`
+    /// polling (uses stale-while-revalidate when a prior snapshot exists).
+    pub async fn inspect_node_resources_cached(
+        &self,
+        max_age: Duration,
+    ) -> ClusterResourcesSnapshot {
+        let cached = {
+            let guard = self.resource_cache.read().await;
+            guard
+                .as_ref()
+                .map(|(at, snap)| (snap.clone(), at.elapsed() >= max_age))
+        };
+        if let Some((snap, stale)) = cached {
+            if stale && self.resource_refresh_lock.try_lock().is_ok() {
+                let rt_bg = self.clone();
+                tokio::spawn(async move {
+                    let _guard = rt_bg.resource_refresh_lock.lock().await;
+                    if let Some((at, _)) = rt_bg.resource_cache.read().await.as_ref()
+                        && at.elapsed() < max_age
+                    {
+                        return;
+                    }
+                    let _ = rt_bg.inspect_node_resources(None).await;
+                });
+            }
+            return snap;
+        }
+        let _guard = self.resource_refresh_lock.lock().await;
+        if let Some((at, snap)) = self.resource_cache.read().await.as_ref()
+            && at.elapsed() < max_age
+        {
+            return snap.clone();
+        }
+        self.inspect_node_resources(None).await
     }
 
     /// Inspect live read-only remaining quota percentages across all configured AI subscriptions
@@ -3756,7 +3938,7 @@ impl AnvilRuntime {
         let quotas = match live_quotas {
             Some(q) => q,
             None => {
-                owned = self.inspect_subscription_quotas(false).await;
+                owned = self.inspect_subscription_quotas_nonblocking().await;
                 &owned
             }
         };
@@ -7468,8 +7650,121 @@ impl AnvilRuntime {
         });
         if self.leadership.is_leader_for_takeover_reconciliation() {
             self.reconcile_workers_on_leadership_takeover().await;
+            self.reconcile_stale_pending_replies_and_emit();
         }
         self.refresh_workspace_host_statuses().await;
+    }
+
+    /// Heal any legacy/orphaned `pending_replies` rows still marked `resolved = 0` whose paired
+    /// `question_prompts` row is already closed (`answered`, `superseded`, `dismissed`, `expired`).
+    pub fn reconcile_stale_pending_replies_and_emit(&self) -> usize {
+        if !self.leadership.is_leader_for_takeover_reconciliation() {
+            return 0;
+        }
+        let Ok(healed) = self.daemon_store.reconcile_stale_pending_replies() else {
+            return 0;
+        };
+        let count = healed.len();
+        for (message_id, destination) in healed {
+            let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
+                message_id,
+                destination,
+                resolved_by_seq: self.head_cursor().seq + 1,
+            });
+        }
+        if count > 0 {
+            tracing::info!(
+                healed_count = count,
+                "reconciled stale pending_replies linked to closed question_prompts"
+            );
+        }
+        count
+    }
+
+    /// Identify non-paused projects with no active builders/leases and no unresolved workspace
+    /// sync conflicts whose top queued work item was interrupted by a leader failover/restart
+    /// (`requeued_failover`), so the new Leader can resume them automatically instead of leaving
+    /// the cluster deadlocked idle.
+    pub async fn collect_failover_resumable_projects(&self) -> Vec<ProjectId> {
+        let Ok(projects) = self.registry().list_projects().await else {
+            return Vec::new();
+        };
+        let conflict_projects: HashSet<String> = self
+            .workspace_sync_conflicts
+            .read()
+            .map(|m| {
+                m.values()
+                    .map(|c| c.project_id.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut resumable = Vec::new();
+        for proj in projects {
+            if proj.properties.builder_paused {
+                continue;
+            }
+            if conflict_projects.contains(&proj.id.as_str().to_ascii_lowercase()) {
+                continue;
+            }
+            let Ok(stack) = self.registry().project_stack(&proj.id).await else {
+                continue;
+            };
+            if !stack.active_items.is_empty() || stack.queued.is_empty() {
+                continue;
+            }
+            let active_leases = self
+                .registry()
+                .list_active_leases(&proj.id)
+                .await
+                .unwrap_or_default();
+            if !active_leases.is_empty() {
+                continue;
+            }
+            let Some(top) = stack.queued.first() else {
+                continue;
+            };
+            if !proj.properties.git_repo.is_acquired() && !top.is_human_trier_review() {
+                continue;
+            }
+            let interrupted_by_failover = top
+                .lifecycle_history
+                .iter()
+                .rev()
+                .take(4)
+                .any(|ev| ev.kind == "requeued_failover")
+                || top
+                    .progress_note
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("interrupted by leader failover"));
+            if interrupted_by_failover {
+                resumable.push(proj.id);
+            }
+        }
+        resumable
+    }
+
+    /// Wake project feeders on the writable Leader for any eligible projects whose work was
+    /// re-queued during a leadership failover/restart (`reconcile_workers_on_leadership_takeover`).
+    /// Must be invoked *after* `set_takeover_reconciliation(false)` so the floor sees writable
+    /// leadership.
+    pub async fn resume_failover_requeued_projects(&self) -> usize {
+        if !self.enable_live_llm || !self.leadership.is_writable_leader() {
+            return 0;
+        }
+        let projects = self.collect_failover_resumable_projects().await;
+        let count = projects.len();
+        for pid in projects {
+            tracing::info!(
+                project_id = %pid,
+                "resuming failover-interrupted queued work after leadership takeover"
+            );
+            let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid,
+                reason: "resuming failover-interrupted queued work after leadership takeover"
+                    .to_string(),
+            });
+        }
+        count
     }
 
     /// Reconcile live worker processes across local and online peer nodes upon leadership takeover
@@ -14739,20 +15034,25 @@ impl AnvilRuntime {
                                     // dispatcher — immediately claims & dispatches the next
                                     // eligible queued item in <100ms while preserving strict
                                     // same-project serialization and `depends_on` ordering.
-                                    if let Some(outcome) =
-                                        anvil_project_manager::try_fast_dispatch_next_queued_item(
-                                            &rt.registry(),
-                                            &rt.workers(),
-                                            &fast_events_tx,
-                                            &project_id,
-                                            harness,
-                                            &thread_id,
-                                            settled_text_for_fast,
-                                            settled_started_at,
-                                            has_pending_questions,
-                                            has_sync_conflicts,
-                                        )
-                                        .await
+                                    // Skip fast-dispatch whenever the builder explicitly handed
+                                    // off a PM-only action (e.g. `coordinate_worktrees` removal).
+                                    let needs_pm_action =
+                                        settlement_requests_pm_action(settled_text_for_fast);
+                                    if !needs_pm_action
+                                        && let Some(outcome) =
+                                            anvil_project_manager::try_fast_dispatch_next_queued_item(
+                                                &rt.registry(),
+                                                &rt.workers(),
+                                                &fast_events_tx,
+                                                &project_id,
+                                                harness,
+                                                &thread_id,
+                                                settled_text_for_fast,
+                                                settled_started_at,
+                                                has_pending_questions,
+                                                has_sync_conflicts,
+                                            )
+                                            .await
                                     {
                                         let latency_dto = anvil_protocol::WorkLatencyMetricsDto {
                                             queue_wait_ms: outcome.queue_wait_ms,
@@ -20356,6 +20656,29 @@ fn format_question_answers_for_chat(
     }
 }
 
+/// Returns `true` when settled builder output explicitly hands off a PM-only follow-up action
+/// (e.g. `coordinate_worktrees` removal after backup verification) so zero-LLM `fast_dispatch`
+/// does not skip the Project Manager checkpoint and silently drop the approved PM action.
+pub(crate) fn settlement_requests_pm_action(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const PM_HANDOFF_MARKERS: &[&str] = &[
+        "ready for pm",
+        "coordinate_worktrees",
+        "pm removal",
+        "pm cleanup",
+        "pm to remove",
+        "pm action required",
+        "hand off to pm",
+        "handoff to pm",
+        "awaiting pm",
+        "requires pm action",
+    ];
+    PM_HANDOFF_MARKERS.iter().any(|m| lower.contains(m))
+}
+
 /// Format a structured Q&A payload for downstream PM / Categorizer LLMs so even a single-choice
 /// answer (e.g. `"Yes"` or `"Option A"`) always arrives with its originating question title,
 /// project scope, prompt ID, and exact question prompt text.
@@ -21004,6 +21327,162 @@ mod builder_error_tests {
             .await
             .expect("retrying a failed goal dispatch should succeed");
         assert_ne!(retried.status, GoalDispatchStatus::Failed);
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settlement_requests_pm_action_blocks_fast_dispatch_on_pm_handoff() {
+        assert!(settlement_requests_pm_action(
+            "**PASS (wi-19 complete; 100% of local files match restore-tested backups, ready for PM removal via `coordinate_worktrees`).**"
+        ));
+        assert!(settlement_requests_pm_action(
+            "Verification complete — handoff to PM for final cleanup."
+        ));
+        assert!(!settlement_requests_pm_action(
+            "All 14 regression tests passed and changes were committed locally on master."
+        ));
+    }
+
+    #[tokio::test]
+    async fn stale_pending_replies_and_failover_resume_eligibility() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-failover-resume-u-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-resume-u".into()),
+            node_label: Some("ubuntu-wsl".into()),
+            advertise_addr: Some("http://127.0.0.1:4195".into()),
+            mesh_provider: MeshProviderKind::Static,
+            checkpoint_interval_secs: 0,
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        };
+        let rt = AnvilRuntime::start(cfg).await.expect("start runtime");
+
+        // 1. Stale pending_reply linked to a Superseded question_prompt is filtered out by
+        //    list_pending_replies and healed in SQLite by reconcile_stale_pending_replies_and_emit.
+        let closed_prompt = QuestionPromptDto {
+            prompt_id: "qprompt-sup-1".into(),
+            source: QuestionPromptSource::AnvilAgent,
+            title: "Detached worktree cleanup".into(),
+            summary: None,
+            project_id: Some("hazy-trade".into()),
+            harness: None,
+            worker_id: None,
+            thread_id: None,
+            destination: Some("local_chat".into()),
+            topic_key: None,
+            fingerprint: None,
+            superseded_by: Some("qprompt-newer".into()),
+            questions: Vec::new(),
+            status: QuestionPromptStatus::Superseded,
+            answers: Vec::new(),
+            resolved_by: Some("inbox_steward".into()),
+            created_at: Utc::now(),
+            resolved_at: Some(Utc::now()),
+        };
+        rt.daemon_store
+            .upsert_question_prompt(&closed_prompt, Some("msg-stale-pr-1"))
+            .unwrap();
+        rt.daemon_store
+            .upsert_pending_reply(&anvil_protocol::PendingReplyItem {
+                message_id: "msg-stale-pr-1".into(),
+                seq: 1,
+                destination: "local_chat".into(),
+                project_id: Some("hazy-trade".into()),
+                kind: "question".into(),
+                title: Some("Detached worktree cleanup".into()),
+                content: "Old prompt".into(),
+                question: Some("Which worktrees?".into()),
+                choices: vec![],
+                question_prompt: None,
+                created_at: Utc::now(),
+                resolved: false,
+            })
+            .unwrap();
+
+        assert!(
+            rt.daemon_store
+                .list_pending_replies(None)
+                .unwrap()
+                .is_empty(),
+            "list_pending_replies must hide entries whose paired question_prompt is already closed"
+        );
+        assert_eq!(rt.reconcile_stale_pending_replies_and_emit(), 1);
+        assert_eq!(rt.reconcile_stale_pending_replies_and_emit(), 0);
+
+        // 2. Failover resume picks up non-paused failover-requeued projects and skips paused /
+        //    conflicted / ordinary queued projects.
+        for (pid, paused, has_conflict, failover_requeued) in [
+            ("proj-resume", false, false, true),
+            ("proj-paused", true, false, true),
+            ("proj-conflict", false, true, true),
+            ("proj-normal-err", false, false, false),
+        ] {
+            let mut proj = Project::new(pid, pid);
+            proj.properties.builder_paused = paused;
+            proj.properties.git_repo = anvil_projects::PropertyState::Acquired(
+                anvil_projects::WorkspaceBinding::local(dir.to_string_lossy().to_string()),
+            );
+            rt.registry().register_project(proj).await.unwrap();
+            let mut wi = rt
+                .registry()
+                .enqueue(
+                    &ProjectId::new(pid),
+                    NewWorkItem::new("Task", "Do work").with_priority(5),
+                )
+                .await
+                .unwrap();
+            if failover_requeued {
+                wi.progress_note =
+                    Some("dispatched [interrupted by leader failover; re-queued for safe recovery]".into());
+                wi.push_lifecycle(
+                    "requeued_failover",
+                    "leadership_takeover",
+                    "re-queued",
+                    None,
+                );
+            } else {
+                wi.progress_note = Some("returned to queue (builder start failed)".into());
+            }
+            rt.registry().store().upsert_work_item(&wi).await.unwrap();
+            if has_conflict {
+                rt.workspace_sync_conflicts.write().unwrap().insert(
+                    format!("conflict-{pid}"),
+                    anvil_protocol::WorkspaceSyncConflictDto {
+                        conflict_id: format!("conflict-{pid}"),
+                        project_id: pid.into(),
+                        source_worker: "node-a".into(),
+                        source_label: "node-a".into(),
+                        source_path: "/tmp/a".into(),
+                        target_worker: "node-b".into(),
+                        target_label: "node-b".into(),
+                        target_path: "/tmp/b".into(),
+                        source_branch: None,
+                        target_branch: None,
+                        source_head: None,
+                        target_head: None,
+                        baseline_head: None,
+                        baseline_tree_oid: Some("abc".into()),
+                        source_tree_oid: None,
+                        target_tree_oid: None,
+                        reason: "conflict".into(),
+                        destination_commits_ahead: 0,
+                        files: Vec::new(),
+                        detected_at: Utc::now(),
+                    },
+                );
+            }
+        }
+
+        let resumable = rt.collect_failover_resumable_projects().await;
+        assert_eq!(resumable, vec![ProjectId::new("proj-resume")]);
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

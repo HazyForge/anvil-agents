@@ -8139,6 +8139,22 @@ label.field-label {
   background: #1e40af;
 }
 
+.btn-primary-sm:disabled,
+.btn-secondary-sm:disabled,
+.btn-danger-sm:disabled,
+.btn-warn-sm:disabled,
+.btn-ghost-xs:disabled,
+.btn-link-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.wb-input:disabled,
+.wb-textarea:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
 .btn-secondary-sm {
   background: #ffffff;
   border-color: #cbd5e1;

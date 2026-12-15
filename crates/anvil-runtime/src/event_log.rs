@@ -1201,7 +1201,8 @@ impl DaemonStore {
                     out.push(r.map_err(sqlite_err)?);
                 }
             }
-            for item in &mut out {
+            let mut filtered = Vec::with_capacity(out.len());
+            for mut item in out {
                 if let Ok(Some(prompt_json)) = conn
                     .query_row(
                         "SELECT prompt_json FROM question_prompts WHERE message_id = ?1 LIMIT 1",
@@ -1211,10 +1212,14 @@ impl DaemonStore {
                     .optional()
                     && let Ok(qp) = serde_json::from_str::<QuestionPromptDto>(&prompt_json)
                 {
+                    if !qp.status.is_open() {
+                        continue;
+                    }
                     item.question_prompt = Some(qp);
                 }
+                filtered.push(item);
             }
-            Ok(out)
+            Ok(filtered)
         })
     }
 
@@ -1253,6 +1258,52 @@ impl DaemonStore {
                 .optional()
                 .map_err(sqlite_err)?;
             Ok(raw.flatten().filter(|s| !s.trim().is_empty()))
+        })
+    }
+
+    pub fn find_question_prompt_by_message_id(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<QuestionPromptDto>> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT prompt_json FROM question_prompts WHERE message_id = ?1 LIMIT 1",
+                    params![message_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Ok(raw.and_then(|s| serde_json::from_str::<QuestionPromptDto>(&s).ok()))
+        })
+    }
+
+    /// Reconcile any legacy/orphaned `pending_replies` rows still marked `resolved = 0` whose
+    /// paired `question_prompts` row is already closed (`answered`, `dismissed`, `superseded`,
+    /// or `expired`), returning `(message_id, destination)` pairs that were healed.
+    pub fn reconcile_stale_pending_replies(&self) -> Result<Vec<(String, String)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT pr.message_id, pr.destination
+                     FROM pending_replies pr
+                     INNER JOIN question_prompts qp ON qp.message_id = pr.message_id
+                     WHERE pr.resolved = 0 AND qp.status != 'pending'",
+                )
+                .map_err(sqlite_err)?;
+            let stale: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(sqlite_err)?
+                .filter_map(|r| r.ok())
+                .collect();
+            for (mid, _) in &stale {
+                conn.execute(
+                    "UPDATE pending_replies SET resolved = 1 WHERE message_id = ?1",
+                    params![mid],
+                )
+                .map_err(sqlite_err)?;
+            }
+            Ok(stale)
         })
     }
 

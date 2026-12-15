@@ -4095,7 +4095,7 @@ impl AnvilRuntime {
         } else {
             10.0
         };
-        let quotas = self.inspect_subscription_quotas(false).await;
+        let quotas = self.inspect_subscription_quotas_nonblocking().await;
         for sub in &quotas.subscriptions {
             if sub.status == "error" {
                 let err_msg = sub.error.as_deref().unwrap_or("Subscription telemetry error");
@@ -6668,10 +6668,18 @@ impl AnvilRuntime {
         &self,
         refresh_quotas: bool,
     ) -> Result<ClusterCapacityReportDto> {
-        let resources = self.inspect_node_resources(None).await;
-        let (quotas, per_node_quotas) = self
-            .inspect_subscription_quotas_with_per_node(refresh_quotas)
-            .await;
+        let resources = if refresh_quotas {
+            self.inspect_node_resources(None).await
+        } else {
+            self.inspect_node_resources_cached(std::time::Duration::from_secs(10))
+                .await
+        };
+        let (quotas, per_node_quotas) = if refresh_quotas {
+            self.inspect_subscription_quotas_with_per_node(true).await
+        } else {
+            self.inspect_subscription_quotas_with_per_node_nonblocking()
+                .await
+        };
         let node_summaries = self.leadership().cluster_node_summaries();
         let global_ctx = self.registry().global_context().await.unwrap_or_default();
 
