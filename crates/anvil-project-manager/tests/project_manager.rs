@@ -6503,3 +6503,301 @@ async fn builtin_agent_hall_seeding_injects_pm_context_protects_builtins_and_wak
     assert_eq!(dispatched[0].target_url.as_deref(), Some("http://127.0.0.1:8080/"));
     assert_eq!(dispatched[0].launch_hint.as_deref(), Some("./scripts/serve-dist.py"));
 }
+
+#[tokio::test]
+async fn fast_dispatch_skips_readonly_leases_and_respects_claimed_settling_depends_on() {
+    use anvil_projects::{LeaseAccess, StackLease, TrackedThread, WorkItemStatus};
+    use anvil_workers::{
+        CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
+        RawHarnessEmit, ThreadSnapshot, WorkerHarnessAdapter, WorkerRegistry, WorkspaceCheckResult,
+        WorkspaceEvidence,
+    };
+    use async_trait::async_trait;
+
+    struct StubAdapter {
+        worker_id: WorkerId,
+        harness: HarnessKind,
+        ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+        dispatches: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for StubAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            &self.worker_id
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            self.harness
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: self.harness,
+                transport: "stub".into(),
+                contract_injection: "stub".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "stub".into(),
+                default_model: "mock".into(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult {
+                exists: !path.is_empty(),
+                is_git_repo: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: path.to_string(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: Some("abc1234".into()),
+                status_short: String::new(),
+                diff_stat: String::new(),
+                recent_commits: Vec::new(),
+                changed_files: Vec::new(),
+                worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::local(path))
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(
+            &self,
+            _: &ProjectId,
+            _: anvil_workers::BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(
+            &self,
+            _: &WorkspaceBinding,
+            _: &str,
+            _: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok(String::new())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _: &ProjectId,
+            _: &WorkspaceBinding,
+            _: usize,
+        ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            project_id: &ProjectId,
+            _: &WorkspaceBinding,
+            model: &str,
+        ) -> anvil_workers::Result<TrackedThread> {
+            Ok(TrackedThread::new_managed(
+                format!("{}-{}", self.harness.as_str(), project_id),
+                project_id.clone(),
+                self.worker_id.clone(),
+                self.harness,
+                "sess-1",
+                model,
+            ))
+        }
+        async fn dispatch(
+            &self,
+            _: &ProjectId,
+            _: DispatchMode,
+            message: &str,
+        ) -> anvil_workers::Result<String> {
+            self.dispatches.lock().unwrap().push(message.to_string());
+            Ok("accepted".into())
+        }
+        async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(
+            &self,
+            _: &ProjectId,
+        ) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.ev_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+        async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("fast-dispatch-guards");
+    registry
+        .register_project(Project::new(pid.clone(), "Fast Dispatch Guards"))
+        .await
+        .unwrap();
+    let tmp_ws = std::env::temp_dir().join(format!("anvil-fd-guard-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_ws).unwrap();
+    registry
+        .bind_workspace(&pid, WorkspaceBinding::local(tmp_ws.to_string_lossy()))
+        .await
+        .unwrap();
+
+    let workers = WorkerRegistry::new(tmp_ws.clone());
+    let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (ev_tx, _) = broadcast::channel(16);
+    let (raw_tx, _) = broadcast::channel(16);
+    workers
+        .register(Arc::new(StubAdapter {
+            worker_id: WorkerId::local(),
+            harness: HarnessKind::Codex,
+            ev_tx,
+            raw_tx,
+            dispatches: Arc::clone(&dispatches),
+        }))
+        .await;
+    let (cat_tx, _) = broadcast::channel(16);
+
+    // Case 1: ReadOnly settling lease must NOT auto-complete or fast-dispatch.
+    let w_audit = registry
+        .enqueue(&pid, NewWorkItem::new("Audit", "Read-only audit"))
+        .await
+        .unwrap();
+    let w_next = registry
+        .enqueue(&pid, NewWorkItem::new("Follow-up", "Independent queued task"))
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(&pid, &w_audit.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    let mut ro_lease = StackLease::new(
+        "lease-ro",
+        pid.clone(),
+        "thread-ro",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        1,
+        vec![w_audit.id.clone()],
+    );
+    ro_lease.access = LeaseAccess::ReadOnly;
+    registry.upsert_lease(ro_lease.clone()).await.unwrap();
+
+    let ro_outcome = anvil_project_manager::try_fast_dispatch_next_queued_item(
+        &registry,
+        &workers,
+        &cat_tx,
+        &pid,
+        HarnessKind::Codex,
+        "thread-ro",
+        "Audit found 3 concrete issues.",
+        std::time::Instant::now(),
+        false,
+        false,
+    )
+    .await;
+    assert!(
+        ro_outcome.is_none(),
+        "ReadOnly lease settlement must fall back to PM instead of fast-dispatching"
+    );
+    assert_eq!(
+        registry.get_work_item(&pid, &w_audit.id).await.unwrap().unwrap().status,
+        WorkItemStatus::Active
+    );
+    assert!(dispatches.lock().unwrap().is_empty());
+
+    // Release ReadOnly lease and complete w_audit so we can test Case 2 cleanly.
+    let mut closed_ro = ro_lease;
+    closed_ro.state = anvil_projects::LeaseState::Released;
+    registry.upsert_lease(closed_ro).await.unwrap();
+    registry
+        .sync_work_status(&pid, &w_audit.id, WorkItemStatus::Completed, None)
+        .await
+        .unwrap();
+    registry
+        .cancel(&pid, Some(&w_next.id), "cleanup")
+        .await
+        .unwrap();
+
+    // Case 2: Queued item depending on an UNCLAIMED active item on the same harness must NOT be dispatched.
+    let w_claimed = registry
+        .enqueue(&pid, NewWorkItem::new("Claimed", "Claimed by lease"))
+        .await
+        .unwrap();
+    let w_unclaimed = registry
+        .enqueue(&pid, NewWorkItem::new("Unclaimed", "Active but not in settling lease"))
+        .await
+        .unwrap();
+    let w_dep = registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Blocked Downstream", "Depends on unclaimed item")
+                .with_depends_on([w_unclaimed.id.clone()]),
+        )
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(&pid, &w_claimed.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(&pid, &w_unclaimed.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    let rw_lease = StackLease::new(
+        "lease-rw-partial",
+        pid.clone(),
+        "thread-rw",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        2,
+        vec![w_claimed.id.clone()],
+    );
+    registry.upsert_lease(rw_lease).await.unwrap();
+
+    let dep_outcome = anvil_project_manager::try_fast_dispatch_next_queued_item(
+        &registry,
+        &workers,
+        &cat_tx,
+        &pid,
+        HarnessKind::Codex,
+        "thread-rw",
+        "Finished claimed item cleanly.",
+        std::time::Instant::now(),
+        false,
+        false,
+    )
+    .await;
+    assert!(
+        dep_outcome.is_none(),
+        "queued item depending on unclaimed active item must NOT be fast-dispatched"
+    );
+    assert_eq!(
+        registry.get_work_item(&pid, &w_dep.id).await.unwrap().unwrap().status,
+        WorkItemStatus::Queued
+    );
+    assert!(dispatches.lock().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}

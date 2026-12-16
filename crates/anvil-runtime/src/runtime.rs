@@ -249,6 +249,72 @@ struct TrackedActiveSession {
     disconnect_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+/// Ref-counted single-flight tracker for scheduled tasks with RAII `Drop` release so early
+/// `continue` branches (`!is_writable_leader`, `HostOffline`, `builder_paused`) or task panics
+/// never permanently leak an in-flight schedule key.
+#[derive(Clone, Default)]
+struct ScheduleInFlightTracker {
+    counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+}
+
+impl ScheduleInFlightTracker {
+    fn enter(&self, key: &str) {
+        let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        *guard.entry(key.to_string()).or_insert(0) += 1;
+    }
+
+    fn leave(&self, key: &str) {
+        let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(key) {
+            if *count <= 1 {
+                guard.remove(key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
+    }
+
+    fn clear(&self) {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn acquire(&self, key: String) -> ScheduleInFlightGuard {
+        self.enter(&key);
+        ScheduleInFlightGuard {
+            tracker: self.clone(),
+            key,
+        }
+    }
+
+    fn adopt(&self, key: String) -> ScheduleInFlightGuard {
+        ScheduleInFlightGuard {
+            tracker: self.clone(),
+            key,
+        }
+    }
+}
+
+struct ScheduleInFlightGuard {
+    tracker: ScheduleInFlightTracker,
+    key: String,
+}
+
+impl Drop for ScheduleInFlightGuard {
+    fn drop(&mut self) {
+        self.tracker.leave(&self.key);
+    }
+}
+
 /// Canonical headless Anvil Agents runtime engine.
 #[derive(Clone)]
 pub struct AnvilRuntime {
@@ -281,7 +347,7 @@ pub struct AnvilRuntime {
     timer_last_fired: Arc<Mutex<HashMap<(ProjectId, String), std::time::Instant>>>,
     /// Fast-path flag avoiding 1s SQLite scans across all projects when 0 Agent Hall profiles use legacy `AgentTrigger::Timer`.
     has_timer_profiles: Arc<std::sync::atomic::AtomicBool>,
-    in_flight_schedules: Arc<Mutex<HashSet<String>>>,
+    in_flight_schedules: ScheduleInFlightTracker,
     chat_activity_cache: Arc<std::sync::RwLock<HashMap<String, PeerChatActivity>>>,
     quota_cache: Arc<tokio::sync::RwLock<Option<(std::time::Instant, SubscriptionQuotasSnapshot)>>>,
     per_node_quota_cache: Arc<
@@ -631,7 +697,7 @@ impl AnvilRuntime {
             stack_drained_watermarks: Arc::new(Mutex::new(HashMap::new())),
             timer_last_fired: Arc::new(Mutex::new(HashMap::new())),
             has_timer_profiles: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            in_flight_schedules: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_schedules: ScheduleInFlightTracker::default(),
             chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
             per_node_quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
@@ -1529,7 +1595,7 @@ impl AnvilRuntime {
             self.timer_last_fired.lock().await.clear();
             self.has_timer_profiles
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            self.in_flight_schedules.lock().await.clear();
+            self.in_flight_schedules.clear();
             self.pending_builder_questions.lock().await.clear();
         }
         self.spawn_background_loops(
@@ -2235,7 +2301,7 @@ impl AnvilRuntime {
         self.timer_last_fired.lock().await.clear();
         self.has_timer_profiles
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.in_flight_schedules.lock().await.clear();
+        self.in_flight_schedules.clear();
         self.pending_builder_questions.lock().await.clear();
         self.set_state_epoch(target_epoch);
 
@@ -6141,8 +6207,19 @@ impl AnvilRuntime {
                 return;
             }
         }
-        let Ok(Some(out)) = outcome else {
-            return;
+        let out = match outcome {
+            Ok(Some(out)) => out,
+            Ok(None) => return,
+            Err(err) => {
+                self.reconcile_goal_dispatch_from_agent_wake(
+                    dispatch_id,
+                    false,
+                    "pm_error",
+                    &err.to_string(),
+                )
+                .await;
+                return;
+            }
         };
         let summary_trimmed = out.summary.trim();
         let upper = summary_trimmed.to_ascii_uppercase();
@@ -11753,8 +11830,9 @@ impl AnvilRuntime {
                         // lease if this item was active), aborting the ACTUAL leased harness + worker
                         // rather than only `proj.properties.preferred_harness`, and releasing leases.
                         let mut abort_targets: Vec<(WorkerId, HarnessKind)> = Vec::new();
+                        let mut sibling_active_ids: Vec<WorkItemId> = Vec::new();
                         let mut matched_any_lease = false;
-                        for lease in open_leases_before {
+                        for lease in &open_leases_before {
                             let matches_item = lease.claimed_work_ids.contains(&cancelled_wid)
                                 || (was_active && lease.claimed_work_ids.is_empty());
                             if matches_item {
@@ -11762,6 +11840,45 @@ impl AnvilRuntime {
                                 let pair = (lease.worker_id.clone(), lease.harness_kind);
                                 if !abort_targets.contains(&pair) {
                                     abort_targets.push(pair);
+                                }
+                                for other_wid in &lease.claimed_work_ids {
+                                    if other_wid != &cancelled_wid
+                                        && !sibling_active_ids.contains(other_wid)
+                                    {
+                                        sibling_active_ids.push(other_wid.clone());
+                                    }
+                                }
+                            }
+                        }
+                        // Release matching leases BEFORE awaiting abort so a racing builder
+                        // settlement is fenced immediately against the closed lease.
+                        if matched_any_lease || was_active {
+                            let _ = self
+                                .release_open_project_leases(
+                                    &pid,
+                                    None,
+                                    Some(&cancelled_wid),
+                                    &format!("Cancelled work item `{}`: {reason}", wi.id),
+                                )
+                                .await;
+                            // Re-queue any sibling Active work items that shared a released
+                            // bundled lease so they are never stranded Active without a builder.
+                            for sib_id in &sibling_active_ids {
+                                if let Ok(Some(sib)) = self.registry().get_work_item(&pid, sib_id).await
+                                    && sib.status == WorkItemStatus::Active
+                                {
+                                    let _ = self
+                                        .registry()
+                                        .sync_work_status(
+                                            &pid,
+                                            sib_id,
+                                            WorkItemStatus::Queued,
+                                            Some(format!(
+                                                "returned to queue after sibling `{}` was cancelled",
+                                                wi.id
+                                            )),
+                                        )
+                                        .await;
                                 }
                             }
                         }
@@ -11779,18 +11896,10 @@ impl AnvilRuntime {
                                 abort_targets.push(fallback_pair);
                             }
                             for (worker_id, harness) in abort_targets {
+                                self.prune_pending_builder_questions(&pid, Some(harness))
+                                    .await;
                                 let _ = self.workers().abort(&pid, &worker_id, harness).await;
                             }
-                        }
-                        if matched_any_lease || was_active {
-                            let _ = self
-                                .release_open_project_leases(
-                                    &pid,
-                                    None,
-                                    Some(&cancelled_wid),
-                                    &format!("Cancelled work item `{}`: {reason}", wi.id),
-                                )
-                                .await;
                         }
                         DaemonWireFrame::ok(
                             req_id,
@@ -12220,12 +12329,48 @@ impl AnvilRuntime {
                         let _ = self.registry().upsert_thread(t).await;
                     }
                 }
+                let mut released_work_ids: Vec<WorkItemId> = Vec::new();
+                let mut had_unscoped_lease = false;
                 for mut lease in open_leases {
+                    if lease.claimed_work_ids.is_empty() {
+                        had_unscoped_lease = true;
+                    } else {
+                        for wid in &lease.claimed_work_ids {
+                            if !released_work_ids.contains(wid) {
+                                released_work_ids.push(wid.clone());
+                            }
+                        }
+                    }
                     lease.state = LeaseState::Released;
                     lease.note = Some("aborted by operator".to_string());
                     lease.updated_at = Utc::now();
                     let _ = self.registry().upsert_lease(lease).await;
                 }
+                if had_unscoped_lease
+                    && let Ok(stack) = self.registry().project_stack(&pid).await
+                {
+                    for item in stack.all_active() {
+                        if !released_work_ids.contains(&item.id) {
+                            released_work_ids.push(item.id.clone());
+                        }
+                    }
+                }
+                for wid in &released_work_ids {
+                    if let Ok(Some(item)) = self.registry().get_work_item(&pid, wid).await
+                        && item.status == WorkItemStatus::Active
+                    {
+                        let _ = self
+                            .registry()
+                            .sync_work_status(
+                                &pid,
+                                wid,
+                                WorkItemStatus::Queued,
+                                Some("returned to queue after operator aborted builder".to_string()),
+                            )
+                            .await;
+                    }
+                }
+                self.prune_pending_builder_questions(&pid, None).await;
                 if aborted_any || last_err.is_none() {
                     DaemonWireFrame::ok(
                         req_id,
@@ -12569,8 +12714,14 @@ impl AnvilRuntime {
                         let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
                         let rt_fwd = rt.clone();
                         let fwd_task = tokio::spawn(async move {
-                            while let Ok(ev) = ev_rx.recv().await {
-                                rt_fwd.forward_categorizer_event(ev);
+                            loop {
+                                match ev_rx.recv().await {
+                                    Ok(ev) => rt_fwd.forward_categorizer_event(ev),
+                                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                        tracing::warn!(skipped, "categorizer event forwarder lagged; continuing");
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
                             }
                         });
                         // Strictly scope Human Trier context to the target project only (zero cross-project bleed!).
@@ -12715,8 +12866,14 @@ impl AnvilRuntime {
                         let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
                         let rt_fwd = rt.clone();
                         let fwd_task = tokio::spawn(async move {
-                            while let Ok(ev) = ev_rx.recv().await {
-                                rt_fwd.forward_categorizer_event(ev);
+                            loop {
+                                match ev_rx.recv().await {
+                                    Ok(ev) => rt_fwd.forward_categorizer_event(ev),
+                                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                        tracing::warn!(skipped, "categorizer event forwarder lagged; continuing");
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
                             }
                         });
                         let req = ProjectArtifactProducerRequest {
@@ -15941,6 +16098,12 @@ impl AnvilRuntime {
             let ev_tx = floor_events_tx.clone();
             tasks.push(tokio::spawn(async move {
                 while let Some(wake_req) = agent_wake_rx.recv().await {
+                    let _sched_guard = (wake_req.source_kind == "scheduler").then(|| {
+                        rt.in_flight_schedules.adopt(schedule_in_flight_key(
+                            &wake_req.source_id,
+                            &wake_req.project_id,
+                        ))
+                    });
                     if !rt.leadership.is_writable_leader() {
                         continue;
                     }
@@ -15948,12 +16111,8 @@ impl AnvilRuntime {
                     let rt = rt.clone();
                     let ev_tx = ev_tx.clone();
                     tokio::spawn(async move {
+                        let _sched_guard = _sched_guard;
                         let pid = wake_req.project_id.clone();
-                        let sched_in_flight_key = if wake_req.source_kind == "scheduler" {
-                            Some(schedule_in_flight_key(&wake_req.source_id, &pid))
-                        } else {
-                            None
-                        };
                         let quota_dispatch_id = if wake_req.source_kind
                             == ProjectSignalSourceKind::QuotaStrategist.as_str()
                         {
@@ -16083,9 +16242,6 @@ impl AnvilRuntime {
                                     }
                                 }
                             }
-                            if let Some(ref key) = sched_in_flight_key {
-                                rt.in_flight_schedules.lock().await.remove(key);
-                            }
                             return;
                         }
 
@@ -16136,16 +16292,10 @@ impl AnvilRuntime {
                                 ev_tx.clone(),
                             )
                             .await;
-                            if let Some(ref key) = sched_in_flight_key {
-                                rt.in_flight_schedules.lock().await.remove(key);
-                            }
                             return;
                         }
 
                         let outcome = org.wake_shared_agent(wake_req, &rt.registry(), &ev_tx).await;
-                        if let Some(ref key) = sched_in_flight_key {
-                            rt.in_flight_schedules.lock().await.remove(key);
-                        }
                         match outcome {
                             Ok(Some(agent_msg)) => {
                                 let summary_for_quota = agent_msg.summary.clone();
@@ -16200,10 +16350,21 @@ impl AnvilRuntime {
             tasks.push(tokio::spawn(async move {
                 let mut loop_guard = anvil_project_manager::AutoDispatchLoopGuard::default();
                 while let Some(trigger) = floor_rx.recv().await {
+                    let pid = trigger.project_id().clone();
+                    let _sched_guard = match &trigger {
+                        ProjectFloorTrigger::InternalSignal { signal, .. }
+                            if signal.source_kind == ProjectSignalSourceKind::Scheduler =>
+                        {
+                            Some(
+                                rt.in_flight_schedules
+                                    .adopt(schedule_in_flight_key(&signal.source_id, &pid)),
+                            )
+                        }
+                        _ => None,
+                    };
                     if !rt.leadership.is_writable_leader() {
                         continue;
                     }
-                    let pid = trigger.project_id().clone();
                     // Check host availability before dispatching to any builder (AA-008: attempt safe
                     // auto-recovery onto a verified online replica before pausing on HostOffline).
                     if let Ok(Some(proj)) = rt.registry().get_project(&pid).await {
@@ -16250,9 +16411,26 @@ impl AnvilRuntime {
                             {
                                 continue;
                             }
-                            if let Ok(Some(lease)) = rt.registry().get_active_lease(&pid).await
-                                && lease.state.blocks_auto_dispatch()
-                            {
+                            let checkpoint_harness = reason
+                                .split_once(':')
+                                .and_then(|(_, suffix)| HarnessKind::parse_loose(suffix));
+                            let blocks_auto = match checkpoint_harness {
+                                Some(h) => rt
+                                    .registry()
+                                    .get_active_lease_for_harness(&pid, h)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|l| l.state.blocks_auto_dispatch()),
+                                None => rt
+                                    .registry()
+                                    .get_active_lease(&pid)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|l| l.state.blocks_auto_dispatch()),
+                            };
+                            if blocks_auto {
                                 continue;
                             }
                             let guard_decision = if reason.starts_with("builder_error:") {
@@ -16324,15 +16502,6 @@ impl AnvilRuntime {
                     let reg_clone = rt.registry();
                     let ev_tx_clone = ev_tx.clone();
                     let rt_after = rt.clone();
-                    let in_flight_clone = Arc::clone(&rt.in_flight_schedules);
-                    let sched_signal_key = match &trigger {
-                        ProjectFloorTrigger::InternalSignal { signal, .. }
-                            if signal.source_kind == ProjectSignalSourceKind::Scheduler =>
-                        {
-                            Some(schedule_in_flight_key(&signal.source_id, &pid))
-                        }
-                        _ => None,
-                    };
                     let quota_brief_dispatch_id = match &trigger {
                         ProjectFloorTrigger::InternalSignal { signal, .. }
                             if matches!(
@@ -16353,6 +16522,7 @@ impl AnvilRuntime {
                     };
                     let pid_after = pid.clone();
                     tokio::spawn(async move {
+                        let _sched_guard = _sched_guard;
                         let outcome = org_clone
                             .handle_trigger(trigger, &reg_clone, &ev_tx_clone)
                             .await;
@@ -16369,9 +16539,6 @@ impl AnvilRuntime {
                                 .ensure_builder_question_proxied_if_still_triaging(&req_id)
                                 .await;
                         }
-                        if let Some(key) = sched_signal_key {
-                            in_flight_clone.lock().await.remove(&key);
-                        }
                     });
                 }
             }));
@@ -16381,8 +16548,14 @@ impl AnvilRuntime {
         {
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
-                while let Ok(ev) = floor_events_rx.recv().await {
-                    rt.forward_categorizer_event(ev);
+                loop {
+                    match floor_events_rx.recv().await {
+                        Ok(ev) => rt.forward_categorizer_event(ev),
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "floor_events_rx lagged; continuing");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             }));
         }
@@ -16394,7 +16567,18 @@ impl AnvilRuntime {
             let fast_events_tx = floor_events_tx.clone();
             tasks.push(tokio::spawn(async move {
                 let mut error_deduper = BuilderErrorDeduper::default();
-                while let Ok(ev) = worker_rx.recv().await {
+                loop {
+                    let ev = match worker_rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                "worker_rx broadcast channel lagged; continuing"
+                            );
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     if matches!(
                         ev,
                         CanonicalThreadEvent::ThreadStarted { .. }
@@ -17117,6 +17301,11 @@ impl AnvilRuntime {
                                     }
                                 };
 
+                            // Prune any orphaned interactive builder question for this settled turn
+                            // so stale prompts never permanently disable fast-dispatch.
+                            rt.prune_pending_builder_questions(&project_id, Some(harness))
+                                .await;
+                            let mut span_finished = false;
                             if !aborted && is_leader {
                                 let is_paused = rt
                                     .registry()
@@ -17165,6 +17354,7 @@ impl AnvilRuntime {
                                         last_assistant_text.clone().unwrap_or_default(),
                                         None,
                                     );
+                                    span_finished = true;
                                     // AA-013: Deterministic zero-LLM post-settlement follow-up
                                     // dispatcher — immediately claims & dispatches the next
                                     // eligible queued item in <100ms while preserving strict
@@ -17348,15 +17538,17 @@ impl AnvilRuntime {
                             }
 
                             // Fallback: finish span if the fast-dispatch branch didn't run (e.g., aborted or skipped).
-                            rt.finish_builder_span(
-                                project_id.as_str(),
-                                &harness.to_string(),
-                                &settled_model,
-                                settled_req_model.clone(),
-                                if aborted { "aborted" } else { "completed" },
-                                last_assistant_text.clone().unwrap_or_default(),
-                                None,
-                            );
+                            if !span_finished {
+                                rt.finish_builder_span(
+                                    project_id.as_str(),
+                                    &harness.to_string(),
+                                    &settled_model,
+                                    settled_req_model.clone(),
+                                    if aborted { "aborted" } else { "completed" },
+                                    last_assistant_text.clone().unwrap_or_default(),
+                                    None,
+                                );
+                            }
                             let _ = rt.emit_event(DaemonEvent::BuilderThreadChanged {
                                 project_id: project_id.to_string(),
                                 thread_id,
@@ -17442,6 +17634,8 @@ impl AnvilRuntime {
                                 );
                                 continue;
                             }
+                            rt.prune_pending_builder_questions(&project_id, Some(harness))
+                                .await;
                             let err_snap_and_delta = if is_leader {
                                 rt.workers()
                                     .take_delta_since_last_check(&project_id, &wid, harness)
@@ -17699,7 +17893,15 @@ impl AnvilRuntime {
             let mut raw_rx = self.workers().subscribe_raw();
             let reg = self.registry().clone();
             tasks.push(tokio::spawn(async move {
-                while let Ok(raw) = raw_rx.recv().await {
+                loop {
+                    let raw = match raw_rx.recv().await {
+                        Ok(raw) => raw,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "raw_rx broadcast channel lagged; continuing");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     let stack_revision = reg
                         .get_project(&raw.project_id)
                         .await
@@ -17757,7 +17959,7 @@ impl AnvilRuntime {
                                     &ProjectId::new(SYSTEM_OPS_SCHEDULE_SCOPE),
                                 );
                                 if is_interval
-                                    && rt.in_flight_schedules.lock().await.contains(&ops_key)
+                                    && rt.in_flight_schedules.contains(&ops_key)
                                 {
                                     task.advance_after_skip(now_utc);
                                     let _ = rt
@@ -17803,7 +18005,7 @@ impl AnvilRuntime {
                                     // Gate 1 (Single-Flight): never overlap a second tick of the same
                                     // recurring task on the same target project while still in flight!
                                     let key = schedule_in_flight_key(&task.id, &target_pid);
-                                    if rt.in_flight_schedules.lock().await.contains(&key) {
+                                    if rt.in_flight_schedules.contains(&key) {
                                         any_in_flight = true;
                                         continue;
                                     }
@@ -18262,7 +18464,15 @@ impl AnvilRuntime {
             let mut out_rx = self.outbound_bus().subscribe();
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
-                while let Ok(ev) = out_rx.recv().await {
+                loop {
+                    let ev = match out_rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "out_rx broadcast channel lagged; continuing");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     match ev {
                         OutboundBusEvent::BatchDelivered(mut delivery) => {
                             let dest_key = delivery.destination.key();
@@ -18452,8 +18662,14 @@ impl AnvilRuntime {
             let mut cat_rx = pipe.subscribe();
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
-                while let Ok(ev) = cat_rx.recv().await {
-                    rt.forward_categorizer_event(ev);
+                loop {
+                    match cat_rx.recv().await {
+                        Ok(ev) => rt.forward_categorizer_event(ev),
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "cat_rx broadcast channel lagged; continuing");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             }));
         } else {
@@ -18500,7 +18716,15 @@ impl AnvilRuntime {
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
                 let mut buffered: usize = 0;
-                while let Ok(ev) = ingress_rx.recv().await {
+                loop {
+                    let ev = match ingress_rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "ingress_rx broadcast channel lagged; continuing");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     match ev {
                         IngressEvent::MessageStored { message } => {
                             buffered += 1;
@@ -19753,10 +19977,7 @@ impl AnvilRuntime {
                     "wake-sch-{}",
                     &uuid::Uuid::new_v4().simple().to_string()[..8]
                 );
-                self.in_flight_schedules
-                    .lock()
-                    .await
-                    .insert(in_flight_key.clone());
+                self.in_flight_schedules.enter(&in_flight_key);
                 if self
                     .agent_wake_tx()
                     .send(AgentWakeRequest {
@@ -19778,7 +19999,7 @@ impl AnvilRuntime {
                     })
                     .is_err()
                 {
-                    self.in_flight_schedules.lock().await.remove(&in_flight_key);
+                    self.in_flight_schedules.leave(&in_flight_key);
                 }
                 wake_id
             }
@@ -19820,10 +20041,7 @@ impl AnvilRuntime {
                     proposed_work_items,
                     created_at: Utc::now(),
                 };
-                self.in_flight_schedules
-                    .lock()
-                    .await
-                    .insert(in_flight_key.clone());
+                self.in_flight_schedules.enter(&in_flight_key);
                 if self
                     .floor_tx()
                     .send(ProjectFloorTrigger::InternalSignal {
@@ -19832,7 +20050,7 @@ impl AnvilRuntime {
                     })
                     .is_err()
                 {
-                    self.in_flight_schedules.lock().await.remove(&in_flight_key);
+                    self.in_flight_schedules.leave(&in_flight_key);
                 }
                 signal_id
             }
@@ -19963,7 +20181,6 @@ impl AnvilRuntime {
         };
         if let Some(ops_agent) = self.resolve_system_ops_agent() {
             let rt = self.clone();
-            let in_flight = Arc::clone(&self.in_flight_schedules);
             let ops_key = schedule_in_flight_key(
                 &task.id,
                 &ProjectId::new(SYSTEM_OPS_SCHEDULE_SCOPE),
@@ -19973,13 +20190,20 @@ impl AnvilRuntime {
             let prompt = task.prompt.clone();
             let reason = trigger_reason.to_string();
             let rid = run_id.clone();
-            in_flight.lock().await.insert(ops_key.clone());
+            let _sched_guard = self.in_flight_schedules.acquire(ops_key);
             tokio::spawn(async move {
+                let _sched_guard = _sched_guard;
                 let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
                 let rt_fwd = rt.clone();
                 let fwd_task = tokio::spawn(async move {
-                    while let Ok(ev) = ev_rx.recv().await {
-                        rt_fwd.forward_categorizer_event(ev);
+                    loop {
+                        match ev_rx.recv().await {
+                            Ok(ev) => rt_fwd.forward_categorizer_event(ev),
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(skipped, "system_ops event forwarder lagged; continuing");
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
                     }
                 });
 
@@ -20117,7 +20341,6 @@ impl AnvilRuntime {
 
                 drop(ev_tx);
                 let _ = fwd_task.await;
-                in_flight.lock().await.remove(&ops_key);
             });
         }
         run_id
@@ -22227,6 +22450,42 @@ impl AnvilRuntime {
         Ok(())
     }
 
+    /// Remove stale in-memory interactive builder questions when a turn finishes, errors, aborts,
+    /// or is cancelled, and expire any corresponding still-open DB question prompts so orphaned
+    /// entries never permanently disable fast-dispatch.
+    async fn prune_pending_builder_questions(
+        &self,
+        project_id: &ProjectId,
+        harness: Option<HarnessKind>,
+    ) {
+        let removed: Vec<PendingBuilderQuestion> = {
+            let mut guard = self.pending_builder_questions.lock().await;
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, q)| {
+                    q.project_id == *project_id
+                        && harness.is_none_or(|h| q.harness_kind == h)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        for q in removed {
+            if let Ok(Some(mut prompt)) = self.daemon_store.get_question_prompt(&q.request_id)
+                && prompt.status.is_open()
+            {
+                prompt.status = QuestionPromptStatus::Expired;
+                prompt.resolved_at = Some(Utc::now());
+                prompt.resolved_by = Some("builder_turn_ended".to_string());
+                let _ = self.daemon_store.upsert_question_prompt(&prompt, None);
+                let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                    destination: q.destination,
+                    prompt,
+                });
+            }
+        }
+    }
+
     pub async fn answer_question_prompt(
         &self,
         prompt_id: &str,
@@ -22283,7 +22542,8 @@ impl AnvilRuntime {
                 })
                 .filter(|a| !a.answers.is_empty())
                 .collect();
-            self.workers()
+            if let Err(e) = self
+                .workers()
                 .respond_to_user_input(
                     &pending.project_id,
                     &pending.worker_id,
@@ -22294,7 +22554,15 @@ impl AnvilRuntime {
                     },
                 )
                 .await
-                .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+            {
+                // Restore pending question on transient delivery failure so the operator can retry
+                // instead of permanently expiring the prompt and wedging the WaitingForUser lease.
+                self.pending_builder_questions
+                    .lock()
+                    .await
+                    .insert(prompt_id.to_string(), pending);
+                return Err(RuntimeError::Internal(e.to_string()));
+            }
 
             // Resume active lease cleanly out of `WaitingForUser`.
             if let Ok(Some(mut lease)) = self
@@ -24719,5 +24987,250 @@ mod builder_error_tests {
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schedule_in_flight_tracker_releases_on_drop_and_refcounts_overlaps() {
+        let tracker = ScheduleInFlightTracker::default();
+        let key = "sched-1::proj-a".to_string();
+        assert!(!tracker.contains(&key));
+
+        {
+            let _g1 = tracker.acquire(key.clone());
+            assert!(tracker.contains(&key));
+            {
+                // Overlapping manual trigger increments refcount rather than clobbering.
+                let _g2 = tracker.acquire(key.clone());
+                assert!(tracker.contains(&key));
+            }
+            // Still in-flight until g1 drops.
+            assert!(tracker.contains(&key));
+        }
+        assert!(!tracker.contains(&key));
+
+        // Adopting a pre-entered key releases cleanly on drop (simulating early `continue`).
+        tracker.enter(&key);
+        assert!(tracker.contains(&key));
+        {
+            let _adopted = tracker.adopt(key.clone());
+        }
+        assert!(!tracker.contains(&key));
+    }
+
+    #[tokio::test]
+    async fn abort_builder_and_cancel_work_bundled_lease_requeue_active_work_items() {
+        let cfg = AnvilRuntimeConfig {
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        };
+        let rt = AnvilRuntime::start(cfg).await.unwrap();
+        let pid = ProjectId::new("cancel-requeue");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "Cancel Requeue"))
+            .await
+            .unwrap();
+
+        // 1. AbortBuilder releases open leases and returns claimed Active items to Queued.
+        let w1 = rt
+            .registry()
+            .enqueue(&pid, NewWorkItem::new("Task A", "Do A"))
+            .await
+            .unwrap();
+        rt.registry()
+            .sync_work_status(&pid, &w1.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+        let lease1 = StackLease::new(
+            "lease-abort-1",
+            pid.clone(),
+            "thread-abort-1",
+            WorkerId::local(),
+            HarnessKind::Codex,
+            1,
+            vec![w1.id.clone()],
+        );
+        rt.registry().upsert_lease(lease1).await.unwrap();
+
+        let _ = rt
+            .execute_request(
+                ClientRequestFrame {
+                    request_id: "req-abort".into(),
+                    idempotency_key: None,
+                    request: ClientRequest::AbortBuilder {
+                        project_id: pid.to_string(),
+                    },
+                },
+                true,
+            )
+            .await;
+
+        let w1_after = rt.registry().get_work_item(&pid, &w1.id).await.unwrap().unwrap();
+        assert_eq!(
+            w1_after.status,
+            WorkItemStatus::Queued,
+            "AbortBuilder must return claimed Active work items to Queued so the stack isn't wedged"
+        );
+        assert!(rt.registry().list_active_leases(&pid).await.unwrap().is_empty());
+
+        // 2. CancelWork on 1 item of a 2-item bundled lease cancels w2, releases lease, and requeues sibling w3.
+        let w2 = rt
+            .registry()
+            .enqueue(&pid, NewWorkItem::new("Task B", "Do B"))
+            .await
+            .unwrap();
+        let w3 = rt
+            .registry()
+            .enqueue(&pid, NewWorkItem::new("Task C", "Do C"))
+            .await
+            .unwrap();
+        rt.registry()
+            .sync_work_status(&pid, &w2.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+        rt.registry()
+            .sync_work_status(&pid, &w3.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+        let bundled = StackLease::new(
+            "lease-bundled-2",
+            pid.clone(),
+            "thread-bundled-2",
+            WorkerId::local(),
+            HarnessKind::Claude,
+            2,
+            vec![w2.id.clone(), w3.id.clone()],
+        );
+        rt.registry().upsert_lease(bundled).await.unwrap();
+
+        let _ = rt
+            .execute_request(
+                ClientRequestFrame {
+                    request_id: "req-cancel".into(),
+                    idempotency_key: None,
+                    request: ClientRequest::CancelWork {
+                        project_id: pid.to_string(),
+                        work_item_id: Some(w2.id.to_string()),
+                        reason: "no longer needed".into(),
+                    },
+                },
+                true,
+            )
+            .await;
+
+        let w2_after = rt.registry().get_work_item(&pid, &w2.id).await.unwrap().unwrap();
+        let w3_after = rt.registry().get_work_item(&pid, &w3.id).await.unwrap().unwrap();
+        assert_eq!(w2_after.status, WorkItemStatus::Cancelled);
+        assert_eq!(
+            w3_after.status,
+            WorkItemStatus::Queued,
+            "sibling Active work item in a released bundled lease must return to Queued"
+        );
+        assert!(rt.registry().list_active_leases(&pid).await.unwrap().is_empty());
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn answer_question_prompt_preserves_pending_entry_on_worker_rpc_failure() {
+        let cfg = AnvilRuntimeConfig {
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        };
+        let rt = AnvilRuntime::start(cfg).await.unwrap();
+        let pid = ProjectId::new("q-retry");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "Q Retry"))
+            .await
+            .unwrap();
+
+        let prompt_id = "q-builder-transient";
+        let qp = QuestionPromptDto {
+            prompt_id: prompt_id.into(),
+            source: QuestionPromptSource::BuilderHarness,
+            project_id: Some(pid.to_string()),
+            destination: Some("local_chat".into()),
+            worker_id: Some("missing-worker".into()),
+            harness: Some("codex".into()),
+            thread_id: Some("thread-q1".into()),
+            title: "Need env decision".into(),
+            summary: None,
+            topic_key: None,
+            fingerprint: None,
+            questions: vec![StructuredQuestionDto {
+                id: "q1".into(),
+                header: Some("Choice".into()),
+                question: "Pick one".into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_other: true,
+                is_secret: false,
+            }],
+            status: QuestionPromptStatus::Pending,
+            answers: Vec::new(),
+            resolved_by: None,
+            superseded_by: None,
+            created_at: Utc::now(),
+            resolved_at: None,
+        };
+        rt.daemon_store.upsert_question_prompt(&qp, None).unwrap();
+        rt.pending_builder_questions.lock().await.insert(
+            prompt_id.to_string(),
+            PendingBuilderQuestion {
+                request_id: prompt_id.to_string(),
+                project_id: pid.clone(),
+                thread_id: "thread-q1".to_string(),
+                worker_id: WorkerId::new("missing-worker"),
+                harness_kind: HarnessKind::Codex,
+                title: "Need env decision".to_string(),
+                questions: qp.questions.clone(),
+                destination: "local_chat".to_string(),
+                state: BuilderQuestionState::ProxiedToUser,
+                created_at: Utc::now(),
+            },
+        );
+
+        let err = rt
+            .answer_question_prompt(
+                prompt_id,
+                vec![QuestionAnswerDto {
+                    question_id: "q1".into(),
+                    selected: Vec::new(),
+                    other_text: Some("yes".into()),
+                }],
+                None,
+            )
+            .await;
+        assert!(err.is_err(), "expected worker RPC error for missing worker");
+        assert!(
+            rt.pending_builder_questions
+                .lock()
+                .await
+                .contains_key(prompt_id),
+            "transient worker RPC failure must preserve pending builder question for retry"
+        );
+        let still_pending = rt
+            .daemon_store
+            .get_question_prompt(prompt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_pending.status, QuestionPromptStatus::Pending);
+
+        // Pruning on builder turn end removes it cleanly and expires the DB prompt.
+        rt.prune_pending_builder_questions(&pid, Some(HarnessKind::Codex))
+            .await;
+        assert!(
+            !rt.pending_builder_questions
+                .lock()
+                .await
+                .contains_key(prompt_id)
+        );
+        let expired = rt
+            .daemon_store
+            .get_question_prompt(prompt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired.status, QuestionPromptStatus::Expired);
+
+        rt.shutdown().await;
     }
 }

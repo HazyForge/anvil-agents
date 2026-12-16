@@ -8956,46 +8956,6 @@ pub async fn try_fast_dispatch_next_queued_item(
         return None;
     }
 
-    // Build set of completed work IDs (including active items that are settling cleanly now).
-    let mut satisfied_ids: std::collections::HashSet<String> = stack
-        .recent_terminal
-        .iter()
-        .filter(|w| w.status == WorkItemStatus::Completed)
-        .map(|w| w.id.to_string())
-        .collect();
-    if let Ok(all_items) = reg.list_work_items(pid).await {
-        for item in all_items {
-            if item.status == WorkItemStatus::Completed {
-                satisfied_ids.insert(item.id.to_string());
-            }
-        }
-    }
-    for active in &active_on_harness {
-        satisfied_ids.insert(active.id.to_string());
-    }
-
-    // Never jump ahead of a top-of-queue Human Trier QA gate; let the PM run QA first.
-    if stack.queued.first().is_some_and(|w| w.is_human_trier_review()) {
-        return None;
-    }
-    // Pick the first eligible coding work item whose `depends_on` are all satisfied, stopping
-    // before any `human_trier` barrier in the queue.
-    let mut next_item: Option<anvil_projects::WorkItem> = None;
-    for candidate in &stack.queued {
-        if candidate.is_human_trier_review() {
-            break;
-        }
-        let deps_ok = candidate
-            .depends_on
-            .iter()
-            .all(|dep| satisfied_ids.contains(dep.as_str()));
-        if deps_ok {
-            next_item = Some(candidate.clone());
-            break;
-        }
-    }
-    let next_item = next_item?;
-
     // Fence delayed settlements from released/displaced executions by validating the
     // originating `thread_id` against the project's active and historical leases BEFORE
     // touching any work item, evidence, or lease (wi-8).
@@ -9032,6 +8992,10 @@ pub async fn try_fast_dispatch_next_queued_item(
             }
         }
     }
+    // Never auto-complete or skip PM review when a ReadOnly audit/review lease settles.
+    if settling_lease.is_some_and(|l| l.access.is_read_only()) {
+        return None;
+    }
     if let Some(tid) = expected_tid
         && active_on_harness.iter().any(|w| {
             w.assigned_thread_id
@@ -9041,6 +9005,58 @@ pub async fn try_fast_dispatch_next_queued_item(
     {
         return None;
     }
+
+    let settling_ids: Vec<WorkItemId> = if let Some(lease) = settling_lease
+        && !lease.claimed_work_ids.is_empty()
+    {
+        active_on_harness
+            .iter()
+            .filter(|w| lease.claimed_work_ids.contains(&w.id))
+            .map(|w| w.id.clone())
+            .collect()
+    } else {
+        active_on_harness.iter().map(|w| w.id.clone()).collect()
+    };
+
+    // Build set of completed work IDs (including ONLY active items that are actually settling now).
+    let mut satisfied_ids: std::collections::HashSet<String> = stack
+        .recent_terminal
+        .iter()
+        .filter(|w| w.status == WorkItemStatus::Completed)
+        .map(|w| w.id.to_string())
+        .collect();
+    if let Ok(all_items) = reg.list_work_items(pid).await {
+        for item in all_items {
+            if item.status == WorkItemStatus::Completed {
+                satisfied_ids.insert(item.id.to_string());
+            }
+        }
+    }
+    for wid in &settling_ids {
+        satisfied_ids.insert(wid.to_string());
+    }
+
+    // Never jump ahead of a top-of-queue Human Trier QA gate; let the PM run QA first.
+    if stack.queued.first().is_some_and(|w| w.is_human_trier_review()) {
+        return None;
+    }
+    // Pick the first eligible coding work item whose `depends_on` are all satisfied, stopping
+    // before any `human_trier` barrier in the queue.
+    let mut next_item: Option<anvil_projects::WorkItem> = None;
+    for candidate in &stack.queued {
+        if candidate.is_human_trier_review() {
+            break;
+        }
+        let deps_ok = candidate
+            .depends_on
+            .iter()
+            .all(|dep| satisfied_ids.contains(dep.as_str()));
+        if deps_ok {
+            next_item = Some(candidate.clone());
+            break;
+        }
+    }
+    let next_item = next_item?;
 
     // Capture baseline-aware workspace diff evidence on the ACTUAL executing worker & worktree
     // before releasing the lease & re-dispatching (AA-015 / Cross-Node #7).
@@ -9055,17 +9071,6 @@ pub async fn try_fast_dispatch_next_queued_item(
         .map(|l| l.thread_id.as_str())
         .filter(|s| !s.is_empty())
         .or(expected_tid);
-    let settling_ids: Vec<WorkItemId> = if let Some(lease) = settling_lease
-        && !lease.claimed_work_ids.is_empty()
-    {
-        active_on_harness
-            .iter()
-            .filter(|w| lease.claimed_work_ids.contains(&w.id))
-            .map(|w| w.id.clone())
-            .collect()
-    } else {
-        active_on_harness.iter().map(|w| w.id.clone()).collect()
-    };
     let files_modified = if !settling_ids.is_empty() {
         capture_settlement_workspace_evidence_with_baseline(
             reg,
@@ -9711,7 +9716,26 @@ async fn dispatch_to_builder(
     }
 
     let active_lease = match candidate_lease {
-        Some(lease) => reg.upsert_lease(lease.clone()).await.ok().map(|()| lease),
+        Some(lease) => match reg.upsert_lease(lease.clone()).await {
+            Ok(()) => Some(lease),
+            Err(err) => {
+                rollback_failed_dispatch(
+                    reg,
+                    workers,
+                    pid,
+                    &base_binding,
+                    harness,
+                    &newly_activated_work_ids,
+                    None,
+                    prior_lease.as_ref(),
+                    &format!("lease upsert rejected: {err}"),
+                )
+                .await;
+                return Ok(ToolOutput::error(format!(
+                    "failed to acquire builder lease for {harness} on `{pid}`: {err}"
+                )));
+            }
+        },
         None => None,
     };
 
@@ -9973,14 +9997,19 @@ async fn rollback_failed_dispatch(
     reason: &str,
 ) {
     for wid in newly_activated_work_ids {
-        let _ = reg
-            .sync_work_status(
-                pid,
-                wid,
-                WorkItemStatus::Queued,
-                Some(format!("returned to queue ({reason})")),
-            )
-            .await;
+        // Never resurrect an item that was cancelled or already settled concurrently.
+        if let Ok(Some(cur)) = reg.get_work_item(pid, wid).await
+            && cur.status == WorkItemStatus::Active
+        {
+            let _ = reg
+                .sync_work_status(
+                    pid,
+                    wid,
+                    WorkItemStatus::Queued,
+                    Some(format!("returned to queue ({reason})")),
+                )
+                .await;
+        }
     }
     if let Some(prev) = prior_lease {
         let _ = reg.upsert_lease(prev.clone()).await;
@@ -9991,15 +10020,18 @@ async fn rollback_failed_dispatch(
         released.updated_at = chrono::Utc::now();
         let _ = reg.upsert_lease(released).await;
     }
-    // AA-004: Clear stale Busy status on TrackedThread if dispatch rolled back.
+    // AA-004: Clear stale Busy/Waiting status on TrackedThread if dispatch rolled back.
     if let Ok(threads) = reg.list_threads(pid).await {
         for mut t in threads {
             if t.harness_kind == harness
-                && t.status == ThreadStatus::Busy
+                && t.status.is_active_turn()
                 && (t.worker_id == base_binding.worker_id
                     || (t.worker_id.is_local() && base_binding.worker_id.is_local()))
             {
                 t.status = ThreadStatus::Idle;
+                t.active_tool = None;
+                t.active_turn_id = None;
+                t.provider_backoff = None;
                 t.rolling_summary = format!("dispatch rolled back: {}", truncate_str(reason, 180));
                 t.updated_at = chrono::Utc::now();
                 let _ = reg.upsert_thread(t).await;

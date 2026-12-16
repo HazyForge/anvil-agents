@@ -367,6 +367,17 @@ impl ManagedMasterPair {
     }
 }
 
+impl Drop for ManagedMasterPair {
+    fn drop(&mut self) {
+        self.bridge_task.abort();
+        self.master_ev_task.abort();
+        self.master_raw_task.abort();
+        self.sub_ev_task.abort();
+        self.sub_raw_task.abort();
+        let _ = std::fs::remove_file(&self.bridge_socket_path);
+    }
+}
+
 /// Native paired Master-over-Subordinate coding harness adapter (`HarnessKind::Master`).
 ///
 /// Treats a Master coding harness driving a Subordinate coding harness (e.g. `agy:gemini-4-neon-high`
@@ -1824,7 +1835,15 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
             let tx = self.events_tx.clone();
             let master_h = spec.master_harness;
             tokio::spawn(async move {
-                while let Ok(ev) = master_rx.recv().await {
+                loop {
+                    let ev = match master_rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(project_id = %pid, skipped, "master event forwarder lagged; continuing");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     if ev.project_id() != &pid {
                         continue;
                     }
@@ -2079,7 +2098,15 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
             let tid = thread_id.clone();
             let raw_tx = self.raw_events_tx.clone();
             tokio::spawn(async move {
-                while let Ok(ev) = master_raw_rx.recv().await {
+                loop {
+                    let ev = match master_raw_rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(project_id = %pid, skipped, "master raw event forwarder lagged; continuing");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     if ev.project_id != pid {
                         continue;
                     }
@@ -2114,7 +2141,15 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
                         buf.pop_front();
                     }
                 };
-                while let Ok(ev) = sub_rx.recv().await {
+                loop {
+                    let ev = match sub_rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(project_id = %pid, skipped, "subordinate event forwarder lagged; continuing");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     if ev.project_id() != &pid {
                         continue;
                     }
@@ -2362,7 +2397,15 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
             let tid = thread_id.clone();
             let raw_tx = self.raw_events_tx.clone();
             tokio::spawn(async move {
-                while let Ok(ev) = sub_raw_rx.recv().await {
+                loop {
+                    let ev = match sub_raw_rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(project_id = %pid, skipped, "subordinate raw event forwarder lagged; continuing");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     if ev.project_id != pid {
                         continue;
                     }

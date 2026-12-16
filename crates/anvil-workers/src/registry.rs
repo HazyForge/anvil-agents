@@ -621,23 +621,51 @@ impl WorkerRegistry {
         let mut rx = adapter.subscribe();
         let tx = self.events_tx.clone();
         let local_tx = is_local.then(|| self.local_events_tx.clone());
+        let key_canon = key.clone();
         tokio::spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                if let Some(ref ltx) = local_tx {
-                    let _ = ltx.send(ev.clone());
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if let Some(ref ltx) = local_tx {
+                            let _ = ltx.send(ev.clone());
+                        }
+                        let _ = tx.send(ev);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            worker_id = %key_canon.0,
+                            harness = %key_canon.1,
+                            skipped,
+                            "worker registry canonical event forwarder lagged; continuing"
+                        );
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-                let _ = tx.send(ev);
             }
         });
         let mut raw_rx = adapter.subscribe_raw();
         let raw_tx = self.raw_events_tx.clone();
         let local_raw_tx = is_local.then(|| self.local_raw_events_tx.clone());
+        let key_raw = key.clone();
         tokio::spawn(async move {
-            while let Ok(ev) = raw_rx.recv().await {
-                if let Some(ref ltx) = local_raw_tx {
-                    let _ = ltx.send(ev.clone());
+            loop {
+                match raw_rx.recv().await {
+                    Ok(ev) => {
+                        if let Some(ref ltx) = local_raw_tx {
+                            let _ = ltx.send(ev.clone());
+                        }
+                        let _ = raw_tx.send(ev);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            worker_id = %key_raw.0,
+                            harness = %key_raw.1,
+                            skipped,
+                            "worker registry raw event forwarder lagged; continuing"
+                        );
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-                let _ = raw_tx.send(ev);
             }
         });
         let (ref wid, harness) = key;
@@ -927,5 +955,163 @@ impl WorkerRegistry {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::WorkerHarnessAdapter;
+    use crate::runtime::HarnessCapabilities;
+    use crate::types::{DispatchMode, ExternalSessionSummary, WorkspaceCheckResult, WorkspaceEvidence};
+    use anvil_projects::{TrackedThread, WorkspaceBinding};
+    use async_trait::async_trait;
+
+    struct BurstMockAdapter {
+        events_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+    }
+
+    impl BurstMockAdapter {
+        fn new() -> Self {
+            let (events_tx, _) = broadcast::channel(8);
+            let (raw_tx, _) = broadcast::channel(8);
+            Self { events_tx, raw_tx }
+        }
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for BurstMockAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            static LOCAL: std::sync::OnceLock<WorkerId> = std::sync::OnceLock::new();
+            LOCAL.get_or_init(WorkerId::local)
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            HarnessKind::Codex
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: HarnessKind::Codex,
+                transport: "mock".into(),
+                contract_injection: "mock".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: false,
+                native_plan_stream: false,
+                side_thread_strategy: "mock".into(),
+                default_model: "mock".into(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, _: &str) -> Result<WorkspaceCheckResult> {
+            unimplemented!()
+        }
+        async fn inspect_workspace_diff(&self, _: &str) -> Result<WorkspaceEvidence> {
+            unimplemented!()
+        }
+        async fn init_git_workspace(&self, _: &str) -> Result<WorkspaceBinding> {
+            unimplemented!()
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(
+            &self,
+            _: &ProjectId,
+            _: BuilderLaunchScope,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _: &ProjectId,
+            _: &WorkspaceBinding,
+            _: usize,
+        ) -> Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            _: &ProjectId,
+            _: &WorkspaceBinding,
+            _: &str,
+        ) -> Result<TrackedThread> {
+            unimplemented!()
+        }
+        async fn dispatch(&self, _: &ProjectId, _: DispatchMode, _: &str) -> Result<String> {
+            Ok("ok".into())
+        }
+        async fn abort(&self, _: &ProjectId) -> Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _: &ProjectId) -> Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(&self, _: &ProjectId) -> Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _: &ProjectId,
+        ) -> Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.events_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+        async fn shutdown_project(&self, _: &ProjectId) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_registry_forwarder_survives_broadcast_lag_and_delivers_subsequent_events() {
+        let reg = WorkerRegistry::new(std::env::temp_dir());
+        let adapter = Arc::new(BurstMockAdapter::new());
+        reg.register(adapter.clone()).await;
+        let mut rx = reg.subscribe();
+
+        // Burst more than the adapter's 8-slot channel capacity before yielding to force RecvError::Lagged.
+        let pid = ProjectId::new("lag-test");
+        for i in 0..64u32 {
+            let _ = adapter.events_tx.send(CanonicalThreadEvent::TurnStarted {
+                project_id: pid.clone(),
+                thread_id: format!("t-{i}"),
+            });
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // Now send an AgentSettled event after lag; the forwarder must still be alive and deliver it.
+        let _ = adapter.events_tx.send(CanonicalThreadEvent::AgentSettled {
+            project_id: pid.clone(),
+            thread_id: "t-final".into(),
+            last_assistant_text: Some("all done".into()),
+            aborted: false,
+        });
+
+        let mut saw_settled = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await {
+                Ok(Ok(CanonicalThreadEvent::AgentSettled { thread_id, .. }))
+                    if thread_id == "t-final" =>
+                {
+                    saw_settled = true;
+                    break;
+                }
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_settled,
+            "WorkerRegistry forwarder must survive RecvError::Lagged and continue forwarding AgentSettled"
+        );
     }
 }

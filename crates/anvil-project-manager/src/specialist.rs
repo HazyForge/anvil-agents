@@ -1975,7 +1975,8 @@ where
             MAX_SPECIALIST_WEB_TURNS + if has_browser_mcp { 2 } else { 0 }
         } else {
             MAX_SPECIALIST_TURNS
-        });
+        })
+        .tool_timeout(Some(Duration::from_secs(90)));
 
     let _browser_mcp_keepalive = if let Some(session) = attached_browser_session {
         for hook in session.hooks {
@@ -2014,39 +2015,44 @@ where
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    let status_out = tokio::process::Command::new("git")
+                    let mut status_cmd = tokio::process::Command::new("git");
+                    status_cmd
                         .args(["status", "--short", "--branch"])
-                        .current_dir(&ws)
-                        .output()
-                        .await;
+                        .current_dir(&ws);
+                    let status_out =
+                        run_cmd_with_pgid_timeout(&mut status_cmd, Duration::from_secs(30)).await;
                     let mut diff_args = vec!["diff".to_string(), "--stat".to_string()];
                     if let Some(ref p) = path_filter {
                         diff_args.push("--".to_string());
                         diff_args.push(p.clone());
                     }
-                    let stat_out = tokio::process::Command::new("git")
-                        .args(&diff_args)
-                        .current_dir(&ws)
-                        .output()
-                        .await;
+                    let mut stat_cmd = tokio::process::Command::new("git");
+                    stat_cmd.args(&diff_args).current_dir(&ws);
+                    let stat_out =
+                        run_cmd_with_pgid_timeout(&mut stat_cmd, Duration::from_secs(30)).await;
                     let mut patch_args = vec!["diff".to_string(), "--no-color".to_string()];
                     if let Some(ref p) = path_filter {
                         patch_args.push("--".to_string());
                         patch_args.push(p.clone());
                     }
-                    let patch_out = tokio::process::Command::new("git")
-                        .args(&patch_args)
-                        .current_dir(&ws)
-                        .output()
-                        .await;
+                    let mut patch_cmd = tokio::process::Command::new("git");
+                    patch_cmd.args(&patch_args).current_dir(&ws);
+                    let patch_out =
+                        run_cmd_with_pgid_timeout(&mut patch_cmd, Duration::from_secs(30)).await;
 
                     let st_txt = status_out
+                        .ok()
+                        .and_then(|r| r.ok())
                         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                         .unwrap_or_default();
                     let stat_txt = stat_out
+                        .ok()
+                        .and_then(|r| r.ok())
                         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                         .unwrap_or_default();
                     let patch_txt = patch_out
+                        .ok()
+                        .and_then(|r| r.ok())
                         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                         .unwrap_or_default();
                     Ok(ToolOutput::text(format!(
@@ -2122,8 +2128,8 @@ where
                     if let Some(ref p) = prefix {
                         cmd.arg("--").arg(p);
                     }
-                    match cmd.output().await {
-                        Ok(out) if out.status.success() => {
+                    match run_cmd_with_pgid_timeout(&mut cmd, Duration::from_secs(30)).await {
+                        Ok(Ok(out)) if out.status.success() => {
                             let lines: Vec<&str> = std::str::from_utf8(&out.stdout)
                                 .unwrap_or("")
                                 .lines()
@@ -2135,10 +2141,11 @@ where
                                 lines.join("\n")
                             }))
                         }
-                        Ok(out) => Ok(ToolOutput::error(
+                        Ok(Ok(out)) => Ok(ToolOutput::error(
                             String::from_utf8_lossy(&out.stderr).into_owned(),
                         )),
-                        Err(err) => Ok(ToolOutput::error(format!("list_files failed: {err}"))),
+                        Ok(Err(err)) => Ok(ToolOutput::error(format!("list_files failed: {err}"))),
+                        Err(()) => Ok(ToolOutput::error("list_files timed out after 30s")),
                     }
                 }
             },
@@ -2180,8 +2187,8 @@ where
                     if let Some(ref p) = path_filter {
                         cmd.arg("--").arg(p);
                     }
-                    match cmd.output().await {
-                        Ok(out) => {
+                    match run_cmd_with_pgid_timeout(&mut cmd, Duration::from_secs(30)).await {
+                        Ok(Ok(out)) => {
                             let stdout = String::from_utf8_lossy(&out.stdout);
                             let lines: Vec<&str> = stdout.lines().take(80).collect();
                             if lines.is_empty() {
@@ -2190,7 +2197,8 @@ where
                                 Ok(ToolOutput::text(truncate_chars(&lines.join("\n"), 8000)))
                             }
                         }
-                        Err(err) => Ok(ToolOutput::error(format!("grep failed: {err}"))),
+                        Ok(Err(err)) => Ok(ToolOutput::error(format!("grep failed: {err}"))),
+                        Err(()) => Ok(ToolOutput::error("grep timed out after 30s")),
                     }
                 }
             },
@@ -2229,11 +2237,14 @@ where
                         Ok(v) => v,
                         Err(err) => return Ok(ToolOutput::error(err)),
                     };
-                    let fut = tokio::process::Command::new(&argv[0])
-                        .args(&argv[1..])
-                        .current_dir(&ws)
-                        .output();
-                    let output = match tokio::time::timeout(Duration::from_secs(CMD_TIMEOUT_SECS), fut).await {
+                    let mut cmd = tokio::process::Command::new(&argv[0]);
+                    cmd.args(&argv[1..]).current_dir(&ws);
+                    let output = match run_cmd_with_pgid_timeout(
+                        &mut cmd,
+                        Duration::from_secs(CMD_TIMEOUT_SECS),
+                    )
+                    .await
+                    {
                         Ok(Ok(out)) => out,
                         Ok(Err(err)) => {
                             let rec = SpecialistCommandOutcome {
@@ -2245,7 +2256,7 @@ where
                             recorded_cmds.lock().unwrap().push(rec);
                             return Ok(ToolOutput::error(format!("failed to execute `{raw_cmd}`: {err}")));
                         }
-                        Err(_) => {
+                        Err(()) => {
                             let rec = SpecialistCommandOutcome {
                                 command: raw_cmd.clone(),
                                 exit_code: -1,
@@ -2949,6 +2960,33 @@ fn clamp_self_tune_interval_secs(prev_secs: u64, requested_secs: u64) -> u64 {
     hard.clamp(min_step, max_step)
 }
 
+/// Run a subprocess inside its own Unix process group with a strict timeout, ensuring that
+/// timeout or future cancellation terminates the entire child process group (no orphaned grandchildren).
+async fn run_cmd_with_pgid_timeout(
+    cmd: &mut tokio::process::Command,
+    timeout: Duration,
+) -> std::result::Result<std::io::Result<std::process::Output>, ()> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    anvil_cli_runtime::configure_process_group(cmd);
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(res) => {
+            pg_guard.disarm();
+            Ok(res)
+        }
+        Err(_) => {
+            drop(pg_guard);
+            Err(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3120,5 +3158,39 @@ mod tests {
         assert_eq!(clamp_self_tune_interval_secs(3600, 60), 900);
         assert_eq!(clamp_self_tune_interval_secs(300, 600), 600);
         assert_eq!(clamp_self_tune_interval_secs(0, 5), 30);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cmd_with_pgid_timeout_kills_grandchild_process_group() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "anvil-spec-pgid-{}.pid",
+            uuid::Uuid::new_v4()
+        ));
+        let script = format!(
+            "sleep 30 &\necho $! > {}\nwait\n",
+            pid_file.display()
+        );
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(script);
+        let res = run_cmd_with_pgid_timeout(&mut cmd, Duration::from_millis(250)).await;
+        assert!(res.is_err(), "expected timeout error");
+
+        // Give the kernel a short moment to reap the killed grandchild.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(grandchild_pid) = raw.trim().parse::<u32>()
+        {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &grandchild_pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(
+                !alive,
+                "grandchild pid {grandchild_pid} should have been killed with the process group"
+            );
+        }
+        let _ = std::fs::remove_file(&pid_file);
     }
 }
