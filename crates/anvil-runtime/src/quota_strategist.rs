@@ -671,14 +671,7 @@ fn canonical_builder_for_pool(pool: &str) -> Option<(&'static str, &'static str)
 }
 
 fn canonical_agent_profile_for_pool(pool: &str) -> Option<(&'static str, &'static str)> {
-    match pool {
-        "google-ai-ultra" => Some(("agy", "gemini-4-neon-xhigh")),
-        "anthropic-claude" => Some(("claude", "claude-opus-5-5")),
-        "antigravity-3p" => Some(("agy", "claude-opus-5-5-high")),
-        "openai-codex" => Some(("codex", "gpt-6.3-astra:xhigh")),
-        "google-ai-ultra-external" => Some(("pi", "google-ai-ultra/gemini-4-neon")),
-        _ => None,
-    }
+    canonical_builder_for_pool(pool)
 }
 
 /// Check if `model_id` has a recent failing `ProductionTelemetry` proof for `role` with no newer

@@ -11,6 +11,7 @@ pub mod cursor;
 pub mod doctor;
 pub mod events;
 pub mod goals;
+pub mod model_spec;
 pub mod node;
 pub mod ops;
 pub mod peer;
@@ -58,6 +59,12 @@ pub use goals::{
     effective_weekly_reserve_floor, evaluate_weekly_landing_velocity,
     evaluate_weekly_window_pacing, infer_model_intelligence_tier, normalize_proof_role,
     sanitize_project_quota_profiles, sanitize_project_quota_shares,
+};
+pub use model_spec::{
+    CANONICAL_BUILDING_SLOTS, DEFAULT_AGY_MODEL, DEFAULT_CODEX_MODEL, is_antigravity_3p_model,
+    is_lightweight_model_spec, is_valid_reasoning_effort, normalize_building_slot,
+    qualify_response_model, quota_pool_for_harness_and_model, quota_pool_for_model_spec,
+    split_model_and_effort_spec,
 };
 pub use node::{
     ClusterHealthState, ClusterStatus, DiscoveredMeshPeer, FailoverPolicy, LOCAL_NODE_ALIAS,

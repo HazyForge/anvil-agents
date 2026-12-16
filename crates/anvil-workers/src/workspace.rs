@@ -977,43 +977,10 @@ pub fn parse_git_status_changed_files(status_short: &str) -> Vec<String> {
     files
 }
 
-/// Resolve an executable by checking an explicit env override, `$PATH`, `~/.local/bin`, `~/.gemini/bin`, and `~/.nvm`.
+/// Resolve an executable via the canonical `anvil-cli-runtime` binary resolver
+/// (explicit env override, user-local bins including `~/.nvm`, `$PATH`, system dirs).
 pub fn resolve_cli_binary(env_override: &str, bin_name: &str) -> PathBuf {
-    if let Ok(explicit) = std::env::var(env_override)
-        && !explicit.trim().is_empty()
-    {
-        return PathBuf::from(explicit.trim());
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(bin_name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let local_bin = PathBuf::from(&home).join(".local/bin").join(bin_name);
-        if local_bin.is_file() {
-            return local_bin;
-        }
-        let gemini_bin = PathBuf::from(&home).join(".gemini/bin").join(bin_name);
-        if gemini_bin.is_file() {
-            return gemini_bin;
-        }
-        let nvm_dir = PathBuf::from(&home).join(".nvm/versions/node");
-        if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
-            let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            versions.sort();
-            for ver in versions.into_iter().rev() {
-                let candidate = ver.join("bin").join(bin_name);
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-        }
-    }
-    PathBuf::from(bin_name)
+    anvil_cli_runtime::resolve_cli_binary_or_name(env_override, bin_name)
 }
 
 async fn run_git(dir: &Path, args: &[&str]) -> Result<String> {

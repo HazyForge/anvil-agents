@@ -495,6 +495,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             model: Some(resolved_model_str),
             input_tokens: run_out.input_tokens,
             output_tokens: run_out.output_tokens,
+            cached_input_tokens: run_out.cached_input_tokens.min(run_out.input_tokens),
             tool_calls_executed: 1,
         })
     }
@@ -2048,11 +2049,11 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             req.target_url = Some(resolved_url);
         }
 
+        let cached_hook = anvil_categorizer::CachedTokensHook::new("anvil:building:human_trier");
+        let cached_counter = cached_hook.counter();
         let mut builder = Harness::builder(active_model)
             .system_prompt(system_prompt)
-            .hook(anvil_categorizer::CachedTokensHook::new(
-                "anvil:building:human_trier",
-            ))
+            .hook(cached_hook)
             .hook(hook)
             .max_turns(HUMAN_TRIER_MAX_TURNS)
             .parallel_tool_calls(false)
@@ -2337,6 +2338,9 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             model,
             input_tokens: out.usage.input_tokens,
             output_tokens: out.usage.output_tokens,
+            cached_input_tokens: cached_counter
+                .load(Ordering::SeqCst)
+                .min(out.usage.input_tokens),
             tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
         })
     }

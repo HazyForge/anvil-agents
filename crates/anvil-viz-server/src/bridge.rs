@@ -11777,6 +11777,7 @@ pub(crate) fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
             model,
             input_tokens,
             output_tokens,
+            cached_input_tokens: _,
             item_count,
             output_preview,
         } => VizEvent::OutboundComposeCompleted {
@@ -12065,6 +12066,7 @@ mod tests {
                 model: "test-cat-model".to_string(),
                 input_tokens: 42,
                 output_tokens: 18,
+                cached_input_tokens: 0,
                 clauses: vec![
                     CutClause {
                         index: 0,

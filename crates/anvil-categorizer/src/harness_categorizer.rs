@@ -154,9 +154,11 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
 
         let active_model = self.active_model();
         let active_model_name = active_model.name().to_string();
+        let cached_hook = CachedTokensHook::new("anvil:building:categorizer");
+        let cached_counter = cached_hook.counter();
         let mut builder = Harness::builder(active_model)
             .system_prompt(&self.system_prompt)
-            .hook(CachedTokensHook::new("anvil:building:categorizer"))
+            .hook(cached_hook)
             .hook(JsonSchemaHook::new(
                 CategorizerCapability::JsonSchemaGuard.name(),
                 self.schema.clone(),
@@ -215,13 +217,17 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
             .map(str::to_string)
             .unwrap_or(active_model_name);
 
-        Ok(strict_out.into_cut_burst(
+        let mut cut = strict_out.into_cut_burst(
             burst.id.clone(),
             &fallback_ids,
             model_id,
             output.usage.input_tokens,
             output.usage.output_tokens,
-        ))
+        );
+        cut.cached_input_tokens = cached_counter
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .min(output.usage.input_tokens);
+        Ok(cut)
     }
 }
 

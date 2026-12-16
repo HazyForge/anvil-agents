@@ -450,12 +450,8 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         cmd.current_dir(&ws_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
+            .stderr(Stdio::piped());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!("failed to spawn agy ephemeral specialist: {e}"))
@@ -811,8 +807,8 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         cmd.current_dir(&ws_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
         apply_launch_scope_extra_env(&mut cmd, &scope.extra_env);
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -927,8 +923,14 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
                         debug!(project = %pid_str, "agy stderr: {trimmed}");
+                        let cur_model = err_state.read().await.model.clone();
                         if let Some(backoff) =
-                            crate::runtime::parse_provider_backoff_stderr_line(trimmed, Utc::now())
+                            crate::runtime::parse_and_latch_provider_backoff_stderr_line(
+                                "agy",
+                                Some(&cur_model),
+                                trimmed,
+                                Utc::now(),
+                            )
                         {
                             let tid = {
                                 let mut st = err_state.write().await;
@@ -1777,41 +1779,7 @@ pub fn normalize_agy_tool_name(raw: &str) -> String {
     }
 }
 
-/// RAII guard that terminates an isolated child process group (`-pgid`) on drop so temporary
-/// dev servers (`serve-dist.py`, `next dev`, MCP bridges) started inside ephemeral QA/specialist
-/// runs NEVER leak or hang stdout pipes after completion/timeout.
-pub(crate) struct ProcessGroupKillGuard {
-    pgid: Option<u32>,
-}
-
-impl ProcessGroupKillGuard {
-    pub(crate) fn new(pgid: Option<u32>) -> Self {
-        Self { pgid }
-    }
-}
-
-impl Drop for ProcessGroupKillGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid
-            && pgid > 1
-        {
-            let target = format!("-{pgid}");
-            let _ = std::process::Command::new("kill")
-                .args(["-TERM", &target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-}
+pub(crate) use anvil_cli_runtime::ProcessGroupKillGuard;
 
 fn format_ephemeral_budget_prompt(raw_prompt: &str, budget_secs: u64) -> String {
     let mins = (budget_secs / 60).max(1);

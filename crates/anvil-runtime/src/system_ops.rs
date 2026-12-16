@@ -3622,11 +3622,11 @@ impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
 
         let active_model = self.active_model();
         let fallback_name = active_model.name().trim().to_string();
+        let cached_hook = anvil_categorizer::CachedTokensHook::new("anvil:building:system_ops");
+        let cached_counter = cached_hook.counter();
         let mut builder = Harness::builder(active_model)
             .system_prompt(ops_system_prompt)
-            .hook(anvil_categorizer::CachedTokensHook::new(
-                "anvil:building:system_ops",
-            ))
+            .hook(cached_hook)
             .hook(hook)
             .max_turns(SYSTEM_OPS_MAX_TURNS)
             .tool_timeout(Some(Duration::from_secs(300)));
@@ -3664,11 +3664,15 @@ impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
             .map(str::to_string)
             .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name));
 
+        let cached_input_tokens = cached_counter
+            .load(Ordering::SeqCst)
+            .min(out.usage.input_tokens);
         Ok(SystemOpsOutput {
             content: out.final_message.content.trim().to_string(),
             model,
             input_tokens: out.usage.input_tokens,
             output_tokens: out.usage.output_tokens,
+            cached_input_tokens,
             tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
         })
     }

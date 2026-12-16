@@ -16,6 +16,8 @@ pub struct SpeakerOutput {
     pub model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
 }
 
 /// Pluggable Cutter & Categorizer port.

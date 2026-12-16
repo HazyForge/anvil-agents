@@ -555,8 +555,12 @@ pub async fn run_artifact_producer_once(
         ));
     }
 
+    let cached_hook =
+        anvil_categorizer::CachedTokensHook::new(format!("anvil:agent_hall:{}", profile.id));
+    let cached_counter = cached_hook.counter();
     let mut builder = Harness::builder(active_model)
         .system_prompt(sys_prompt)
+        .hook(cached_hook)
         .hook(ArtifactProducerCapabilityHook {
             factory_id: format!("agent_hall:{}", profile.id),
             call_id: call_id.clone(),
@@ -752,7 +756,19 @@ pub async fn run_artifact_producer_once(
     };
 
     let resolved_model = run_model.or(configured_model);
+    let cached_input_tokens = cached_counter
+        .load(Ordering::SeqCst)
+        .min(run_usage.input_tokens);
 
+    let _ = events.send(CategorizerEvent::ContextMeasured {
+        call_id: call_id.clone(),
+        lane: "artifact_producer".to_string(),
+        project_id: Some(client_pid.to_string()),
+        cached_input_tokens,
+        uncached_input_tokens: run_usage.input_tokens.saturating_sub(cached_input_tokens),
+        context_report_json: None,
+        latency_json: None,
+    });
     let _ = events.send(CategorizerEvent::ResponderCompleted {
         call_id,
         burst_id,

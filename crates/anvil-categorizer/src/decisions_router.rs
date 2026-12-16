@@ -19,12 +19,13 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use anvil_cli_runtime::read_secret_or_env;
 use anvil_messages::{MessageBurst, StoredMessage};
 use anvil_projects::GlobalProjectContext;
+use anvil_protocol::quota_pool_for_model_spec;
 use reqwest::{Client, redirect};
 use serde_json::{Map, Value, json};
 
-use crate::model_factory::{default_secrets_env_path, parse_env_file_value};
 use crate::providers::{
     ExhaustionSeverity, classify_quota_exhaustion_error, clear_provider_quota_exhausted,
     get_provider_quota_exhausted, record_provider_quota_exhausted,
@@ -86,10 +87,7 @@ impl DecisionsBackend {
     }
 
     pub fn quota_pool(&self) -> &'static str {
-        match self {
-            Self::GeminiDecisions { .. } => "google-gemini-api",
-            Self::TypeSafeJev { .. } => "typesafe-jev",
-        }
+        quota_pool_for_model_spec(&self.display_name()).unwrap_or("google-gemini-api")
     }
 }
 
@@ -147,15 +145,7 @@ pub enum DecisionsRouteOutcome {
 }
 
 fn read_secret(key: &str) -> Option<String> {
-    if let Some(sp) = default_secrets_env_path()
-        && let Some(val) = parse_env_file_value(&sp, key)
-    {
-        return Some(val);
-    }
-    std::env::var(key)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    read_secret_or_env(key)
 }
 
 /// Sanitize a project ID into a valid Decisions API / TypeSafe option key:
@@ -853,6 +843,7 @@ fn interpret_decisions_response_with_map(
             clauses: vec![clause],
             input_tokens,
             output_tokens,
+            cached_input_tokens: 0,
         },
         telemetry_summary: reasoning,
     }

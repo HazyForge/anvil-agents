@@ -1058,6 +1058,16 @@ impl BurstPipeline {
                             .await
                         {
                             Ok(out) => {
+                                let cached = out.cached_input_tokens.min(out.input_tokens);
+                                let _ = self.events.send(CategorizerEvent::ContextMeasured {
+                                    call_id: call_id.clone(),
+                                    lane: "project".to_string(),
+                                    project_id: Some(project_id.to_string()),
+                                    cached_input_tokens: cached,
+                                    uncached_input_tokens: out.input_tokens.saturating_sub(cached),
+                                    context_report_json: None,
+                                    latency_json: None,
+                                });
                                 let _ = self.events.send(CategorizerEvent::ResponderCompleted {
                                     call_id: call_id.clone(),
                                     burst_id: burst_id.clone(),
@@ -1126,6 +1136,16 @@ impl BurstPipeline {
                         };
                         match ops_agent.handle(req, Some(&self.events)).await {
                             Ok(out) => {
+                                let cached = out.cached_input_tokens.min(out.input_tokens);
+                                let _ = self.events.send(CategorizerEvent::ContextMeasured {
+                                    call_id: call_id.clone(),
+                                    lane: "system_ops".to_string(),
+                                    project_id: None,
+                                    cached_input_tokens: cached,
+                                    uncached_input_tokens: out.input_tokens.saturating_sub(cached),
+                                    context_report_json: None,
+                                    latency_json: None,
+                                });
                                 let _ = self.events.send(CategorizerEvent::ResponderCompleted {
                                     call_id: call_id.clone(),
                                     burst_id: burst_id.clone(),
@@ -1192,6 +1212,16 @@ impl BurstPipeline {
                         };
                         match gd_agent.handle(req, Some(&self.events)).await {
                             Ok(out) => {
+                                let cached = out.cached_input_tokens.min(out.input_tokens);
+                                let _ = self.events.send(CategorizerEvent::ContextMeasured {
+                                    call_id: call_id.clone(),
+                                    lane: "goal_director".to_string(),
+                                    project_id: None,
+                                    cached_input_tokens: cached,
+                                    uncached_input_tokens: out.input_tokens.saturating_sub(cached),
+                                    context_report_json: None,
+                                    latency_json: None,
+                                });
                                 let _ = self.events.send(CategorizerEvent::ResponderCompleted {
                                     call_id: call_id.clone(),
                                     burst_id: burst_id.clone(),
@@ -1258,6 +1288,16 @@ impl BurstPipeline {
                         };
                         match qs_agent.handle(req, Some(&self.events)).await {
                             Ok(out) => {
+                                let cached = out.cached_input_tokens.min(out.input_tokens);
+                                let _ = self.events.send(CategorizerEvent::ContextMeasured {
+                                    call_id: call_id.clone(),
+                                    lane: "quota_strategist".to_string(),
+                                    project_id: None,
+                                    cached_input_tokens: cached,
+                                    uncached_input_tokens: out.input_tokens.saturating_sub(cached),
+                                    context_report_json: None,
+                                    latency_json: None,
+                                });
                                 let _ = self.events.send(CategorizerEvent::ResponderCompleted {
                                     call_id: call_id.clone(),
                                     burst_id: burst_id.clone(),
@@ -1343,11 +1383,22 @@ impl BurstPipeline {
                         };
                         match trier_agent.handle(req, Some(&self.events)).await {
                             Ok(out) => {
+                                let target_pid = out.target_project_id.clone().or(pid_str.clone());
+                                let cached = out.cached_input_tokens.min(out.input_tokens);
+                                let _ = self.events.send(CategorizerEvent::ContextMeasured {
+                                    call_id: call_id.clone(),
+                                    lane: "human_trier".to_string(),
+                                    project_id: target_pid.clone(),
+                                    cached_input_tokens: cached,
+                                    uncached_input_tokens: out.input_tokens.saturating_sub(cached),
+                                    context_report_json: None,
+                                    latency_json: None,
+                                });
                                 let _ = self.events.send(CategorizerEvent::ResponderCompleted {
                                     call_id: call_id.clone(),
                                     burst_id: burst_id.clone(),
                                     lane: "human_trier".to_string(),
-                                    project_id: out.target_project_id.clone().or(pid_str.clone()),
+                                    project_id: target_pid,
                                     model: out.model.or(configured_model),
                                     input_tokens: out.input_tokens,
                                     output_tokens: out.output_tokens,
@@ -1412,6 +1463,16 @@ impl BurstPipeline {
                             .await
                         {
                             Ok(out) => {
+                                let cached = out.cached_input_tokens.min(out.input_tokens);
+                                let _ = self.events.send(CategorizerEvent::ContextMeasured {
+                                    call_id: call_id.clone(),
+                                    lane: "general".to_string(),
+                                    project_id: None,
+                                    cached_input_tokens: cached,
+                                    uncached_input_tokens: out.input_tokens.saturating_sub(cached),
+                                    context_report_json: None,
+                                    latency_json: None,
+                                });
                                 let _ = self.events.send(CategorizerEvent::ResponderCompleted {
                                     call_id: call_id.clone(),
                                     burst_id: burst_id.clone(),
@@ -1489,6 +1550,16 @@ impl BurstPipeline {
                             .await
                         {
                             Ok(out) => {
+                                let cached = out.cached_input_tokens.min(out.input_tokens);
+                                let _ = self.events.send(CategorizerEvent::ContextMeasured {
+                                    call_id: call_id.clone(),
+                                    lane: "unsure".to_string(),
+                                    project_id: None,
+                                    cached_input_tokens: cached,
+                                    uncached_input_tokens: out.input_tokens.saturating_sub(cached),
+                                    context_report_json: None,
+                                    latency_json: None,
+                                });
                                 let _ = self.events.send(CategorizerEvent::ResponderCompleted {
                                     call_id: call_id.clone(),
                                     burst_id: burst_id.clone(),
@@ -2700,6 +2771,7 @@ fn build_explicit_multi_reply_cut_burst(
         clauses,
         input_tokens: 0,
         output_tokens: 0,
+        cached_input_tokens: 0,
     })
 }
 
@@ -2991,6 +3063,7 @@ fn build_deterministic_pm_reply_cut_burst(
         }],
         input_tokens: 0,
         output_tokens: 0,
+        cached_input_tokens: 0,
     }
 }
 

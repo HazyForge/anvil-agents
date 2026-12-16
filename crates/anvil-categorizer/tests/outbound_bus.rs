@@ -83,6 +83,7 @@ impl OutboundComposer for StubComposer {
             model: self.model.clone(),
             input_tokens: 120,
             output_tokens: 48,
+            cached_input_tokens: 0,
         })
     }
 
@@ -168,6 +169,7 @@ impl OutboundComposer for StubComposer {
                 model: self.model.clone(),
                 input_tokens: 90,
                 output_tokens: 12,
+                cached_input_tokens: 0,
             });
         }
 
@@ -178,6 +180,7 @@ impl OutboundComposer for StubComposer {
             model: self.model.clone(),
             input_tokens: 140,
             output_tokens: 64,
+            cached_input_tokens: 0,
         })
     }
 }
@@ -749,6 +752,7 @@ async fn burst_pipeline_enforces_single_delivery_path_through_outbound_bus() {
                 model: "stub-cat".into(),
                 input_tokens: 10,
                 output_tokens: 10,
+                cached_input_tokens: 0,
                 clauses: vec![CutClause {
                     index: 0,
                     subject: ClauseSubject::General,

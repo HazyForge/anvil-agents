@@ -1,6 +1,48 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
+
+struct OutboundCachedTokensLedger {
+    order: VecDeque<String>,
+    values: HashMap<String, u64>,
+}
+
+fn outbound_cached_tokens_ledger() -> &'static StdMutex<OutboundCachedTokensLedger> {
+    static LEDGER: OnceLock<StdMutex<OutboundCachedTokensLedger>> = OnceLock::new();
+    LEDGER.get_or_init(|| {
+        StdMutex::new(OutboundCachedTokensLedger {
+            order: VecDeque::new(),
+            values: HashMap::new(),
+        })
+    })
+}
+
+fn record_outbound_batch_cached_tokens(batch_id: &str, cached_input_tokens: u64) {
+    if cached_input_tokens == 0 || batch_id.trim().is_empty() {
+        return;
+    }
+    let mut guard = outbound_cached_tokens_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = batch_id.to_string();
+    if !guard.values.contains_key(&key) {
+        guard.order.push_back(key.clone());
+        while guard.order.len() > 256 {
+            if let Some(evicted) = guard.order.pop_front() {
+                guard.values.remove(&evicted);
+            }
+        }
+    }
+    guard.values.insert(key, cached_input_tokens);
+}
+
+/// Consume the exact `cached_input_tokens` observed for an outbound composer batch (returns `0` if none).
+pub fn take_outbound_batch_cached_tokens(batch_id: &str) -> u64 {
+    let mut guard = outbound_cached_tokens_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.values.remove(batch_id).unwrap_or(0)
+}
 
 use anvil_messages::{HistoryStore, InboundMessage, Sender, StoredMessage};
 use anvil_projects::{LeaseState, ProjectId, ProjectRegistry, WorkItemId, WorkItemStatus};
@@ -656,6 +698,7 @@ pub struct ComposedOutboundOutput {
     pub model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cached_input_tokens: u64,
 }
 
 /// Live verified stack summary returned by [`StackReceiptVerifier`].
@@ -1596,6 +1639,8 @@ pub struct OutboundDelivery {
     pub model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
     pub message_id: String,
     pub seq: u64,
     pub lane: String,
@@ -1638,6 +1683,8 @@ pub enum OutboundBusEvent {
         model: Option<String>,
         input_tokens: u64,
         output_tokens: u64,
+        #[serde(default)]
+        cached_input_tokens: u64,
         item_count: usize,
         output_preview: String,
     },
@@ -1725,6 +1772,7 @@ pub trait OutboundComposer: Send + Sync {
             model: plain.model,
             input_tokens: plain.input_tokens,
             output_tokens: plain.output_tokens,
+            cached_input_tokens: plain.cached_input_tokens,
         })
     }
 }
@@ -1789,11 +1837,12 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
 
         let active_model = self.active_model();
         let fallback_name = active_model.name().trim().to_string();
+        let cached_hook =
+            crate::providers::CachedTokensHook::new("anvil:building:outbound_composer");
+        let cached_counter = cached_hook.counter();
         let mut builder = Harness::builder(active_model)
             .system_prompt(OUTBOUND_COMPOSER_PROMPT)
-            .hook(crate::providers::CachedTokensHook::new(
-                "anvil:building:outbound_composer",
-            ))
+            .hook(cached_hook)
             .hook(JsonSchemaHook::new(
                 "anvil_outbound_compose",
                 self.schema.clone(),
@@ -1824,6 +1873,9 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
             ))
         })?;
 
+        let cached_input_tokens = cached_counter
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .min(out.usage.input_tokens);
         Ok(ComposedOutboundOutput {
             content: parsed.text.trim().to_string(),
             receipt_drafts: parsed.receipts,
@@ -1831,6 +1883,7 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
             model,
             input_tokens: out.usage.input_tokens,
             output_tokens: out.usage.output_tokens,
+            cached_input_tokens,
         })
     }
 }
@@ -1872,6 +1925,7 @@ impl<M: Model + Clone + 'static> OutboundComposer for HarnessOutboundComposer<M>
             model: res.model,
             input_tokens: res.input_tokens,
             output_tokens: res.output_tokens,
+            cached_input_tokens: res.cached_input_tokens,
         })
     }
 
@@ -1898,6 +1952,7 @@ impl<M: Model + Clone + 'static> OutboundComposer for HarnessOutboundComposer<M>
             model: res.model,
             input_tokens: res.input_tokens,
             output_tokens: res.output_tokens,
+            cached_input_tokens: res.cached_input_tokens,
         })
     }
 
@@ -2622,6 +2677,8 @@ async fn run_composer_and_deliver(
     match compose_res {
         Ok(composed) => {
             let actual_model = composed.model.or(configured_model);
+            let cached_input_tokens = composed.cached_input_tokens.min(composed.input_tokens);
+            record_outbound_batch_cached_tokens(&batch_id, cached_input_tokens);
             if composed.suppress && can_suppress {
                 let _ = events.send(OutboundBusEvent::ComposeCompleted {
                     batch_id: batch_id.clone(),
@@ -2629,6 +2686,7 @@ async fn run_composer_and_deliver(
                     model: actual_model,
                     input_tokens: composed.input_tokens,
                     output_tokens: composed.output_tokens,
+                    cached_input_tokens,
                     item_count: group.len(),
                     output_preview: "[suppressed redundant outbound batch]".to_string(),
                 });
@@ -2649,6 +2707,7 @@ async fn run_composer_and_deliver(
                 model: actual_model.clone(),
                 input_tokens: composed.input_tokens,
                 output_tokens: composed.output_tokens,
+                cached_input_tokens,
                 item_count: group.len(),
                 output_preview: content.clone(),
             });
@@ -2691,6 +2750,7 @@ async fn run_composer_and_deliver(
                 model: actual_model,
                 input_tokens: composed.input_tokens,
                 output_tokens: composed.output_tokens,
+                cached_input_tokens,
                 message_id: stored.id.to_string(),
                 seq: stored.seq,
                 lane,
@@ -2772,6 +2832,7 @@ async fn run_composer_and_deliver(
                 model: None,
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
                 message_id: stored.id.to_string(),
                 seq: stored.seq,
                 lane,

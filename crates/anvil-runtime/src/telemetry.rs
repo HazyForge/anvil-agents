@@ -274,21 +274,7 @@ pub fn merge_cluster_subscription_quotas(raw: Vec<SubscriptionQuotaDto>) -> Vec<
 }
 
 fn find_agy_binary() -> Option<PathBuf> {
-    if let Some(home) = home_dir() {
-        let preferred = home.join(".gemini").join("bin").join("agy");
-        if preferred.is_file() {
-            return Some(preferred);
-        }
-    }
-    if let Ok(path_env) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            let cand = dir.join("agy");
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
+    anvil_cli_runtime::resolve_cli_binary("ANVIL_AGY_BIN", "agy")
 }
 
 fn slugify_group_name(raw: &str) -> String {
@@ -825,43 +811,7 @@ fn read_google_account_email() -> Option<String> {
 }
 
 fn load_codex_bearer_token() -> Option<(String, Option<String>)> {
-    let home = home_dir()?;
-    // 1. Primary: `~/.codex/auth.json`
-    if let Ok(raw) = std::fs::read_to_string(home.join(".codex").join("auth.json"))
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && let Some(tok) = val
-            .pointer("/tokens/access_token")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let acct = val
-            .pointer("/tokens/account_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        return Some((tok.to_string(), acct));
-    }
-    // 2. Fallback: `~/.pi/agent/auth.json` (`openai-codex`)
-    if let Ok(raw) = std::fs::read_to_string(home.join(".pi").join("agent").join("auth.json"))
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && let Some(entry) = val.get("openai-codex")
-        && let Some(tok) = entry
-            .get("access")
-            .or_else(|| entry.get("access_token"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let acct = entry
-            .get("accountId")
-            .or_else(|| entry.get("account_id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        return Some((tok.to_string(), acct));
-    }
-    None
+    anvil_cli_runtime::load_codex_bearer_token(true)
 }
 
 async fn probe_openai_codex_quota(http: &reqwest::Client, source_node: &str) -> SubscriptionQuotaDto {

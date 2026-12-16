@@ -114,10 +114,10 @@ impl HarnessKind {
     pub fn default_model(&self) -> &'static str {
         match self {
             Self::Pi => DEFAULT_BUILDER_MODEL,
-            Self::Codex => "gpt-6.2-sol",
+            Self::Codex => "gpt-6.3-astra",
             Self::Claude => "claude-opus-5-5",
             Self::Agy => "gemini-4-neon-high",
-            Self::OpenCode => "gpt-6.2-sol",
+            Self::OpenCode => "gpt-6.3-astra",
             Self::Master => DEFAULT_MASTER_PAIR_SPEC,
         }
     }

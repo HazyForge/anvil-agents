@@ -71,7 +71,7 @@ pub use outbound::{
     QuestionPromptWidget, QueueReceiptItem, QueueReceiptStatus, ReceiptActionKind,
     ReceiptLedgerEntry, StackReceiptHint, StackReceiptVerifier, StrictOutboundCompose,
     StrictReceiptDraft, StructuredQuestionWidget, VerifiedProjectStackInfo, VerifiedReceiptAnchor,
-    sanitize_plain_text,
+    sanitize_plain_text, take_outbound_batch_cached_tokens,
 };
 pub use pipeline::{BurstPipeline, OpenPmQuestion, detect_open_pm_question};
 pub use ports::{

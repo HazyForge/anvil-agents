@@ -55,8 +55,10 @@ dependencies = [
 name = "anvil-categorizer"
 version = "0.1.0"
 dependencies = [
+ "anvil-cli-runtime",
  "anvil-messages",
  "anvil-projects",
+ "anvil-protocol",
  "anvil-tools",
  "async-trait",
  "base64 0.22.1",
@@ -70,6 +72,18 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "anvil-cli-runtime"
+version = "0.1.0"
+dependencies = [
+ "anvil-protocol",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -114,7 +128,6 @@ dependencies = [
  "tokio-tungstenite",
  "uniffi",
  "uuid",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -122,6 +135,7 @@ name = "anvil-project-manager"
 version = "0.1.0"
 dependencies = [
  "anvil-categorizer",
+ "anvil-cli-runtime",
  "anvil-messages",
  "anvil-projects",
  "anvil-tools",
@@ -165,6 +179,7 @@ name = "anvil-runtime"
 version = "0.1.0"
 dependencies = [
  "anvil-categorizer",
+ "anvil-cli-runtime",
  "anvil-messages",
  "anvil-project-manager",
  "anvil-projects",
@@ -234,6 +249,7 @@ dependencies = [
 name = "anvil-workers"
 version = "0.1.0"
 dependencies = [
+ "anvil-cli-runtime",
  "anvil-projects",
  "anvil-protocol",
  "async-trait",

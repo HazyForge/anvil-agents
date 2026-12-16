@@ -305,11 +305,12 @@ impl<M: Model + Clone + 'static> HarnessResponder<M> {
         let attach_archive_tool = enable_chat_archive_tool && self.history.is_some();
         let active_model = self.active_model_for_slot(slot);
         let fallback_name = active_model.name().trim().to_string();
+        let cached_hook =
+            crate::providers::CachedTokensHook::new(format!("anvil:building:{slot}"));
+        let cached_counter = cached_hook.counter();
         let mut builder = Harness::builder(active_model)
             .system_prompt(system)
-            .hook(crate::providers::CachedTokensHook::new(format!(
-                "anvil:building:{slot}"
-            )))
+            .hook(cached_hook)
             .max_turns(if attach_archive_tool { 4 } else { 2 });
         if let Some((factory, call_id, desc, sink)) = hook_meta {
             builder = builder.hook(MiniFactoryCapabilityHook::new(factory, call_id, desc, sink));
@@ -355,11 +356,15 @@ impl<M: Model + Clone + 'static> HarnessResponder<M> {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name));
+        let cached_input_tokens = cached_counter
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .min(out.usage.input_tokens);
         Ok(SpeakerOutput {
             content: out.final_message.content.trim().to_string(),
             model,
             input_tokens: out.usage.input_tokens,
             output_tokens: out.usage.output_tokens,
+            cached_input_tokens,
         })
     }
 }

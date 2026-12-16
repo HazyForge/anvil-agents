@@ -335,6 +335,10 @@ impl AnvilRuntime {
                 span.model = cut.model.clone();
                 span.input_tokens = cut.input_tokens;
                 span.output_tokens = cut.output_tokens;
+                span.cached_input_tokens = span
+                    .cached_input_tokens
+                    .max(cut.cached_input_tokens)
+                    .min(cut.input_tokens);
                 span.uncached_input_tokens = span
                     .input_tokens
                     .saturating_sub(span.cached_input_tokens);
@@ -1416,9 +1420,13 @@ impl AnvilRuntime {
         {
             span.model = m.to_string();
         }
+        let cached_input_tokens = anvil_categorizer::take_outbound_batch_cached_tokens(batch_id)
+            .max(span.cached_input_tokens)
+            .min(input_tokens);
         span.input_tokens = input_tokens;
         span.output_tokens = output_tokens;
-        span.uncached_input_tokens = input_tokens;
+        span.cached_input_tokens = cached_input_tokens;
+        span.uncached_input_tokens = input_tokens.saturating_sub(cached_input_tokens);
         span.output_text = truncate_preview(content, 1600);
         span.reasoning_summary = Some(format!(
             "Composed outbound reply to `{destination}` ({} chars)",
@@ -1429,7 +1437,20 @@ impl AnvilRuntime {
             .signed_duration_since(span.started_at)
             .num_milliseconds()
             .max(0) as u64;
+        let recorded_model = (!span.model.trim().is_empty()).then(|| span.model.clone());
         self.persist_span(span);
+        if input_tokens > 0 || output_tokens > 0 {
+            let _ = self.emit_event(DaemonEvent::LlmUsageRecorded {
+                call_id: format!("out:{batch_id}"),
+                lane: "outbound_composer".to_string(),
+                project_id: project_id.map(str::to_string),
+                source_label: "Outbound Composer".to_string(),
+                model: recorded_model,
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+            });
+        }
     }
 
     pub(crate) fn record_outbound_span_failed(&self, batch_id: &str, error: &str) {

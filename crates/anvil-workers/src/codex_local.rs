@@ -470,8 +470,8 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         cmd.arg(question)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
         if let Ok(staged_home) = stage_codex_ephemeral_isolated_home(&self.managed_contracts_root) {
             cmd.env("CODEX_HOME", staged_home);
         }
@@ -528,8 +528,8 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         cmd.arg(&spec.prompt)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
         let bucket = format!(
             "_ephemeral_spec_{}_{}",
             if spec.allow_web_research { "web" } else { "local" },
@@ -710,8 +710,8 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             .current_dir(&ws_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
         if desired_scope.context_policy != ContextPolicy::HostDefault
             && let Ok(staged_home) = stage_codex_isolated_home(
                 &self.managed_contracts_root,
@@ -795,7 +795,12 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                     if !trimmed.is_empty() {
                         debug!(project = %pid_str, "codex stderr: {trimmed}");
                         if let Some(backoff) =
-                            crate::runtime::parse_provider_backoff_stderr_line(trimmed, Utc::now())
+                            crate::runtime::parse_and_latch_provider_backoff_stderr_line(
+                                "codex",
+                                None,
+                                trimmed,
+                                Utc::now(),
+                            )
                         {
                             let tid = {
                                 let mut st = state_c.write().await;

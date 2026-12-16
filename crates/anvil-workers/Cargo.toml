@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anvil-cli-runtime = { path = "../anvil-cli-runtime" }
 anvil-projects = { path = "../anvil-projects" }
 anvil-protocol = { path = "../anvil-protocol" }
 async-trait.workspace = true

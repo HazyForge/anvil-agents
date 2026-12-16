@@ -1932,6 +1932,7 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
                             });
                         }
                         CanonicalThreadEvent::TokenUsageReported {
+                            harness_kind,
                             model,
                             input_tokens,
                             output_tokens,
@@ -1956,7 +1957,7 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
                                 project_id: pid.clone(),
                                 thread_id: tid.clone(),
                                 worker_id: wid.clone(),
-                                harness_kind: HarnessKind::Master,
+                                harness_kind,
                                 model,
                                 input_tokens,
                                 output_tokens,
@@ -2208,6 +2209,7 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
                             ));
                         }
                         CanonicalThreadEvent::TokenUsageReported {
+                            harness_kind,
                             model,
                             input_tokens,
                             output_tokens,
@@ -2232,7 +2234,7 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
                                 project_id: pid.clone(),
                                 thread_id: tid.clone(),
                                 worker_id: wid.clone(),
-                                harness_kind: HarnessKind::Master,
+                                harness_kind,
                                 model,
                                 input_tokens,
                                 output_tokens,

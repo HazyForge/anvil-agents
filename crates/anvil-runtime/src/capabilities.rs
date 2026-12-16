@@ -292,29 +292,7 @@ fn has_nonempty_str(val: &serde_json::Value, key: &str) -> bool {
 }
 
 fn has_codex_local_credentials(home: &Path, codex_home_override: Option<&Path>) -> bool {
-    let codex_home = codex_home_override
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"));
-    if let Ok(raw) = std::fs::read_to_string(codex_home.join("auth.json"))
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-    {
-        if has_nonempty_str(&val, "OPENAI_API_KEY")
-            || has_nonempty_str(&val, "access_token")
-            || val.get("tokens").is_some_and(|t| {
-                has_nonempty_str(t, "access_token") || has_nonempty_str(t, "id_token")
-            })
-        {
-            return true;
-        }
-    }
-    if let Ok(raw) = std::fs::read_to_string(home.join(".pi").join("agent").join("auth.json"))
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        && let Some(entry) = val.get("openai-codex")
-        && (has_nonempty_str(entry, "access") || has_nonempty_str(entry, "access_token"))
-    {
-        return true;
-    }
-    false
+    anvil_cli_runtime::has_codex_local_credentials(home, codex_home_override)
 }
 
 fn has_claude_local_credentials(home: &Path) -> bool {

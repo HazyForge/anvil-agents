@@ -1075,6 +1075,8 @@ pub struct SpecialistAgentReport {
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
 }
 
 impl SpecialistAgentReport {

@@ -295,6 +295,29 @@ pub fn parse_provider_backoff_stderr_line(
     })
 }
 
+/// Parse a builder stderr line for retry/backoff AND propagate hard quota / burst cap / final
+/// retry-exhausted 429 signals into the shared persisted `anvil_cli_runtime` fleet exhaustion latch.
+pub fn parse_and_latch_provider_backoff_stderr_line(
+    harness: &str,
+    model: Option<&str>,
+    line: &str,
+    now: DateTime<Utc>,
+) -> Option<anvil_projects::ProviderBackoffState> {
+    let backoff = parse_provider_backoff_stderr_line(line, now);
+    let (attempt, max_attempts) = backoff
+        .as_ref()
+        .map(|b| (b.attempt, b.max_attempts))
+        .unwrap_or((None, None));
+    let _ = anvil_cli_runtime::record_builder_quota_signal(
+        harness,
+        model,
+        line,
+        attempt,
+        max_attempts,
+    );
+    backoff
+}
+
 fn extract_kv_token<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let idx = line.find(key)?;
     let rest = &line[idx + key.len()..];

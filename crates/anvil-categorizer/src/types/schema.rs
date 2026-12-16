@@ -251,6 +251,7 @@ impl StrictCutBurst {
             clauses,
             input_tokens,
             output_tokens,
+            cached_input_tokens: 0,
         }
     }
 }

@@ -1735,6 +1735,7 @@ async fn telemetry_watch_config_persists_and_wakes_system_ops_in_advisory_mode()
                 model: Some("mock-ops".into()),
                 input_tokens: 10,
                 output_tokens: 12,
+                cached_input_tokens: 0,
                 tool_calls_executed: 0,
             })
         }
@@ -2355,6 +2356,7 @@ async fn scheduled_pm_asking_question_re_routes_reply_deterministically_and_sche
                 clauses: Vec::new(),
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
             })
         }
     }
@@ -2465,6 +2467,7 @@ async fn scheduled_pm_asking_question_re_routes_reply_deterministically_and_sche
                 model: Some("stub-human-trier".into()),
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
                 tool_calls_executed: 2,
             })
         }
@@ -4847,6 +4850,7 @@ async fn scheduled_system_ops_and_low_disk_auto_cleanup_guard() {
                 model: Some("mock-ops".into()),
                 input_tokens: 12,
                 output_tokens: 8,
+                cached_input_tokens: 0,
                 tool_calls_executed: 1,
             })
         }
@@ -5901,6 +5905,7 @@ async fn quota_strategist_qa_pass_runs_human_trier_docks_at_pm_and_reconciles_wh
                 model: Some("stub-qa-trier".into()),
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
                 tool_calls_executed: 3,
             })
         }

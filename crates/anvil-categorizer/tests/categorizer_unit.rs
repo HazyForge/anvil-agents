@@ -384,6 +384,7 @@ async fn unsure_lane_always_invokes_ask_llm_factory_even_with_categorizer_draft(
                 model: "stub-cat".into(),
                 input_tokens: 10,
                 output_tokens: 10,
+                cached_input_tokens: 0,
                 clauses: vec![CutClause {
                     index: 0,
                     subject: ClauseSubject::Unsure {
@@ -489,6 +490,7 @@ async fn adopting_existing_repo_from_burst_belt_registers_and_binds_workspace() 
                 model: "stub-cat".into(),
                 input_tokens: 12,
                 output_tokens: 14,
+                cached_input_tokens: 0,
                 clauses: vec![CutClause {
                     index: 0,
                     subject: ClauseSubject::NewProject {
@@ -609,6 +611,7 @@ async fn new_project_emits_burst_categorized_and_clause_routed_before_project_up
                 model: "stub-model".to_string(),
                 input_tokens: 10,
                 output_tokens: 10,
+                cached_input_tokens: 0,
                 clauses: vec![CutClause {
                     index: 0,
                     subject: ClauseSubject::NewProject {
@@ -796,6 +799,7 @@ async fn system_ops_clause_routes_to_system_ops_gate_with_hydrated_cluster_nodes
                 model: Some("stub-sysops".into()),
                 input_tokens: 42,
                 output_tokens: 18,
+                cached_input_tokens: 0,
                 tool_calls_executed: 1,
             })
         }
@@ -1434,6 +1438,7 @@ async fn human_trier_clause_routes_to_trier_agent_with_resolved_project() {
                 model: Some("stub-trier".into()),
                 input_tokens: 12,
                 output_tokens: 8,
+                cached_input_tokens: 0,
                 tool_calls_executed: 3,
             })
         }

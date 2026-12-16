@@ -18,13 +18,27 @@
 //! - `anthropic/<model>` -> [`AnthropicHttpModel`] (`ANTHROPIC_API_KEY`, ephemeral prompt caching)
 //! - `local/<model>` / `ollama/<model>` -> local Ollama OpenAI-compatible Chat Completions
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use anvil_cli_runtime::{
+    ProcessGroupKillGuard, configure_process_group, read_secret_or_env,
+};
+pub use anvil_cli_runtime::{
+    ExhaustionSeverity, ProviderExhaustionRecord, classify_quota_exhaustion_error,
+    clear_provider_quota_exhausted, clear_provider_quota_exhausted_at,
+    get_provider_quota_exhausted, get_provider_quota_exhausted_at, list_exhausted_provider_pools,
+    list_exhausted_provider_pools_at, record_provider_quota_exhausted,
+    record_provider_quota_exhausted_at, resolve_cli_binary,
+};
+pub use anvil_protocol::{
+    qualify_response_model, quota_pool_for_harness_and_model as pool_for_harness_and_model,
+    quota_pool_for_model_spec as pool_for_model_spec,
+    split_model_and_effort_spec as split_model_reasoning_effort,
+};
 use async_trait::async_trait;
 use base64::Engine;
 use harness::openai::{META_IMAGE_DATA_URL, META_JSON_SCHEMA, META_RESPONSE_MODEL};
@@ -38,8 +52,6 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
-
-use crate::model_factory::{default_secrets_env_path, parse_env_file_value};
 
 /// `Message.metadata` key storing exact `cached_input_tokens` reported by the provider.
 pub const META_CACHED_INPUT_TOKENS: &str = "cached_input_tokens";
@@ -59,401 +71,10 @@ const DEFAULT_ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messa
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(150);
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-const TRANSIENT_RATE_LIMIT_COOLDOWN_SECS: u64 = 120;
-const BURST_LIMIT_COOLDOWN_SECS: u64 = 15 * 60;
-const HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS: u64 = 6 * 3600;
 
 // ============================================================================
-// 0. Shared Persisted Provider Quota Exhaustion Latch & 429 Failover Normalization
+// 0. Harness Failover Normalization (backed by `anvil_cli_runtime::exhaustion`)
 // ============================================================================
-
-/// Severity of an observed provider quota/rate-limit failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExhaustionSeverity {
-    /// Short burst / transient rate limit (429/overload; short 2-minute cooldown).
-    TransientRateLimit,
-    /// Explicit multi-hour session/burst cap (e.g. Claude "You've hit your 5-hour limit";
-    /// 15-minute cooldown unless cleared early by a successful call or probe).
-    BurstLimit,
-    /// Hard weekly or monthly allowance exhaustion (e.g. Google AI Ultra external monthly cap;
-    /// 6-hour cooldown unless cleared early by a successful call or probe).
-    HardQuota,
-}
-
-impl ExhaustionSeverity {
-    pub fn cooldown_secs(self) -> u64 {
-        match self {
-            Self::TransientRateLimit => TRANSIENT_RATE_LIMIT_COOLDOWN_SECS,
-            Self::BurstLimit => BURST_LIMIT_COOLDOWN_SECS,
-            Self::HardQuota => HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS,
-        }
-    }
-}
-
-/// Persisted observation that a provider quota pool returned a rate-limit or allowance-exhausted error.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderExhaustionRecord {
-    pub pool: String,
-    pub severity: ExhaustionSeverity,
-    pub reason: String,
-    pub observed_at_epoch_secs: u64,
-    pub cooldown_until_epoch_secs: u64,
-}
-
-impl ProviderExhaustionRecord {
-    pub fn is_active_at(&self, now_epoch_secs: u64) -> bool {
-        now_epoch_secs < self.cooldown_until_epoch_secs
-    }
-
-    pub fn remaining_cooldown_secs_at(&self, now_epoch_secs: u64) -> u64 {
-        self.cooldown_until_epoch_secs.saturating_sub(now_epoch_secs)
-    }
-}
-
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// Classify whether a provider error message indicates quota exhaustion or rate limiting.
-pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeverity> {
-    let lower = message.to_ascii_lowercase();
-    const HARD_QUOTA_PATTERNS: &[&str] = &[
-        "reached your monthly",
-        "monthly allowance",
-        "allowance in third-party",
-        "switch to a gemini api key",
-        "insufficient_quota",
-        "quota exceeded",
-        "quota_exceeded",
-        "usage limit",
-        "out of quota",
-        "exhausted your",
-        "credit balance",
-        "billing hard limit",
-        "monthly limit",
-        "weekly limit",
-        "exceeded your current quota",
-    ];
-    if HARD_QUOTA_PATTERNS.iter().any(|pat| lower.contains(pat)) {
-        return Some(ExhaustionSeverity::HardQuota);
-    }
-    const BURST_LIMIT_PATTERNS: &[&str] = &[
-        "5-hour limit",
-        "five-hour limit",
-        "hit your 5-hour",
-        "hit your limit",
-        "session limit",
-        "usage cap",
-    ];
-    if BURST_LIMIT_PATTERNS.iter().any(|pat| lower.contains(pat)) {
-        return Some(ExhaustionSeverity::BurstLimit);
-    }
-    const TRANSIENT_PATTERNS: &[&str] = &[
-        "http 429",
-        "status 429",
-        "code 429",
-        "error: 429",
-        ": 429",
-        " 429 ",
-        "429 too many",
-        "too many requests",
-        "rate limit",
-        "rate_limit",
-        "resource_exhausted",
-        "overloaded_error",
-        "overloaded",
-    ];
-    if lower.starts_with("429 ")
-        || lower == "429"
-        || TRANSIENT_PATTERNS.iter().any(|pat| lower.contains(pat))
-    {
-        return Some(ExhaustionSeverity::TransientRateLimit);
-    }
-    None
-}
-
-/// Map a control-plane or builder model spec to its canonical subscription quota pool name.
-pub fn pool_for_model_spec(raw_spec: &str) -> Option<&'static str> {
-    let lower = raw_spec.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    if lower.starts_with("pi/") || lower.starts_with("google-ai-ultra/") {
-        if lower.contains("openai-codex") {
-            return Some("openai-codex");
-        }
-        return Some("google-ai-ultra-external");
-    }
-    if lower.starts_with("agy/") {
-        if lower.contains("claude")
-            || lower.contains("opus")
-            || lower.contains("sonnet")
-            || lower.contains("gpt-")
-        {
-            return Some("antigravity-3p");
-        }
-        return Some("google-ai-ultra");
-    }
-    if lower.starts_with("claude-cli/") || lower.starts_with("claude/") {
-        return Some("anthropic-claude");
-    }
-    if lower.starts_with("codex/") || lower.starts_with("master/") {
-        return Some("openai-codex");
-    }
-    if lower.starts_with("openai/") {
-        return Some("openai-api");
-    }
-    if lower.starts_with("gemini/")
-        || lower.starts_with("decisions/")
-        || lower.starts_with("gemini-decision")
-    {
-        return Some("google-gemini-api");
-    }
-    if lower.starts_with("anthropic/") {
-        return Some("anthropic-api");
-    }
-    if lower.starts_with("jev/")
-        || lower.starts_with("typesafe/")
-        || lower.starts_with("jev-")
-    {
-        return Some("typesafe-jev");
-    }
-    if lower.starts_with("local/") || lower.starts_with("ollama/") {
-        return Some("local-llm");
-    }
-    if lower.starts_with("gpt-") || lower.starts_with("o1") || lower.starts_with("o3") || lower.starts_with("o4") {
-        return Some("openai-codex");
-    }
-    if lower.starts_with("claude-") || lower == "opus" || lower == "sonnet" || lower == "haiku" {
-        return Some("anthropic-claude");
-    }
-    if lower.starts_with("gemini-") {
-        return Some("google-ai-ultra");
-    }
-    None
-}
-
-/// Map an Agent Hall / project builder `(harness, model)` pair to its canonical quota pool name.
-pub fn pool_for_harness_and_model(harness: &str, model: Option<&str>) -> Option<&'static str> {
-    let h = harness.trim().to_ascii_lowercase();
-    let m_lower = model.unwrap_or("").trim().to_ascii_lowercase();
-    match h.as_str() {
-        "pi" => {
-            if m_lower.contains("openai-codex") {
-                Some("openai-codex")
-            } else {
-                Some("google-ai-ultra-external")
-            }
-        }
-        "agy" => {
-            if m_lower.contains("claude")
-                || m_lower.contains("opus")
-                || m_lower.contains("sonnet")
-                || m_lower.contains("gpt-")
-            {
-                Some("antigravity-3p")
-            } else {
-                Some("google-ai-ultra")
-            }
-        }
-        "claude" | "claude-cli" => Some("anthropic-claude"),
-        "codex" | "master" => Some("openai-codex"),
-        _ => model.and_then(pool_for_model_spec),
-    }
-}
-
-fn default_provider_exhaustion_path() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("ANVIL_PROVIDER_EXHAUSTION_FILE") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    if let Ok(data_dir) = std::env::var("ANVIL_DATA_DIR") {
-        let trimmed = data_dir.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("provider-exhaustion.json"));
-        }
-    }
-    std::env::var("HOME")
-        .ok()
-        .map(PathBuf::from)
-        .map(|h| h.join(".local/share/anvil-agentd/provider-exhaustion.json"))
-}
-
-struct ExhaustionStoreState {
-    path: Option<PathBuf>,
-    last_mtime: Option<SystemTime>,
-    records: BTreeMap<String, ProviderExhaustionRecord>,
-}
-
-fn exhaustion_store() -> &'static StdMutex<ExhaustionStoreState> {
-    static STORE: OnceLock<StdMutex<ExhaustionStoreState>> = OnceLock::new();
-    STORE.get_or_init(|| {
-        StdMutex::new(ExhaustionStoreState {
-            path: None,
-            last_mtime: None,
-            records: BTreeMap::new(),
-        })
-    })
-}
-
-fn read_exhaustion_file(path: &Path) -> BTreeMap<String, ProviderExhaustionRecord> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return BTreeMap::new();
-    };
-    serde_json::from_str::<BTreeMap<String, ProviderExhaustionRecord>>(&raw).unwrap_or_default()
-}
-
-fn write_exhaustion_file(path: &Path, records: &BTreeMap<String, ProviderExhaustionRecord>) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    if let Ok(bytes) = serde_json::to_vec_pretty(records)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, path);
-    }
-}
-
-fn sync_exhaustion_state_from_disk(state: &mut ExhaustionStoreState, target_path: Option<PathBuf>) {
-    if state.path != target_path {
-        state.path = target_path.clone();
-        state.last_mtime = None;
-        state.records.clear();
-    }
-    if let Some(ref p) = state.path {
-        let disk_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        if disk_mtime != state.last_mtime {
-            state.records = read_exhaustion_file(p);
-            state.last_mtime = disk_mtime;
-        }
-    }
-}
-
-/// Record an observed quota exhaustion or rate limit for `pool` (persisted across restarts).
-pub fn record_provider_quota_exhausted(
-    pool: &str,
-    reason: &str,
-    severity: ExhaustionSeverity,
-) {
-    record_provider_quota_exhausted_at(
-        default_provider_exhaustion_path().as_deref(),
-        pool,
-        reason,
-        severity,
-        now_epoch_secs(),
-    );
-}
-
-pub fn record_provider_quota_exhausted_at(
-    path: Option<&Path>,
-    pool: &str,
-    reason: &str,
-    severity: ExhaustionSeverity,
-    now_secs: u64,
-) {
-    let key = pool.trim().to_ascii_lowercase();
-    if key.is_empty() {
-        return;
-    }
-    let clean_reason: String = reason
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(260)
-        .collect();
-    let rec = ProviderExhaustionRecord {
-        pool: key.clone(),
-        severity,
-        reason: clean_reason,
-        observed_at_epoch_secs: now_secs,
-        cooldown_until_epoch_secs: now_secs.saturating_add(severity.cooldown_secs()),
-    };
-    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
-    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
-    guard.records.retain(|_, r| r.is_active_at(now_secs));
-    guard.records.insert(key, rec);
-    if let Some(ref p) = guard.path {
-        write_exhaustion_file(p, &guard.records);
-        guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    }
-}
-
-/// Clear any active quota exhaustion latch for `pool` (called automatically when a live request succeeds).
-pub fn clear_provider_quota_exhausted(pool: &str) {
-    clear_provider_quota_exhausted_at(default_provider_exhaustion_path().as_deref(), pool);
-}
-
-pub fn clear_provider_quota_exhausted_at(path: Option<&Path>, pool: &str) {
-    let key = pool.trim().to_ascii_lowercase();
-    if key.is_empty() {
-        return;
-    }
-    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
-    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
-    if guard.records.remove(&key).is_some()
-        && let Some(ref p) = guard.path
-    {
-        write_exhaustion_file(p, &guard.records);
-        guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    }
-}
-
-/// Look up an active (unexpired) exhaustion record for `pool`.
-pub fn get_provider_quota_exhausted(pool: &str) -> Option<ProviderExhaustionRecord> {
-    get_provider_quota_exhausted_at(
-        default_provider_exhaustion_path().as_deref(),
-        pool,
-        now_epoch_secs(),
-    )
-}
-
-pub fn get_provider_quota_exhausted_at(
-    path: Option<&Path>,
-    pool: &str,
-    now_secs: u64,
-) -> Option<ProviderExhaustionRecord> {
-    let key = pool.trim().to_ascii_lowercase();
-    if key.is_empty() {
-        return None;
-    }
-    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
-    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
-    guard
-        .records
-        .get(&key)
-        .filter(|r| r.is_active_at(now_secs))
-        .cloned()
-}
-
-/// Return all currently active (unexpired) provider exhaustion records.
-pub fn list_exhausted_provider_pools() -> Vec<ProviderExhaustionRecord> {
-    list_exhausted_provider_pools_at(
-        default_provider_exhaustion_path().as_deref(),
-        now_epoch_secs(),
-    )
-}
-
-pub fn list_exhausted_provider_pools_at(
-    path: Option<&Path>,
-    now_secs: u64,
-) -> Vec<ProviderExhaustionRecord> {
-    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
-    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
-    guard
-        .records
-        .values()
-        .filter(|r| r.is_active_at(now_secs))
-        .cloned()
-        .collect()
-}
 
 /// Normalize a provider error so `harness_core::fallback::FallbackModel` ALWAYS triggers failover
 /// on HTTP 429 / quota / allowance errors, and latch the affected quota pool immediately.
@@ -478,7 +99,7 @@ fn check_provider_not_exhausted(
         return Ok(());
     }
     if let Some(rec) = get_provider_quota_exhausted(pool) {
-        let left_secs = rec.remaining_cooldown_secs_at(now_epoch_secs());
+        let left_secs = rec.remaining_cooldown_secs_at(anvil_cli_runtime::exhaustion::now_epoch_secs());
         return Err(HarnessError::Model(format!(
             "HTTP 429 quota exceeded (cached {pool} cooldown, {left_secs}s left; {context}): {}",
             rec.reason
@@ -558,70 +179,8 @@ impl Hook for CachedTokensHook {
     }
 }
 
-/// Split an optional reasoning-effort suffix (`:xhigh`, `:high`, `:medium`, `:low`, `:minimal`)
-/// from a model identifier (e.g. `"gpt-6.3-astra:xhigh"` -> `("gpt-6.3-astra", Some("xhigh"))`).
-pub fn split_model_reasoning_effort(raw: &str) -> (String, Option<String>) {
-    let trimmed = raw.trim();
-    if let Some((base, suffix)) = trimmed.rsplit_once(':') {
-        let s = suffix.trim().to_ascii_lowercase();
-        if matches!(s.as_str(), "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
-            && !base.trim().is_empty()
-        {
-            return (base.trim().to_string(), Some(s));
-        }
-    }
-    (trimmed.to_string(), None)
-}
-
-/// Resolve a CLI binary path checking an env override, common user-local install locations
-/// (`~/.gemini/bin`, `~/.local/bin`, `~/.nvm/...`), and `PATH`.
-pub fn resolve_cli_binary(env_var: &str, binary_name: &str) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var(env_var) {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let h = PathBuf::from(&home);
-        for candidate in [
-            h.join(".gemini/bin").join(binary_name),
-            h.join(".local/bin").join(binary_name),
-            h.join(".cargo/bin").join(binary_name),
-            h.join(".npm-global/bin").join(binary_name),
-        ] {
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Ok(path_env) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join(binary_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    for sys_dir in ["/usr/local/bin", "/usr/bin"] {
-        let candidate = Path::new(sys_dir).join(binary_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 fn read_secret_setting(key: &str) -> Option<String> {
-    if let Some(sp) = default_secrets_env_path()
-        && let Some(val) = parse_env_file_value(&sp, key)
-    {
-        return Some(val);
-    }
-    std::env::var(key)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    read_secret_or_env(key)
 }
 
 /// Observable readiness summary for one control-plane provider backend on this node.
@@ -1295,11 +854,10 @@ impl Model for CachingOpenAiResponsesModel {
         };
         clear_provider_quota_exhausted(self.pool);
 
-        let returned_model = parsed
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or(&self.display_model)
-            .to_owned();
+        let returned_model = qualify_response_model(
+            &self.display_model,
+            parsed.get("model").and_then(Value::as_str),
+        );
         let (usage, cached_tokens) = extract_openai_usage(&parsed);
         let calls = extract_openai_tool_calls(&parsed);
         let text = extract_openai_output_text(&parsed).unwrap_or_default();
@@ -1926,13 +1484,18 @@ impl Model for PiCliModel {
             .arg(&user_prompt)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        configure_process_group(&mut cmd);
 
-        let output = tokio::time::timeout(self.timeout, cmd.output())
+        let child = cmd
+            .spawn()
+            .map_err(|e| HarnessError::Model(format!("failed spawning pi CLI: {e}")))?;
+        let mut pg_guard = ProcessGroupKillGuard::new(child.id());
+        let output = tokio::time::timeout(self.timeout, child.wait_with_output())
             .await
             .map_err(|_| HarnessError::Model(format!("pi CLI timed out after {:?}", self.timeout)))?
-            .map_err(|e| HarnessError::Model(format!("failed spawning pi CLI: {e}")))?;
+            .map_err(|e| HarnessError::Model(format!("pi CLI wait failed: {e}")))?;
+        pg_guard.disarm();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let (text, usage, cached, err_msg) = parse_pi_json_events(&stdout);
@@ -2153,11 +1716,12 @@ impl Model for AgyCliModel {
         let expect_json_schema = request.metadata.contains_key(META_JSON_SCHEMA);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        configure_process_group(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| HarnessError::Model(format!("failed spawning agy CLI: {e}")))?;
+        let mut pg_guard = ProcessGroupKillGuard::new(child.id());
         if let Some(mut stdin) = child.stdin.take() {
             let mut turn_line = serde_json::to_string(&json!({
                 "event": "user",
@@ -2174,6 +1738,7 @@ impl Model for AgyCliModel {
                 HarnessError::Model(format!("agy CLI timed out after {:?}", self.timeout))
             })?
             .map_err(|e| HarnessError::Model(format!("agy CLI wait failed: {e}")))?;
+        pg_guard.disarm();
         parse_agy_cli_output(
             &output,
             self.pool,
@@ -2395,12 +1960,13 @@ impl Model for ClaudeCliModel {
             })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        configure_process_group(&mut cmd);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| HarnessError::Model(format!("failed spawning claude CLI: {e}")))?;
+        let mut pg_guard = ProcessGroupKillGuard::new(child.id());
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(user_prompt.as_bytes()).await;
             let _ = stdin.shutdown().await;
@@ -2411,6 +1977,7 @@ impl Model for ClaudeCliModel {
                 HarnessError::Model(format!("claude CLI timed out after {:?}", self.timeout))
             })?
             .map_err(|e| HarnessError::Model(format!("claude CLI wait failed: {e}")))?;
+        pg_guard.disarm();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let parsed = match extract_json_object_from_text(&stdout) {
@@ -3222,7 +2789,7 @@ mod tests {
             get_provider_quota_exhausted_at(
                 Some(&latch_file),
                 "google-ai-ultra-external",
-                t0 + HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS + 5
+                t0 + ExhaustionSeverity::HardQuota.cooldown_secs() + 5
             )
             .is_none(),
             "latch must expire cleanly after cooldown"

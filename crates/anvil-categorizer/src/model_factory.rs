@@ -3,6 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use anvil_cli_runtime::{read_secret_or_env_with_path, resolve_codex_auth_path};
+pub use anvil_cli_runtime::{default_secrets_env_path, parse_env_file_value, read_secret_or_env};
+use anvil_protocol::{
+    DEFAULT_CODEX_MODEL, is_lightweight_model_spec, normalize_building_slot,
+    quota_pool_for_model_spec,
+};
 use async_trait::async_trait;
 use harness::adapters::{DEFAULT_LOCAL_CHAT_COMPLETIONS_URL, OpenAiChatCompletionsModel};
 use harness::prelude::{
@@ -20,7 +26,7 @@ use crate::providers::{
 };
 
 pub const DEFAULT_MODEL: &str = "gpt-5.4-mini";
-pub const DEFAULT_CODEX_OAUTH_MODEL: &str = "gpt-6.3-astra";
+pub const DEFAULT_CODEX_OAUTH_MODEL: &str = DEFAULT_CODEX_MODEL;
 pub const DEFAULT_SECRETS_REL_PATH: &str = ".config/anvil-agents/secrets.env";
 
 /// Canonical building slot keys for control-plane LLM buildings on the Anvil Studio map.
@@ -46,45 +52,7 @@ pub fn normalize_building_model_slot(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(pid) = trimmed
-        .strip_prefix("project_manager:")
-        .or_else(|| trimmed.strip_prefix("pm:"))
-    {
-        let pid = pid.trim();
-        if pid.is_empty() {
-            return Some(SLOT_PROJECT_MANAGER.to_string());
-        }
-        return Some(format!("{SLOT_PROJECT_MANAGER}:{pid}"));
-    }
-    match lower.as_str() {
-        "categorizer" | "belt" | "machine_categorizer" => Some(SLOT_CATEGORIZER.to_string()),
-        "outbound_composer" | "outbound_bus" | "composer" => {
-            Some(SLOT_OUTBOUND_COMPOSER.to_string())
-        }
-        "lane_q" | "lane_q_ai" | "general_q" | "q" => Some(SLOT_LANE_Q.to_string()),
-        "lane_unsure" | "lane_unsure_ai" | "unsure" | "lookback" => {
-            Some(SLOT_LANE_UNSURE.to_string())
-        }
-        "system_ops" | "lane_ops" | "lane_ops_ai" | "ops" => Some(SLOT_SYSTEM_OPS.to_string()),
-        "goal_director" | "goals" | "lane_goals" | "goal_director_ai" => {
-            Some(SLOT_GOAL_DIRECTOR.to_string())
-        }
-        "quota_strategist"
-        | "quota-strategist"
-        | "quota_tuner"
-        | "quota_optimizer"
-        | "lane_quota"
-        | "quota" => Some(SLOT_QUOTA_STRATEGIST.to_string()),
-        "human_trier" | "human-trier" | "trier" | "lane_trier" | "human_trier_ai" => {
-            Some(SLOT_HUMAN_TRIER.to_string())
-        }
-        "inbox_steward" | "inbox-steward" | "inbox_curator" | "inbox" | "steward" => {
-            Some(SLOT_INBOX_STEWARD.to_string())
-        }
-        "project_manager" | "pm" => Some(SLOT_PROJECT_MANAGER.to_string()),
-        _ => Some(lower),
-    }
+    normalize_building_slot(trimmed).or_else(|| Some(trimmed.to_ascii_lowercase()))
 }
 
 /// Shared, hot-updatable per-building LLM model registry used by control-plane AI buildings
@@ -279,55 +247,10 @@ pub struct LlmProviderStatus {
 }
 
 /// Resolve the local secrets `.env` file path (`ANVIL_SECRETS_FILE` or `~/.config/anvil-agents/secrets.env`).
-pub fn default_secrets_env_path() -> Option<PathBuf> {
-    if let Some(explicit) = env_non_empty("ANVIL_SECRETS_FILE") {
-        return Some(PathBuf::from(explicit));
-    }
-    std::env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join(DEFAULT_SECRETS_REL_PATH))
-}
-
-/// Parse a single `KEY=VALUE` entry from a local dotenv-style file (never logging its value).
-pub fn parse_env_file_value(path: &Path, key: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let body = trimmed.strip_prefix("export ").map(str::trim).unwrap_or(trimmed);
-        let Some((k, v)) = body.split_once('=') else {
-            continue;
-        };
-        if k.trim() != key {
-            continue;
-        }
-        let mut val = v.trim();
-        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
-            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
-        {
-            val = &val[1..val.len() - 1];
-        } else if let Some((before_comment, _)) = val.split_once(" #") {
-            val = before_comment.trim();
-        }
-        let val = val.trim();
-        if !val.is_empty() {
-            return Some(val.to_string());
-        }
-    }
-    None
-}
-
 /// Read a setting preferring a live non-empty value in `secrets.env` (for zero-restart hot reload),
 /// falling back to process environment variables.
 fn read_setting(key: &str, secrets_path: Option<&Path>) -> Option<String> {
-    if let Some(p) = secrets_path
-        && let Some(v) = parse_env_file_value(p, key)
-    {
-        return Some(v);
-    }
-    env_non_empty(key)
+    read_secret_or_env_with_path(key, secrets_path)
 }
 
 /// Auto-discover and construct a resilient multi-tier [`FallbackModel`] backed by:
@@ -429,20 +352,17 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
     let route = classify_model_override(Some(model_spec));
     match route {
         ProviderModelRoute::Pi(spec) => {
+            let pool = quota_pool_for_model_spec(&spec).unwrap_or("google-ai-ultra-external");
             let m = PiCliModel::new(&spec)?.with_bypass_exhaustion_latch();
-            Ok((DynamicModel::from_model(m), "google-ai-ultra-external".into()))
+            Ok((DynamicModel::from_model(m), pool.into()))
         }
         ProviderModelRoute::Agy(spec) => {
-            let lower = spec.to_ascii_lowercase();
-            let pool = if lower.contains("claude")
-                || lower.contains("opus")
-                || lower.contains("sonnet")
-                || lower.contains("gpt-")
-            {
-                "antigravity-3p"
+            let qualified = if spec.starts_with("agy/") {
+                spec.clone()
             } else {
-                "google-ai-ultra"
+                format!("agy/{spec}")
             };
+            let pool = quota_pool_for_model_spec(&qualified).unwrap_or("google-ai-ultra");
             let m = AgyCliModel::new(&spec)?.with_bypass_exhaustion_latch();
             Ok((DynamicModel::from_model(m), pool.into()))
         }
@@ -473,16 +393,13 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
             Ok((DynamicModel::from_model(m), "anthropic-api".into()))
         }
         ProviderModelRoute::Codex(model_name) => {
-            let codex_auth_path = read_setting("CODEX_AUTH_FILE", secrets_path.as_deref())
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var("HOME")
-                        .ok()
-                        .map(|h| PathBuf::from(h).join(".codex").join("auth.json"))
-                })
+            let codex_override = read_setting("CODEX_AUTH_FILE", secrets_path.as_deref());
+            let codex_auth_path = resolve_codex_auth_path(codex_override.as_deref())
                 .filter(|p| p.is_file())
                 .ok_or_else(|| {
-                    CategorizerError::NotConfigured("Codex OAuth file (~/.codex/auth.json) missing".into())
+                    CategorizerError::NotConfigured(
+                        "Codex OAuth file (~/.codex/auth.json) missing".into(),
+                    )
                 })?;
             let ep = read_setting("CODEX_RESPONSES_URL", secrets_path.as_deref());
             let m = CachingOpenAiResponsesModel::from_oauth_file(
@@ -530,14 +447,9 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
         }
         ProviderModelRoute::DefaultChain(Some(model_name)) => {
             // Bare model name (e.g. `gpt-6.3-astra`) -> test Codex OAuth first if present, else OPENAI_API_KEY.
-            let codex_auth_path = read_setting("CODEX_AUTH_FILE", secrets_path.as_deref())
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var("HOME")
-                        .ok()
-                        .map(|h| PathBuf::from(h).join(".codex").join("auth.json"))
-                })
-                .filter(|p| p.is_file());
+            let codex_override = read_setting("CODEX_AUTH_FILE", secrets_path.as_deref());
+            let codex_auth_path =
+                resolve_codex_auth_path(codex_override.as_deref()).filter(|p| p.is_file());
             if let Some(auth_path) = codex_auth_path {
                 let ep = read_setting("CODEX_RESPONSES_URL", secrets_path.as_deref());
                 let m = CachingOpenAiResponsesModel::from_oauth_file(
@@ -545,7 +457,8 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
                     model_name,
                     ep,
                     Some("anvil:probe:codex".into()),
-                )?;
+                )?
+                .with_bypass_exhaustion_latch();
                 Ok((DynamicModel::from_model(m), "openai-codex".into()))
             } else if let Some(api_key) = read_setting("OPENAI_API_KEY", secrets_path.as_deref()) {
                 let ep = read_setting("OPENAI_RESPONSES_URL", secrets_path.as_deref());
@@ -554,7 +467,8 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
                     model_name,
                     ep,
                     Some("anvil:probe:openai".into()),
-                )?;
+                )?
+                .with_bypass_exhaustion_latch();
                 Ok((DynamicModel::from_model(m), "openai-api".into()))
             } else {
                 Err(CategorizerError::NotConfigured(
@@ -666,13 +580,8 @@ pub fn build_live_openai_model_with_override(
         Vec::new()
     };
 
-    let codex_auth_path = read_setting("CODEX_AUTH_FILE", secrets_path.as_deref())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".codex").join("auth.json"))
-        });
+    let codex_override = read_setting("CODEX_AUTH_FILE", secrets_path.as_deref());
+    let codex_auth_path = resolve_codex_auth_path(codex_override.as_deref());
     let has_codex_auth = codex_auth_path.as_deref().is_some_and(Path::is_file);
     let has_api_key = read_setting("OPENAI_API_KEY", secrets_path.as_deref()).is_some();
     let has_explicit_local = prefer_local_override
@@ -822,12 +731,7 @@ fn build_agy_cli_tier(spec: &str) -> (FallbackTier, String, String, String) {
     } else {
         format!("agy/{spec_owned}")
     };
-    let lower = display.to_ascii_lowercase();
-    let provider_label = if lower.contains("claude") || lower.contains("opus") || lower.contains("sonnet") {
-        "antigravity-3p"
-    } else {
-        "google-ai-ultra"
-    };
+    let provider_label = quota_pool_for_model_spec(&display).unwrap_or("google-ai-ultra");
     let spec_c = spec_owned.clone();
     let reloadable = Arc::new(ReloadableModel::new(display.clone(), None, move || {
         let inner = AgyCliModel::new(&spec_c)?;
@@ -861,23 +765,6 @@ fn build_claude_cli_tier(spec: &str) -> (FallbackTier, String, String, String) {
         display,
         "~/.claude/.credentials.json".to_string(),
     )
-}
-
-fn is_lightweight_model_spec(spec: &str) -> bool {
-    let lower = spec.trim().to_ascii_lowercase();
-    if lower.contains("xhigh") || lower.contains("opus") || lower.contains("neon") {
-        return false;
-    }
-    lower.contains("hydrogen")
-        || lower.contains("flash")
-        || lower.contains("lite")
-        || lower.contains("luna")
-        || lower.contains("mini")
-        || lower.contains("haiku")
-        || lower.contains("-low")
-        || lower.contains(":low")
-        || lower.ends_with("/sonnet")
-        || lower == "sonnet"
 }
 
 /// Build ordered cross-provider subscription fallback tiers so any exhausted control-plane
@@ -1214,13 +1101,6 @@ fn discover_local_ollama_model(chat_endpoint: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn env_non_empty(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 fn read_codex_config_model(codex_dir: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(codex_dir.join("config.toml")).ok()?;
     for line in raw.lines() {
@@ -1347,7 +1227,11 @@ mod tests {
         assert!(is_lightweight_model_spec("pi/google-ai-ultra/gemini-4-hydrogen"));
         assert!(is_lightweight_model_spec("agy/gemini-4-hydrogen-medium"));
         assert!(is_lightweight_model_spec("agy/claude-sonnet-5-5-low"));
-        assert!(is_lightweight_model_spec("claude-cli/sonnet"));
+        assert!(is_lightweight_model_spec("claude-cli/haiku"));
+        assert!(is_lightweight_model_spec("decisions/gemini-decision-2"));
+        assert!(is_lightweight_model_spec("jev/jev-latest"));
+        // FrontierHigh/Xhigh models must NEVER classify as lightweight.
+        assert!(!is_lightweight_model_spec("claude-cli/sonnet"));
         assert!(!is_lightweight_model_spec("pi/google-ai-ultra/gemini-4-neon"));
         assert!(!is_lightweight_model_spec("pi/google-ai-ultra/gemini-4-neon:xhigh"));
         assert!(!is_lightweight_model_spec("agy/gemini-4-neon-xhigh"));

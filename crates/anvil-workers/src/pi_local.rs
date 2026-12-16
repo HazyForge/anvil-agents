@@ -338,8 +338,8 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .current_dir(&ws_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
 
         let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
             .await
@@ -475,8 +475,8 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .current_dir(&ws_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
 
         let timeout_secs = spec.timeout_secs.clamp(30, 900);
         let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
@@ -731,8 +731,8 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         cmd.current_dir(&ws_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
         apply_launch_scope_extra_env(&mut cmd, &desired_scope.extra_env);
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -802,6 +802,9 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
 
         let stderr_task = stderr.map(|err_pipe| {
             let pid_str = project_id.to_string();
+            let err_pid = project_id.clone();
+            let err_state = Arc::clone(&state);
+            let err_events_tx = self.events_tx.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(err_pipe);
                 let mut buf = Vec::new();
@@ -813,6 +816,27 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
                         debug!(project = %pid_str, "pi stderr: {trimmed}");
+                        let cur_model = err_state.read().await.model.clone();
+                        if let Some(backoff) =
+                            crate::runtime::parse_and_latch_provider_backoff_stderr_line(
+                                "pi",
+                                Some(&cur_model),
+                                trimmed,
+                                Utc::now(),
+                            )
+                        {
+                            let tid = {
+                                let mut st = err_state.write().await;
+                                st.provider_backoff = Some(backoff.clone());
+                                st.push_note(format!("provider backoff: {}", backoff.reason));
+                                st.thread_id.clone()
+                            };
+                            let _ = err_events_tx.send(CanonicalThreadEvent::ProviderBackoff {
+                                project_id: err_pid.clone(),
+                                thread_id: tid,
+                                backoff,
+                            });
+                        }
                     }
                     buf.clear();
                 }

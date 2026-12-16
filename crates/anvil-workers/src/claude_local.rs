@@ -307,8 +307,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .env_remove("CLAUDECODE")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
 
         let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
             .await
@@ -405,8 +405,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .env_remove("CLAUDECODE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
         #[cfg(unix)]
         {
             cmd.process_group(0);
@@ -794,8 +794,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .env_remove("CLAUDECODE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
         apply_launch_scope_extra_env(&mut cmd, &desired_scope.extra_env);
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -914,7 +914,12 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                     if !trimmed.is_empty() {
                         debug!(project = %pid_str, "claude stderr: {trimmed}");
                         if let Some(backoff) =
-                            crate::runtime::parse_provider_backoff_stderr_line(trimmed, Utc::now())
+                            crate::runtime::parse_and_latch_provider_backoff_stderr_line(
+                                "claude",
+                                None,
+                                trimmed,
+                                Utc::now(),
+                            )
                         {
                             let tid = {
                                 let mut st = err_state.write().await;

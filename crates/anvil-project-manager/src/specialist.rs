@@ -595,38 +595,7 @@ async fn run_web_search(query: &str, limit: usize) -> std::result::Result<(Strin
 }
 
 fn load_codex_oauth_credentials() -> Option<(String, Option<String>)> {
-    let auth_path = std::env::var_os("CODEX_AUTH_FILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("CODEX_HOME")
-                .filter(|v| !v.is_empty())
-                .map(|d| PathBuf::from(d).join("auth.json"))
-        })
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".codex").join("auth.json"))
-        })?;
-    let raw = std::fs::read_to_string(auth_path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    let token = val
-        .get("tokens")
-        .and_then(|t| t.get("access_token"))
-        .or_else(|| val.get("access_token"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let account_id = val
-        .get("tokens")
-        .and_then(|t| t.get("account_id"))
-        .or_else(|| val.get("account_id"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    Some((token, account_id))
+    anvil_cli_runtime::load_codex_bearer_token(false)
 }
 
 async fn run_openai_responses_web_search(
@@ -1419,6 +1388,7 @@ async fn run_specialist_via_worker_harness(
             model: Some(model_badge),
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: 0,
         };
         let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
             project_id: target_project_id.to_string(),
@@ -1514,6 +1484,7 @@ async fn run_specialist_via_worker_harness(
             model: Some(model_badge),
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: 0,
         };
         let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
             project_id: target_project_id.to_string(),
@@ -1709,6 +1680,7 @@ async fn run_specialist_via_worker_harness(
                 model: Some(final_model_str),
                 input_tokens: out.input_tokens,
                 output_tokens: out.output_tokens,
+                cached_input_tokens: out.cached_input_tokens.min(out.input_tokens),
             }
         }
         Err(err) => {
@@ -1743,6 +1715,7 @@ async fn run_specialist_via_worker_harness(
                 model: Some(model_badge),
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
             }
         }
     };
@@ -1997,9 +1970,13 @@ where
     let acc_in_tokens = Arc::new(AtomicU64::new(0));
     let acc_out_tokens = Arc::new(AtomicU64::new(0));
     let last_model_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cached_hook =
+        anvil_categorizer::CachedTokensHook::new(format!("anvil:specialist:{}", profile.id));
+    let cached_counter = cached_hook.counter();
 
     let mut builder = Harness::builder(model.clone())
         .system_prompt(system_prompt)
+        .hook(cached_hook)
         .hook(SpecialistToolVizHook::new(
             factory_id,
             call_id,
@@ -2740,6 +2717,7 @@ where
                     .usage
                     .output_tokens
                     .max(acc_out_tokens.load(Ordering::Relaxed));
+                let used_cached = cached_counter.load(Ordering::SeqCst).min(used_in);
                 let resolved_model = response_model(&run_out.final_message)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -2774,6 +2752,7 @@ where
                             model: resolved_model,
                             input_tokens: used_in,
                             output_tokens: used_out,
+                            cached_input_tokens: used_cached,
                         }
                     }
                     None => SpecialistAgentReport {
@@ -2801,31 +2780,38 @@ where
                         model: resolved_model,
                         input_tokens: used_in,
                         output_tokens: used_out,
+                        cached_input_tokens: used_cached,
                     },
                 }
             }
-            Err(err) => SpecialistAgentReport {
-                profile_id: profile.id.clone(),
-                profile_name: profile.name.clone(),
-                project_id: target_project_id.clone(),
-                trigger: trigger.to_string(),
-                access: effective_access,
-                target_harness: target_harness.clone(),
-                outcome: "error".to_string(),
-                summary: format!("Specialist agent run failed: {err}"),
-                findings: vec![err.to_string()],
-                suggested_next_step: Some("Inspect specialist error or re-invoke manually".into()),
-                commands_run: commands_run.lock().unwrap().clone(),
-                skills_loaded: loaded_skill_names.clone(),
-                proposed_work_items: proposed_items.lock().unwrap().clone(),
-                model: last_model_seen
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .or_else(|| configured_model.clone()),
-                input_tokens: acc_in_tokens.load(Ordering::Relaxed),
-                output_tokens: acc_out_tokens.load(Ordering::Relaxed),
-            },
+            Err(err) => {
+                let err_in = acc_in_tokens.load(Ordering::Relaxed);
+                SpecialistAgentReport {
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
+                    project_id: target_project_id.clone(),
+                    trigger: trigger.to_string(),
+                    access: effective_access,
+                    target_harness: target_harness.clone(),
+                    outcome: "error".to_string(),
+                    summary: format!("Specialist agent run failed: {err}"),
+                    findings: vec![err.to_string()],
+                    suggested_next_step: Some(
+                        "Inspect specialist error or re-invoke manually".into(),
+                    ),
+                    commands_run: commands_run.lock().unwrap().clone(),
+                    skills_loaded: loaded_skill_names.clone(),
+                    proposed_work_items: proposed_items.lock().unwrap().clone(),
+                    model: last_model_seen
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .or_else(|| configured_model.clone()),
+                    input_tokens: err_in,
+                    output_tokens: acc_out_tokens.load(Ordering::Relaxed),
+                    cached_input_tokens: cached_counter.load(Ordering::SeqCst).min(err_in),
+                }
+            }
         },
         Err(err) => SpecialistAgentReport {
             profile_id: profile.id.clone(),
@@ -2844,6 +2830,7 @@ where
             model: configured_model,
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: 0,
         },
     };
 

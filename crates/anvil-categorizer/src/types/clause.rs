@@ -117,4 +117,6 @@ pub struct CutBurst {
     pub clauses: Vec<CutClause>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
 }

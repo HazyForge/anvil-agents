@@ -1,0 +1,361 @@
+//! Shared persisted provider quota exhaustion & 429 cooldown latch.
+//!
+//! Used by BOTH control-plane providers (`anvil-categorizer`) AND local builder harnesses
+//! (`anvil-workers`) so hard quota exhaustion or multi-hour burst caps observed on any builder
+//! immediately inform fleet routing, failover tiers, and Quota Strategist evacuation.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anvil_protocol::quota_pool_for_harness_and_model;
+use serde::{Deserialize, Serialize};
+
+const TRANSIENT_RATE_LIMIT_COOLDOWN_SECS: u64 = 120;
+const BURST_LIMIT_COOLDOWN_SECS: u64 = 15 * 60;
+const HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS: u64 = 6 * 3600;
+
+/// Severity of an observed provider quota/rate-limit failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExhaustionSeverity {
+    /// Short burst / transient rate limit (429/overload; short 2-minute cooldown).
+    TransientRateLimit,
+    /// Explicit multi-hour session/burst cap (e.g. Claude "You've hit your 5-hour limit";
+    /// 15-minute cooldown unless cleared early by a successful call or probe).
+    BurstLimit,
+    /// Hard weekly or monthly allowance exhaustion (e.g. Google AI Ultra external monthly cap;
+    /// 6-hour cooldown unless cleared early by a successful call or probe).
+    HardQuota,
+}
+
+impl ExhaustionSeverity {
+    pub fn cooldown_secs(self) -> u64 {
+        match self {
+            Self::TransientRateLimit => TRANSIENT_RATE_LIMIT_COOLDOWN_SECS,
+            Self::BurstLimit => BURST_LIMIT_COOLDOWN_SECS,
+            Self::HardQuota => HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS,
+        }
+    }
+}
+
+/// Persisted observation that a provider quota pool returned a rate-limit or allowance-exhausted error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderExhaustionRecord {
+    pub pool: String,
+    pub severity: ExhaustionSeverity,
+    pub reason: String,
+    pub observed_at_epoch_secs: u64,
+    pub cooldown_until_epoch_secs: u64,
+}
+
+impl ProviderExhaustionRecord {
+    pub fn is_active_at(&self, now_epoch_secs: u64) -> bool {
+        now_epoch_secs < self.cooldown_until_epoch_secs
+    }
+
+    pub fn remaining_cooldown_secs_at(&self, now_epoch_secs: u64) -> u64 {
+        self.cooldown_until_epoch_secs.saturating_sub(now_epoch_secs)
+    }
+}
+
+pub fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Classify whether a provider error message indicates quota exhaustion or rate limiting.
+pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeverity> {
+    let lower = message.to_ascii_lowercase();
+    const HARD_QUOTA_PATTERNS: &[&str] = &[
+        "reached your monthly",
+        "monthly allowance",
+        "allowance in third-party",
+        "switch to a gemini api key",
+        "insufficient_quota",
+        "quota exceeded",
+        "quota_exceeded",
+        "usage limit",
+        "out of quota",
+        "exhausted your",
+        "credit balance",
+        "billing hard limit",
+        "monthly limit",
+        "weekly limit",
+        "exceeded your current quota",
+    ];
+    if HARD_QUOTA_PATTERNS.iter().any(|pat| lower.contains(pat)) {
+        return Some(ExhaustionSeverity::HardQuota);
+    }
+    const BURST_LIMIT_PATTERNS: &[&str] = &[
+        "5-hour limit",
+        "five-hour limit",
+        "hit your 5-hour",
+        "hit your limit",
+        "session limit",
+        "usage cap",
+    ];
+    if BURST_LIMIT_PATTERNS.iter().any(|pat| lower.contains(pat)) {
+        return Some(ExhaustionSeverity::BurstLimit);
+    }
+    const TRANSIENT_PATTERNS: &[&str] = &[
+        "http 429",
+        "status 429",
+        "code 429",
+        "error: 429",
+        ": 429",
+        " 429 ",
+        "429 too many",
+        "too many requests",
+        "rate limit",
+        "rate_limit",
+        "resource_exhausted",
+        "overloaded_error",
+        "overloaded",
+    ];
+    if lower.starts_with("429 ")
+        || lower == "429"
+        || TRANSIENT_PATTERNS.iter().any(|pat| lower.contains(pat))
+    {
+        return Some(ExhaustionSeverity::TransientRateLimit);
+    }
+    None
+}
+
+pub fn default_provider_exhaustion_path() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("ANVIL_PROVIDER_EXHAUSTION_FILE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(data_dir) = std::env::var("ANVIL_DATA_DIR") {
+        let trimmed = data_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("provider-exhaustion.json"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(PathBuf::from)
+        .map(|h| h.join(".local/share/anvil-agentd/provider-exhaustion.json"))
+}
+
+struct ExhaustionStoreState {
+    path: Option<PathBuf>,
+    last_mtime: Option<SystemTime>,
+    records: BTreeMap<String, ProviderExhaustionRecord>,
+}
+
+fn exhaustion_store() -> &'static StdMutex<ExhaustionStoreState> {
+    static STORE: OnceLock<StdMutex<ExhaustionStoreState>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        StdMutex::new(ExhaustionStoreState {
+            path: None,
+            last_mtime: None,
+            records: BTreeMap::new(),
+        })
+    })
+}
+
+fn read_exhaustion_file(path: &Path) -> BTreeMap<String, ProviderExhaustionRecord> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<BTreeMap<String, ProviderExhaustionRecord>>(&raw).unwrap_or_default()
+}
+
+fn write_exhaustion_file(path: &Path, records: &BTreeMap<String, ProviderExhaustionRecord>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec_pretty(records)
+        && std::fs::write(&tmp, bytes).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn sync_exhaustion_state_from_disk(state: &mut ExhaustionStoreState, target_path: Option<PathBuf>) {
+    if state.path != target_path {
+        state.path = target_path.clone();
+        state.last_mtime = None;
+        state.records.clear();
+    }
+    if let Some(ref p) = state.path {
+        let disk_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if disk_mtime != state.last_mtime {
+            state.records = read_exhaustion_file(p);
+            state.last_mtime = disk_mtime;
+        }
+    }
+}
+
+/// Record an observed quota exhaustion or rate limit for `pool` (persisted across restarts).
+pub fn record_provider_quota_exhausted(pool: &str, reason: &str, severity: ExhaustionSeverity) {
+    record_provider_quota_exhausted_at(
+        default_provider_exhaustion_path().as_deref(),
+        pool,
+        reason,
+        severity,
+        now_epoch_secs(),
+    );
+}
+
+pub fn record_provider_quota_exhausted_at(
+    path: Option<&Path>,
+    pool: &str,
+    reason: &str,
+    severity: ExhaustionSeverity,
+    now_secs: u64,
+) {
+    let key = pool.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let clean_reason: String = reason
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(260)
+        .collect();
+    let rec = ProviderExhaustionRecord {
+        pool: key.clone(),
+        severity,
+        reason: clean_reason,
+        observed_at_epoch_secs: now_secs,
+        cooldown_until_epoch_secs: now_secs.saturating_add(severity.cooldown_secs()),
+    };
+    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
+    guard.records.retain(|_, r| r.is_active_at(now_secs));
+    guard.records.insert(key, rec);
+    if let Some(ref p) = guard.path {
+        write_exhaustion_file(p, &guard.records);
+        guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    }
+}
+
+/// Latch a builder-observed quota/backoff signal into the shared fleet exhaustion store when
+/// the stderr/error line indicates a hard quota cap, burst limit, or final retry-exhausted 429.
+pub fn record_builder_quota_signal(
+    harness: &str,
+    model: Option<&str>,
+    raw_line: &str,
+    attempt: Option<u32>,
+    max_attempts: Option<u32>,
+) -> Option<(&'static str, ExhaustionSeverity)> {
+    let pool = quota_pool_for_harness_and_model(harness, model)?;
+    let sev = classify_quota_exhaustion_error(raw_line)?;
+    let is_final_retry = matches!((attempt, max_attempts), (Some(a), Some(m)) if m > 0 && a >= m);
+    let should_latch = match sev {
+        ExhaustionSeverity::HardQuota | ExhaustionSeverity::BurstLimit => true,
+        ExhaustionSeverity::TransientRateLimit => is_final_retry,
+    };
+    if !should_latch {
+        return None;
+    }
+    record_provider_quota_exhausted(pool, raw_line, sev);
+    Some((pool, sev))
+}
+
+/// Clear any active quota exhaustion latch for `pool` (called automatically when a live request succeeds).
+pub fn clear_provider_quota_exhausted(pool: &str) {
+    clear_provider_quota_exhausted_at(default_provider_exhaustion_path().as_deref(), pool);
+}
+
+pub fn clear_provider_quota_exhausted_at(path: Option<&Path>, pool: &str) {
+    let key = pool.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
+    if guard.records.remove(&key).is_some()
+        && let Some(ref p) = guard.path
+    {
+        write_exhaustion_file(p, &guard.records);
+        guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    }
+}
+
+/// Look up an active (unexpired) exhaustion record for `pool`.
+pub fn get_provider_quota_exhausted(pool: &str) -> Option<ProviderExhaustionRecord> {
+    get_provider_quota_exhausted_at(
+        default_provider_exhaustion_path().as_deref(),
+        pool,
+        now_epoch_secs(),
+    )
+}
+
+pub fn get_provider_quota_exhausted_at(
+    path: Option<&Path>,
+    pool: &str,
+    now_secs: u64,
+) -> Option<ProviderExhaustionRecord> {
+    let key = pool.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
+    guard
+        .records
+        .get(&key)
+        .filter(|r| r.is_active_at(now_secs))
+        .cloned()
+}
+
+/// Return all currently active (unexpired) provider exhaustion records.
+pub fn list_exhausted_provider_pools() -> Vec<ProviderExhaustionRecord> {
+    list_exhausted_provider_pools_at(
+        default_provider_exhaustion_path().as_deref(),
+        now_epoch_secs(),
+    )
+}
+
+pub fn list_exhausted_provider_pools_at(
+    path: Option<&Path>,
+    now_secs: u64,
+) -> Vec<ProviderExhaustionRecord> {
+    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
+    guard
+        .records
+        .values()
+        .filter(|r| r.is_active_at(now_secs))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_quota_signal_latches_hard_and_burst_and_final_retry() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-exhaustion-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        record_provider_quota_exhausted_at(
+            Some(&tmp),
+            "anthropic-claude",
+            "You've hit your 5-hour limit",
+            ExhaustionSeverity::BurstLimit,
+            1000,
+        );
+        let rec = get_provider_quota_exhausted_at(Some(&tmp), "anthropic-claude", 1100)
+            .expect("burst cooldown should be active");
+        assert_eq!(rec.severity, ExhaustionSeverity::BurstLimit);
+        clear_provider_quota_exhausted_at(Some(&tmp), "anthropic-claude");
+        assert!(get_provider_quota_exhausted_at(Some(&tmp), "anthropic-claude", 1100).is_none());
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

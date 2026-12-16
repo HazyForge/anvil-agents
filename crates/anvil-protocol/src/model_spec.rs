@@ -1,0 +1,417 @@
+//! Canonical model spec parsing, quota-pool attribution, intelligence-tier alignment,
+//! reasoning-effort suffix splitting, and building slot constants.
+//!
+//! Single source of truth shared across `anvil-categorizer`, `anvil-workers`, `anvil-runtime`,
+//! `anvil-projects`, `anvil-iso`, and UI catalogs — eliminating drifted pool mappers and
+//! lightweight-vs-frontier contradictions.
+
+use crate::goals::{ModelIntelligenceTier, infer_model_intelligence_tier};
+
+/// Canonical control-plane building slots configurable in `BuildingModelRegistry`.
+pub const CANONICAL_BUILDING_SLOTS: &[&str] = &[
+    "categorizer",
+    "outbound_composer",
+    "lane_q",
+    "lane_unsure",
+    "system_ops",
+    "goal_director",
+    "quota_strategist",
+    "human_trier",
+    "inbox_steward",
+    "project_manager",
+];
+
+/// Canonical default model for the Codex harness.
+pub const DEFAULT_CODEX_MODEL: &str = "gpt-6.3-astra";
+
+/// Canonical default model for the Antigravity (`agy`) harness.
+pub const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-high";
+
+/// Returns `true` when `token` is a recognized reasoning/thinking effort suffix.
+pub fn is_valid_reasoning_effort(token: &str) -> bool {
+    matches!(
+        token.trim().to_ascii_lowercase().as_str(),
+        "none"
+            | "minimal"
+            | "low"
+            | "medium"
+            | "high"
+            | "xhigh"
+            | "max"
+            | "ultra"
+            | "persistent"
+    )
+}
+
+/// Split an optional reasoning-effort suffix (`:none`, `:minimal`, `:low`, `:medium`, `:high`,
+/// `:xhigh`, `:max`, `:ultra`, `:persistent`) from a model identifier
+/// (e.g. `"gpt-6.3-astra:xhigh"` -> `("gpt-6.3-astra", Some("xhigh"))`).
+pub fn split_model_and_effort_spec(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some((base, suffix)) = trimmed.rsplit_once(':') {
+        let s = suffix.trim().to_ascii_lowercase();
+        if is_valid_reasoning_effort(&s) && !base.trim().is_empty() {
+            return (base.trim().to_string(), Some(s));
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+/// Normalize a building slot key (preserving `project_manager:<project_id>` per-project overrides).
+pub fn normalize_building_slot(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pid) = lower
+        .strip_prefix("project_manager:")
+        .or_else(|| lower.strip_prefix("pm:"))
+    {
+        let pid_clean = trimmed[trimmed.len() - pid.len()..].trim();
+        if pid_clean.is_empty() {
+            return Some("project_manager".to_string());
+        }
+        return Some(format!("project_manager:{pid_clean}"));
+    }
+    let canonical = match lower.as_str() {
+        "categorizer" | "belt" | "router" | "machine_categorizer" => "categorizer",
+        "outbound_composer" | "outbound_bus" | "outbound" | "composer" => "outbound_composer",
+        "lane_q" | "general_q" | "lane_q_ai" | "q" => "lane_q",
+        "lane_unsure" | "lookback" | "unsure" | "lane_unsure_ai" => "lane_unsure",
+        "system_ops" | "lane_ops" | "lane_ops_ai" | "ops" => "system_ops",
+        "goal_director" | "goals" | "lane_goals" | "goal_director_ai" => "goal_director",
+        "quota_strategist"
+        | "quota"
+        | "quota-strategist"
+        | "quota_tuner"
+        | "quota_optimizer"
+        | "lane_quota" => "quota_strategist",
+        "human_trier" | "trier" | "human-trier" | "lane_trier" | "human_trier_ai" => "human_trier",
+        "inbox_steward" | "inbox" | "steward" | "inbox-steward" | "inbox_curator" => {
+            "inbox_steward"
+        }
+        "project_manager" | "pm" => "project_manager",
+        _ => return None,
+    };
+    Some(canonical.to_string())
+}
+
+/// Returns `true` when `agy/<model>` routes to Antigravity's 3P pool (Claude / GPT / Astra)
+/// rather than Antigravity's first-party Google AI Ultra Gemini pool.
+pub fn is_antigravity_3p_model(model_lower: &str) -> bool {
+    model_lower.contains("claude")
+        || model_lower.contains("opus")
+        || model_lower.contains("sonnet")
+        || model_lower.contains("haiku")
+        || model_lower.contains("gpt-")
+        || model_lower.contains("astra")
+}
+
+/// Map any control-plane or builder model spec to its canonical subscription / API quota pool.
+///
+/// Explicitly distinguishes API-key pools (`openai-api`, `anthropic-api`, `google-gemini-api`,
+/// `typesafe-jev`) from subscription CLI pools (`openai-codex`, `anthropic-claude`,
+/// `google-ai-ultra`, `google-ai-ultra-external`, `antigravity-3p`) and `local-llm`.
+pub fn quota_pool_for_model_spec(raw_spec: &str) -> Option<&'static str> {
+    let lower = raw_spec.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.starts_with("pi/") || lower.starts_with("google-ai-ultra/") {
+        if lower.contains("openai-codex") {
+            return Some("openai-codex");
+        }
+        if lower.contains("anthropic") || lower.contains("claude") {
+            return Some("anthropic-claude");
+        }
+        return Some("google-ai-ultra-external");
+    }
+    if lower.starts_with("agy/") {
+        if is_antigravity_3p_model(&lower) {
+            return Some("antigravity-3p");
+        }
+        return Some("google-ai-ultra");
+    }
+    if lower.starts_with("claude-cli/") || lower.starts_with("claude/") {
+        return Some("anthropic-claude");
+    }
+    if lower.starts_with("codex/") || lower.starts_with("master/") {
+        return Some("openai-codex");
+    }
+    if lower.starts_with("openai/") {
+        return Some("openai-api");
+    }
+    if lower.starts_with("anthropic/") {
+        return Some("anthropic-api");
+    }
+    if lower.starts_with("gemini/")
+        || lower.starts_with("decisions/")
+        || lower.starts_with("gemini-decision")
+    {
+        return Some("google-gemini-api");
+    }
+    if lower.starts_with("jev/")
+        || lower.starts_with("typesafe/")
+        || lower.starts_with("jev-")
+    {
+        return Some("typesafe-jev");
+    }
+    if lower.starts_with("local/") || lower.starts_with("ollama/") {
+        return Some("local-llm");
+    }
+    // Bare model identifiers (without provider prefix)
+    if lower.starts_with("gpt-")
+        || lower.contains("gpt-")
+        || lower.contains("codex")
+        || lower.contains("sol")
+        || lower.contains("astra")
+        || lower.contains("luna")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+    {
+        return Some("openai-codex");
+    }
+    if lower.starts_with("claude-")
+        || lower.contains("claude")
+        || lower.contains("opus")
+        || lower.contains("sonnet")
+        || lower.contains("haiku")
+    {
+        return Some("anthropic-claude");
+    }
+    if lower.starts_with("gemini-")
+        || lower.contains("gemini")
+        || lower.contains("google-ai")
+        || lower.contains("google/")
+        || lower.contains("neon")
+        || lower.contains("carbon")
+        || lower.contains("hydrogen")
+    {
+        return Some("google-ai-ultra");
+    }
+    None
+}
+
+/// Map an Agent Hall or project builder `(harness, model)` pair to its canonical quota pool.
+/// Also accepts `<harness>:<model>` badge format when `harness` is empty.
+pub fn quota_pool_for_harness_and_model(harness: &str, model: Option<&str>) -> Option<&'static str> {
+    let raw_h = harness.trim().to_ascii_lowercase();
+    let raw_m = model.unwrap_or("").trim().to_ascii_lowercase();
+    let (h, m_lower) = if raw_h.is_empty()
+        && let Some((prefix, rest)) = raw_m.split_once(':')
+        && matches!(prefix, "agy" | "pi" | "claude" | "codex" | "master")
+        && !rest.trim().is_empty()
+    {
+        (prefix.to_string(), rest.trim().to_string())
+    } else {
+        (raw_h, raw_m)
+    };
+
+    // Explicit provider-prefixed control-plane specs take precedence when not already scoped to
+    // the `pi` harness (where `anthropic/<model>` denotes Pi's Anthropic OAuth/subscription provider).
+    if h != "pi"
+        && (matches!(
+            m_lower.split('/').next().unwrap_or(""),
+            "decisions"
+                | "jev"
+                | "typesafe"
+                | "local"
+                | "ollama"
+                | "pi"
+                | "google-ai-ultra"
+                | "agy"
+                | "claude-cli"
+                | "anthropic"
+                | "gemini"
+                | "codex"
+                | "openai"
+        ) || m_lower.contains("gemini-decision"))
+    {
+        return quota_pool_for_model_spec(&m_lower);
+    }
+
+    match h.as_str() {
+        "pi" => {
+            if m_lower.contains("openai-codex")
+                || ((m_lower.contains("gpt") || m_lower.contains("astra") || m_lower.contains("sol"))
+                    && !m_lower.starts_with("google-ai-ultra/"))
+            {
+                Some("openai-codex")
+            } else if m_lower.contains("anthropic")
+                || m_lower.contains("claude")
+                || m_lower.contains("opus")
+                || m_lower.contains("sonnet")
+                || m_lower.contains("haiku")
+            {
+                Some("anthropic-claude")
+            } else {
+                Some("google-ai-ultra-external")
+            }
+        }
+        "agy" | "antigravity" => {
+            if is_antigravity_3p_model(&m_lower) {
+                Some("antigravity-3p")
+            } else {
+                Some("google-ai-ultra")
+            }
+        }
+        "claude" | "claude-cli" => Some("anthropic-claude"),
+        "codex" => Some("openai-codex"),
+        "master" => {
+            if !m_lower.is_empty() {
+                quota_pool_for_model_spec(&m_lower).or(Some("openai-codex"))
+            } else {
+                Some("openai-codex")
+            }
+        }
+        "openai" => Some("openai-api"),
+        "anthropic" => Some("anthropic-api"),
+        "gemini" | "decisions" => Some("google-gemini-api"),
+        "jev" | "typesafe" => Some("typesafe-jev"),
+        "local" | "ollama" => Some("local-llm"),
+        _ => {
+            if m_lower.is_empty() {
+                None
+            } else {
+                quota_pool_for_model_spec(&m_lower)
+            }
+        }
+    }
+}
+
+/// Returns `true` when `model_spec` is a lightweight / fast / System-One model whose
+/// cross-provider fallback tiers should also prefer fast/economical models rather than
+/// frontier reasoning models.
+///
+/// Strictly aligned with [`infer_model_intelligence_tier`]: `FrontierHigh` (including
+/// `claude-cli/sonnet`, `gpt-6.3-astra`, `gemini-4-neon`) and `FrontierXhigh` (`opus`,
+/// `:xhigh`, `:max`) NEVER classify as lightweight.
+pub fn is_lightweight_model_spec(spec: &str) -> bool {
+    let tier = infer_model_intelligence_tier(spec);
+    match tier {
+        ModelIntelligenceTier::SystemOne | ModelIntelligenceTier::FastRouter => true,
+        ModelIntelligenceTier::FrontierHigh | ModelIntelligenceTier::FrontierXhigh => false,
+        ModelIntelligenceTier::Balanced => {
+            let lower = spec.trim().to_ascii_lowercase();
+            lower.contains("hydrogen") || lower.contains("flash")
+        }
+    }
+}
+
+/// Preserve provider prefix (`openai/` vs `codex/`) when a wire response returns a bare model ID
+/// (e.g. `display_model = "openai/gpt-6.3-astra"`, wire `"gpt-6.3-astra"` -> `"openai/gpt-6.3-astra"`),
+/// preventing `OPENAI_API_KEY` calls from being misattributed to the `"openai-codex"` subscription pool.
+pub fn qualify_response_model(display_model: &str, wire_model: Option<&str>) -> String {
+    let display = display_model.trim();
+    let Some(wire) = wire_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return display.to_string();
+    };
+    if wire.contains('/') {
+        return wire.to_string();
+    }
+    if let Some((prefix, _)) = display.split_once('/') {
+        let p = prefix.trim();
+        if !p.is_empty() {
+            return format!("{p}/{wire}");
+        }
+    }
+    wire.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_pool_distinguishes_api_key_from_subscription_pools() {
+        assert_eq!(quota_pool_for_model_spec("openai/gpt-6.3-astra"), Some("openai-api"));
+        assert_eq!(quota_pool_for_model_spec("codex/gpt-6.3-astra"), Some("openai-codex"));
+        assert_eq!(quota_pool_for_model_spec("anthropic/claude-sonnet-5-5"), Some("anthropic-api"));
+        assert_eq!(quota_pool_for_model_spec("claude-cli/sonnet"), Some("anthropic-claude"));
+        assert_eq!(quota_pool_for_model_spec("decisions/gemini-decision-2"), Some("google-gemini-api"));
+        assert_eq!(quota_pool_for_model_spec("jev/jev-latest"), Some("typesafe-jev"));
+        assert_eq!(quota_pool_for_model_spec("local/qwen2.5:7b"), Some("local-llm"));
+    }
+
+    #[test]
+    fn antigravity_3p_includes_haiku_and_astra() {
+        assert_eq!(quota_pool_for_model_spec("agy/claude-haiku-5-5"), Some("antigravity-3p"));
+        assert_eq!(quota_pool_for_model_spec("agy/gpt-6.3-astra"), Some("antigravity-3p"));
+        assert_eq!(quota_pool_for_model_spec("agy/gemini-4-neon-xhigh"), Some("google-ai-ultra"));
+        assert_eq!(
+            quota_pool_for_harness_and_model("agy", Some("claude-haiku-5-5")),
+            Some("antigravity-3p")
+        );
+        assert_eq!(
+            quota_pool_for_harness_and_model("pi", Some("anthropic/claude-sonnet-5-5")),
+            Some("anthropic-claude")
+        );
+    }
+
+    #[test]
+    fn lightweight_matches_intelligence_tier_without_contradiction() {
+        // FrontierHigh models like claude-cli/sonnet MUST NOT be treated as lightweight.
+        assert!(!is_lightweight_model_spec("claude-cli/sonnet"));
+        assert!(!is_lightweight_model_spec("claude-cli/opus"));
+        assert!(!is_lightweight_model_spec("codex/gpt-6.3-astra:xhigh"));
+        assert!(!is_lightweight_model_spec("agy/gemini-4-neon-high"));
+
+        // SystemOne, FastRouter, and Hydrogen/Flash fast models ARE lightweight.
+        assert!(is_lightweight_model_spec("decisions/gemini-decision-2"));
+        assert!(is_lightweight_model_spec("jev/jev-latest"));
+        assert!(is_lightweight_model_spec("local/qwen2.5:3b"));
+        assert!(is_lightweight_model_spec("agy/gemini-4-hydrogen-medium"));
+        assert!(is_lightweight_model_spec("codex/gpt-6-luna"));
+        assert!(is_lightweight_model_spec("agy/claude-sonnet-5-5-low"));
+    }
+
+    #[test]
+    fn split_effort_supports_all_canonical_levels() {
+        assert_eq!(
+            split_model_and_effort_spec("codex/gpt-6.3-astra:xhigh"),
+            ("codex/gpt-6.3-astra".into(), Some("xhigh".into()))
+        );
+        assert_eq!(
+            split_model_and_effort_spec("agy/gemini-4-neon:ultra"),
+            ("agy/gemini-4-neon".into(), Some("ultra".into()))
+        );
+        assert_eq!(
+            split_model_and_effort_spec("codex/gpt-6.3-astra:persistent"),
+            ("codex/gpt-6.3-astra".into(), Some("persistent".into()))
+        );
+        // Ollama tag `:7b` is NOT a reasoning effort suffix.
+        assert_eq!(
+            split_model_and_effort_spec("local/qwen2.5:7b"),
+            ("local/qwen2.5:7b".into(), None)
+        );
+    }
+
+    #[test]
+    fn qualify_response_model_preserves_openai_api_prefix() {
+        assert_eq!(
+            qualify_response_model("openai/gpt-6.3-astra", Some("gpt-6.3-astra-2026-10")),
+            "openai/gpt-6.3-astra-2026-10"
+        );
+        assert_eq!(
+            qualify_response_model("codex/gpt-6.3-astra", Some("gpt-6.3-astra")),
+            "codex/gpt-6.3-astra"
+        );
+        assert_eq!(
+            quota_pool_for_model_spec(&qualify_response_model(
+                "openai/gpt-6.3-astra",
+                Some("gpt-6.3-astra-2026-10")
+            )),
+            Some("openai-api")
+        );
+    }
+
+    #[test]
+    fn normalize_building_slot_preserves_project_manager_scope() {
+        assert_eq!(normalize_building_slot("router").as_deref(), Some("categorizer"));
+        assert_eq!(normalize_building_slot("pm:world-economy").as_deref(), Some("project_manager:world-economy"));
+        assert_eq!(normalize_building_slot("outbound_bus").as_deref(), Some("outbound_composer"));
+        assert_eq!(normalize_building_slot("unknown_slot"), None);
+    }
+}
