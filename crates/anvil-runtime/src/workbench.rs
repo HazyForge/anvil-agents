@@ -8722,7 +8722,7 @@ pub(crate) fn all_builtin_system_prompts() -> Vec<SystemPromptCatalogEntryDto> {
             "crates/anvil-categorizer/src/decisions_router.rs",
             "DECISIONS_ROUTER_PROMPT_SPEC",
             "POST /v1beta/decisions (Gemini) or POST /v1/systemone (TypeSafe Jev)",
-            "Typed choice/noul questions used when Categorizer runs on Gemini Decisions API (gemini-decision-1) or TypeSafe Jev (jev-latest) with 0 output tokens and automatic LLM escalation.",
+            "Typed choice/noul questions used when Categorizer runs on Gemini Decisions API (gemini-decision-2 / gemini-decision-1) or TypeSafe Jev (jev-latest) with single-pass routing and automatic LLM escalation.",
             anvil_categorizer::DECISIONS_ROUTER_PROMPT_SPEC,
         ),
         make_catalog_entry(

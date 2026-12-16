@@ -86,9 +86,9 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
         );
 
         // System One / Decisions API fast-path: when SLOT_CATEGORIZER is configured to
-        // `decisions/gemini-decision-1` or `jev/jev-latest`, evaluate structured choice/noul
-        // judgments in a single pass (0 output tokens) and escalate seamlessly on multi-intent
-        // or low-confidence bursts.
+        // `decisions/gemini-decision-2`, `decisions/gemini-decision-1`, or `jev/jev-latest`,
+        // evaluate structured choice/noul judgments in a single pass and escalate seamlessly on
+        // multi-intent, path/work-ID, or low-confidence bursts.
         if let Some(ref reg) = self.building_models
             && let Some(backend) = parse_decisions_backend(&reg.effective_model_name(SLOT_CATEGORIZER))
         {
@@ -98,6 +98,12 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
                     cut_burst,
                     telemetry_summary,
                 } => {
+                    tracing::debug!(
+                        backend = %backend.display_name(),
+                        input_tokens = cut_burst.input_tokens,
+                        output_tokens = cut_burst.output_tokens,
+                        "{telemetry_summary}"
+                    );
                     emit_capability_step(
                         sink.as_ref(),
                         HarnessFactoryId::Categorizer,
@@ -109,7 +115,15 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
                     );
                     return Ok(cut_burst);
                 }
-                DecisionsRouteOutcome::Escalate { reason, .. } => {
+                DecisionsRouteOutcome::Escalate {
+                    reason,
+                    input_tokens,
+                } => {
+                    tracing::debug!(
+                        backend = %backend.display_name(),
+                        input_tokens,
+                        "System One escalated to LLM fallback: {reason}"
+                    );
                     emit_capability_step(
                         sink.as_ref(),
                         HarnessFactoryId::Categorizer,
@@ -117,10 +131,14 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
                         CategorizerCapability::StrictClauseParser.descriptor(),
                         backend.display_name(),
                         true,
-                        format!("Escalated to LLM fallback: {reason}"),
+                        format!("Escalated to LLM fallback ({input_tokens}in): {reason}"),
                     );
                 }
                 DecisionsRouteOutcome::NotConfigured(msg) | DecisionsRouteOutcome::Failed(msg) => {
+                    tracing::warn!(
+                        backend = %backend.display_name(),
+                        "System One router unavailable, falling back to generative LLM: {msg}"
+                    );
                     emit_capability_step(
                         sink.as_ref(),
                         HarnessFactoryId::Categorizer,

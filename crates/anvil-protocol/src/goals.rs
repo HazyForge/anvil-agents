@@ -1792,7 +1792,7 @@ impl ModelExpertiseKbDto {
 pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
     ModelExpertiseKbDto {
         operator_philosophy: "Prove before promoting: Quota Strategist has full authority to update models across buildings, builders, and Agent Hall profiles ONLY after gathering real empirical proof (direct single-provider probe, shadow comparison against the incumbent, or verified production telemetry) showing the candidate model works reliably for that exact role. Prefer the best frontier models at extra high (xhigh) for coding builders, complex Project Managers, and deep architectural reasoning. NEVER blindly put weak/dumb models into builders or critical reasoning slots. Always ask the operator via Chat/Inbox before lowering intelligence below any slot's floor, attaching your empirical proof numbers.".to_string(),
-        playbook_markdown: "## Live Model Operations Playbook\n- **Coding Builders (`project_builder:*`):** Frontier floor (`frontier_high` / `frontier_xhigh`). Safe lateral swaps: `pi` + `google-ai-ultra/gemini-4-neon` (unmetered monthly external pool, ~92% cached), `agy` + `gemini-4-neon-xhigh` (Gemini weekly pool), `agy` + `claude-opus-5-5-high` (Antigravity 3P weekly pool), `codex` + `gpt-6.3-astra:xhigh` (Codex 7-day pool). Reserve `master` multi-agent driver strictly for explicit flagship passes so it does not silently drain Codex.\n- **Project Managers & System Ops (`project_manager`, `system_ops`):** Keep at `frontier_high`+ (e.g. `pi/google-ai-ultra/gemini-4-neon`, `agy/claude-opus-5-5-high`, `agy/claude-sonnet-5-5-high`, or cached `codex/gpt-6.3-astra`). Never downgrade to `gpt-6-luna` or `flash-lite` without operator sign-off.\n- **Control-Plane Strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`):** `balanced`+ tier works reliably (`pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-hydrogen`, `agy/claude-sonnet-5-5-high`). Moving these off Codex eliminates tens of millions of uncached weekly Codex tokens.\n- **Router & Curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`):** Ideal candidates for System One zero-output-token primitives (`decisions/gemini-decision-1` with `GEMINI_API_KEY`, `jev/jev-latest` with `TYPESAFE_API_KEY`) on `categorizer`, or fast low-overhead `pi/google-ai-ultra/gemini-4-hydrogen` / `agy/claude-sonnet-5-5-low`.".to_string(),
+        playbook_markdown: "## Live Model Operations Playbook\n- **Coding Builders (`project_builder:*`):** Frontier floor (`frontier_high` / `frontier_xhigh`). Safe lateral swaps: `pi` + `google-ai-ultra/gemini-4-neon` (unmetered monthly external pool, ~92% cached), `agy` + `gemini-4-neon-xhigh` (Gemini weekly pool), `agy` + `claude-opus-5-5-high` (Antigravity 3P weekly pool), `codex` + `gpt-6.3-astra:xhigh` (Codex 7-day pool). Reserve `master` multi-agent driver strictly for explicit flagship passes so it does not silently drain Codex.\n- **Project Managers & System Ops (`project_manager`, `system_ops`):** Keep at `frontier_high`+ (e.g. `pi/google-ai-ultra/gemini-4-neon`, `agy/claude-opus-5-5-high`, `agy/claude-sonnet-5-5-high`, or cached `codex/gpt-6.3-astra`). Never downgrade to `gpt-6-luna` or `flash-lite` without operator sign-off.\n- **Control-Plane Strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`):** `balanced`+ tier works reliably (`pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-hydrogen`, `agy/claude-sonnet-5-5-high`). Moving these off Codex eliminates tens of millions of uncached weekly Codex tokens.\n- **Router & Curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`):** Ideal candidates for System One zero-output-token primitives (`decisions/gemini-decision-2` / `decisions/gemini-decision-1` with `GEMINI_API_KEY`, `jev/jev-latest` with `TYPESAFE_API_KEY`) on `categorizer`, or fast low-overhead `pi/google-ai-ultra/gemini-4-hydrogen` / `agy/claude-sonnet-5-5-low`.".to_string(),
         models: vec![
             ModelExpertiseEntryDto {
                 model_id: "codex/gpt-6.3-astra:xhigh".to_string(),
@@ -1886,15 +1886,28 @@ pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
                 updated_at: now,
             },
             ModelExpertiseEntryDto {
+                model_id: "decisions/gemini-decision-2".to_string(),
+                provider_pool: "google-gemini-api".to_string(),
+                harness: "decisions".to_string(),
+                intelligence_tier: ModelIntelligenceTier::SystemOne,
+                best_for: vec!["categorizer".into(), "intent_routing".into(), "triage_gating".into()],
+                avoid_for: vec!["coding_builder".into(), "project_manager".into(), "prose_generation".into()],
+                quota_characteristics: "Google Gemini Decisions API v2 (POST /v1beta/decisions, GEMINI_API_KEY): higher accuracy and lower latency than v1 at the same price, full [0,1] noul calibration, ZERO output tokens.".to_string(),
+                caching_notes: "Single forward pass over shared input; automatically escalates multi-intent, path/work-ID, or low-confidence messages to fallback LLM.".to_string(),
+                operational_tips: "Preferred Google Decisions API backend for the Router/Categorizer building when GEMINI_API_KEY is configured.".to_string(),
+                verified_runs: 0,
+                updated_at: now,
+            },
+            ModelExpertiseEntryDto {
                 model_id: "decisions/gemini-decision-1".to_string(),
                 provider_pool: "google-gemini-api".to_string(),
                 harness: "decisions".to_string(),
                 intelligence_tier: ModelIntelligenceTier::SystemOne,
                 best_for: vec!["categorizer".into(), "intent_routing".into(), "triage_gating".into()],
                 avoid_for: vec!["coding_builder".into(), "project_manager".into(), "prose_generation".into()],
-                quota_characteristics: "Google Gemini Decisions API (POST /v1beta/decisions, GEMINI_API_KEY): evaluates parallel choice/noul/score judgments in 1 pass with ZERO output tokens.".to_string(),
+                quota_characteristics: "Google Gemini Decisions API v1 (POST /v1beta/decisions, GEMINI_API_KEY): evaluates parallel choice/noul/score judgments in 1 pass with ZERO output tokens.".to_string(),
                 caching_notes: "Single forward pass over shared input; automatically escalates multi-intent or low-confidence messages to fallback LLM.".to_string(),
-                operational_tips: "Best specialized System One backend for the Router/Categorizer building when GEMINI_API_KEY is configured.".to_string(),
+                operational_tips: "Initial Gemini Decisions API backend; prefer decisions/gemini-decision-2 when available.".to_string(),
                 verified_runs: 0,
                 updated_at: now,
             },
@@ -1988,7 +2001,7 @@ pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
                 min_intelligence_tier: ModelIntelligenceTier::SystemOne,
                 autonomous_lateral_swap_allowed: true,
                 downgrade_requires_operator_approval: false,
-                notes: "Supports Gemini Decisions API (decisions/gemini-decision-1), TypeSafe Jev (jev/jev-latest) with automatic fallback escalation, or fast/balanced LLMs.".to_string(),
+                notes: "Supports Gemini Decisions API (decisions/gemini-decision-2, decisions/gemini-decision-1), TypeSafe Jev (jev/jev-latest) with automatic fallback escalation, or fast/balanced LLMs.".to_string(),
             },
             SlotIntelligencePolicyDto {
                 slot_key: "outbound_composer".to_string(),

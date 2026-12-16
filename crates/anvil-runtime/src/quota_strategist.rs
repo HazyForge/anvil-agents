@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use anvil_categorizer::{
     AvailableProviderInfo, BuildingModelRegistry, CachedTokensHook, CategorizerError,
-    CategorizerEvent, DecisionsRouteOutcome, DynamicModel, ExhaustionSeverity,
+    CategorizerEvent, ClauseSubject, DecisionsRouteOutcome, DynamicModel, ExhaustionSeverity,
     ProviderExhaustionRecord, QuotaStrategistAgent, QuotaStrategistOutput, QuotaStrategistRequest,
     Result as CategorizerResult, SLOT_CATEGORIZER, SLOT_GOAL_DIRECTOR, SLOT_HUMAN_TRIER,
     SLOT_INBOX_STEWARD, SLOT_LANE_Q, SLOT_LANE_UNSURE, SLOT_OUTBOUND_COMPOSER,
@@ -31,10 +31,12 @@ use anvil_categorizer::{
     build_direct_single_provider_model, detect_available_building_providers,
     get_provider_quota_exhausted, list_exhausted_provider_pools, normalize_building_model_slot,
     parse_decisions_backend, pool_for_harness_and_model, pool_for_model_spec, strict_openai_schema,
-    try_route_burst_with_decisions,
+    try_route_burst_with_decisions_direct,
 };
 use anvil_messages::{BurstId, FlushReason, MessageBurst, MessageId, Sender, StoredMessage};
-use anvil_projects::{HarnessKind, ProjectId};
+use anvil_projects::{
+    GlobalProjectContext, HarnessKind, Project, ProjectId, ProjectSnapshot, ProjectStack,
+};
 use anvil_protocol::{
     DailyUsageAnalyticsDto, GoalDirectorConfigDto, ModelExpertiseChangeRecordDto,
     ModelExpertiseEntryDto, ModelExpertiseKbDto, ModelIntelligenceTier, ModelProofKind,
@@ -88,7 +90,7 @@ Core Principles:
      * Coding builders: rotate across `agy` + `gemini-4-neon-xhigh` (`google-ai-ultra`), `claude` + `claude-opus-5-5` (`anthropic-claude`), `agy` + `claude-opus-5-5-high` (`antigravity-3p`), `codex` + `gpt-6.3-astra:xhigh` (`openai-codex`), or `pi` + `google-ai-ultra/gemini-4-neon` (ONLY when `google-ai-ultra-external` is NOT exhausted!).
      * Project Managers & System Ops: rotate across `claude-cli/opus` (`anthropic-claude`), `agy/gemini-4-neon-xhigh` (`google-ai-ultra`), `agy/claude-opus-5-5-high` (`antigravity-3p`), or cached `codex/gpt-6.3-astra:xhigh`.
      * Control-plane strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`): `claude-cli/opus`, `agy/gemini-4-neon-xhigh`, `agy/claude-sonnet-5-5-high`, or `claude-cli/sonnet`.
-     * Router & lightweight curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`): ideal for System One zero-output-token primitives (`decisions/gemini-decision-1` when `GEMINI_API_KEY` is configured, `jev/jev-latest` when `TYPESAFE_API_KEY` is configured) on `categorizer`, or fast lean `claude-cli/sonnet`, `agy/gemini-4-hydrogen-medium`, or `agy/claude-sonnet-5-5-low`.
+     * Router & lightweight curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`): ideal for System One zero-output-token primitives (`decisions/gemini-decision-2` or `decisions/gemini-decision-1` when `GEMINI_API_KEY` is configured, `jev/jev-latest` when `TYPESAFE_API_KEY` is configured) on `categorizer`, or fast lean `claude-cli/sonnet`, `agy/gemini-4-hydrogen-medium`, or `agy/claude-sonnet-5-5-low`.
    - Whenever protecting a burning pool would require **lowering intelligence below a slot's floor** or involves a judgment call on a flagship project builder, run `prove_model_for_role(compare_against_model=...)` FIRST so you have real numbers, then call **`ask_operator_model_decision`** citing your exact benchmark/shadow proof!
 2. **CONTINUOUS MULTI-POOL FLEET ROTATION & EXHAUSTION / OVER-BURN PROTECTION:**
    - On EVERY sweep, inspect `fleet_rotation_status` and `pace_insights` across ALL 5 subscription pools (`google-ai-ultra`, `anthropic-claude`, `antigravity-3p`, `openai-codex`, `google-ai-ultra-external`).
@@ -1326,11 +1328,31 @@ async fn run_single_model_role_probe(
                 ),
             };
         }
-        let global_ctx = rt
+        let mut global_ctx = rt
             .registry()
             .global_context()
             .await
             .unwrap_or_default();
+        if global_ctx.projects.is_empty() {
+            // Synthesize a 2-project probe fixture on fresh clusters so the project routing check
+            // stays meaningful and `project_id` has >= 2 choice options.
+            let p1 = Project::new(ProjectId::new("world-economy"), "World Economy")
+                .with_aliases(["world economy"])
+                .with_summary("Macro economics research and interactive dashboard.");
+            let p2 = Project::new(ProjectId::new("client-dashboard"), "Client Dashboard")
+                .with_aliases(["client dashboard"])
+                .with_summary("Bot user and admin management console.");
+            global_ctx = GlobalProjectContext {
+                projects: vec![p1, p2]
+                    .into_iter()
+                    .map(|project| ProjectSnapshot {
+                        stack: ProjectStack::default(),
+                        project,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+        }
         let sample_project = global_ctx
             .projects
             .first()
@@ -1355,22 +1377,57 @@ async fn run_single_model_role_probe(
         let clear_text = custom_prompt
             .map(str::to_string)
             .unwrap_or_else(|| format!("How is {sample_project} doing right now?"));
+        let control_plane_text = "Please rotate our building models to save Codex quota";
         let multi_text = format!(
             "Check {sample_project} status AND ALSO create a brand new project at /tmp/demo-app AND pause quota pacing"
         );
-        let r1 = try_route_burst_with_decisions(&backend, &make_burst(&clear_text), &[], &global_ctx).await;
-        let r2 = try_route_burst_with_decisions(&backend, &make_burst(&multi_text), &[], &global_ctx).await;
+        let r1 =
+            try_route_burst_with_decisions_direct(&backend, &make_burst(&clear_text), &[], &global_ctx)
+                .await;
+        let r2 = try_route_burst_with_decisions_direct(
+            &backend,
+            &make_burst(control_plane_text),
+            &[],
+            &global_ctx,
+        )
+        .await;
+        let r3 =
+            try_route_burst_with_decisions_direct(&backend, &make_burst(&multi_text), &[], &global_ctx)
+                .await;
         let latency_ms = started.elapsed().as_millis() as u64;
 
         let mut checks_passed = 0u32;
-        let checks_total = 2u32;
+        let checks_total = 3u32;
         let mut total_in = 0u64;
+        let mut total_out = 0u64;
         let mut notes = Vec::new();
         match r1 {
             DecisionsRouteOutcome::Routed { cut_burst, .. } => {
                 total_in += cut_burst.input_tokens;
-                checks_passed += 1;
-                notes.push(format!("clear_route=OK({}in/0out)", cut_burst.input_tokens));
+                total_out += cut_burst.output_tokens;
+                let routed_ok = if custom_prompt.is_some() {
+                    !cut_burst.clauses.is_empty()
+                } else {
+                    cut_burst.clauses.first().is_some_and(|c| {
+                        matches!(&c.subject, ClauseSubject::Project { label } if label == &sample_project)
+                    })
+                };
+                if routed_ok {
+                    checks_passed += 1;
+                    notes.push(format!(
+                        "clear_project=OK({}in/{}out)",
+                        cut_burst.input_tokens, cut_burst.output_tokens
+                    ));
+                } else {
+                    let got = cut_burst
+                        .clauses
+                        .first()
+                        .map(|c| format!("{:?}", c.subject))
+                        .unwrap_or_else(|| "none".into());
+                    notes.push(format!(
+                        "clear_project=MISROUTED(expected Project({sample_project}), got {got})"
+                    ));
+                }
             }
             DecisionsRouteOutcome::NotConfigured(e) | DecisionsRouteOutcome::Failed(e) => {
                 return SingleProbeOutcome {
@@ -1385,12 +1442,48 @@ async fn run_single_model_role_probe(
                     detail: format!("Direct System One probe failed: {e}"),
                 };
             }
-            DecisionsRouteOutcome::Escalate { reason, input_tokens } => {
+            DecisionsRouteOutcome::Escalate {
+                reason,
+                input_tokens,
+            } => {
                 total_in += input_tokens;
-                notes.push(format!("clear_route=ESCALATED({reason})"));
+                notes.push(format!("clear_project=ESCALATED({reason})"));
             }
         }
         match r2 {
+            DecisionsRouteOutcome::Routed { cut_burst, .. } => {
+                total_in += cut_burst.input_tokens;
+                total_out += cut_burst.output_tokens;
+                if cut_burst
+                    .clauses
+                    .first()
+                    .is_some_and(|c| matches!(c.subject, ClauseSubject::QuotaStrategist { .. }))
+                {
+                    checks_passed += 1;
+                    notes.push("control_plane_lane=OK".into());
+                } else {
+                    let got = cut_burst
+                        .clauses
+                        .first()
+                        .map(|c| format!("{:?}", c.subject))
+                        .unwrap_or_else(|| "none".into());
+                    notes.push(format!(
+                        "control_plane_lane=MISROUTED(expected QuotaStrategist, got {got})"
+                    ));
+                }
+            }
+            DecisionsRouteOutcome::Escalate {
+                reason,
+                input_tokens,
+            } => {
+                total_in += input_tokens;
+                notes.push(format!("control_plane_lane=ESCALATED({reason})"));
+            }
+            DecisionsRouteOutcome::NotConfigured(e) | DecisionsRouteOutcome::Failed(e) => {
+                notes.push(format!("control_plane_err={e}"));
+            }
+        }
+        match r3 {
             DecisionsRouteOutcome::Escalate { input_tokens, .. } => {
                 total_in += input_tokens;
                 checks_passed += 1;
@@ -1398,6 +1491,7 @@ async fn run_single_model_role_probe(
             }
             DecisionsRouteOutcome::Routed { cut_burst, .. } => {
                 total_in += cut_burst.input_tokens;
+                total_out += cut_burst.output_tokens;
                 notes.push("multi_intent_escalate=MISSED(routed single clause)".into());
             }
             DecisionsRouteOutcome::NotConfigured(e) | DecisionsRouteOutcome::Failed(e) => {
@@ -1412,7 +1506,7 @@ async fn run_single_model_role_probe(
             checks_total,
             latency_ms,
             input_tokens: total_in,
-            output_tokens: 0,
+            output_tokens: total_out,
             cached_input_tokens: 0,
             detail: format!(
                 "{} live probe {checks_passed}/{checks_total} ({latency_ms}ms): {}",
@@ -3090,7 +3184,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                     json!({
                         "type": "object",
                         "properties": {
-                            "model_id": { "type": "string", "description": "Exact candidate model spec to test directly with zero fallback (e.g. 'agy/claude-sonnet-5-5-high', 'pi/google-ai-ultra/gemini-4-neon', 'decisions/gemini-decision-1', 'jev/jev-latest')." },
+                            "model_id": { "type": "string", "description": "Exact candidate model spec to test directly with zero fallback (e.g. 'agy/claude-sonnet-5-5-high', 'pi/google-ai-ultra/gemini-4-neon', 'decisions/gemini-decision-2', 'decisions/gemini-decision-1', 'jev/jev-latest')." },
                             "target_role": { "type": "string", "description": "Target role/slot class: 'categorizer', 'inbox_steward', 'outbound_composer', 'quota_strategist', 'goal_director', 'project_manager', 'system_ops', 'human_trier', 'lane_q', 'lane_unsure', 'project_builder', or 'agent_profile'." },
                             "compare_against_model": { "type": "string", "description": "Optional incumbent model spec to run side-by-side on the exact same probe fixture for shadow comparison proof." },
                             "custom_test_prompt": { "type": "string", "description": "Optional custom probe prompt." }
@@ -3259,7 +3353,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         "type": "object",
                         "properties": {
                             "slot": { "type": "string", "description": "Building slot: 'categorizer', 'outbound_composer', 'lane_q', 'lane_unsure', 'system_ops', 'goal_director', 'quota_strategist', 'human_trier', 'inbox_steward', 'project_manager', or 'project_manager:<project_id>'." },
-                            "model": { "type": ["string", "null"], "description": "Multi-provider model spec (e.g. 'pi/google-ai-ultra/gemini-4-neon', 'pi/google-ai-ultra/gemini-4-hydrogen', 'agy/claude-opus-5-5-high', 'agy/claude-sonnet-5-5-high', 'decisions/gemini-decision-1', 'jev/jev-latest', 'codex/gpt-6.3-astra:xhigh'), or null to clear override." },
+                            "model": { "type": ["string", "null"], "description": "Multi-provider model spec (e.g. 'pi/google-ai-ultra/gemini-4-neon', 'pi/google-ai-ultra/gemini-4-hydrogen', 'agy/claude-opus-5-5-high', 'agy/claude-sonnet-5-5-high', 'decisions/gemini-decision-2', 'decisions/gemini-decision-1', 'jev/jev-latest', 'codex/gpt-6.3-astra:xhigh'), or null to clear override." },
                             "rationale": { "type": "string", "description": "Concrete reason for this model change (quota conservation, latency, accuracy, or operator request)." },
                             "operator_approved": { "type": "boolean", "description": "Set true ONLY when the operator explicitly requested or approved a downgrade below the slot's intelligence floor." }
                         },

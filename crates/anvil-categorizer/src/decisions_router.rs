@@ -1,18 +1,22 @@
 //! Specialized System One / Decisions API routing adapter for the Anvil Categorizer (`SLOT_CATEGORIZER`).
 //!
 //! Supports BOTH:
-//! - **Google Gemini Decisions API** (`decisions/gemini-decision-1` via `POST /v1beta/decisions`,
-//!   authenticated by `GEMINI_API_KEY` or `GOOGLE_API_KEY`) — evaluates parallel `choice`/`noul`/`score`
+//! - **Google Gemini Decisions API** (`decisions/gemini-decision-2` & `decisions/gemini-decision-1`
+//!   via `POST https://generativelanguage.googleapis.com/v1beta/decisions`, authenticated by
+//!   `x-goog-api-key: <GEMINI_API_KEY | GOOGLE_API_KEY>`) — evaluates parallel `choice`/`noul`/`score`
 //!   questions over shared input in a single pass with **zero generated output tokens**.
-//! - **TypeSafe Jev System One API** (`jev/jev-latest` via `POST https://api.typesafe.ai/v1/systemone`,
-//!   authenticated by `TYPESAFE_API_KEY`) — evaluates parallel `choice`/`noul`/`score` judgments with
-//!   calibrated probabilities and confidence scores.
+//! - **TypeSafe Jev System One API** (`jev/jev-latest` & `jev/jev-preview` via
+//!   `POST https://api.typesafe.ai/v1/systemone`, authenticated by
+//!   `Authorization: Bearer <TYPESAFE_API_KEY>`) — evaluates parallel `choice`/`noul`/`score`
+//!   judgments with calibrated probabilities and confidence scores.
 //!
-//! Follows the TypeSafe System One **Route + Verify & Escalate** pattern:
-//! - Clean single-intent messages with high calibrated confidence route immediately (`0` output tokens).
-//! - Multi-intent bursts, new-project creation/adoption paths, specific work-ID steering, or low-confidence
-//!   ambiguous messages escalate seamlessly to the full generative LLM fallback so accuracy is never degraded.
+//! Follows the System One **Route + Verify & Escalate** pattern:
+//! - Clean single-intent messages with high calibrated confidence route immediately in 1 pass.
+//! - Multi-intent bursts, new-project creation/adoption paths, concrete filesystem paths, specific
+//!   work-ID steering (`wi-*`), or low-confidence ambiguous messages escalate seamlessly to the full
+//!   generative LLM fallback so accuracy is never degraded.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anvil_messages::{MessageBurst, StoredMessage};
@@ -21,44 +25,43 @@ use reqwest::{Client, redirect};
 use serde_json::{Map, Value, json};
 
 use crate::model_factory::{default_secrets_env_path, parse_env_file_value};
+use crate::providers::{
+    ExhaustionSeverity, classify_quota_exhaustion_error, clear_provider_quota_exhausted,
+    get_provider_quota_exhausted, record_provider_quota_exhausted,
+};
 use crate::types::{ClauseConfidence, ClauseIntent, ClauseSubject, CutBurst, CutClause};
 
 const DEFAULT_GEMINI_DECISIONS_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/decisions";
 const DEFAULT_TYPESAFE_SYSTEMONE_URL: &str = "https://api.typesafe.ai/v1/systemone";
+const MAX_CHOICE_PROJECTS: usize = 254; // 255 total options including `"none"`.
 
-/// Verbatim specification of the System One questions sent to Gemini Decisions API (`gemini-decision-1`)
-/// and TypeSafe Jev (`jev-latest`) when configured on the Categorizer / Router building.
-/// Exposed in Anvil's System Prompts & Context Inspector so ZERO routing logic is hidden.
-pub const DECISIONS_ROUTER_PROMPT_SPEC: &str = r#"System One / Decisions API Router Specification (`decisions/gemini-decision-1` | `jev/jev-latest`):
+/// Verbatim specification of the System One questions sent to Gemini Decisions API
+/// (`gemini-decision-2` / `gemini-decision-1`) and TypeSafe Jev (`jev-latest`) when configured on
+/// the Categorizer / Router building. Exposed in Anvil's System Prompts & Context Inspector so ZERO
+/// routing logic is hidden.
+pub const DECISIONS_ROUTER_PROMPT_SPEC: &str = r#"System One / Decisions API Router Specification (`decisions/gemini-decision-2` | `decisions/gemini-decision-1` | `jev/jev-latest`):
 
-Evaluates 5 parallel typed judgments over `{ incoming_messages, recent_chat_tail, registered_projects }` in one forward pass (0 generated output tokens on Gemini Decisions API):
+Evaluates up to 5 parallel typed judgments over `{ incoming_messages, recent_chat_tail, registered_projects }` in one forward pass (0 generated output tokens on Gemini Decisions API):
 
 1. `lane` (`choice`):
-   - `project`: Work, coding, bug fix, feature, status check, or question specifically about one registered project.
-   - `general`: General software/world question or conversational chat not targeting a specific tracked project or daemon ops.
-   - `system_ops`: Host/cluster ops, quotas/credits check, node resources, logs, daemons, services, or system configuration.
-   - `goal_director`: Defining, editing, listing, or reprioritizing studio-wide Global Goals.
-   - `quota_strategist`: Managing subscription quota pacing, cram curves, model selection/swaps across buildings or builders, model expertise KB, or vetoing/running quota dispatches.
-   - `human_trier`: Requesting live black-box exploratory QA testing of a running app/UI.
-   - `new_project`: Creating a brand-new project or adopting an existing local filesystem repo.
-   - `discover_project`: Searching the local filesystem to find an untracked repo/project.
-   - `unsure`: Ambiguous intent or unclear project target.
+   - Checks specialized lanes first (`goal_director`, `quota_strategist`, `human_trier`, `system_ops`), then checks `registered_projects` so project names like `world-economy` or `wishlist` route to `project` (never `general`).
+   - Options: `project` | `general` | `system_ops` | `goal_director` | `quota_strategist` | `human_trier` | `new_project` | `discover_project` | `unsure`
 
-2. `project_id` (`choice` over all registered project IDs + `none`):
-   - Picks the exact registered project referenced by the incoming message (or `none` if no registered project applies).
+2. `project_id` (`choice` over up to 254 registered project IDs + `none`; omitted when 0 projects are registered to honor the 2..=255 option limit):
+   - Picks the exact registered project from `registered_projects` referenced by `incoming_messages` (or `none`).
 
 3. `intent` (`choice`):
    - `new_work` | `steer` | `amend` | `cancel` | `question` | `status_check` | `fluff`
 
-4. `multi_intent` (`noul`):
-   - Does the incoming burst ask for two or more distinct unrelated actions, or target multiple different projects?
+4. `multi_intent` (`noul` with calibrated true/false criteria):
+   - Does `incoming_messages` ask for two or more distinct unrelated actions across different domains or target two or more different projects that must be split into separate tasks?
 
-5. `needs_deep_parsing` (`noul`):
-   - Does the message contain a local filesystem path, ask to create/adopt/discover a project, reference a specific work item ID (`wi-*`), require splitting/rewriting a complex directive, or remain ambiguous?
+5. `needs_deep_parsing` (`noul` with calibrated true/false criteria):
+   - Does `incoming_messages` contain a concrete local filesystem path (e.g. `/home/...`, `C:\...`, `~/...`) or a specific work item ID (e.g. `wi-12`, `ANV-42`) that requires exact structured extraction?
 
 Escalation Policy (never degrades accuracy):
-- Routes immediately in 0 output tokens ONLY when `multi_intent < 0.45`, `needs_deep_parsing < 0.45`, `lane.confidence >= 0.70`, `lane` is not `new_project`/`discover_project`/`unsure`, and (for `project`/`human_trier`) `project_id != "none"` with `confidence >= 0.65`.
+- Routes immediately in 1 pass ONLY when `multi_intent < 0.45`, `needs_deep_parsing < 0.45`, `lane.confidence >= 0.70`, `lane` is not `new_project`/`discover_project`/`unsure`, and (for `project`) `project_id != "none"` with `confidence >= 0.65`.
 - Otherwise escalates automatically to the fallback generative LLM Categorizer."#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +84,13 @@ impl DecisionsBackend {
             Self::TypeSafeJev { .. } => "typesafe-jev-systemone",
         }
     }
+
+    pub fn quota_pool(&self) -> &'static str {
+        match self {
+            Self::GeminiDecisions { .. } => "google-gemini-api",
+            Self::TypeSafeJev { .. } => "typesafe-jev",
+        }
+    }
 }
 
 /// Detect whether `model_spec` selects a System One / Decisions API routing primitive.
@@ -89,13 +99,16 @@ pub fn parse_decisions_backend(model_spec: &str) -> Option<DecisionsBackend> {
     let lower = trimmed.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("decisions/") {
         let model = if rest.trim().is_empty() {
-            "gemini-decision-1".to_string()
+            "gemini-decision-2".to_string()
         } else {
             trimmed[trimmed.len() - rest.len()..].trim().to_string()
         };
         return Some(DecisionsBackend::GeminiDecisions { model });
     }
-    if lower == "gemini-decision-1" || lower.starts_with("gemini-decision-") {
+    if lower == "gemini-decision-1"
+        || lower == "gemini-decision-2"
+        || lower.starts_with("gemini-decision-")
+    {
         return Some(DecisionsBackend::GeminiDecisions {
             model: trimmed.to_string(),
         });
@@ -111,7 +124,7 @@ pub fn parse_decisions_backend(model_spec: &str) -> Option<DecisionsBackend> {
         };
         return Some(DecisionsBackend::TypeSafeJev { model });
     }
-    if lower == "jev-latest" || lower == "jev-preview" {
+    if lower == "jev-latest" || lower == "jev-preview" || lower.starts_with("jev-") {
         return Some(DecisionsBackend::TypeSafeJev {
             model: trimmed.to_string(),
         });
@@ -145,69 +158,167 @@ fn read_secret(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn build_questions_spec(global_context: &GlobalProjectContext) -> Value {
-    let mut project_criteria = Map::new();
-    project_criteria.insert(
-        "none".to_string(),
-        Value::String("No specific registered project is referenced.".to_string()),
+/// Sanitize a project ID into a valid Decisions API / TypeSafe option key:
+/// 1..=128 chars, <= 512 UTF-8 bytes, no control chars, no non-ASCII whitespace, no leading/trailing spaces.
+fn sanitize_option_key(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if ch == ' ' {
+                out.push(' ');
+            } else {
+                out.push('-');
+            }
+            continue;
+        }
+        if out.chars().count() >= 120 || out.len() + ch.len_utf8() > 480 {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim().to_string();
+    if trimmed.is_empty() || trimmed == "none" {
+        "project".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn noul_criteria(backend: &DecisionsBackend, true_desc: &str, false_desc: &str) -> Value {
+    match backend {
+        // Google Gemini Decisions API (`POST /v1beta/decisions`) uses `true_description` / `false_description`.
+        DecisionsBackend::GeminiDecisions { .. } => json!({
+            "true_description": true_desc,
+            "false_description": false_desc,
+        }),
+        // TypeSafe Jev System One API (`POST /v1/systemone`) uses `true` / `false`.
+        DecisionsBackend::TypeSafeJev { .. } => json!({
+            "true": true_desc,
+            "false": false_desc,
+        }),
+    }
+}
+
+fn build_questions_spec(
+    backend: &DecisionsBackend,
+    global_context: &GlobalProjectContext,
+) -> (Value, BTreeMap<String, String>) {
+    let mut questions = Map::new();
+
+    questions.insert(
+        "lane".to_string(),
+        json!({
+            "type": "choice",
+            "instructions": "Select the single best Anvil Agents routing lane for `incoming_messages`. Check specialized lanes first: requests about studio-wide Global Goals go to `goal_director` (even if a project is mentioned as a priority); requests about subscription quota pacing, cram mode, or changing/swapping models go to `quota_strategist`; requests for live exploratory QA go to `human_trier`; host/cluster ops go to `system_ops`. Otherwise, check `registered_projects`: if the message names or asks about any project in `registered_projects` (even if its name looks like a common phrase such as 'world-economy' or 'wishlist'), choose `project`, NEVER `general`.",
+            "criteria": {
+                "project": "Coding work, bug fix, feature request, status check, or question targeting one project listed in `registered_projects` (not global goals, quota/model swaps, or live QA).",
+                "general": "General knowledge question or casual chat that does NOT reference any project in `registered_projects`, host ops, global goals, or quota/model strategy.",
+                "system_ops": "Host/cluster health, node CPU/RAM/disk, subscription quota readout, daemon logs, services, or host operations.",
+                "goal_director": "Creating, editing, listing, or reprioritizing studio-wide Global Goals (even when naming a project to prioritize).",
+                "quota_strategist": "Subscription quota pacing, cram mode, model selection or swapping across buildings/builders, model expertise KB, or vetoing/running quota dispatches.",
+                "human_trier": "Requesting live black-box exploratory QA testing of a running app or UI.",
+                "new_project": "Asking to create a brand-new project or adopt/register an existing local repo path into Anvil.",
+                "discover_project": "Asking to search the machine/filesystem to find an untracked project.",
+                "unsure": "Ambiguous intent or unclear target."
+            }
+        }),
     );
-    for p in &global_context.projects {
-        let desc = if p.project.summary.trim().is_empty() {
-            format!("Registered project '{}' ({})", p.project.name, p.project.id)
-        } else {
-            format!(
-                "Registered project '{}' ({}): {}",
-                p.project.name,
-                p.project.id,
-                p.project.summary.chars().take(120).collect::<String>()
-            )
-        };
-        project_criteria.insert(p.project.id.as_str().to_string(), Value::String(desc));
+
+    let mut project_key_map = BTreeMap::new();
+    // Gemini Decisions API strictly requires 2..=255 options on `choice` questions.
+    // Omit `project_id` entirely when 0 projects are registered (code trivially treats project as `"none"`).
+    if !global_context.projects.is_empty() {
+        let mut project_criteria = Map::new();
+        project_criteria.insert(
+            "none".to_string(),
+            Value::String(
+                "No specific project listed in `registered_projects` is referenced.".to_string(),
+            ),
+        );
+        for (idx, p) in global_context
+            .projects
+            .iter()
+            .take(MAX_CHOICE_PROJECTS)
+            .enumerate()
+        {
+            let raw_id = p.project.id.as_str();
+            let base_key = sanitize_option_key(raw_id);
+            let opt_key = if project_criteria.contains_key(&base_key) {
+                format!("{base_key}_{idx}")
+            } else {
+                base_key
+            };
+            let desc = if p.project.summary.trim().is_empty() {
+                format!("Project '{}' ({})", p.project.name, raw_id)
+            } else {
+                format!(
+                    "Project '{}' ({}): {}",
+                    p.project.name,
+                    raw_id,
+                    p.project.summary.chars().take(90).collect::<String>()
+                )
+            };
+            project_key_map.insert(opt_key.clone(), raw_id.to_string());
+            project_criteria.insert(opt_key, Value::String(desc));
+        }
+
+        questions.insert(
+            "project_id".to_string(),
+            json!({
+                "type": "choice",
+                "instructions": "Which project from `registered_projects` (if any) does `incoming_messages` refer to?",
+                "criteria": Value::Object(project_criteria)
+            }),
+        );
     }
 
-    json!({
-        "lane": {
+    questions.insert(
+        "intent".to_string(),
+        json!({
             "type": "choice",
-            "instructions": "Select the single best Anvil Agents routing lane for the incoming user message(s).",
+            "instructions": "What primary action intent best describes `incoming_messages`?",
             "criteria": {
-                "project": "Coding work, bug fix, feature request, status check, or question targeting one registered project.",
-                "general": "General question or conversation not targeting a specific tracked project, ops, goals, or quota strategy.",
-                "system_ops": "Daemon/cluster health, node CPU/RAM/disk, subscription quota readout, logs, services, or host operations.",
-                "goal_director": "Creating, editing, listing, or prioritizing studio-wide Global Goals.",
-                "quota_strategist": "Quota pacing, cram mode, model selection/swaps across buildings or builders, model expertise KB, or vetoing/executing quota dispatches.",
-                "human_trier": "Asking for live black-box exploratory QA testing of a running app or UI.",
-                "new_project": "Asking to create a brand-new project or adopt an existing local repository path.",
-                "discover_project": "Asking to search the machine/filesystem to discover an untracked project.",
-                "unsure": "Ambiguous intent or missing required project target."
-            }
-        },
-        "project_id": {
-            "type": "choice",
-            "instructions": "Which registered project (if any) does the incoming user message refer to?",
-            "criteria": Value::Object(project_criteria)
-        },
-        "intent": {
-            "type": "choice",
-            "instructions": "What action intent best describes the incoming user message?",
-            "criteria": {
-                "new_work": "Requesting new implementation, fix, audit, QA run, or action.",
-                "steer": "Guiding or adjusting currently running work.",
-                "amend": "Updating an existing queued task.",
-                "cancel": "Stopping or cancelling work or a pending dispatch.",
-                "question": "Asking a question expecting an explanation or answer.",
-                "status_check": "Checking progress, status, or recent results.",
+                "new_work": "Requesting new implementation, fix, audit, model change, QA run, or concrete action.",
+                "steer": "Guiding, redirecting, or adjusting work that is already running.",
+                "amend": "Updating or modifying an existing queued task.",
+                "cancel": "Stopping, pausing, or cancelling work or a pending dispatch.",
+                "question": "Asking a conceptual or informational question expecting an explanation.",
+                "status_check": "Checking progress, current health, or recent results of a project or task.",
                 "fluff": "Pure acknowledgement, thanks, or greeting with no work requested."
             }
-        },
-        "multi_intent": {
+        }),
+    );
+
+    questions.insert(
+        "multi_intent".to_string(),
+        json!({
             "type": "noul",
-            "instructions": "Does the incoming burst contain two or more distinct unrelated intents or target multiple different projects that must be split into separate clauses?"
-        },
-        "needs_deep_parsing": {
+            "instructions": "Does `incoming_messages` ask for two or more distinct unrelated actions across different domains or target two or more different projects that must be split into separate tasks?",
+            "criteria": noul_criteria(
+                backend,
+                "Contains multiple separate unrelated requests or targets multiple different projects.",
+                "Single focused request, status check, or question (even if phrased with two closely related verbs for one lane)."
+            )
+        }),
+    );
+
+    questions.insert(
+        "needs_deep_parsing".to_string(),
+        json!({
             "type": "noul",
-            "instructions": "Does the message include a local filesystem path, request creating/adopting/discovering a project, target a specific work item ID (like wi-12), or remain ambiguous enough to need a full generative LLM parser?"
-        }
-    })
+            "instructions": "Does `incoming_messages` contain a concrete local filesystem path (e.g. /home/..., C:\\..., ~/...) or a specific work item ID (e.g. wi-12, ANV-42) that requires exact structured extraction?",
+            "criteria": noul_criteria(
+                backend,
+                "Explicitly includes a filesystem path or specific work item ID.",
+                "No filesystem path and no specific work item ID."
+            )
+        }),
+    );
+
+    (Value::Object(questions), project_key_map)
 }
 
 fn build_state_payload(
@@ -235,11 +346,13 @@ fn build_state_payload(
     let projects: Vec<Value> = global_context
         .projects
         .iter()
+        .take(MAX_CHOICE_PROJECTS)
         .map(|p| {
             json!({
                 "id": p.project.id.as_str(),
                 "name": p.project.name,
-                "summary": p.project.summary.chars().take(120).collect::<String>()
+                "aliases": p.project.aliases,
+                "summary": p.project.summary.chars().take(90).collect::<String>()
             })
         })
         .collect();
@@ -250,15 +363,204 @@ fn build_state_payload(
     })
 }
 
-/// Evaluate a [`MessageBurst`] using Gemini Decisions API or TypeSafe Jev System One API.
+/// Build the exact wire JSON request payload for `backend`, along with the option-key -> project-ID map.
+pub fn build_decisions_request_body(
+    backend: &DecisionsBackend,
+    burst: &MessageBurst,
+    history_tail: &[StoredMessage],
+    global_context: &GlobalProjectContext,
+) -> (Value, BTreeMap<String, String>) {
+    let (questions, project_key_map) = build_questions_spec(backend, global_context);
+    let state_val = build_state_payload(burst, history_tail, global_context);
+    let body = match backend {
+        DecisionsBackend::GeminiDecisions { model } => {
+            let input_str = serde_json::to_string(&state_val).unwrap_or_else(|_| "{}".to_string());
+            json!({
+                "model": model,
+                "input": input_str,
+                "questions": questions,
+            })
+        }
+        DecisionsBackend::TypeSafeJev { model } => {
+            json!({
+                "model": model,
+                "state": state_val,
+                "questions": questions,
+            })
+        }
+    };
+    (body, project_key_map)
+}
+
+fn extract_http_error_summary(bytes: &[u8]) -> String {
+    if let Ok(val) = serde_json::from_slice::<Value>(bytes) {
+        // Google Gemini Decisions API error format:
+        // {"error": {"code": "safety" | 400, "message": "...", "status": "..."}}
+        if let Some(err) = val.get("error").and_then(Value::as_object) {
+            let code = err
+                .get("code")
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !msg.is_empty() {
+                let combined = if code.is_empty() {
+                    msg.to_string()
+                } else {
+                    format!("[{code}] {msg}")
+                };
+                return combined.chars().take(240).collect();
+            }
+        }
+        // TypeSafe Jev error format:
+        // {"detail": {"error_type": "...", "message": "..."}} or {"detail": [ValidationError...]}
+        if let Some(detail) = val.get("detail") {
+            if let Some(obj) = detail.as_object() {
+                let kind = obj
+                    .get("error_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let msg = obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !msg.is_empty() {
+                    let combined = if kind.is_empty() {
+                        msg.to_string()
+                    } else {
+                        format!("[{kind}] {msg}")
+                    };
+                    return combined.chars().take(240).collect();
+                }
+            } else if let Some(arr) = detail.as_array()
+                && let Some(first) = arr.first()
+            {
+                let msg = first
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("validation error");
+                let loc = first
+                    .get("loc")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string()))
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    })
+                    .unwrap_or_default();
+                let combined = if loc.is_empty() {
+                    msg.to_string()
+                } else {
+                    format!("{loc}: {msg}")
+                };
+                return combined.chars().take(240).collect();
+            } else if let Some(s) = detail.as_str() {
+                return s.chars().take(240).collect();
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(240)
+        .collect()
+}
+
+/// Evaluate a [`MessageBurst`] using Gemini Decisions API or TypeSafe Jev System One API
+/// (respecting any active 429 quota exhaustion latch for instant failover).
 pub async fn try_route_burst_with_decisions(
     backend: &DecisionsBackend,
     burst: &MessageBurst,
     history_tail: &[StoredMessage],
     global_context: &GlobalProjectContext,
 ) -> DecisionsRouteOutcome {
-    let questions = build_questions_spec(global_context);
-    let state_val = build_state_payload(burst, history_tail, global_context);
+    if let Some(rec) = get_provider_quota_exhausted(backend.quota_pool()) {
+        return DecisionsRouteOutcome::Failed(format!(
+            "{} pool `{}` in cooldown ({:?}): {}",
+            backend.kind_label(),
+            rec.pool,
+            rec.severity,
+            rec.reason
+        ));
+    }
+    try_route_burst_with_decisions_inner(backend, burst, history_tail, global_context, true).await
+}
+
+/// Direct live evaluation bypassing any active 429 exhaustion latch — used by empirical
+/// verification probes (`prove_model_for_role`).
+pub async fn try_route_burst_with_decisions_direct(
+    backend: &DecisionsBackend,
+    burst: &MessageBurst,
+    history_tail: &[StoredMessage],
+    global_context: &GlobalProjectContext,
+) -> DecisionsRouteOutcome {
+    try_route_burst_with_decisions_inner(backend, burst, history_tail, global_context, true).await
+}
+
+async fn try_route_burst_with_decisions_inner(
+    backend: &DecisionsBackend,
+    burst: &MessageBurst,
+    history_tail: &[StoredMessage],
+    global_context: &GlobalProjectContext,
+    manage_latch: bool,
+) -> DecisionsRouteOutcome {
+    let (url, api_key) = match backend {
+        DecisionsBackend::GeminiDecisions { .. } => {
+            let Some(api_key) = read_secret("GEMINI_API_KEY")
+                .or_else(|| read_secret("GOOGLE_API_KEY"))
+            else {
+                return DecisionsRouteOutcome::NotConfigured(
+                    "GEMINI_API_KEY not set in ~/.config/anvil-agents/secrets.env or env".into(),
+                );
+            };
+            let url = read_secret("GEMINI_DECISIONS_URL")
+                .unwrap_or_else(|| DEFAULT_GEMINI_DECISIONS_URL.to_string());
+            (url, api_key)
+        }
+        DecisionsBackend::TypeSafeJev { .. } => {
+            let Some(api_key) = read_secret("TYPESAFE_API_KEY") else {
+                return DecisionsRouteOutcome::NotConfigured(
+                    "TYPESAFE_API_KEY not set in ~/.config/anvil-agents/secrets.env or env".into(),
+                );
+            };
+            let url = read_secret("TYPESAFE_SYSTEMONE_URL")
+                .unwrap_or_else(|| DEFAULT_TYPESAFE_SYSTEMONE_URL.to_string());
+            (url, api_key)
+        }
+    };
+
+    try_route_burst_with_decisions_at_endpoint(
+        backend,
+        burst,
+        history_tail,
+        global_context,
+        &url,
+        &api_key,
+        manage_latch,
+    )
+    .await
+}
+
+async fn try_route_burst_with_decisions_at_endpoint(
+    backend: &DecisionsBackend,
+    burst: &MessageBurst,
+    history_tail: &[StoredMessage],
+    global_context: &GlobalProjectContext,
+    url: &str,
+    api_key: &str,
+    manage_latch: bool,
+) -> DecisionsRouteOutcome {
+    let (body, project_key_map) =
+        build_decisions_request_body(backend, burst, history_tail, global_context);
 
     let client = match Client::builder()
         .redirect(redirect::Policy::none())
@@ -269,103 +571,52 @@ pub async fn try_route_burst_with_decisions(
         Err(e) => return DecisionsRouteOutcome::Failed(format!("HTTP client init failed: {e}")),
     };
 
-    let (status, bytes) = match backend {
-        DecisionsBackend::GeminiDecisions { model } => {
-            let Some(api_key) = read_secret("GEMINI_API_KEY")
-                .or_else(|| read_secret("GOOGLE_API_KEY"))
-            else {
-                return DecisionsRouteOutcome::NotConfigured(
-                    "GEMINI_API_KEY not set in ~/.config/anvil-agents/secrets.env or env".into(),
-                );
-            };
-            let url = read_secret("GEMINI_DECISIONS_URL")
-                .unwrap_or_else(|| DEFAULT_GEMINI_DECISIONS_URL.to_string());
-            let input_str =
-                serde_json::to_string(&state_val).unwrap_or_else(|_| "{}".to_string());
-            let body = json!({
-                "model": model,
-                "input": input_str,
-                "questions": questions,
-            });
-            match client
-                .post(&url)
-                .header("x-goog-api-key", api_key)
-                .json(&body)
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    let st = resp.status();
-                    match resp.bytes().await {
-                        Ok(b) => (st, b.to_vec()),
-                        Err(e) => {
-                            return DecisionsRouteOutcome::Failed(format!(
-                                "Gemini Decisions read failed: {e}"
-                            ));
-                        }
-                    }
-                }
+    let req = match backend {
+        DecisionsBackend::GeminiDecisions { .. } => client
+            .post(url)
+            .header("x-goog-api-key", api_key)
+            .json(&body),
+        DecisionsBackend::TypeSafeJev { .. } => client.post(url).bearer_auth(api_key).json(&body),
+    };
+
+    let (status, bytes) = match req.send().await {
+        Ok(resp) => {
+            let st = resp.status();
+            match resp.bytes().await {
+                Ok(b) => (st, b.to_vec()),
                 Err(e) => {
                     return DecisionsRouteOutcome::Failed(format!(
-                        "Gemini Decisions request failed: {e}"
+                        "{} response read failed: {e}",
+                        backend.kind_label()
                     ));
                 }
             }
         }
-        DecisionsBackend::TypeSafeJev { model } => {
-            let Some(api_key) = read_secret("TYPESAFE_API_KEY") else {
-                return DecisionsRouteOutcome::NotConfigured(
-                    "TYPESAFE_API_KEY not set in ~/.config/anvil-agents/secrets.env or env".into(),
-                );
-            };
-            let url = read_secret("TYPESAFE_SYSTEMONE_URL")
-                .unwrap_or_else(|| DEFAULT_TYPESAFE_SYSTEMONE_URL.to_string());
-            let body = json!({
-                "model": model,
-                "state": state_val,
-                "questions": questions,
-            });
-            match client
-                .post(&url)
-                .bearer_auth(api_key)
-                .json(&body)
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    let st = resp.status();
-                    match resp.bytes().await {
-                        Ok(b) => (st, b.to_vec()),
-                        Err(e) => {
-                            return DecisionsRouteOutcome::Failed(format!(
-                                "TypeSafe Jev read failed: {e}"
-                            ));
-                        }
-                    }
-                }
-                Err(e) => {
-                    return DecisionsRouteOutcome::Failed(format!(
-                        "TypeSafe Jev request failed: {e}"
-                    ));
-                }
-            }
+        Err(e) => {
+            return DecisionsRouteOutcome::Failed(format!(
+                "{} request failed: {e}",
+                backend.kind_label()
+            ));
         }
     };
 
     if !status.is_success() {
-        let snippet: String = String::from_utf8_lossy(&bytes)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(220)
-            .collect();
-        return DecisionsRouteOutcome::Failed(format!(
+        let snippet = extract_http_error_summary(&bytes);
+        let msg = format!(
             "{} returned HTTP {}: {}",
             backend.kind_label(),
             status.as_u16(),
             snippet
-        ));
+        );
+        if manage_latch {
+            let severity = classify_quota_exhaustion_error(&msg).or_else(|| {
+                (status.as_u16() == 429).then_some(ExhaustionSeverity::TransientRateLimit)
+            });
+            if let Some(sev) = severity {
+                record_provider_quota_exhausted(backend.quota_pool(), &msg, sev);
+            }
+        }
+        return DecisionsRouteOutcome::Failed(msg);
     }
 
     let parsed: Value = match serde_json::from_slice(&bytes) {
@@ -378,23 +629,44 @@ pub async fn try_route_burst_with_decisions(
         }
     };
 
-    interpret_decisions_response(backend, burst, &parsed)
+    if manage_latch {
+        clear_provider_quota_exhausted(backend.quota_pool());
+    }
+
+    interpret_decisions_response_with_map(backend, burst, &parsed, &project_key_map)
 }
 
 /// Pure interpreter turning a Gemini Decisions API / TypeSafe Jev JSON response into either a
-/// direct 0-output-token [`CutBurst`] or an explicit escalation to the generative fallback.
+/// direct 1-pass [`CutBurst`] or an explicit escalation to the generative fallback.
 pub fn interpret_decisions_response(
     backend: &DecisionsBackend,
     burst: &MessageBurst,
     parsed: &Value,
 ) -> DecisionsRouteOutcome {
+    interpret_decisions_response_with_map(backend, burst, parsed, &BTreeMap::new())
+}
+
+fn interpret_decisions_response_with_map(
+    backend: &DecisionsBackend,
+    burst: &MessageBurst,
+    parsed: &Value,
+    project_key_map: &BTreeMap<String, String>,
+) -> DecisionsRouteOutcome {
+    // Gemini Decisions API returns `usage.total_input_tokens` / `usage.total_output_tokens` (0);
+    // TypeSafe Jev returns `usage.input_tokens` / `usage.output_tokens`;
+    // also support camelCase `usageMetadata` fallbacks.
     let input_tokens = parsed
-        .pointer("/usage/input_tokens")
+        .pointer("/usage/total_input_tokens")
+        .or_else(|| parsed.pointer("/usage/input_tokens"))
+        .or_else(|| parsed.pointer("/usageMetadata/totalInputTokens"))
         .or_else(|| parsed.pointer("/usageMetadata/promptTokenCount"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let output_tokens = parsed
-        .pointer("/usage/output_tokens")
+        .pointer("/usage/total_output_tokens")
+        .or_else(|| parsed.pointer("/usage/output_tokens"))
+        .or_else(|| parsed.pointer("/usageMetadata/totalOutputTokens"))
+        .or_else(|| parsed.pointer("/usageMetadata/candidatesTokenCount"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
@@ -433,7 +705,7 @@ pub fn interpret_decisions_response(
 
     let lane_obj = answers.get("lane");
     let lane = lane_obj
-        .and_then(|v| v.get("choice"))
+        .and_then(|v| v.get("choice").or_else(|| v.get("selectedOption")))
         .and_then(Value::as_str)
         .unwrap_or("unsure");
     let lane_conf = lane_obj
@@ -448,19 +720,29 @@ pub fn interpret_decisions_response(
         };
     }
 
-    let proj_obj = answers.get("project_id");
-    let proj_choice = proj_obj
-        .and_then(|v| v.get("choice"))
-        .and_then(Value::as_str)
-        .unwrap_or("none");
-    let proj_conf = proj_obj
-        .and_then(|v| v.get("confidence"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let (proj_choice_raw, proj_conf) = match answers.get("project_id") {
+        Some(proj_obj) => (
+            proj_obj
+                .get("choice")
+                .or_else(|| proj_obj.get("selectedOption"))
+                .and_then(Value::as_str)
+                .unwrap_or("none"),
+            proj_obj
+                .get("confidence")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+        ),
+        // `project_id` question is intentionally omitted when 0 projects are registered.
+        None => ("none", 1.0),
+    };
+    let proj_choice = project_key_map
+        .get(proj_choice_raw)
+        .map(String::as_str)
+        .unwrap_or(proj_choice_raw);
 
     let intent_str = answers
         .get("intent")
-        .and_then(|v| v.get("choice"))
+        .and_then(|v| v.get("choice").or_else(|| v.get("selectedOption")))
         .and_then(Value::as_str)
         .unwrap_or("question");
     let intent = match intent_str {
@@ -498,7 +780,8 @@ pub fn interpret_decisions_response(
             topic: "quota_pace".to_string(),
         },
         "human_trier" => {
-            let pref = (proj_choice != "none" && proj_conf >= 0.60).then(|| proj_choice.to_string());
+            let pref =
+                (proj_choice != "none" && proj_conf >= 0.60).then(|| proj_choice.to_string());
             ClauseSubject::HumanTrier {
                 project_ref: pref,
                 topic: "exploratory_qa".to_string(),
@@ -532,14 +815,20 @@ pub fn interpret_decisions_response(
     let model_used = parsed
         .get("model")
         .and_then(Value::as_str)
-        .map(|m| format!("{}/{}", match backend {
-            DecisionsBackend::GeminiDecisions { .. } => "decisions",
-            DecisionsBackend::TypeSafeJev { .. } => "jev",
-        }, m))
+        .map(|m| {
+            format!(
+                "{}/{}",
+                match backend {
+                    DecisionsBackend::GeminiDecisions { .. } => "decisions",
+                    DecisionsBackend::TypeSafeJev { .. } => "jev",
+                },
+                m
+            )
+        })
         .unwrap_or_else(|| backend.display_name());
 
     let reasoning = format!(
-        "System One ({}) routed lane={lane} (conf={lane_conf:.2}), project={proj_choice} (conf={proj_conf:.2}), intent={intent_str}, multi_intent={multi_prob:.2} in 1 pass.",
+        "System One ({}) routed lane={lane} (conf={lane_conf:.2}), project={proj_choice} (conf={proj_conf:.2}), intent={intent_str}, multi_intent={multi_prob:.2}, deep={deep_prob:.2} ({input_tokens}in/{output_tokens}out).",
         backend.kind_label()
     );
 
@@ -573,7 +862,10 @@ pub fn interpret_decisions_response(
 mod tests {
     use super::*;
     use anvil_messages::{BurstId, FlushReason, MessageId, Sender};
+    use anvil_projects::{Project, ProjectId, ProjectSnapshot, ProjectStack};
     use chrono::Utc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn sample_burst(text: &str) -> MessageBurst {
         let now = Utc::now();
@@ -593,12 +885,101 @@ mod tests {
         }
     }
 
+    fn sample_global_context() -> GlobalProjectContext {
+        let p1 = Project::new(ProjectId::new("world-economy"), "World Economy")
+            .with_aliases(["world economy"])
+            .with_summary("Macro economics research and interactive dashboard.");
+        let p2 = Project::new(ProjectId::new("client-dashboard"), "Client Dashboard")
+            .with_aliases(["client dashboard"])
+            .with_summary("Bot user and admin management console.");
+        GlobalProjectContext {
+            projects: vec![
+                ProjectSnapshot {
+                    stack: ProjectStack::default(),
+                    project: p1,
+                },
+                ProjectSnapshot {
+                    stack: ProjectStack::default(),
+                    project: p2,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    async fn spawn_mock_http_server(
+        status_line: &'static str,
+        response_body: String,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                    let content_len = headers_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + content_len);
+                }
+                if let Some(total) = expected_total
+                    && buf.len() >= total
+                {
+                    break;
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        (format!("http://{addr}/test-endpoint"), handle)
+    }
+
     #[test]
-    fn parse_decisions_backend_detects_gemini_decisions_and_typesafe_jev() {
+    fn parse_decisions_backend_detects_gemini_decisions_v1_v2_and_typesafe_jev() {
+        assert_eq!(
+            parse_decisions_backend("decisions/"),
+            Some(DecisionsBackend::GeminiDecisions {
+                model: "gemini-decision-2".into()
+            })
+        );
+        assert_eq!(
+            parse_decisions_backend("decisions/gemini-decision-2"),
+            Some(DecisionsBackend::GeminiDecisions {
+                model: "gemini-decision-2".into()
+            })
+        );
         assert_eq!(
             parse_decisions_backend("decisions/gemini-decision-1"),
             Some(DecisionsBackend::GeminiDecisions {
                 model: "gemini-decision-1".into()
+            })
+        );
+        assert_eq!(
+            parse_decisions_backend("gemini-decision-2"),
+            Some(DecisionsBackend::GeminiDecisions {
+                model: "gemini-decision-2".into()
             })
         );
         assert_eq!(
@@ -607,27 +988,103 @@ mod tests {
                 model: "jev-latest".into()
             })
         );
-        assert_eq!(parse_decisions_backend("pi/google-ai-ultra/gemini-4-neon"), None);
+        assert_eq!(
+            parse_decisions_backend("typesafe/jev-preview"),
+            Some(DecisionsBackend::TypeSafeJev {
+                model: "jev-preview".into()
+            })
+        );
+        assert_eq!(
+            parse_decisions_backend("pi/google-ai-ultra/gemini-4-neon"),
+            None
+        );
     }
 
     #[test]
-    fn interpret_decisions_response_routes_clear_project_intent_with_zero_output_tokens() {
+    fn request_schema_matches_official_gemini_and_typesafe_specs_and_omits_project_id_when_empty() {
+        let burst = sample_burst("Check cluster node RAM usage");
+        let empty_ctx = GlobalProjectContext::default();
+        let populated_ctx = sample_global_context();
+
+        // 1. Gemini Decisions API: `input` string, `true_description`/`false_description` on `noul`,
+        //    and `project_id` omitted when 0 projects exist (Gemini requires 2..=255 options on `choice`).
+        let gemini = DecisionsBackend::GeminiDecisions {
+            model: "gemini-decision-2".into(),
+        };
+        let (empty_body, _) = build_decisions_request_body(&gemini, &burst, &[], &empty_ctx);
+        assert_eq!(empty_body["model"], "gemini-decision-2");
+        assert!(empty_body["input"].is_string());
+        assert!(empty_body.get("state").is_none());
+        assert!(empty_body["questions"].get("project_id").is_none());
+        assert!(empty_body["questions"]["multi_intent"]["criteria"]["true_description"].is_string());
+        assert!(empty_body["questions"]["multi_intent"]["criteria"].get("true").is_none());
+
+        let (pop_body, key_map) = build_decisions_request_body(&gemini, &burst, &[], &populated_ctx);
+        let proj_opts = pop_body["questions"]["project_id"]["criteria"]
+            .as_object()
+            .unwrap();
+        assert!(proj_opts.len() >= 2);
+        assert_eq!(
+            key_map.get("world-economy").map(String::as_str),
+            Some("world-economy")
+        );
+
+        // 2. TypeSafe Jev API: `state` JSON object, `true`/`false` on `noul`.
+        let jev = DecisionsBackend::TypeSafeJev {
+            model: "jev-latest".into(),
+        };
+        let (jev_body, _) = build_decisions_request_body(&jev, &burst, &[], &populated_ctx);
+        assert_eq!(jev_body["model"], "jev-latest");
+        assert!(jev_body["state"].is_object());
+        assert!(jev_body.get("input").is_none());
+        assert!(jev_body["questions"]["multi_intent"]["criteria"]["true"].is_string());
+        assert!(
+            jev_body["questions"]["multi_intent"]["criteria"]
+                .get("true_description")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn interpret_decisions_response_parses_official_gemini_usage_total_input_tokens() {
         let burst = sample_burst("How is world-economy doing right now?");
         let backend = DecisionsBackend::GeminiDecisions {
-            model: "gemini-decision-1".into(),
+            model: "gemini-decision-2".into(),
         };
+        // Exact official Gemini Decisions API wire response format from ai.google.dev/gemini-api/docs/decisions
         let resp = json!({
             "answers": {
-                "lane": { "type": "choice", "choice": "project", "confidence": 0.94 },
-                "project_id": { "type": "choice", "choice": "world-economy", "confidence": 0.96 },
-                "intent": { "type": "choice", "choice": "status_check", "confidence": 0.91 },
-                "multi_intent": { "type": "noul", "noul": 0.04 },
-                "needs_deep_parsing": { "type": "noul", "noul": 0.05 }
+                "lane": {
+                    "type": "choice",
+                    "choice": "project",
+                    "probabilities": { "project": 0.992, "general": 0.005 },
+                    "confidence": 0.992
+                },
+                "project_id": {
+                    "type": "choice",
+                    "choice": "world-economy",
+                    "probabilities": { "world-economy": 0.995, "none": 0.005 },
+                    "confidence": 0.995
+                },
+                "intent": {
+                    "type": "choice",
+                    "choice": "status_check",
+                    "probabilities": { "status_check": 0.94, "question": 0.06 },
+                    "confidence": 0.94
+                },
+                "multi_intent": { "type": "noul", "noul": 0.004, "confidence": 0.996 },
+                "needs_deep_parsing": { "type": "noul", "noul": 0.003, "confidence": 0.997 }
             },
-            "usageMetadata": { "promptTokenCount": 420 }
+            "usage": {
+                "total_input_tokens": 420,
+                "input_tokens_by_modality": [{ "modality": "text", "tokens": 420 }],
+                "total_output_tokens": 0,
+                "total_tokens": 420
+            }
         });
         match interpret_decisions_response(&backend, &burst, &resp) {
             DecisionsRouteOutcome::Routed { cut_burst, .. } => {
+                assert_eq!(cut_burst.model, "decisions/gemini-decision-2");
                 assert_eq!(cut_burst.clauses.len(), 1);
                 assert_eq!(
                     cut_burst.clauses[0].subject,
@@ -650,7 +1107,7 @@ mod tests {
             model: "jev-latest".into(),
         };
         let resp = json!({
-            "model": "jev-latest",
+            "model": "jev-1.14.0",
             "answers": {
                 "lane": { "type": "choice", "choice": "project", "confidence": 0.62 },
                 "project_id": { "type": "choice", "choice": "world-economy", "confidence": 0.80 },
@@ -658,11 +1115,223 @@ mod tests {
                 "multi_intent": { "type": "noul", "noul": 0.88 },
                 "needs_deep_parsing": { "type": "noul", "noul": 0.12 }
             },
-            "usage": { "input_tokens": 310, "output_tokens": 0 }
+            "usage": { "input_tokens": 310, "output_tokens": 240 }
         });
-        assert!(matches!(
-            interpret_decisions_response(&backend, &burst, &resp),
-            DecisionsRouteOutcome::Escalate { .. }
-        ));
+        match interpret_decisions_response(&backend, &burst, &resp) {
+            DecisionsRouteOutcome::Escalate { input_tokens, .. } => {
+                assert_eq!(input_tokens, 310);
+            }
+            other => panic!("expected escalation, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wire_http_exchange_matches_gemini_decisions_and_typesafe_jev_specs() {
+        let ctx = sample_global_context();
+
+        // 1. Gemini Decisions API mock HTTP wire test
+        let gemini_resp = json!({
+            "answers": {
+                "lane": { "type": "choice", "choice": "project", "probabilities": { "project": 0.98 }, "confidence": 0.98 },
+                "project_id": { "type": "choice", "choice": "world-economy", "probabilities": { "world-economy": 0.99 }, "confidence": 0.99 },
+                "intent": { "type": "choice", "choice": "status_check", "probabilities": { "status_check": 0.95 }, "confidence": 0.95 },
+                "multi_intent": { "type": "noul", "noul": 0.004, "confidence": 0.996 },
+                "needs_deep_parsing": { "type": "noul", "noul": 0.002, "confidence": 0.998 }
+            },
+            "usage": {
+                "total_input_tokens": 512,
+                "input_tokens_by_modality": [{ "modality": "text", "tokens": 512 }],
+                "total_output_tokens": 0,
+                "total_tokens": 512
+            }
+        })
+        .to_string();
+        let (url, handle) = spawn_mock_http_server("200 OK", gemini_resp).await;
+        let gemini = DecisionsBackend::GeminiDecisions {
+            model: "gemini-decision-2".into(),
+        };
+        let burst = sample_burst("How is world-economy doing right now?");
+        let out = try_route_burst_with_decisions_at_endpoint(
+            &gemini,
+            &burst,
+            &[],
+            &ctx,
+            &url,
+            "fake-gemini-key",
+            false,
+        )
+        .await;
+        let raw_req = handle.await.unwrap();
+        assert!(raw_req.to_ascii_lowercase().contains("x-goog-api-key: fake-gemini-key"));
+        assert!(raw_req.contains("\"model\":\"gemini-decision-2\""));
+        assert!(raw_req.contains("\"true_description\""));
+        match out {
+            DecisionsRouteOutcome::Routed { cut_burst, .. } => {
+                assert_eq!(cut_burst.input_tokens, 512);
+                assert_eq!(cut_burst.output_tokens, 0);
+                assert_eq!(
+                    cut_burst.clauses[0].subject,
+                    ClauseSubject::Project {
+                        label: "world-economy".into()
+                    }
+                );
+            }
+            other => panic!("expected Gemini Routed, got {other:?}"),
+        }
+
+        // 2. TypeSafe Jev mock HTTP wire test
+        let jev_resp = json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "lane": { "type": "choice", "choice": "quota_strategist", "probabilities": { "quota_strategist": 0.99 }, "confidence": 0.99 },
+                "project_id": { "type": "choice", "choice": "none", "probabilities": { "none": 0.95 }, "confidence": 0.95 },
+                "intent": { "type": "choice", "choice": "new_work", "probabilities": { "new_work": 0.94 }, "confidence": 0.94 },
+                "multi_intent": { "type": "noul", "noul": 0.04 },
+                "needs_deep_parsing": { "type": "noul", "noul": 0.05 }
+            },
+            "usage": { "input_tokens": 1730, "output_tokens": 280 }
+        })
+        .to_string();
+        let (url, handle) = spawn_mock_http_server("200 OK", jev_resp).await;
+        let jev = DecisionsBackend::TypeSafeJev {
+            model: "jev-latest".into(),
+        };
+        let burst = sample_burst("Rotate our building models to save Codex quota");
+        let out = try_route_burst_with_decisions_at_endpoint(
+            &jev,
+            &burst,
+            &[],
+            &ctx,
+            &url,
+            "fake-jev-key",
+            false,
+        )
+        .await;
+        let raw_req = handle.await.unwrap();
+        assert!(raw_req.to_ascii_lowercase().contains("authorization: bearer fake-jev-key"));
+        assert!(raw_req.contains("\"model\":\"jev-latest\""));
+        assert!(raw_req.contains("\"state\":{"));
+        match out {
+            DecisionsRouteOutcome::Routed { cut_burst, .. } => {
+                assert_eq!(cut_burst.model, "jev/jev-1.14.0");
+                assert_eq!(cut_burst.input_tokens, 1730);
+                assert_eq!(cut_burst.output_tokens, 280);
+                assert!(matches!(
+                    cut_burst.clauses[0].subject,
+                    ClauseSubject::QuotaStrategist { .. }
+                ));
+            }
+            other => panic!("expected Jev Routed, got {other:?}"),
+        }
+
+        // 3. Gemini safety block HTTP 400 error parsing
+        let safety_err = json!({
+            "error": {
+                "code": "safety",
+                "message": "Request blocked due to safety violations."
+            }
+        })
+        .to_string();
+        let (url, _handle) = spawn_mock_http_server("400 Bad Request", safety_err).await;
+        let out = try_route_burst_with_decisions_at_endpoint(
+            &gemini,
+            &burst,
+            &[],
+            &ctx,
+            &url,
+            "fake-gemini-key",
+            false,
+        )
+        .await;
+        match out {
+            DecisionsRouteOutcome::Failed(msg) => {
+                assert!(msg.contains("HTTP 400"));
+                assert!(msg.contains("[safety]"));
+            }
+            other => panic!("expected Failed on HTTP 400 safety block, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Hits live TypeSafe Jev / Gemini Decisions APIs when credentials are supplied via env"]
+    async fn live_decisions_api_smoke_test() {
+        let ctx = sample_global_context();
+        if std::env::var("TYPESAFE_API_KEY").is_ok() {
+            let jev = DecisionsBackend::TypeSafeJev {
+                model: "jev-latest".into(),
+            };
+            let clear = try_route_burst_with_decisions_direct(
+                &jev,
+                &sample_burst("How is world-economy doing right now?"),
+                &[],
+                &ctx,
+            )
+            .await;
+            match clear {
+                DecisionsRouteOutcome::Routed { cut_burst, .. } => {
+                    assert_eq!(
+                        cut_burst.clauses[0].subject,
+                        ClauseSubject::Project {
+                            label: "world-economy".into()
+                        }
+                    );
+                    assert!(cut_burst.input_tokens > 0);
+                }
+                other => panic!("live Jev clear project route failed: {other:?}"),
+            }
+            let quota = try_route_burst_with_decisions_direct(
+                &jev,
+                &sample_burst("Please rotate our building models to save Codex quota"),
+                &[],
+                &ctx,
+            )
+            .await;
+            assert!(matches!(
+                quota,
+                DecisionsRouteOutcome::Routed { ref cut_burst, .. }
+                if matches!(cut_burst.clauses[0].subject, ClauseSubject::QuotaStrategist { .. })
+            ));
+            let multi = try_route_burst_with_decisions_direct(
+                &jev,
+                &sample_burst("Check world-economy status AND ALSO adopt /tmp/demo-app AND pause quota pacing"),
+                &[],
+                &ctx,
+            )
+            .await;
+            assert!(matches!(multi, DecisionsRouteOutcome::Escalate { .. }));
+        }
+        if std::env::var("GEMINI_API_KEY").is_ok() || std::env::var("GOOGLE_API_KEY").is_ok() {
+            let gemini = DecisionsBackend::GeminiDecisions {
+                model: "gemini-decision-2".into(),
+            };
+            let clear = try_route_burst_with_decisions_direct(
+                &gemini,
+                &sample_burst("How is world-economy doing right now?"),
+                &[],
+                &ctx,
+            )
+            .await;
+            match clear {
+                DecisionsRouteOutcome::Routed { cut_burst, .. } => {
+                    assert_eq!(
+                        cut_burst.clauses[0].subject,
+                        ClauseSubject::Project {
+                            label: "world-economy".into()
+                        }
+                    );
+                    assert!(cut_burst.input_tokens > 0);
+                    assert_eq!(cut_burst.output_tokens, 0);
+                }
+                other => panic!("live Gemini Decisions clear project route failed: {other:?}"),
+            }
+            let multi = try_route_burst_with_decisions_direct(
+                &gemini,
+                &sample_burst("Check world-economy status AND ALSO adopt /tmp/demo-app AND pause quota pacing"),
+                &[],
+                &ctx,
+            )
+            .await;
+            assert!(matches!(multi, DecisionsRouteOutcome::Escalate { .. }));
+        }
     }
 }

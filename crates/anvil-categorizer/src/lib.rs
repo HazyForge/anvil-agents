@@ -23,7 +23,8 @@ pub mod types;
 
 pub use decisions_router::{
     DECISIONS_ROUTER_PROMPT_SPEC, DecisionsBackend, DecisionsRouteOutcome,
-    interpret_decisions_response, parse_decisions_backend, try_route_burst_with_decisions,
+    build_decisions_request_body, interpret_decisions_response, parse_decisions_backend,
+    try_route_burst_with_decisions, try_route_burst_with_decisions_direct,
 };
 pub use providers::{
     AgyCliModel, AnthropicHttpModel, AvailableProviderInfo, CachedTokensHook,

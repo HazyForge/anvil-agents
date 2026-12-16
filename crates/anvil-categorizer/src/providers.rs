@@ -207,13 +207,19 @@ pub fn pool_for_model_spec(raw_spec: &str) -> Option<&'static str> {
     if lower.starts_with("openai/") {
         return Some("openai-api");
     }
-    if lower.starts_with("gemini/") || lower.starts_with("decisions/") {
+    if lower.starts_with("gemini/")
+        || lower.starts_with("decisions/")
+        || lower.starts_with("gemini-decision")
+    {
         return Some("google-gemini-api");
     }
     if lower.starts_with("anthropic/") {
         return Some("anthropic-api");
     }
-    if lower.starts_with("jev/") {
+    if lower.starts_with("jev/")
+        || lower.starts_with("typesafe/")
+        || lower.starts_with("jev-")
+    {
         return Some("typesafe-jev");
     }
     if lower.starts_with("local/") || lower.starts_with("ollama/") {
@@ -729,7 +735,10 @@ pub fn detect_available_building_providers() -> Vec<AvailableProviderInfo> {
             } else {
                 "Set GEMINI_API_KEY in ~/.config/anvil-agents/secrets.env".into()
             },
-            example_models: vec!["decisions/gemini-decision-1".into()],
+            example_models: vec![
+                "decisions/gemini-decision-2".into(),
+                "decisions/gemini-decision-1".into(),
+            ],
         },
         AvailableProviderInfo {
             provider_prefix: "jev/".to_string(),
@@ -3336,5 +3345,27 @@ mod tests {
         assert_eq!(payload["status"], "SUCCESS");
         assert_eq!(payload["structured_output"]["content"], "OK");
         assert_eq!(payload["usage"]["cache_read_tokens"], 12000);
+    }
+
+    #[test]
+    fn pool_for_model_spec_maps_decisions_and_jev_variants_accurately() {
+        assert_eq!(
+            pool_for_model_spec("decisions/gemini-decision-2"),
+            Some("google-gemini-api")
+        );
+        assert_eq!(
+            pool_for_model_spec("gemini-decision-2"),
+            Some("google-gemini-api")
+        );
+        assert_eq!(
+            pool_for_model_spec("gemini-decision-1"),
+            Some("google-gemini-api")
+        );
+        assert_eq!(pool_for_model_spec("jev/jev-latest"), Some("typesafe-jev"));
+        assert_eq!(
+            pool_for_model_spec("typesafe/jev-preview"),
+            Some("typesafe-jev")
+        );
+        assert_eq!(pool_for_model_spec("jev-latest"), Some("typesafe-jev"));
     }
 }

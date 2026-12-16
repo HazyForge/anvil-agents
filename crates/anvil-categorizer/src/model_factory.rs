@@ -674,13 +674,21 @@ pub fn build_live_openai_model_with_override(
             Some(build_anthropic_http_tier(secrets_path.clone(), spec))
         }
         ProviderModelRoute::SystemOneFallback => {
-            // When Decisions API / Jev escalates a multi-intent or ambiguous message, prefer a
-            // healthy fast non-Codex generative tier (`pi` Hydrogen if not exhausted, else `agy`
-            // Hydrogen, else `claude-cli/sonnet`) before falling back to Codex.
+            // When Decisions API / Jev escalates a multi-intent or ambiguous message, prefer the
+            // healthiest fast non-Codex generative tier (`pi` Hydrogen -> `agy` Hydrogen ->
+            // `claude-cli/sonnet`) before falling back to Codex.
             let pi_exhausted =
                 crate::providers::get_provider_quota_exhausted("google-ai-ultra-external").is_some();
+            let agy_exhausted =
+                crate::providers::get_provider_quota_exhausted("google-ai-ultra").is_some();
+            let claude_exhausted =
+                crate::providers::get_provider_quota_exhausted("anthropic-claude").is_some();
             if !pi_exhausted && PiCliModel::new("pi/google-ai-ultra/gemini-4-hydrogen").is_ok() {
                 Some(build_pi_cli_tier("pi/google-ai-ultra/gemini-4-hydrogen"))
+            } else if !agy_exhausted && AgyCliModel::new("agy/gemini-4-hydrogen-medium").is_ok() {
+                Some(build_agy_cli_tier("agy/gemini-4-hydrogen-medium"))
+            } else if !claude_exhausted && ClaudeCliModel::new("claude-cli/sonnet").is_ok() {
+                Some(build_claude_cli_tier("claude-cli/sonnet"))
             } else if AgyCliModel::new("agy/gemini-4-hydrogen-medium").is_ok() {
                 Some(build_agy_cli_tier("agy/gemini-4-hydrogen-medium"))
             } else if ClaudeCliModel::new("claude-cli/sonnet").is_ok() {
