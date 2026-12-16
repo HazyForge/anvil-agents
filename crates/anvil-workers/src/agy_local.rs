@@ -88,6 +88,34 @@ fn agy_user_turn_json(content: &str) -> Value {
     })
 }
 
+// agy 1.5.32 consumes the argument after -p/--print even when it is a flag.
+// Keep the question exclusively in a stream-json user turn on stdin.
+const SIDE_CONSULT_FLAGS: &[&str] = &[
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--mode",
+    "plan",
+    "--print-timeout",
+    "50s",
+    "--disable-slash-commands",
+];
+
+fn side_consult_command(binary: &Path, model: &str) -> Command {
+    let (model, effort) = normalize_agy_model_and_effort(model);
+    let mut cmd = Command::new(binary);
+    cmd.args(SIDE_CONSULT_FLAGS).arg("--model").arg(model);
+    if let Some(effort) = effort {
+        cmd.arg("--effort").arg(effort);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    anvil_cli_runtime::configure_process_group(&mut cmd);
+    cmd
+}
+
 /// Real local Antigravity CLI (`agy --input-format stream-json --output-format stream-json`)
 /// builder harness adapter for `worker_id = "local"`.
 ///
@@ -100,8 +128,7 @@ fn agy_user_turn_json(content: &str) -> Value {
 ///   `AgentSettled` events plus verbatim `RawHarnessEmit` records.
 /// - Emulates follow-up queuing (and front-of-queue steer) inside Layer 2 (`ManagedRuntimeState::queued_follow_ups`),
 ///   never sending unsupported `control_request` frames to `agy` stdin.
-/// - Runs ephemeral read-only `agy -p --output-format json --mode plan --disable-slash-commands`
-///   for side consultations without disturbing the running managed thread.
+/// - Runs read-only side consultations in a separate plan-mode process using stream-json stdin.
 pub struct AgyLocalAdapter {
     worker_id: WorkerId,
     agy_binary: PathBuf,
@@ -205,8 +232,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             native_follow_up_queue: false,
             supports_mid_turn_steer: false,
             native_plan_stream: true,
-            side_thread_strategy:
-                "agy -p --output-format json --mode plan --disable-slash-commands".to_string(),
+            side_thread_strategy: format!("agy {}", SIDE_CONSULT_FLAGS.join(" ")),
             default_model: DEFAULT_AGY_MODEL.to_string(),
             persist_external_sessions: None,
         }
@@ -277,43 +303,22 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         if !ws_path.is_dir() {
             return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
         }
-        let (agy_model, agy_effort) = normalize_agy_model_and_effort(model);
-        let mut cmd = Command::new(&self.agy_binary);
-        cmd.arg("--input-format")
-            .arg("stream-json")
-            .arg("--output-format")
-            .arg("stream-json")
-            .arg("--mode")
-            .arg("plan")
-            .arg("--print-timeout")
-            .arg("50s")
-            .arg("--model")
-            .arg(&agy_model);
-        if let Some(ref effort) = agy_effort {
-            cmd.arg("--effort").arg(effort);
-        }
-        cmd.arg("--disable-slash-commands")
+        let mut child = side_consult_command(&self.agy_binary, model)
             .current_dir(&ws_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-
-        let mut child = cmd
             .spawn()
             .map_err(|e| WorkerError::Process(format!("failed to spawn agy side consultation: {e}")))?;
         let _pgid_guard = ProcessGroupKillGuard::new(child.id());
-        if let Some(mut stdin) = child.stdin.take() {
-            let mut turn_line = serde_json::to_string(&agy_user_turn_json(question))
-                .map_err(|e| WorkerError::Process(format!("failed encoding agy consultation turn: {e}")))?;
-            turn_line.push('\n');
-            let _ = stdin.write_all(turn_line.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| WorkerError::Process("agy consultation stdin unavailable".into()))?;
+        let mut turn = serde_json::to_vec(&agy_user_turn_json(question))?;
+        turn.push(b'\n');
+        stdin
+            .write_all(&turn)
+            .await
+            .map_err(|e| WorkerError::Process(format!("agy consultation stdin write failed: {e}")))?;
+        drop(stdin);
         let stdout_pipe = child
             .stdout
             .take()
@@ -2196,6 +2201,39 @@ fn extract_agy_step_items(params: Option<&Value>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_consult_streams_on_stdin_without_a_print_argument() {
+        let cmd = side_consult_command(Path::new("agy"), "custom-model");
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "plan",
+                "--print-timeout",
+                "50s",
+                "--disable-slash-commands",
+                "--model",
+                "custom-model",
+            ]
+        );
+    }
+
+    #[test]
+    fn side_consult_keeps_model_and_effort_separate_from_stream_flags() {
+        let cmd = side_consult_command(Path::new("agy"), "neon-low");
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(&args[..SIDE_CONSULT_FLAGS.len()], SIDE_CONSULT_FLAGS);
+        assert_eq!(
+            &args[SIDE_CONSULT_FLAGS.len()..],
+            ["--model", "gemini-4-neon-low", "--effort", "low"]
+        );
+    }
 
     #[test]
     fn parse_agy_usage_object_adds_separate_cache_read_tokens_without_double_counting() {

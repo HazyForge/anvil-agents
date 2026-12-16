@@ -295,9 +295,12 @@ with open(argv_log, "a") as f:
 
 # One-shot side consultation: `agy --input-format stream-json --output-format stream-json --mode plan ...`
 if "--mode" in sys.argv[1:] and "plan" in sys.argv[1:]:
-    for raw in sys.stdin:
-        if raw.strip():
-            break
+    turns = list(sys.stdin)
+    assert len(turns) == 1 and turns[0].endswith("\n")
+    assert json.loads(turns[0]) == {{
+        "event": "user",
+        "message": {{"content": "--model is a flag\nHow does WorkerRegistry route?"}}
+    }}
     print(json.dumps({{
         "event": "result",
         "result": {{
@@ -502,7 +505,11 @@ for raw in sys.stdin:
 
     // Side-thread read-only consultation works without disturbing managed session.
     let side_answer = adapter
-        .consult_side_thread(&binding, "neon-low", "How does WorkerRegistry route?")
+        .consult_side_thread(
+            &binding,
+            "neon-low",
+            "--model is a flag\nHow does WorkerRegistry route?",
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -559,11 +566,14 @@ for raw in sys.stdin:
     assert!(argv_lines[0].contains(&"--dangerously-skip-permissions".to_string()));
     assert!(argv_lines[0].contains(&"--disable-slash-commands".to_string()));
 
-    assert!(!argv_lines[1].contains(&"-p".to_string()));
-    assert!(argv_lines[1].contains(&"--input-format".to_string()));
-    assert!(argv_lines[1].contains(&"stream-json".to_string()));
-    assert!(argv_lines[1].contains(&"plan".to_string()));
-    assert!(argv_lines[1].contains(&"gemini-4-neon-low".to_string()));
+    assert_eq!(
+        format!("agy {}", argv_lines[1].join(" ")),
+        format!(
+            "{} --model gemini-4-neon-low --effort low",
+            adapter.capabilities().side_thread_strategy
+        )
+    );
+    assert!(!argv_lines[1].iter().any(|arg| matches!(arg.as_str(), "-p" | "--print")));
 
     assert!(argv_lines[2].contains(&"--conversation".to_string()));
     assert!(argv_lines[2].contains(&"agy-mock-conv-42".to_string()));
