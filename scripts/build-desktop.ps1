@@ -44,7 +44,7 @@ function Sync-Dir {
         [string[]]$ExcludeDirs = @()
     )
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
-    $args = @($Source, $Destination, "/MIR", "/FFT", "/NFL", "/NDL", "/NJH", "/NJS", "/NP")
+    $args = @($Source, $Destination, "/MIR", "/FFT", "/XJ", "/R:2", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/NP")
     if ($ExcludeDirs.Count -gt 0) {
         $args += "/XD"
         $args += $ExcludeDirs
