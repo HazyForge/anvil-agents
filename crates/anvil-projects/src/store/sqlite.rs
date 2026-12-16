@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use anvil_tools::ComposableContext;
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{ProjectError, Result};
 use crate::ports::ProjectStore;
@@ -283,7 +283,7 @@ impl SqliteProjectStore {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
         )
         .map_err(sqlite_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
@@ -603,7 +603,9 @@ impl ProjectStore for SqliteProjectStore {
     async fn upsert_lease_returning_displaced(&self, lease: &StackLease) -> Result<Vec<StackLease>> {
         let lease = lease.clone();
         self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             let exists: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM projects WHERE id = ?1",
@@ -810,7 +812,9 @@ impl ProjectStore for SqliteProjectStore {
     async fn upsert_lease_replicated(&self, lease: &StackLease) -> Result<()> {
         let lease = lease.clone();
         self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             let exists: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM projects WHERE id = ?1",
@@ -1331,7 +1335,9 @@ impl ProjectStore for SqliteProjectStore {
 
     async fn append_harness_event(&self, event: NewHarnessEvent) -> Result<HarnessEventRecord> {
         self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             let exists: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM projects WHERE id = ?1",
@@ -1434,7 +1440,9 @@ impl ProjectStore for SqliteProjectStore {
         }
         let records = records.to_vec();
         self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             {
                 let mut stmt = tx
                     .prepare(
@@ -1554,7 +1562,9 @@ impl ProjectStore for SqliteProjectStore {
     ) -> Result<WorkItem> {
         let pid = project_id.clone();
         self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             let default_agent: Option<String> = tx
                 .query_row(
                     "SELECT default_agent FROM projects WHERE id = ?1",
@@ -1684,7 +1694,9 @@ impl ProjectStore for SqliteProjectStore {
     async fn activate_next_work(&self, project_id: &ProjectId) -> Result<Option<WorkItem>> {
         let pid = project_id.clone();
         self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             let exists: Option<String> = tx
                 .query_row(
                     "SELECT id FROM projects WHERE id = ?1",
@@ -1801,10 +1813,13 @@ impl ProjectStore for SqliteProjectStore {
     async fn update_work_item(&self, item: &WorkItem) -> Result<()> {
         let item = item.clone();
         self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             let src_json = serde_json::to_string(&item.source_message_ids)?;
             let steer_json = serde_json::to_string(&item.steering_notes)?;
             let metadata_json = serde_json::to_string(&WorkItemMetadata::from_item(&item))?;
-            let changed = conn
+            let changed = tx
                 .execute(
                     "UPDATE work_items
                      SET title = ?3,
@@ -1846,10 +1861,12 @@ impl ProjectStore for SqliteProjectStore {
                     work_item_id: item.id.to_string(),
                 });
             }
-            let _ = conn.execute(
+            tx.execute(
                 "UPDATE projects SET stack_revision = stack_revision + 1, updated_at = ?2 WHERE id = ?1",
                 params![item.project_id.as_str(), format_ts(&Utc::now())],
-            );
+            )
+            .map_err(sqlite_err)?;
+            tx.commit().map_err(sqlite_err)?;
             Ok(())
         })
         .await
@@ -1891,7 +1908,9 @@ impl ProjectStore for SqliteProjectStore {
         let work_ids = work_ids.to_vec();
         let note = note.map(str::to_string);
         self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             let exists: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM projects WHERE id = ?1",
@@ -1943,6 +1962,13 @@ impl ProjectStore for SqliteProjectStore {
 
             // Check no conflicting active ReadWrite lease claims any target work item.
             if !work_ids.is_empty() {
+                if lease.access.is_read_only() {
+                    return Err(ProjectError::InvalidTransition(format!(
+                        "read-only lease '{}' cannot settle work item(s) to '{}'",
+                        lease.lease_id,
+                        target_status.as_str()
+                    )));
+                }
                 for wid in &work_ids {
                     if !lease.claimed_work_ids.is_empty() && !lease.claimed_work_ids.contains(wid) {
                         return Err(ProjectError::InvalidTransition(format!(
@@ -2017,6 +2043,13 @@ impl ProjectStore for SqliteProjectStore {
                         project_id: pid.to_string(),
                         work_item_id: wid.to_string(),
                     })?;
+                if !item.status.is_open() {
+                    return Err(ProjectError::InvalidTransition(format!(
+                        "work item '{wid}' is already terminal ('{}') and cannot be settled to '{}'",
+                        item.status.as_str(),
+                        target_status.as_str()
+                    )));
+                }
                 if let Some(tid) = check_tid
                     && let Some(ref assigned) = item.assigned_thread_id
                     && !assigned.trim().is_empty()
@@ -2139,7 +2172,9 @@ impl ProjectStore for SqliteProjectStore {
     async fn upsert_work_item(&self, item: &WorkItem) -> Result<()> {
         let item = item.clone();
         self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             let seq = item
                 .id
                 .as_str()

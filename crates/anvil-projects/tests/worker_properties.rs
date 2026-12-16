@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use anvil_projects::{
-    HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore, LocalGitLogReader, NewWorkItem,
-    NoopGitLogReader, Project, ProjectEvent, ProjectId, ProjectRegistry, PropertyState,
-    SqliteProjectStore, StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemStatus,
-    WorkerId, WorkspaceBinding,
+    HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore, LeaseAccess, LeaseState,
+    LocalGitLogReader, NewWorkItem, NoopGitLogReader, Project, ProjectEvent, ProjectId,
+    ProjectRegistry, PropertyState, SqliteProjectStore, StackLease, ThreadOwnership, ThreadStatus,
+    TrackedThread, WorkItemStatus, WorkerId, WorkspaceBinding,
 };
 
 #[tokio::test]
@@ -1075,4 +1075,185 @@ async fn builtin_agent_hall_profiles_seed_idempotently_and_legacy_trier_schedule
     assert!(!kept.builtin);
 
     let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn work_item_terminal_guards_readonly_lease_fencing_and_reopen_clear_assignment() {
+    let reg = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    let pid = ProjectId::new("lifecycle-guards");
+    reg.register_project(Project::new(pid.clone(), "Lifecycle Guards"))
+        .await
+        .unwrap();
+
+    // 1. Cancelled item cannot be resurrected via sync_work_status or overwritten by settle_work_for_lease.
+    let w1 = reg
+        .enqueue(&pid, NewWorkItem::new("Cancelled Task", "Should stay cancelled"))
+        .await
+        .unwrap();
+    reg.sync_work_status(&pid, &w1.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    let lease_rw = StackLease::new(
+        "lease-rw-1",
+        pid.clone(),
+        "thread-1",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        1,
+        vec![w1.id.clone()],
+    );
+    reg.upsert_lease(lease_rw.clone()).await.unwrap();
+    reg.cancel(&pid, Some(&w1.id), "operator cancelled")
+        .await
+        .unwrap();
+
+    assert!(
+        reg.sync_work_status(&pid, &w1.id, WorkItemStatus::Active, None)
+            .await
+            .is_err(),
+        "sync_work_status must refuse resurrecting a cancelled work item"
+    );
+    assert!(
+        reg.sync_work_status(&pid, &w1.id, WorkItemStatus::Completed, None)
+            .await
+            .is_err(),
+        "sync_work_status must refuse completing a cancelled work item"
+    );
+    assert!(
+        reg.settle_work_for_lease(
+            &pid,
+            &lease_rw.lease_id,
+            Some("thread-1"),
+            &[w1.id.clone()],
+            WorkItemStatus::Completed,
+            Some("late builder completion"),
+            Some(LeaseState::Released),
+        )
+        .await
+        .is_err(),
+        "settle_work_for_lease must reject settling an already-cancelled work item"
+    );
+    let w1_after = reg.get_work_item(&pid, &w1.id).await.unwrap().unwrap();
+    assert_eq!(w1_after.status, WorkItemStatus::Cancelled);
+
+    // 2. ReadOnly lease must not settle work items to Completed/Failed.
+    let w2 = reg
+        .enqueue(&pid, NewWorkItem::new("Readonly Guard", "Cannot settle via ro lease"))
+        .await
+        .unwrap();
+    reg.sync_work_status(&pid, &w2.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    let mut lease_ro = StackLease::new(
+        "lease-ro-1",
+        pid.clone(),
+        "thread-ro",
+        WorkerId::local(),
+        HarnessKind::Claude,
+        2,
+        vec![w2.id.clone()],
+    );
+    lease_ro.access = LeaseAccess::ReadOnly;
+    reg.upsert_lease(lease_ro.clone()).await.unwrap();
+    assert!(
+        reg.settle_work_for_lease(
+            &pid,
+            &lease_ro.lease_id,
+            Some("thread-ro"),
+            &[w2.id.clone()],
+            WorkItemStatus::Completed,
+            Some("audit finished"),
+            Some(LeaseState::Released),
+        )
+        .await
+        .is_err(),
+        "read-only lease must not settle work items to terminal status"
+    );
+    let w2_after = reg.get_work_item(&pid, &w2.id).await.unwrap().unwrap();
+    assert_eq!(w2_after.status, WorkItemStatus::Active);
+
+    // 3. reopen() clears stale assigned_thread_id/assigned_machine so a different thread can settle cleanly.
+    reg.update_work_assignment(
+        &pid,
+        &w2.id,
+        Some("worker-old".into()),
+        Some("thread-old".into()),
+        Some("codex".into()),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    reg.fail(&pid, &w2.id, "initial attempt failed")
+        .await
+        .unwrap();
+    let reopened = reg
+        .reopen(&pid, &w2.id, "retry on new thread", "operator")
+        .await
+        .unwrap();
+    assert_eq!(reopened.status, WorkItemStatus::Queued);
+    assert!(reopened.assigned_thread_id.is_none());
+    assert!(reopened.assigned_machine.is_none());
+    assert!(reopened.result_summary.is_none());
+
+    reg.sync_work_status(&pid, &w2.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    let lease_retry = StackLease::new(
+        "lease-retry-2",
+        pid.clone(),
+        "thread-new",
+        WorkerId::new("worker-new"),
+        HarnessKind::Agy,
+        5,
+        vec![w2.id.clone()],
+    );
+    reg.upsert_lease(lease_retry.clone()).await.unwrap();
+    let (settled, closed) = reg
+        .settle_work_for_lease(
+            &pid,
+            &lease_retry.lease_id,
+            Some("thread-new"),
+            &[w2.id.clone()],
+            WorkItemStatus::Completed,
+            Some("retry succeeded"),
+            Some(LeaseState::Released),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].status, WorkItemStatus::Completed);
+    assert_eq!(closed.state, LeaseState::Released);
+
+    // 4. Rolling Active -> Queued via sync_work_status also clears stale thread/machine assignment
+    // and atomically increments project stack_revision.
+    let rev_before = reg.get_project(&pid).await.unwrap().unwrap().stack_revision;
+    let w3 = reg
+        .enqueue(&pid, NewWorkItem::new("Rollback Task", "Will be requeued"))
+        .await
+        .unwrap();
+    reg.sync_work_status(&pid, &w3.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    reg.update_work_assignment(
+        &pid,
+        &w3.id,
+        Some("worker-x".into()),
+        Some("thread-x".into()),
+        None,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let requeued = reg
+        .sync_work_status(&pid, &w3.id, WorkItemStatus::Queued, Some("requeued".into()))
+        .await
+        .unwrap();
+    assert!(requeued.assigned_thread_id.is_none());
+    assert!(requeued.assigned_machine.is_none());
+    let rev_after = reg.get_project(&pid).await.unwrap().unwrap().stack_revision;
+    assert!(rev_after > rev_before);
 }

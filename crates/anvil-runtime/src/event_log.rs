@@ -144,11 +144,11 @@ impl DaemonStore {
     }
 
     fn init_conn(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "busy_timeout", 5000i64)
+            .map_err(sqlite_err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(sqlite_err)?;
         conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(sqlite_err)?;
-        conn.pragma_update(None, "busy_timeout", 5000i64)
             .map_err(sqlite_err)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS cluster_meta (
@@ -469,22 +469,24 @@ impl DaemonStore {
         f(&mut guard)
     }
 
+    fn head_cursor_on_conn(conn: &Connection) -> Result<EventCursor> {
+        let row: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT term, seq FROM daemon_events ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        Ok(match row {
+            Some((t, s)) => EventCursor::new(t.max(0) as u64, s.max(0) as u64),
+            None => EventCursor::ZERO,
+        })
+    }
+
     /// Return the latest persisted `(term, seq)` cursor in the durable event log.
     pub fn head_cursor(&self) -> Result<EventCursor> {
-        self.with_conn(|conn| {
-            let row: Option<(i64, i64)> = conn
-                .query_row(
-                    "SELECT term, seq FROM daemon_events ORDER BY seq DESC LIMIT 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-            Ok(match row {
-                Some((t, s)) => EventCursor::new(t.max(0) as u64, s.max(0) as u64),
-                None => EventCursor::ZERO,
-            })
-        })
+        self.with_conn(|conn| Self::head_cursor_on_conn(conn))
     }
 
     /// Count total persisted durable events in `daemon_events`.
@@ -731,8 +733,8 @@ impl DaemonStore {
         limit: usize,
     ) -> Result<EventsPageResult> {
         let cap = limit.clamp(1, 5000);
-        let head_cursor = self.head_cursor()?;
         self.with_conn(|conn| {
+            let head_cursor = Self::head_cursor_on_conn(conn)?;
             let mut where_clauses = vec!["seq > ?1".to_string()];
             let mut sql_params: Vec<rusqlite::types::Value> =
                 vec![rusqlite::types::Value::Integer(after_seq as i64)];
@@ -1038,8 +1040,8 @@ impl DaemonStore {
         limit: usize,
     ) -> Result<ChatTimelinePage> {
         let cap = limit.clamp(1, 200);
-        let head_cursor = self.head_cursor()?;
         self.with_conn(|conn| {
+            let head_cursor = Self::head_cursor_on_conn(conn)?;
             let fetch_limit = (cap + 1) as i64;
             let raw_rows: Vec<String> = if let Some(after) = after_seq {
                 let mut stmt = conn
@@ -3526,7 +3528,7 @@ impl DaemonStore {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT event_json FROM daemon_events
+                    "SELECT envelope_json FROM daemon_events
                      WHERE event_kind IN ('workspace_sync_conflict_detected', 'workspace_sync_conflict_resolved')
                      ORDER BY seq ASC",
                 )
@@ -3538,8 +3540,8 @@ impl DaemonStore {
                 std::collections::BTreeMap::new();
             for row in rows {
                 let raw = row.map_err(sqlite_err)?;
-                if let Ok(ev) = serde_json::from_str::<DaemonEvent>(&raw) {
-                    match ev {
+                if let Ok(env) = serde_json::from_str::<DaemonEventEnvelope>(&raw) {
+                    match env.event {
                         DaemonEvent::WorkspaceSyncConflictDetected { conflict } => {
                             open.insert(conflict.conflict_id.clone(), conflict);
                         }
@@ -5391,5 +5393,72 @@ mod quota_burn_tests {
             (post_reset - 6.0).abs() < 0.1,
             "expected 6.0%/h post-reset burn, got {post_reset}%/h"
         );
+    }
+
+    #[test]
+    fn rebuild_open_workspace_sync_conflicts_from_events_replays_envelope_json_accurately() {
+        use super::{DaemonEvent, DaemonStore, DateTime, NodeId};
+        let store = DaemonStore::open_in_memory().expect("in-memory daemon store");
+        let node = NodeId::new("node-a");
+        let t0 = Utc::now() - Duration::seconds(10);
+        let t1 = Utc::now();
+        let make_conflict = |id: &str, detected_at: DateTime<Utc>| anvil_protocol::WorkspaceSyncConflictDto {
+            conflict_id: id.to_string(),
+            project_id: "proj-sync".to_string(),
+            source_worker: "node-a".to_string(),
+            source_label: "Node A".to_string(),
+            source_path: "/repo/proj".to_string(),
+            target_worker: "node-b".to_string(),
+            target_label: "Node B".to_string(),
+            target_path: "/repo/proj".to_string(),
+            source_branch: Some("master".to_string()),
+            target_branch: Some("master".to_string()),
+            source_head: Some("aaa111".to_string()),
+            target_head: Some("bbb222".to_string()),
+            baseline_head: Some("000000".to_string()),
+            baseline_tree_oid: None,
+            source_tree_oid: None,
+            target_tree_oid: None,
+            reason: "diverged dirty working trees".to_string(),
+            destination_commits_ahead: 1,
+            files: Vec::new(),
+            detected_at,
+        };
+
+        store
+            .append_event(
+                1,
+                &node,
+                DaemonEvent::WorkspaceSyncConflictDetected {
+                    conflict: make_conflict("conf-1", t0),
+                },
+            )
+            .unwrap();
+        store
+            .append_event(
+                1,
+                &node,
+                DaemonEvent::WorkspaceSyncConflictDetected {
+                    conflict: make_conflict("conf-2", t1),
+                },
+            )
+            .unwrap();
+        store
+            .append_event(
+                1,
+                &node,
+                DaemonEvent::WorkspaceSyncConflictResolved {
+                    conflict_id: "conf-1".to_string(),
+                    project_id: "proj-sync".to_string(),
+                    resolution: anvil_protocol::WorkspaceSyncResolution::KeepDestination,
+                },
+            )
+            .unwrap();
+
+        let open = store
+            .rebuild_open_workspace_sync_conflicts_from_events()
+            .expect("rebuild must read envelope_json cleanly");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].conflict_id, "conf-2");
     }
 }

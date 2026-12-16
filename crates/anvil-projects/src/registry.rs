@@ -1003,6 +1003,14 @@ impl ProjectRegistry {
     ) -> Result<WorkItem> {
         let mut item = self.require_item(project_id, id).await?;
         let prev = item.status;
+        if prev.is_terminal() && prev != target_status {
+            return Err(ProjectError::InvalidTransition(format!(
+                "cannot transition terminal work item {} from '{}' to '{}' via sync_work_status; use reopen() first",
+                item.id,
+                prev.as_str(),
+                target_status.as_str()
+            )));
+        }
         let now = Utc::now();
         item.status = target_status;
         item.updated_at = now;
@@ -1091,6 +1099,8 @@ impl ProjectRegistry {
                 {
                     item.progress_note = Some(p.clone());
                 }
+                item.assigned_machine = None;
+                item.assigned_thread_id = None;
                 item.push_lifecycle(
                     "amended",
                     "project_manager",
@@ -1509,6 +1519,9 @@ impl ProjectRegistry {
         item.review_status = WorkReviewStatus::Reopened;
         item.reopen_count = item.reopen_count.saturating_add(1);
         item.last_reopen_reason = Some(reason.clone());
+        item.assigned_machine = None;
+        item.assigned_thread_id = None;
+        item.result_summary = None;
         let note = SteeringNote::new(format!("[REOPENED] {reason}"), Vec::new());
         item.steering_notes.push(note);
         item.updated_at = Utc::now();
