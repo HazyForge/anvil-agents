@@ -36,6 +36,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::peer_update::PeerUpdateManager;
 use crate::remote_ops::{run_follower_ops_event_relay, stream_ops_code_over_peer_ws};
 use crate::remote_worker::{PeerWorkerEventRelay, RemotePeerWorkerAdapter};
 
@@ -62,11 +63,13 @@ pub struct PeerMeshManager {
     /// heartbeats/votes), used as a resilient fallback when a peer's advertised hostname does not
     /// resolve in this node's network environment (such as a private LAN DNS name inside WSL).
     reachable_peer_addrs: Arc<Mutex<HashMap<String, String>>>,
+    updater: PeerUpdateManager,
 }
 
 impl PeerMeshManager {
     pub fn new(
         runtime: AnvilRuntime,
+        updater: PeerUpdateManager,
         cluster_token: Option<String>,
         heartbeat_interval: Duration,
         election_timeout: Duration,
@@ -90,7 +93,12 @@ impl PeerMeshManager {
             missed_heartbeats: Arc::new(Mutex::new(HashMap::new())),
             remote_worker_relays: Arc::new(Mutex::new(HashMap::new())),
             reachable_peer_addrs: Arc::new(Mutex::new(HashMap::new())),
+            updater,
         }
+    }
+
+    pub fn updater(&self) -> &PeerUpdateManager {
+        &self.updater
     }
 
     /// Record a verified directly reachable base URL for `node_id`.
@@ -233,6 +241,12 @@ impl PeerMeshManager {
         caller_scopes: &[anvil_protocol::AuthScope],
         caller_device_id: Option<&str>,
     ) -> DaemonWireFrame {
+        if let Some(handled) = self
+            .try_handle_cluster_update_frame(&frame, caller_scopes, caller_device_id, true)
+            .await
+        {
+            return handled;
+        }
         let is_reconcile = matches!(
             frame.request,
             ClientRequest::ReconcileCluster {
@@ -291,6 +305,128 @@ impl PeerMeshManager {
         }
 
         resp
+    }
+
+    /// Execute a request forwarded from a Follower via `/v1/peer/forward` without re-forwarding.
+    pub async fn execute_forwarded_request_with_scopes(
+        &self,
+        frame: ClientRequestFrame,
+        caller_scopes: &[anvil_protocol::AuthScope],
+        caller_device_id: Option<&str>,
+    ) -> DaemonWireFrame {
+        if let Some(handled) = self
+            .try_handle_cluster_update_frame(&frame, caller_scopes, caller_device_id, false)
+            .await
+        {
+            return handled;
+        }
+        self.runtime
+            .execute_request_with_scopes(frame, caller_scopes, caller_device_id)
+            .await
+    }
+
+    async fn try_handle_cluster_update_frame(
+        &self,
+        frame: &ClientRequestFrame,
+        caller_scopes: &[anvil_protocol::AuthScope],
+        caller_device_id: Option<&str>,
+        allow_forward: bool,
+    ) -> Option<DaemonWireFrame> {
+        let required_scope = match &frame.request {
+            ClientRequest::GetClusterUpdateStatus => anvil_protocol::AuthScope::View,
+            ClientRequest::UpdateClusterUpdatePolicy { .. }
+            | ClientRequest::TriggerClusterUpdateRollout { .. }
+            | ClientRequest::RollbackPeerUpdate { .. } => anvil_protocol::AuthScope::Admin,
+            _ => return None,
+        };
+        let authorized = caller_scopes.contains(&anvil_protocol::AuthScope::Admin)
+            || caller_scopes.contains(&required_scope);
+        if !authorized {
+            return Some(DaemonWireFrame::err(
+                frame.request_id.clone(),
+                WireError::new(
+                    WireErrorCode::Unauthorized,
+                    format!(
+                        "missing required scope `{}` for cluster update operation",
+                        required_scope.as_str()
+                    ),
+                ),
+            ));
+        }
+
+        if !self.runtime.leadership().is_leader() {
+            let leader_addr = self.runtime.leadership().leader_addr();
+            if allow_forward
+                && let Some(ref addr) = leader_addr
+            {
+                return Some(
+                    match self
+                        .forward_to_leader(addr, frame.clone(), caller_scopes, caller_device_id)
+                        .await
+                    {
+                        Ok(forwarded) => forwarded,
+                        Err(err) => DaemonWireFrame::err(
+                            frame.request_id.clone(),
+                            WireError::not_leader(
+                                Some(addr.clone()),
+                                format!("failed forwarding cluster update request to leader {addr}: {err}"),
+                            ),
+                        ),
+                    },
+                );
+            }
+            return Some(DaemonWireFrame::err(
+                frame.request_id.clone(),
+                WireError::not_leader(leader_addr, "no elected leader available for cluster update"),
+            ));
+        }
+
+        let resp = match &frame.request {
+            ClientRequest::GetClusterUpdateStatus => DaemonWireFrame::ok(
+                frame.request_id.clone(),
+                anvil_protocol::ClientResponsePayload::ClusterUpdateStatus(
+                    self.updater.cluster_update_status().await,
+                ),
+            ),
+            ClientRequest::UpdateClusterUpdatePolicy { patch } => {
+                match self.updater.update_policy(patch.clone()) {
+                    Ok(policy) => DaemonWireFrame::ok(
+                        frame.request_id.clone(),
+                        anvil_protocol::ClientResponsePayload::ClusterUpdatePolicy(policy),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        frame.request_id.clone(),
+                        WireError::new(WireErrorCode::Internal, err),
+                    ),
+                }
+            }
+            ClientRequest::TriggerClusterUpdateRollout { request } => {
+                match self.updater.trigger_rollout(request.clone()).await {
+                    Ok(res) => DaemonWireFrame::ok(
+                        frame.request_id.clone(),
+                        anvil_protocol::ClientResponsePayload::ClusterUpdateRollout(res),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        frame.request_id.clone(),
+                        WireError::new(WireErrorCode::Internal, err),
+                    ),
+                }
+            }
+            ClientRequest::RollbackPeerUpdate { request } => {
+                match self.updater.trigger_peer_rollback(request.clone()).await {
+                    Ok(res) => DaemonWireFrame::ok(
+                        frame.request_id.clone(),
+                        anvil_protocol::ClientResponsePayload::ClusterUpdateRollback(res),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        frame.request_id.clone(),
+                        WireError::new(WireErrorCode::Internal, err),
+                    ),
+                }
+            }
+            _ => return None,
+        };
+        Some(resp)
     }
 
     async fn forward_to_leader(
@@ -480,6 +616,21 @@ impl PeerMeshManager {
             }));
         }
 
+        // 5. Leader drain-safe automatic peer rollout loop (rolls strictly newer staged builds
+        //    one peer at a time whenever `auto_update_enabled` is true).
+        {
+            let mgr = self.clone();
+            tasks.push(tokio::spawn(async move {
+                // Initial brief grace period so peers finish initial heartbeat exchange first.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let mut interval = tokio::time::interval(Duration::from_secs(8));
+                loop {
+                    interval.tick().await;
+                    mgr.updater.auto_rollout_tick().await;
+                }
+            }));
+        }
+
         tasks
     }
 
@@ -523,6 +674,7 @@ impl PeerMeshManager {
             harnesses: leadership.self_harnesses(),
             mesh_provider: Some(self.runtime.mesh().provider_kind()),
             platform: leadership.self_platform(),
+            build: Some(self.updater.self_build()),
         };
         let mut discovered_leaders = Vec::new();
         for addr in peers {
@@ -554,13 +706,20 @@ impl PeerMeshManager {
         let head = self.runtime.head_cursor();
         let mesh_provider = Some(self.runtime.mesh().provider_kind());
         let state_epoch = self.runtime.state_epoch();
-        let Some(hb_req) = self
+        let Some(mut hb_req) = self
             .runtime
             .leadership()
             .build_heartbeat_request(head, mesh_provider, state_epoch)
         else {
             return;
         };
+        hb_req.staged_releases = self
+            .updater
+            .staged_releases_with_paths()
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
+        hb_req.auto_update_enabled = Some(self.updater.policy().auto_update_enabled);
 
         let mut futs = Vec::with_capacity(peers.len());
         for addr in peers {

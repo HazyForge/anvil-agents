@@ -31,6 +31,11 @@ use crate::peer::{
     WorkspaceSyncConflictDto, WorkspaceSyncResolution,
 };
 use crate::profiles::{ProfileCatalogDto, ProfileSeedMode, RuntimeProfileDto, RuntimeSnapshotDto};
+use crate::update::{
+    ClusterUpdatePolicy, ClusterUpdatePolicyPatch, ClusterUpdateRollbackRequest,
+    ClusterUpdateRollbackResponse, ClusterUpdateRolloutRequest, ClusterUpdateRolloutResponse,
+    ClusterUpdateStatusDto, NodeBuildInfo,
+};
 use crate::workbench::{
     BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto, CheckpointResumeResultDto,
     ClusterCapacityReportDto, ContextCompositionReportDto, ExecutionCheckpointDto,
@@ -113,6 +118,8 @@ pub struct DaemonHealthDto {
     pub cluster_health: ClusterHealthState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auth_scopes: Vec<AuthScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<NodeBuildInfo>,
 }
 
 /// Summary of one per-node workspace replica of a project.
@@ -1070,6 +1077,21 @@ pub enum ClientRequest {
         #[serde(default)]
         switch_immediately: bool,
     },
+    /// Inspect fleet-wide daemon build versions, staged releases, and auto-update rollout state.
+    GetClusterUpdateStatus,
+    /// Update cluster-wide automatic drain-safe peer rollout policy.
+    UpdateClusterUpdatePolicy {
+        patch: ClusterUpdatePolicyPatch,
+    },
+    /// Remotely trigger a drain-safe rolling update for outdated peers (or one specific peer).
+    TriggerClusterUpdateRollout {
+        #[serde(default)]
+        request: ClusterUpdateRolloutRequest,
+    },
+    /// Remotely roll back a peer daemon to its verified `.prev` binary.
+    RollbackPeerUpdate {
+        request: ClusterUpdateRollbackRequest,
+    },
 }
 
 fn default_timeline_limit() -> usize {
@@ -1230,6 +1252,10 @@ pub enum ClientResponsePayload {
     },
     ClusterCapacityReport(ClusterCapacityReportDto),
     HistoricalBranch(HistoricalBranchResultDto),
+    ClusterUpdateStatus(ClusterUpdateStatusDto),
+    ClusterUpdatePolicy(ClusterUpdatePolicy),
+    ClusterUpdateRollout(ClusterUpdateRolloutResponse),
+    ClusterUpdateRollback(ClusterUpdateRollbackResponse),
 }
 
 /// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.

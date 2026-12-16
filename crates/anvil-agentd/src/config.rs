@@ -77,6 +77,8 @@ pub struct DaemonConfig {
     pub sandbox: bool,
     pub sandbox_root: Option<PathBuf>,
     pub enable_live_llm: bool,
+    pub disable_self_update: bool,
+    pub update_overrides: Option<crate::peer_update::PeerUpdateOverrides>,
 }
 
 impl Default for DaemonConfig {
@@ -133,6 +135,15 @@ impl Default for DaemonConfig {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
             enable_live_llm: true,
+            disable_self_update: std::env::var("ANVIL_DISABLE_SELF_UPDATE")
+                .ok()
+                .is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                }),
+            update_overrides: None,
         }
     }
 }

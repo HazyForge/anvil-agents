@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use crate::config::{DEFAULT_HTTP_PORT, DaemonConfig};
 use crate::http::{HttpState, build_http_router};
 use crate::peer_mesh::PeerMeshManager;
+use crate::peer_update::PeerUpdateManager;
 use crate::uds::spawn_uds_server;
 
 pub struct DaemonServer;
@@ -86,8 +87,26 @@ impl DaemonServer {
             .await
             .map_err(|e| format!("start anvil-runtime: {e}"))?;
 
+        let local_health_url = bound_http_addr.map(|a| {
+            let ip = if a.ip().is_unspecified() {
+                IpAddr::from([127, 0, 0, 1])
+            } else {
+                a.ip()
+            };
+            format!("http://{ip}:{}/v1/health", a.port())
+        });
+        let updater = PeerUpdateManager::new_with_overrides(
+            runtime.clone(),
+            config.cluster_token.clone(),
+            config.data_dir.clone(),
+            local_health_url,
+            config.disable_self_update,
+            config.update_overrides.clone().unwrap_or_default(),
+        );
+
         let mesh = PeerMeshManager::new(
             runtime.clone(),
+            updater.clone(),
             config.cluster_token.clone(),
             config.heartbeat_interval,
             config.election_timeout,
@@ -143,6 +162,9 @@ impl DaemonServer {
             }
             let _ = std::fs::write(pid_path, format!("{}\n", std::process::id()));
         }
+
+        // Mark any in-flight self-update verified now that HTTP/UDS/runtime started cleanly!
+        updater.mark_verified_on_boot();
 
         Ok(RunningDaemon {
             runtime,

@@ -14,6 +14,7 @@ pub mod node;
 pub mod ops;
 pub mod peer;
 pub mod profiles;
+pub mod update;
 pub mod wire;
 pub mod workbench;
 
@@ -83,6 +84,13 @@ pub use peer::{
 pub use profiles::{
     BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, ProfileCatalogDto,
     ProfileSeedMode, ProfileStateSummary, RuntimeProfileDto, RuntimeSnapshotDto,
+};
+pub use update::{
+    ClusterReleaseManifest, ClusterUpdatePolicy, ClusterUpdatePolicyPatch,
+    ClusterUpdateRollbackRequest, ClusterUpdateRollbackResponse, ClusterUpdateRolloutRequest,
+    ClusterUpdateRolloutResponse, ClusterUpdateStatusDto, NodeBuildInfo, PeerUpdateApplyRequest,
+    PeerUpdateApplyResponse, PeerUpdateNodeStatus, PeerUpdateRollbackRequest,
+    PeerUpdateRollbackResponse, PeerUpdateStateKind, PeerUpdateSummaryDto, StagedReleaseDescriptor,
 };
 pub use wire::{
     ClientRequest, ClientRequestFrame, ClientResponsePayload, DaemonHealthDto, DaemonWireFrame,

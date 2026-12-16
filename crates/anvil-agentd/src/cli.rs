@@ -37,6 +37,11 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
             print_help();
             Ok(())
         }
+        "-V" | "--version" | "version" => {
+            println!("{}", crate::peer_update::format_version_banner());
+            Ok(())
+        }
+        "internal-update-watchdog" => cmd_internal_update_watchdog(rest).await,
         "run" => cmd_run(rest).await,
         "start" => cmd_start(rest).await,
         "stop" => cmd_stop(rest).await,
@@ -58,6 +63,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "quotas" | "quota" => cmd_quotas(rest).await,
         "resources" | "res" => cmd_resources(rest).await,
         "cluster" => cmd_cluster(rest).await,
+        "update" | "updates" => cmd_update(rest).await,
         "pair" => cmd_pair(rest).await,
         "devices" => cmd_devices(rest).await,
         "systemd-unit" => cmd_systemd_unit(rest),
@@ -136,6 +142,9 @@ fn print_subcommand_help(cmd: &str, sub: Option<&str>) {
         ("devices", _) => println!(
             "Usage:\n  anvil-agentd devices [list | revoke <device-id>] [conn-opts]"
         ),
+        ("update" | "updates", _) => println!(
+            "Usage:\n  anvil-agentd update <status|rollout|rollback|policy|stage> [options] [conn-opts]\n  anvil-agentd update status [--json] [conn-opts]\n  anvil-agentd update rollout [--node HOST] [--force] [--allow-downgrade] [conn-opts]\n  anvil-agentd update rollback --node HOST [--force] [conn-opts]\n  anvil-agentd update policy [--auto on|off] [--drain-timeout SECS] [--verify-timeout SECS] [--cooldown SECS] [conn-opts]\n  anvil-agentd update stage <BINARY_PATH> --target <TRIPLE> [--data-dir PATH] [--version V] [--git-sha SHA]"
+        ),
         _ => print_help(),
     }
 }
@@ -179,6 +188,9 @@ MESSAGE & CLIENT COMMANDS:
   ops <run|watch|cancel|policy> [options]
                             Run & stream scripts across local/peer/all cluster nodes from one location
   cluster [conn-opts]       Inspect elected leader, peers, and NetBird/Tailscale mesh status
+  update <status|rollout|rollback|policy|stage> [options]
+                            Inspect & orchestrate drain-safe automatic peer binary updates
+  --version                 Print compile-time version, Git SHA, target triple, and build epoch
 
 AUTH & PAIRING COMMANDS:
   pair --label NAME [--surface mobile] [--ttl 300]
@@ -373,6 +385,9 @@ fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
             "--no-llm" => {
                 cfg.enable_live_llm = false;
             }
+            "--disable-auto-update" | "--disable-self-update" => {
+                cfg.disable_self_update = true;
+            }
             other => {
                 return Err(format!("unrecognized daemon option '{other}'"));
             }
@@ -433,7 +448,17 @@ fn build_client_from_args(args: &[String]) -> Result<(DaemonClient, Vec<String>)
 
 async fn cmd_run(args: Vec<String>) -> Result<(), String> {
     let cfg = parse_daemon_config(&args)?;
-    let daemon = DaemonServer::start(cfg).await?;
+    let data_dir_for_updates = cfg.data_dir.clone();
+    // Run crash-loop rollback guard & read-only trampoline handoff BEFORE binding sockets or DBs.
+    crate::peer_update::startup_update_guard(data_dir_for_updates.as_deref());
+
+    let daemon = match DaemonServer::start(cfg).await {
+        Ok(d) => d,
+        Err(err) => {
+            crate::peer_update::rollback_on_startup_error(data_dir_for_updates.as_deref(), &err);
+            return Err(err);
+        }
+    };
     let health = daemon.runtime.health().await;
 
     println!(
@@ -443,6 +468,9 @@ async fn cmd_run(args: Vec<String>) -> Result<(), String> {
         health.role.as_str(),
         health.role.term()
     );
+    if let Some(ref b) = health.build {
+        println!("  build: {} [{}]", b.short_label(), b.target_triple);
+    }
     if let Some(ref sock) = daemon.socket_path {
         println!("  uds:  {}", sock.display());
     }
@@ -461,9 +489,20 @@ async fn cmd_run(args: Vec<String>) -> Result<(), String> {
         health.llm_provider, health.llm_model, health.llm_configured
     );
 
-    wait_for_shutdown_signal().await;
-    println!("anvil-agentd shutting down gracefully...");
+    let updater_for_restart = daemon.mesh.updater().clone();
+    let restart_action = tokio::select! {
+        _ = wait_for_shutdown_signal() => None,
+        action = updater_for_restart.wait_for_restart_request() => Some(action),
+    };
+    if restart_action.is_some() {
+        println!("anvil-agentd shutting down gracefully for self-update restart...");
+    } else {
+        println!("anvil-agentd shutting down gracefully...");
+    }
     daemon.shutdown().await;
+    if let Some(action) = restart_action {
+        crate::peer_update::spawn_watchdog_and_reexec(&action, data_dir_for_updates.as_deref())?;
+    }
     Ok(())
 }
 
@@ -576,6 +615,9 @@ async fn cmd_status(args: Vec<String>) -> Result<(), String> {
     let (client, _) = build_client_from_args(&args)?;
     let h = client.health().await?;
     println!("service:  {} (protocol v{})", h.service, h.protocol_version);
+    if let Some(ref b) = h.build {
+        println!("build:    {} [{}]", b.short_label(), b.target_triple);
+    }
     println!("node:     {} ({})", h.node.node_id, h.node.label);
     println!("role:     {} (term={})", h.role.as_str(), h.role.term());
     println!("cursor:   {}", h.head_cursor);
@@ -4181,6 +4223,363 @@ async fn cmd_drive(args: Vec<String>) -> Result<(), String> {
             .unwrap_or_else(|| format!("drive operation failed ({})", resp.outcome)));
     }
     Ok(())
+}
+
+async fn cmd_internal_update_watchdog(args: Vec<String>) -> Result<(), String> {
+    let mut pid: Option<u32> = None;
+    let mut state_file: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut timeout_secs: u64 = 25;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pid" => {
+                i += 1;
+                pid = Some(
+                    args.get(i)
+                        .ok_or("--pid requires a value")?
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid --pid: {e}"))?,
+                );
+            }
+            "--state-file" => {
+                i += 1;
+                state_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--state-file requires a value")?,
+                ));
+            }
+            "--data-dir" => {
+                i += 1;
+                data_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--data-dir requires a value")?,
+                ));
+            }
+            "--timeout" => {
+                i += 1;
+                timeout_secs = args
+                    .get(i)
+                    .ok_or("--timeout requires a value")?
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --timeout: {e}"))?;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let pid = pid.ok_or("internal-update-watchdog requires --pid")?;
+    let state_file = state_file.ok_or("internal-update-watchdog requires --state-file")?;
+    crate::peer_update::run_internal_update_watchdog(pid, state_file, data_dir, timeout_secs).await
+}
+
+async fn cmd_update(args: Vec<String>) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let sub_args = if args.is_empty() {
+        &[][..]
+    } else {
+        &args[1..]
+    };
+
+    if sub == "stage" {
+        let mut src_bin: Option<PathBuf> = None;
+        let mut target: Option<String> = None;
+        let mut data_dir: Option<PathBuf> = None;
+        let mut version: Option<String> = None;
+        let mut git_sha: Option<String> = None;
+        let mut i = 0;
+        while i < sub_args.len() {
+            match sub_args[i].as_str() {
+                "--target" => {
+                    i += 1;
+                    target = Some(sub_args.get(i).ok_or("--target requires a value")?.clone());
+                }
+                "--data-dir" => {
+                    i += 1;
+                    data_dir = Some(PathBuf::from(
+                        sub_args.get(i).ok_or("--data-dir requires a value")?,
+                    ));
+                }
+                "--version" => {
+                    i += 1;
+                    version = Some(sub_args.get(i).ok_or("--version requires a value")?.clone());
+                }
+                "--git-sha" => {
+                    i += 1;
+                    git_sha = Some(sub_args.get(i).ok_or("--git-sha requires a value")?.clone());
+                }
+                val if !val.starts_with('-') && src_bin.is_none() => {
+                    src_bin = Some(PathBuf::from(val));
+                }
+                other => return Err(format!("unrecognized `update stage` option '{other}'")),
+            }
+            i += 1;
+        }
+        let src_bin = src_bin.ok_or("usage: anvil-agentd update stage <BINARY_PATH> --target <TRIPLE>")?;
+        let target = target.unwrap_or_else(|| crate::peer_update::BUILD_TARGET_TRIPLE.to_string());
+        let dd = data_dir.unwrap_or_else(default_data_dir);
+        let (sha256, size_bytes) = crate::peer_update::hash_file_sha256(&src_bin)?;
+        let target_dir = dd.join("staged-releases").join(&target);
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("create {}: {e}", target_dir.display()))?;
+        let dst = target_dir.join("anvil-agentd");
+        let tmp = target_dir.join(format!("anvil-agentd.tmp.{}", std::process::id()));
+        std::fs::copy(&src_bin, &tmp).map_err(|e| format!("copy staged binary: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        }
+        std::fs::rename(&tmp, &dst).map_err(|e| format!("install staged binary: {e}"))?;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let meta = crate::peer_update::StagedReleaseMetadataFile {
+            version: version.unwrap_or_else(|| crate::peer_update::BUILD_VERSION.to_string()),
+            git_sha: git_sha.unwrap_or_else(|| crate::peer_update::BUILD_GIT_SHA.to_string()),
+            git_dirty: false,
+            built_at_epoch_secs: now_secs,
+            binary_sha256: Some(sha256.clone()),
+        };
+        std::fs::write(
+            target_dir.join("release.json"),
+            serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        )
+        .map_err(|e| format!("write release.json: {e}"))?;
+        println!(
+            "staged {} ({} bytes, sha256={}) for target {} in {}",
+            src_bin.display(),
+            size_bytes,
+            &sha256[..sha256.len().min(12)],
+            target,
+            dst.display()
+        );
+        return Ok(());
+    }
+
+    let (client, rest) = build_client_from_args(sub_args)?;
+    match sub {
+        "status" => {
+            let as_json = rest.iter().any(|a| a == "--json");
+            let status = client.cluster_update_status().await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".into())
+                );
+                return Ok(());
+            }
+            println!(
+                "Leader:      {} ({})  {}",
+                status.leader_label,
+                status.leader_id,
+                status.leader_build.short_label()
+            );
+            println!(
+                "Auto-update: {} (drain={}s, verify={}s, max_concurrent={}, cooldown={}s)",
+                if status.policy.auto_update_enabled {
+                    "ON (drain-safe rolling)"
+                } else {
+                    "OFF"
+                },
+                status.policy.drain_timeout_secs,
+                status.policy.health_verify_timeout_secs,
+                status.policy.max_concurrent_peers,
+                status.policy.cooldown_after_failure_secs
+            );
+            println!("Staged:      {} target(s)", status.staged_releases.len());
+            for rel in &status.staged_releases {
+                println!(
+                    "  - {:26} {}  ({:.1} MiB, source={})",
+                    rel.target_triple,
+                    rel.short_label(),
+                    rel.size_bytes as f64 / (1024.0 * 1024.0),
+                    rel.source
+                );
+            }
+            if status.peers.is_empty() {
+                println!("Peers:       (none)");
+            } else {
+                println!(
+                    "Peers:       {} total, {} outdated",
+                    status.peers.len(),
+                    status.outdated_peer_count
+                );
+                for p in &status.peers {
+                    let build_str = p
+                        .current_build
+                        .as_ref()
+                        .map(|b| b.short_label())
+                        .unwrap_or_else(|| "(pre-update binary)".to_string());
+                    let state_str = p
+                        .update_status
+                        .as_ref()
+                        .map(|s| {
+                            if s.draining_for_update {
+                                format!("draining(builders={})", s.active_builders)
+                            } else {
+                                s.state.as_str().to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let tag = if !p.online {
+                        "OFFLINE"
+                    } else if p.up_to_date {
+                        "UP-TO-DATE"
+                    } else if p.update_available {
+                        "UPDATE-AVAIL"
+                    } else if p.staged_release.is_some() {
+                        "NEWER-BUILD"
+                    } else {
+                        "NO-ARTIFACT"
+                    };
+                    let rb = if p.update_status.as_ref().is_some_and(|s| s.can_rollback) {
+                        " [.prev ready]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "  - {:14} [{:12}] {:28} state={:<14}{}",
+                        p.label, tag, build_str, state_str, rb
+                    );
+                    if let Some(ref res) = p.last_result {
+                        println!("      last: {res}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        "rollout" | "apply" => {
+            let mut node_id: Option<String> = None;
+            let mut force = false;
+            let mut allow_downgrade = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--node" => {
+                        i += 1;
+                        node_id = Some(rest.get(i).ok_or("--node requires a value")?.clone());
+                    }
+                    "--force" => force = true,
+                    "--allow-downgrade" => allow_downgrade = true,
+                    other => return Err(format!("unrecognized `update rollout` option '{other}'")),
+                }
+                i += 1;
+            }
+            let res = client
+                .trigger_cluster_update_rollout(anvil_protocol::ClusterUpdateRolloutRequest {
+                    node_id,
+                    force,
+                    allow_downgrade,
+                })
+                .await?;
+            println!("{}", res.message);
+            for s in &res.skipped {
+                println!("  skipped: {s}");
+            }
+            Ok(())
+        }
+        "rollback" => {
+            let mut node_id: Option<String> = None;
+            let mut force = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--node" => {
+                        i += 1;
+                        node_id = Some(rest.get(i).ok_or("--node requires a value")?.clone());
+                    }
+                    "--force" => force = true,
+                    val if !val.starts_with('-') && node_id.is_none() => {
+                        node_id = Some(val.to_string());
+                    }
+                    other => return Err(format!("unrecognized `update rollback` option '{other}'")),
+                }
+                i += 1;
+            }
+            let node_id = node_id
+                .ok_or("usage: anvil-agentd update rollback --node <HOST_OR_NODE_ID> [--force]")?;
+            let res = client
+                .rollback_peer_update(anvil_protocol::ClusterUpdateRollbackRequest {
+                    node_id,
+                    force,
+                })
+                .await?;
+            println!("rollback [{}]: {} ({})", res.node_id, res.status, res.detail);
+            Ok(())
+        }
+        "policy" => {
+            let mut patch = anvil_protocol::ClusterUpdatePolicyPatch::default();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--auto" => {
+                        i += 1;
+                        let v = rest.get(i).ok_or("--auto requires on|off")?.to_ascii_lowercase();
+                        patch.auto_update_enabled = match v.as_str() {
+                            "on" | "true" | "1" | "yes" => Some(true),
+                            "off" | "false" | "0" | "no" => Some(false),
+                            _ => return Err(format!("invalid --auto '{v}' (use on|off)")),
+                        };
+                    }
+                    "--drain-timeout" => {
+                        i += 1;
+                        patch.drain_timeout_secs = Some(
+                            rest.get(i)
+                                .ok_or("--drain-timeout requires seconds")?
+                                .parse::<u64>()
+                                .map_err(|e| format!("invalid --drain-timeout: {e}"))?,
+                        );
+                    }
+                    "--verify-timeout" => {
+                        i += 1;
+                        patch.health_verify_timeout_secs = Some(
+                            rest.get(i)
+                                .ok_or("--verify-timeout requires seconds")?
+                                .parse::<u64>()
+                                .map_err(|e| format!("invalid --verify-timeout: {e}"))?,
+                        );
+                    }
+                    "--cooldown" => {
+                        i += 1;
+                        patch.cooldown_after_failure_secs = Some(
+                            rest.get(i)
+                                .ok_or("--cooldown requires seconds")?
+                                .parse::<u64>()
+                                .map_err(|e| format!("invalid --cooldown: {e}"))?,
+                        );
+                    }
+                    "--allow-downgrade" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or("--allow-downgrade requires on|off")?
+                            .to_ascii_lowercase();
+                        patch.allow_downgrade = match v.as_str() {
+                            "on" | "true" | "1" => Some(true),
+                            "off" | "false" | "0" => Some(false),
+                            _ => return Err(format!("invalid --allow-downgrade '{v}' (use on|off)")),
+                        };
+                    }
+                    other => return Err(format!("unrecognized `update policy` option '{other}'")),
+                }
+                i += 1;
+            }
+            let saved = client.update_cluster_update_policy(patch).await?;
+            println!(
+                "update policy saved: auto={} drain={}s verify={}s max_concurrent={} cooldown={}s allow_downgrade={}",
+                saved.auto_update_enabled,
+                saved.drain_timeout_secs,
+                saved.health_verify_timeout_secs,
+                saved.max_concurrent_peers,
+                saved.cooldown_after_failure_secs,
+                saved.allow_downgrade
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `update` subcommand '{other}' (expected status|rollout|rollback|policy|stage)"
+        )),
+    }
 }
 
 async fn wait_for_shutdown_signal() {

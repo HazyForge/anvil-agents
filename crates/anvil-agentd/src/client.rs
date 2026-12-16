@@ -2875,6 +2875,86 @@ impl DaemonClient {
         }
     }
 
+    pub async fn cluster_update_status(
+        &self,
+    ) -> Result<anvil_protocol::ClusterUpdateStatusDto, String> {
+        match self.call(ClientRequest::GetClusterUpdateStatus, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ClusterUpdateStatus(status)),
+                ..
+            } => Ok(status),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected cluster_update_status response: {other:?}")),
+        }
+    }
+
+    pub async fn update_cluster_update_policy(
+        &self,
+        patch: anvil_protocol::ClusterUpdatePolicyPatch,
+    ) -> Result<anvil_protocol::ClusterUpdatePolicy, String> {
+        match self
+            .call(ClientRequest::UpdateClusterUpdatePolicy { patch }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ClusterUpdatePolicy(policy)),
+                ..
+            } => Ok(policy),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!(
+                "unexpected update_cluster_update_policy response: {other:?}"
+            )),
+        }
+    }
+
+    pub async fn trigger_cluster_update_rollout(
+        &self,
+        request: anvil_protocol::ClusterUpdateRolloutRequest,
+    ) -> Result<anvil_protocol::ClusterUpdateRolloutResponse, String> {
+        match self
+            .call(ClientRequest::TriggerClusterUpdateRollout { request }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ClusterUpdateRollout(res)),
+                ..
+            } => Ok(res),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!(
+                "unexpected trigger_cluster_update_rollout response: {other:?}"
+            )),
+        }
+    }
+
+    pub async fn rollback_peer_update(
+        &self,
+        request: anvil_protocol::ClusterUpdateRollbackRequest,
+    ) -> Result<anvil_protocol::ClusterUpdateRollbackResponse, String> {
+        match self
+            .call(ClientRequest::RollbackPeerUpdate { request }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ClusterUpdateRollback(res)),
+                ..
+            } => Ok(res),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected rollback_peer_update response: {other:?}")),
+        }
+    }
+
     pub async fn collect_next_event(
         stream: &mut EventStreamHandle,
         timeout: Duration,

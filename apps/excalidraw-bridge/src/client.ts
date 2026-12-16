@@ -16,6 +16,10 @@ import type {
   ClusterCapacityReportDto,
   ClusterDoctorReport,
   ClusterResourcesSnapshot,
+  ClusterUpdatePolicyDto,
+  ClusterUpdateRollbackResponseDto,
+  ClusterUpdateRolloutResponseDto,
+  ClusterUpdateStatusDto,
   ComposableContext,
   ComposedContextsPreviewResponse,
   ContextCompositionReportDto,
@@ -1035,6 +1039,24 @@ export const bridgeApi = {
   getClusterCapacityReport: (refresh = false) =>
     getJson<{ ok: boolean; report: ClusterCapacityReportDto }>(
       `/api/capacity${refresh ? "?refresh=true" : ""}`
+    ),
+  getClusterUpdateStatus: () =>
+    getJson<{ ok: boolean; status: ClusterUpdateStatusDto }>("/api/cluster/update/status"),
+  updateClusterUpdatePolicy: (patch: Partial<ClusterUpdatePolicyDto>) =>
+    postJson<{ ok: boolean; policy: ClusterUpdatePolicyDto }>("/api/cluster/update/policy", patch),
+  triggerClusterUpdateRollout: (body?: {
+    node_id?: string;
+    force?: boolean;
+    allow_downgrade?: boolean;
+  }) =>
+    postJson<{ ok: boolean; result: ClusterUpdateRolloutResponseDto }>(
+      "/api/cluster/update/rollout",
+      body ?? {}
+    ),
+  rollbackPeerUpdate: (body: { node_id: string; force?: boolean }) =>
+    postJson<{ ok: boolean; result: ClusterUpdateRollbackResponseDto }>(
+      "/api/cluster/update/rollback",
+      body
     ),
   branchFromHistory: (body: {
     name: string;

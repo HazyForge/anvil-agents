@@ -12,6 +12,7 @@ pub mod config;
 pub mod http;
 pub mod mobile_web;
 pub mod peer_mesh;
+pub mod peer_update;
 pub mod remote_ops;
 pub mod remote_worker;
 pub mod server;
@@ -23,4 +24,8 @@ pub use config::{
     DEFAULT_HTTP_PORT, DaemonAuthMode, DaemonConfig, default_data_dir, default_socket_path,
 };
 pub use peer_mesh::PeerMeshManager;
+pub use peer_update::{
+    PeerUpdateManager, PeerUpdateOverrides, PendingRestartAction, current_node_build_info,
+    format_version_banner,
+};
 pub use server::{DaemonServer, RunningDaemon};

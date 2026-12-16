@@ -173,6 +173,10 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/health", get(health))
         .route("/api/daemon/status", get(daemon_status))
         .route("/api/daemon/cluster", get(daemon_cluster))
+        .route("/api/cluster/update/status", get(get_cluster_update_status_api))
+        .route("/api/cluster/update/policy", post(update_cluster_update_policy_api))
+        .route("/api/cluster/update/rollout", post(trigger_cluster_update_rollout_api))
+        .route("/api/cluster/update/rollback", post(rollback_peer_update_api))
         .route("/api/daemon/peers/connect", post(connect_daemon_peer))
         .route("/api/ops/runs", get(list_ops_runs))
         .route("/api/ops/run", post(run_ops_code))
@@ -4162,6 +4166,59 @@ async fn branch_from_history_api(
         .await
     {
         Ok(branch) => (StatusCode::OK, Json(json!({ "ok": true, "branch": branch }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn get_cluster_update_status_api(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.cluster_update_status().await {
+        Ok(status) => (StatusCode::OK, Json(json!({ "ok": true, "status": status }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn update_cluster_update_policy_api(
+    State(bridge): State<LiveBridge>,
+    Json(patch): Json<anvil_protocol::ClusterUpdatePolicyPatch>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.update_cluster_update_policy(patch).await {
+        Ok(policy) => (StatusCode::OK, Json(json!({ "ok": true, "policy": policy }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn trigger_cluster_update_rollout_api(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<anvil_protocol::ClusterUpdateRolloutRequest>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.trigger_cluster_update_rollout(req).await {
+        Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn rollback_peer_update_api(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<anvil_protocol::ClusterUpdateRollbackRequest>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.rollback_peer_update(req).await {
+        Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
     }
 }

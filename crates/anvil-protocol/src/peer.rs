@@ -10,6 +10,7 @@ use crate::events::DaemonEventEnvelope;
 use crate::goals::{GoalDirectorConfigDto, ModelExpertiseKbDto};
 use crate::node::{MeshProviderKind, NodeId, NodePlatform, PeerInfo};
 use crate::profiles::BurstConfigSnapshot;
+use crate::update::{NodeBuildInfo, PeerUpdateNodeStatus, StagedReleaseDescriptor};
 use crate::wire::{ClientRequestFrame, DaemonWireFrame};
 
 /// Leader election vote request sent between symmetric `anvil-agentd` peers.
@@ -63,6 +64,15 @@ pub struct PeerHeartbeatRequest {
     /// Lease duration in milliseconds backed by this heartbeat round.
     #[serde(default)]
     pub lease_duration_ms: u64,
+    /// Build identity of the active Leader binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_build: Option<NodeBuildInfo>,
+    /// Staged release binaries the Leader can serve over `/v1/peer/update/artifact/{target}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_releases: Vec<StagedReleaseDescriptor>,
+    /// Whether cluster-wide automatic drain-safe peer updates are currently enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update_enabled: Option<bool>,
 }
 
 /// Follower acknowledgment to Leader heartbeat, advertising its applied cursor & local harnesses.
@@ -79,6 +89,12 @@ pub struct PeerHeartbeatResponse {
     pub mesh_provider: Option<MeshProviderKind>,
     #[serde(default)]
     pub follower_platform: NodePlatform,
+    /// Build identity of this follower daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follower_build: Option<NodeBuildInfo>,
+    /// Live self-update status of this follower daemon (draining/swapping/rolled-back/etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_status: Option<PeerUpdateNodeStatus>,
 }
 
 /// Non-disruptive peer announcement (`POST /v1/peer/announce`) used by non-voting Sandbox nodes
@@ -95,6 +111,8 @@ pub struct PeerAnnounceRequest {
     pub mesh_provider: Option<MeshProviderKind>,
     #[serde(default)]
     pub platform: NodePlatform,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<NodeBuildInfo>,
 }
 
 /// Leader/peer acknowledgment to [`PeerAnnounceRequest`], returning the active leader endpoint.

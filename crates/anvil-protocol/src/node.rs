@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::cursor::EventCursor;
+use crate::update::{NodeBuildInfo, PeerUpdateNodeStatus};
 
 /// Wire protocol version negotiated on `Hello`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -371,6 +372,10 @@ pub struct PeerInfo {
     pub mesh_provider: Option<MeshProviderKind>,
     #[serde(default)]
     pub platform: NodePlatform,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<NodeBuildInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_status: Option<PeerUpdateNodeStatus>,
 }
 
 /// High-level cluster quorum and write-authority state exposed to clients and Studio.
@@ -446,6 +451,8 @@ pub struct ClusterStatus {
     pub mesh: MeshLocalEndpoint,
     #[serde(default)]
     pub self_platform: NodePlatform,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_build: Option<NodeBuildInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub self_harnesses: Vec<String>,
     #[serde(default)]

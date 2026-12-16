@@ -8199,6 +8199,7 @@ impl AnvilRuntime {
             writable: cluster_st.writable,
             cluster_health: cluster_st.cluster_health,
             auth_scopes: Vec::new(),
+            build: self.leadership.self_build(),
         }
     }
 
@@ -13080,6 +13081,16 @@ impl AnvilRuntime {
             | ClientRequest::BranchFromHistory { .. }) => {
                 Box::pin(self.execute_workbench_request(req_id.to_string(), req)).await
             }
+            ClientRequest::GetClusterUpdateStatus
+            | ClientRequest::UpdateClusterUpdatePolicy { .. }
+            | ClientRequest::TriggerClusterUpdateRollout { .. }
+            | ClientRequest::RollbackPeerUpdate { .. } => DaemonWireFrame::err(
+                req_id,
+                WireError::new(
+                    WireErrorCode::Internal,
+                    "cluster update RPC requires PeerMeshManager in anvil-agentd",
+                ),
+            ),
         }
     }
 
@@ -20204,7 +20215,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::ListExecutionCheckpoints { .. }
         | ClientRequest::AssessCheckpointRecovery { .. }
         | ClientRequest::ListInterventions { .. }
-        | ClientRequest::GetClusterCapacityReport { .. } => AuthScope::View,
+        | ClientRequest::GetClusterCapacityReport { .. }
+        | ClientRequest::GetClusterUpdateStatus => AuthScope::View,
 
         // Interactive execution operations
         ClientRequest::SendMessage { .. }
@@ -20302,7 +20314,10 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::RegisterNotificationHook { .. }
         | ClientRequest::ListNotificationHooks
         | ClientRequest::RemoveNotificationHook { .. }
-        | ClientRequest::BranchFromHistory { .. } => AuthScope::Admin,
+        | ClientRequest::BranchFromHistory { .. }
+        | ClientRequest::UpdateClusterUpdatePolicy { .. }
+        | ClientRequest::TriggerClusterUpdateRollout { .. }
+        | ClientRequest::RollbackPeerUpdate { .. } => AuthScope::Admin,
     }
 }
 
@@ -20330,6 +20345,10 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::GetClusterDoctor
             | ClientRequest::InspectNodeResources { .. }
             | ClientRequest::GetClusterCapacityReport { .. }
+            | ClientRequest::GetClusterUpdateStatus
+            | ClientRequest::UpdateClusterUpdatePolicy { .. }
+            | ClientRequest::TriggerClusterUpdateRollout { .. }
+            | ClientRequest::RollbackPeerUpdate { .. }
             | ClientRequest::RunOpsCode { .. }
             | ClientRequest::CancelOpsCode { .. }
             | ClientRequest::ListBrowserHandoffs

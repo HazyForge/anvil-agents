@@ -6679,3 +6679,254 @@ async fn anv27_snapshot_recovery_and_active_build_failover_countable_side_effect
     let _ = std::fs::remove_dir_all(&dir_arch);
     let _ = std::fs::remove_dir_all(&dir_cold);
 }
+
+#[tokio::test]
+async fn leader_pushed_drain_safe_peer_auto_update_rollout_and_rollback() {
+    use anvil_agentd::PeerUpdateOverrides;
+    use anvil_agentd::peer_update::{hash_file_sha256, prev_backup_path};
+    use anvil_protocol::{
+        ClusterUpdatePolicyPatch, ClusterUpdateRollbackRequest, ClusterUpdateRolloutRequest,
+        NodeBuildInfo, PeerUpdateApplyRequest, PeerUpdateStateKind,
+    };
+
+    let dir_leader = temp_dir("peer-update-leader");
+    let dir_peer = temp_dir("peer-update-peer");
+    let bin_dir_leader = dir_leader.join("bin");
+    let bin_dir_peer = dir_peer.join("bin");
+    std::fs::create_dir_all(&bin_dir_leader).unwrap();
+    std::fs::create_dir_all(&bin_dir_peer).unwrap();
+
+    // Fake distinct v1 (peer) and v2 (leader) executable payloads so SHA-256 streaming,
+    // atomic swap, `.prev` backup, and rollback are tested byte-for-byte.
+    let leader_bin = bin_dir_leader.join("anvil-agentd");
+    let peer_bin = bin_dir_peer.join("anvil-agentd");
+    let v1_bytes = b"#!/bin/sh\necho 'anvil-agentd v0.1.0 (sha=1111111 target=x86_64-unknown-linux-gnu built=1000)'\n";
+    let v2_bytes = b"#!/bin/sh\necho 'anvil-agentd v0.1.0 (sha=2222222 target=x86_64-unknown-linux-gnu built=2000)'\n";
+    std::fs::write(&peer_bin, v1_bytes).unwrap();
+    std::fs::write(&leader_bin, v2_bytes).unwrap();
+    let (v1_sha, _) = hash_file_sha256(&peer_bin).unwrap();
+    let (v2_sha, _) = hash_file_sha256(&leader_bin).unwrap();
+    assert_ne!(v1_sha, v2_sha);
+
+    let port_leader = free_local_port();
+    let port_peer = free_local_port();
+    let addr_leader = format!("http://127.0.0.1:{port_leader}");
+    let addr_peer = format!("http://127.0.0.1:{port_peer}");
+    let token = "peer-update-secret-99".to_string();
+
+    let mut cfg_leader = fast_node_config(
+        dir_leader.clone(),
+        "node-upd-leader",
+        port_leader,
+        vec![addr_peer.clone()],
+        Some(token.clone()),
+    );
+    cfg_leader.node_label = Some("ubuntu-leader".into());
+    cfg_leader.advertise_addr = Some(addr_leader.clone());
+    cfg_leader.failover_policy = FailoverPolicy::Availability;
+    cfg_leader.heartbeat_interval = Duration::from_millis(120);
+    cfg_leader.update_overrides = Some(PeerUpdateOverrides {
+        self_build: Some(NodeBuildInfo {
+            version: "0.1.0".into(),
+            git_sha: "2222222".into(),
+            git_dirty: false,
+            built_at_epoch_secs: 2000,
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            binary_sha256: v2_sha.clone(),
+        }),
+        self_exe: Some(leader_bin.clone()),
+        disable_exec_restart: true,
+        skip_version_probe: false,
+    });
+    // Start with auto-update initially paused via policy file so we can inspect outdated state
+    // first, then verify remote rollout + rollback + auto-update policy toggle deterministically.
+    std::fs::write(
+        dir_leader.join("update-policy.json"),
+        r#"{"auto_update_enabled":false,"drain_timeout_secs":30,"health_verify_timeout_secs":15,"max_concurrent_peers":1,"cooldown_after_failure_secs":60,"allow_downgrade":false}"#,
+    )
+    .unwrap();
+
+    let daemon_leader = DaemonServer::start(cfg_leader).await.expect("start leader");
+    let leader_client = DaemonClient::unix(daemon_leader.socket_path.as_ref().unwrap());
+    let mut elected = false;
+    for _ in 0..50 {
+        if leader_client
+            .health()
+            .await
+            .ok()
+            .is_some_and(|h| h.role.is_leader())
+        {
+            elected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(elected, "leader should elect itself");
+
+    let mut cfg_peer = fast_node_config(
+        dir_peer.clone(),
+        "node-upd-peer",
+        port_peer,
+        vec![addr_leader.clone()],
+        Some(token.clone()),
+    );
+    cfg_peer.node_label = Some("arch-peer".into());
+    cfg_peer.advertise_addr = Some(addr_peer.clone());
+    cfg_peer.failover_policy = FailoverPolicy::Availability;
+    cfg_peer.heartbeat_interval = Duration::from_millis(120);
+    cfg_peer.update_overrides = Some(PeerUpdateOverrides {
+        self_build: Some(NodeBuildInfo {
+            version: "0.1.0".into(),
+            git_sha: "1111111".into(),
+            git_dirty: false,
+            built_at_epoch_secs: 1000,
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            binary_sha256: v1_sha.clone(),
+        }),
+        self_exe: Some(peer_bin.clone()),
+        disable_exec_restart: true,
+        skip_version_probe: false,
+    });
+
+    let daemon_peer = DaemonServer::start(cfg_peer).await.expect("start peer");
+    let peer_client = DaemonClient::unix(daemon_peer.socket_path.as_ref().unwrap());
+
+    // 1. Wait for heartbeat build exchange and verify Follower-forwarded status shows outdated peer!
+    let mut saw_outdated = false;
+    for _ in 0..60 {
+        if let Ok(st) = peer_client.cluster_update_status().await
+            && st.outdated_peer_count == 1
+            && st.peers.iter().any(|p| {
+                p.label == "arch-peer"
+                    && p.update_available
+                    && p.current_build
+                        .as_ref()
+                        .is_some_and(|b| b.binary_sha256 == v1_sha)
+            })
+        {
+            saw_outdated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        saw_outdated,
+        "cluster_update_status must report arch-peer as outdated with v1 SHA via heartbeat"
+    );
+
+    // 2. Artifact endpoint MUST require ANVIL_CLUSTER_TOKEN!
+    let raw_http = reqwest::Client::new();
+    let unauth_resp = raw_http
+        .get(format!(
+            "{addr_leader}/v1/peer/update/artifact/x86_64-unknown-linux-gnu"
+        ))
+        .send()
+        .await
+        .expect("probe unauthenticated artifact download");
+    assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 3. Tampered SHA-256 apply request MUST fail cleanly without mutating peer_bin!
+    let tampered = daemon_peer
+        .mesh
+        .updater()
+        .handle_peer_apply(PeerUpdateApplyRequest {
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            expected_sha256: "f".repeat(64),
+            version: "0.1.0".into(),
+            git_sha: "2222222".into(),
+            built_at_epoch_secs: 2000,
+            download_url: format!(
+                "{addr_leader}/v1/peer/update/artifact/x86_64-unknown-linux-gnu"
+            ),
+            force: false,
+            allow_downgrade: false,
+            drain_timeout_secs: 10,
+            health_verify_timeout_secs: 10,
+        })
+        .await;
+    assert!(tampered.accepted);
+    for _ in 0..60 {
+        if daemon_peer.mesh.updater().local_status().state == PeerUpdateStateKind::Failed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        daemon_peer.mesh.updater().local_status().state,
+        PeerUpdateStateKind::Failed
+    );
+    assert_eq!(
+        hash_file_sha256(&peer_bin).unwrap().0,
+        v1_sha,
+        "tampered SHA must NEVER touch live peer binary"
+    );
+
+    // 4. Remote policy toggle (turn drain-safe auto_update_enabled back ON) persists!
+    let updated_policy = peer_client
+        .update_cluster_update_policy(ClusterUpdatePolicyPatch {
+            auto_update_enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("remotely enable auto-update policy via follower forward");
+    assert!(updated_policy.auto_update_enabled);
+
+    // 5. Remote rollout trigger downloads over authenticated mesh, verifies `--version` & SHA-256,
+    //    backs up v1 -> `.prev`, and atomically swaps peer_bin -> v2!
+    let rollout = peer_client
+        .trigger_cluster_update_rollout(ClusterUpdateRolloutRequest {
+            node_id: Some("arch-peer".into()),
+            force: false,
+            allow_downgrade: false,
+        })
+        .await
+        .expect("trigger remote peer rollout");
+    assert_eq!(rollout.triggered_peers, vec!["arch-peer".to_string()]);
+
+    let mut swapped = false;
+    for _ in 0..80 {
+        if daemon_peer.mesh.updater().local_status().state == PeerUpdateStateKind::Succeeded {
+            swapped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        swapped,
+        "peer must complete SHA-256 + --version verification and atomic swap; status={:?}",
+        daemon_peer.mesh.updater().local_status()
+    );
+    let peer_prev = prev_backup_path(&peer_bin);
+    assert_eq!(hash_file_sha256(&peer_bin).unwrap().0, v2_sha);
+    assert_eq!(hash_file_sha256(&peer_prev).unwrap().0, v1_sha);
+
+    // 6. Remote rollback restores peer_bin cleanly back to v1!
+    let rb = peer_client
+        .rollback_peer_update(ClusterUpdateRollbackRequest {
+            node_id: "arch-peer".into(),
+            force: false,
+        })
+        .await
+        .expect("trigger remote peer rollback");
+    assert!(rb.ok);
+
+    let mut rolled_back = false;
+    for _ in 0..80 {
+        if daemon_peer.mesh.updater().local_status().state == PeerUpdateStateKind::RolledBack {
+            rolled_back = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(rolled_back, "peer rollback must complete cleanly");
+    assert_eq!(
+        hash_file_sha256(&peer_bin).unwrap().0,
+        v1_sha,
+        "rollback must restore exact v1 binary bytes"
+    );
+
+    daemon_peer.shutdown().await;
+    daemon_leader.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_leader);
+    let _ = std::fs::remove_dir_all(&dir_peer);
+}

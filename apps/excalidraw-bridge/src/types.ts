@@ -3141,3 +3141,100 @@ export interface TimeTravelStateSnapshot {
   }>;
   building_models: Record<string, string>;
 }
+
+export interface NodeBuildInfoDto {
+  version: string;
+  git_sha: string;
+  git_dirty: boolean;
+  built_at_epoch_secs: number;
+  target_triple: string;
+  binary_sha256: string;
+}
+
+export interface StagedReleaseDescriptorDto {
+  target_triple: string;
+  version: string;
+  git_sha: string;
+  git_dirty: boolean;
+  built_at_epoch_secs: number;
+  binary_sha256: string;
+  size_bytes: number;
+  source: string;
+}
+
+export type PeerUpdateStateKindDto =
+  | "idle"
+  | "downloading"
+  | "verifying"
+  | "draining"
+  | "swapping"
+  | "restarting"
+  | "succeeded"
+  | "rolled_back"
+  | "failed";
+
+export interface PeerUpdateNodeStatusDto {
+  state: PeerUpdateStateKindDto;
+  target_sha256?: string | null;
+  target_git_sha?: string | null;
+  active_builders: number;
+  draining_for_update: boolean;
+  can_rollback: boolean;
+  rollback_sha256?: string | null;
+  self_update_enabled: boolean;
+  install_mode: string;
+  detail?: string | null;
+  last_error?: string | null;
+  updated_at: string;
+}
+
+export interface ClusterUpdatePolicyDto {
+  auto_update_enabled: boolean;
+  drain_timeout_secs: number;
+  health_verify_timeout_secs: number;
+  max_concurrent_peers: number;
+  cooldown_after_failure_secs: number;
+  allow_downgrade: boolean;
+}
+
+export interface PeerUpdateSummaryDto {
+  node_id: string;
+  label: string;
+  advertise_addr: string;
+  online: boolean;
+  role: string;
+  target_triple?: string | null;
+  current_build?: NodeBuildInfoDto | null;
+  staged_release?: StagedReleaseDescriptorDto | null;
+  up_to_date: boolean;
+  update_available: boolean;
+  update_status?: PeerUpdateNodeStatusDto | null;
+  last_attempt_at?: string | null;
+  last_result?: string | null;
+}
+
+export interface ClusterUpdateStatusDto {
+  leader_id: string;
+  leader_label: string;
+  leader_build: NodeBuildInfoDto;
+  policy: ClusterUpdatePolicyDto;
+  staged_releases: StagedReleaseDescriptorDto[];
+  active_rollout_peer_id?: string | null;
+  peers: PeerUpdateSummaryDto[];
+  outdated_peer_count: number;
+  generated_at: string;
+}
+
+export interface ClusterUpdateRolloutResponseDto {
+  ok: boolean;
+  triggered_peers: string[];
+  skipped: string[];
+  message: string;
+}
+
+export interface ClusterUpdateRollbackResponseDto {
+  ok: boolean;
+  node_id: string;
+  status: string;
+  detail: string;
+}

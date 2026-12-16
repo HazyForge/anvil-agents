@@ -1,6 +1,12 @@
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
+import { bridgeApi } from "./client";
 import { isShortBurstQuotaWindow, pickCompactQuotaWindow } from "./QuotasResourcesModal";
-import type { ClusterCapacityReportDto, MachineCapacityDto } from "./types";
+import type {
+  ClusterCapacityReportDto,
+  ClusterUpdateStatusDto,
+  MachineCapacityDto,
+  NodeBuildInfoDto,
+} from "./types";
 
 interface ClusterCapacityViewProps {
   report: ClusterCapacityReportDto | null;
@@ -47,6 +53,92 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
   onOpenWorkItem,
 }) => {
   const [expandedPlacement, setExpandedPlacement] = useState<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<ClusterUpdateStatusDto | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
+
+  const loadUpdateStatus = useCallback(async () => {
+    try {
+      const resp = await bridgeApi.getClusterUpdateStatus();
+      if (resp.ok && resp.status) {
+        setUpdateStatus(resp.status);
+      }
+    } catch {
+      // Ignore transient refresh errors when Studio is reconnecting.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadUpdateStatus();
+    const timer = window.setInterval(() => {
+      void loadUpdateStatus();
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [loadUpdateStatus]);
+
+  const fmtBuild = (b?: NodeBuildInfoDto | null): string => {
+    if (!b) return "pre-update binary";
+    const sha8 = b.binary_sha256 ? b.binary_sha256.slice(0, 8) : "";
+    return `v${b.version}@${b.git_sha}${b.git_dirty ? "*" : ""}${sha8 ? ` (${sha8})` : ""}`;
+  };
+
+  const handleToggleAutoUpdate = async () => {
+    if (!updateStatus) return;
+    setUpdateBusy(true);
+    setUpdateNotice(null);
+    try {
+      const next = !updateStatus.policy.auto_update_enabled;
+      const resp = await bridgeApi.updateClusterUpdatePolicy({ auto_update_enabled: next });
+      if (resp.ok) {
+        setUpdateNotice(
+          next
+            ? "Auto-update enabled: Leader will roll newer builds to peers one-by-one after draining active builders."
+            : "Auto-update paused: peers will only update when triggered manually."
+        );
+        await loadUpdateStatus();
+      }
+    } catch (err) {
+      setUpdateNotice(`Failed updating policy: ${String(err)}`);
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
+
+  const handleRollout = async (nodeId?: string) => {
+    setUpdateBusy(true);
+    setUpdateNotice(null);
+    try {
+      const resp = await bridgeApi.triggerClusterUpdateRollout({
+        ...(nodeId ? { node_id: nodeId } : {}),
+        force: false,
+      });
+      if (resp.ok && resp.result) {
+        setUpdateNotice(resp.result.message);
+        await loadUpdateStatus();
+      }
+    } catch (err) {
+      setUpdateNotice(`Rollout failed: ${String(err)}`);
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
+
+  const handleRollback = async (nodeId: string, label: string) => {
+    setUpdateBusy(true);
+    setUpdateNotice(null);
+    try {
+      const resp = await bridgeApi.rollbackPeerUpdate({ node_id: nodeId, force: false });
+      if (resp.ok && resp.result) {
+        setUpdateNotice(`Rollback (${label}): ${resp.result.status} — ${resp.result.detail}`);
+        await loadUpdateStatus();
+      }
+    } catch (err) {
+      setUpdateNotice(`Rollback failed: ${String(err)}`);
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
+
   const machines = report?.machines ?? [];
   const sharedPools = (report?.shared_host_pools ?? []).filter(
     (p) => p.member_node_ids.length > 1
@@ -87,6 +179,190 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
       </header>
 
       <div className="wb-view-scroll">
+        {/* Leader-Pushed Drain-Safe Fleet Auto-Update */}
+        {updateStatus && (
+          <section className="wb-section-block" data-testid="fleet-auto-update">
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                marginBottom: 8,
+              }}
+            >
+              <div>
+                <h3 className="wb-block-heading" style={{ marginBottom: 2 }}>
+                  Fleet Auto-Update &amp; Binary Rollout
+                </h3>
+                <div className="wb-muted" style={{ fontSize: 12 }}>
+                  Leader <strong>{updateStatus.leader_label}</strong>:{" "}
+                  <code>{fmtBuild(updateStatus.leader_build)}</code> ·{" "}
+                  <span>{updateStatus.leader_build.target_triple}</span> ·{" "}
+                  <span>
+                    {updateStatus.staged_releases.length} staged target
+                    {updateStatus.staged_releases.length === 1 ? "" : "s"}
+                  </span>
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <button
+                  type="button"
+                  className={
+                    updateStatus.policy.auto_update_enabled
+                      ? "btn-secondary-sm"
+                      : "btn-ghost-xs"
+                  }
+                  onClick={() => void handleToggleAutoUpdate()}
+                  disabled={updateBusy}
+                  title="Automatically roll newer leader builds to matching peers after draining active builders"
+                >
+                  {updateStatus.policy.auto_update_enabled
+                    ? "● Auto-Update: ON (Drain-Safe)"
+                    : "○ Auto-Update: OFF"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary-sm"
+                  onClick={() => void handleRollout()}
+                  disabled={updateBusy || updateStatus.outdated_peer_count === 0}
+                >
+                  {updateStatus.outdated_peer_count > 0
+                    ? `⬆ Roll Out (${updateStatus.outdated_peer_count} outdated)`
+                    : "✓ Fleet Up to Date"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={() => void loadUpdateStatus()}
+                  disabled={updateBusy}
+                >
+                  ↻
+                </button>
+              </div>
+            </div>
+
+            {updateNotice && (
+              <div
+                style={{
+                  marginBottom: 8,
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  background: "#f1f5f9",
+                  border: "1px solid #cbd5e1",
+                  fontSize: 12,
+                }}
+              >
+                {updateNotice}
+              </div>
+            )}
+
+            {updateStatus.peers.length === 0 ? (
+              <div className="wb-empty-card">
+                No remote peer daemons registered yet — peers that join over the mesh will
+                automatically sync updates from {updateStatus.leader_label}.
+              </div>
+            ) : (
+              <div style={{ display: "grid", gap: 8 }}>
+                {updateStatus.peers.map((p) => {
+                  const st = p.update_status;
+                  const stateLabel = !p.online
+                    ? "offline"
+                    : st?.draining_for_update
+                      ? `draining (${st.active_builders} active)`
+                      : st?.state ?? (p.up_to_date ? "up_to_date" : "outdated");
+                  const badgeColor = !p.online
+                    ? "#64748b"
+                    : st?.state === "failed" || st?.state === "rolled_back"
+                      ? "#dc2626"
+                      : st?.draining_for_update ||
+                          st?.state === "downloading" ||
+                          st?.state === "verifying" ||
+                          st?.state === "swapping" ||
+                          st?.state === "restarting"
+                        ? "#d97706"
+                        : p.up_to_date
+                          ? "#15803d"
+                          : "#0284c7";
+                  return (
+                    <div
+                      key={p.node_id}
+                      style={{
+                        border: "1px solid #cbd5e1",
+                        borderLeft: `4px solid ${badgeColor}`,
+                        borderRadius: 10,
+                        padding: "9px 12px",
+                        background: "#ffffff",
+                        display: "flex",
+                        flexWrap: "wrap",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 10,
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <div>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <strong>{p.label}</strong>
+                          <span
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 600,
+                              color: badgeColor,
+                              background: `${badgeColor}18`,
+                              padding: "1px 7px",
+                              borderRadius: 999,
+                            }}
+                          >
+                            {p.up_to_date && p.online && !st?.draining_for_update
+                              ? "UP TO DATE"
+                              : stateLabel.toUpperCase()}
+                          </span>
+                          <code style={{ fontSize: 11.5 }}>{fmtBuild(p.current_build)}</code>
+                          {p.target_triple && (
+                            <span className="wb-muted" style={{ fontSize: 11 }}>
+                              [{p.target_triple}]
+                            </span>
+                          )}
+                        </div>
+                        {(st?.detail || st?.last_error || p.last_result) && (
+                          <div className="wb-muted" style={{ fontSize: 11.5, marginTop: 3 }}>
+                            {st?.last_error || st?.detail || p.last_result}
+                          </div>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {p.online && p.update_available && (
+                          <button
+                            type="button"
+                            className="btn-secondary-sm"
+                            onClick={() => void handleRollout(p.node_id)}
+                            disabled={updateBusy}
+                          >
+                            ⬆ Update
+                          </button>
+                        )}
+                        {p.online && st?.can_rollback && (
+                          <button
+                            type="button"
+                            className="btn-ghost-xs"
+                            onClick={() => void handleRollback(p.node_id, p.label)}
+                            disabled={updateBusy}
+                            title={`Roll back to .prev (${st.rollback_sha256?.slice(0, 8) ?? "backup"})`}
+                          >
+                            ↩ Rollback (.prev)
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
         {/* Shared Physical Hardware Pools (AA-011) */}
         {sharedPools.length > 0 && (
           <section className="wb-section-block" data-testid="shared-hardware-pools">

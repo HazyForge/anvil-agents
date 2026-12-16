@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use anvil_projects::{ClusterNodeSummary, WorkerId};
 use anvil_protocol::{
     ClusterHealthState, ClusterStatus, EventCursor, FailoverPolicy, MeshLocalEndpoint,
-    MeshProviderKind, NodeId, NodeIdentity, NodePlatform, NodeRole, PeerAnnounceRequest,
-    PeerAnnounceResponse, PeerHeartbeatRequest, PeerHeartbeatResponse, PeerInfo, PeerVoteRequest,
-    PeerVoteResponse, ReconciliationSummaryDto, WorkspaceHostStatus,
+    MeshProviderKind, NodeBuildInfo, NodeId, NodeIdentity, NodePlatform, NodeRole,
+    PeerAnnounceRequest, PeerAnnounceResponse, PeerHeartbeatRequest, PeerHeartbeatResponse,
+    PeerInfo, PeerUpdateNodeStatus, PeerVoteRequest, PeerVoteResponse, ReconciliationSummaryDto,
+    WorkspaceHostStatus,
 };
 use chrono::{DateTime, Utc};
 
@@ -44,6 +45,8 @@ struct LeadershipState {
     configured_peer_addrs: Vec<String>,
     self_harnesses: Vec<String>,
     self_platform: NodePlatform,
+    self_build: Option<NodeBuildInfo>,
+    self_update_status: Option<PeerUpdateNodeStatus>,
 }
 
 /// Thread-safe cluster role, peer directory, and host-availability oracle.
@@ -117,6 +120,8 @@ impl LeadershipController {
                 configured_peer_addrs,
                 self_harnesses,
                 self_platform,
+                self_build: None,
+                self_update_status: None,
             })),
         }
     }
@@ -842,6 +847,8 @@ impl LeadershipController {
                     harnesses: Vec::new(),
                     mesh_provider: None,
                     platform: NodePlatform::default(),
+                    build: None,
+                    update_status: None,
                 });
         }
 
@@ -960,6 +967,8 @@ impl LeadershipController {
                     harnesses: req.leader_harnesses,
                     mesh_provider: req.mesh_provider,
                     platform: req.leader_platform,
+                    build: req.leader_build,
+                    update_status: None,
                 },
             );
 
@@ -990,8 +999,37 @@ impl LeadershipController {
             follower_harnesses: guard.self_harnesses.clone(),
             mesh_provider: my_mesh_provider,
             follower_platform: guard.self_platform.clone(),
+            follower_build: guard.self_build.clone(),
+            update_status: guard.self_update_status.clone(),
         };
         (resp, role_changed)
+    }
+
+    /// Register this daemon's compile-time & binary SHA-256 build identity.
+    pub fn set_self_build(&self, build: NodeBuildInfo) {
+        self.state.write().expect("leadership lock").self_build = Some(build);
+    }
+
+    /// Return this daemon's registered build identity (if initialized by `anvil-agentd`).
+    pub fn self_build(&self) -> Option<NodeBuildInfo> {
+        self.state.read().expect("leadership lock").self_build.clone()
+    }
+
+    /// Update this daemon's live peer self-update status advertised in heartbeat responses.
+    pub fn set_self_update_status(&self, status: PeerUpdateNodeStatus) {
+        self.state
+            .write()
+            .expect("leadership lock")
+            .self_update_status = Some(status);
+    }
+
+    /// Return this daemon's current self-update status snapshot.
+    pub fn self_update_status(&self) -> Option<PeerUpdateNodeStatus> {
+        self.state
+            .read()
+            .expect("leadership lock")
+            .self_update_status
+            .clone()
     }
 
     /// Build a heartbeat request when this node is currently `Leader`.
@@ -1023,6 +1061,9 @@ impl LeadershipController {
             state_epoch,
             quorum_size,
             lease_duration_ms,
+            leader_build: guard.self_build.clone(),
+            staged_releases: Vec::new(),
+            auto_update_enabled: None,
         })
     }
 
@@ -1103,6 +1144,8 @@ impl LeadershipController {
             harnesses: ack.follower_harnesses,
             mesh_provider: ack.mesh_provider,
             platform: ack.follower_platform,
+            build: ack.follower_build,
+            update_status: ack.update_status,
         };
         guard
             .peers_by_id
@@ -1151,6 +1194,8 @@ impl LeadershipController {
             harnesses: req.harnesses,
             mesh_provider: req.mesh_provider,
             platform: req.platform,
+            build: req.build,
+            update_status: None,
         };
         guard.peers_by_id.insert(req.node_id, info.clone());
 
@@ -1337,6 +1382,7 @@ impl LeadershipController {
             head_cursor,
             mesh,
             self_platform: guard.self_platform.clone(),
+            self_build: guard.self_build.clone(),
             self_harnesses: guard.self_harnesses.clone(),
             peers,
             cluster_health,
@@ -1428,6 +1474,7 @@ mod tests {
             harnesses: vec!["codex".into()],
             mesh_provider: None,
             platform: sbx_plat.clone(),
+            build: None,
         });
         assert!(resp.accepted);
         assert_eq!(resp.term, term);
@@ -1500,6 +1547,9 @@ mod tests {
                 state_epoch: 0,
                 quorum_size: 1,
                 lease_duration_ms: 4000,
+                leader_build: None,
+                staged_releases: Vec::new(),
+                auto_update_enabled: None,
             },
             EventCursor::new(0, 0),
             None,

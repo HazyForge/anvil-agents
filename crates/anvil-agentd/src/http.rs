@@ -8,15 +8,17 @@ use std::time::{Duration, Instant};
 
 use anvil_protocol::{
     ActiveSessionDto, AuthScope, BrowserHandoffInput, ClientRequest, ClientRequestFrame,
-    ClientResponsePayload, ClientSurface, DaemonWireFrame, PeerAnnounceRequest,
+    ClientResponsePayload, ClientSurface, ClusterUpdatePolicyPatch, ClusterUpdateRollbackRequest,
+    ClusterUpdateRolloutRequest, DaemonWireFrame, PeerAnnounceRequest,
     PeerBrowserRpcRequest, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,
     PeerFsApplyRequest, PeerFsApplyResponse, PeerFsDiffRequest, PeerFsDiffResponse,
     PeerFsExportRequest, PeerFsExportResponse, PeerFsTreeRequest, PeerFsTreeResponse,
     PeerHeartbeatRequest, PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse,
     PeerRepoBundleExportRequest, PeerRepoBundleExportResponse, PeerRepoStateRequest,
-    PeerRepoStateResponse, PeerTelemetryRequest, PeerVoteRequest, QuestionAnswerDto,
-    SubscriptionTopic, WireError, WireErrorCode,
+    PeerRepoStateResponse, PeerTelemetryRequest, PeerUpdateApplyRequest, PeerUpdateRollbackRequest,
+    PeerVoteRequest, QuestionAnswerDto, SubscriptionTopic, WireError, WireErrorCode,
 };
+use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
@@ -157,6 +159,10 @@ pub fn build_http_router(state: HttpState) -> Router {
         )
         // Authenticated client endpoints (Mobile, TUI, Desktop, Studio)
         .route("/v1/cluster", get(cluster_status))
+        .route("/v1/cluster/update/status", get(get_cluster_update_status_http))
+        .route("/v1/cluster/update/policy", post(update_cluster_update_policy_http))
+        .route("/v1/cluster/update/rollout", post(trigger_cluster_update_rollout_http))
+        .route("/v1/cluster/update/rollback", post(rollback_peer_update_http))
         .route("/v1/mesh/peers", get(discover_mesh_peers))
         .route("/v1/rpc", post(rpc_handler))
         .route("/v1/chat/timeline", get(chat_timeline))
@@ -239,6 +245,12 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/peer/workspace/fingerprint", post(peer_workspace_fingerprint))
         // Peer-to-peer read-only node resources & subscription quota telemetry
         .route("/v1/peer/telemetry", post(peer_telemetry))
+        // Peer-to-peer authenticated cluster self-update artifact distribution & control
+        .route("/v1/peer/update/manifest", get(peer_update_manifest))
+        .route("/v1/peer/update/artifact/{target}", get(peer_update_artifact))
+        .route("/v1/peer/update/status", get(peer_update_status))
+        .route("/v1/peer/update/apply", post(peer_update_apply))
+        .route("/v1/peer/update/rollback", post(peer_update_rollback))
         .layer(cors)
         .with_state(Arc::new(state))
 }
@@ -1736,8 +1748,9 @@ async fn peer_forward(
     } else {
         req.caller_scopes
     };
-    let response = rt
-        .execute_request_with_scopes(req.frame, &scopes, req.caller_device_id.as_deref())
+    let response = state
+        .mesh
+        .execute_forwarded_request_with_scopes(req.frame, &scopes, req.caller_device_id.as_deref())
         .await;
     let body = PeerForwardResponse {
         handled_by: rt.identity().node_id.clone(),
@@ -1762,6 +1775,23 @@ async fn peer_worker_rpc(
         && let Err((code, msg)) = authorize_leader_fencing(&state, &headers)
     {
         return (code, Json(json!({ "ok": false, "error": msg })));
+    }
+    if state.mesh.updater().is_draining()
+        && matches!(
+            req,
+            PeerWorkerRpcRequest::Dispatch { .. }
+                | PeerWorkerRpcRequest::RunEphemeralSpecialist { .. }
+                | PeerWorkerRpcRequest::EnsureManagedThread { .. }
+                | PeerWorkerRpcRequest::ConsultSideThread { .. }
+        )
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "error": "peer is draining for cluster auto-update; retry after restart"
+            })),
+        );
     }
     let resp = execute_peer_worker_rpc(state.mesh.runtime(), req).await;
     (
@@ -3110,5 +3140,271 @@ async fn get_daily_usage_http(
     (
         StatusCode::OK,
         Json(serde_json::to_value(analytics).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+async fn get_cluster_update_status_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<TokenOnlyQuery>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-cluster-update-status".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::GetClusterUpdateStatus,
+    };
+    match state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ClusterUpdateStatus(status)),
+            ..
+        } => (
+            StatusCode::OK,
+            Json(serde_json::to_value(status).unwrap_or_else(|_| json!({}))),
+        ),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected cluster update status response" })),
+        ),
+    }
+}
+
+async fn update_cluster_update_policy_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<TokenOnlyQuery>,
+    Json(patch): Json<ClusterUpdatePolicyPatch>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-cluster-update-policy".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::UpdateClusterUpdatePolicy { patch },
+    };
+    match state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ClusterUpdatePolicy(policy)),
+            ..
+        } => (
+            StatusCode::OK,
+            Json(serde_json::to_value(policy).unwrap_or_else(|_| json!({}))),
+        ),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected cluster update policy response" })),
+        ),
+    }
+}
+
+async fn trigger_cluster_update_rollout_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<TokenOnlyQuery>,
+    Json(request): Json<ClusterUpdateRolloutRequest>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-cluster-update-rollout".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::TriggerClusterUpdateRollout { request },
+    };
+    match state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ClusterUpdateRollout(res)),
+            ..
+        } => (
+            StatusCode::OK,
+            Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
+        ),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected cluster update rollout response" })),
+        ),
+    }
+}
+
+async fn rollback_peer_update_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<TokenOnlyQuery>,
+    Json(request): Json<ClusterUpdateRollbackRequest>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-cluster-update-rollback".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::RollbackPeerUpdate { request },
+    };
+    match state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ClusterUpdateRollback(res)),
+            ..
+        } => (
+            StatusCode::OK,
+            Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
+        ),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected cluster update rollback response" })),
+        ),
+    }
+}
+
+async fn peer_update_manifest(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let manifest = state.mesh.updater().release_manifest();
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(manifest).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+async fn peer_update_artifact(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, HeaderMap::new(), Body::from("unauthorized peer")).into_response();
+    }
+    let Some((desc, path)) = state.mesh.updater().artifact_for_target(&target) else {
+        return (
+            StatusCode::NOT_FOUND,
+            HeaderMap::new(),
+            Body::from(format!("no staged release binary for target '{target}'")),
+        )
+            .into_response();
+    };
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                HeaderMap::new(),
+                Body::from(format!("open staged binary failed: {e}")),
+            )
+                .into_response();
+        }
+    };
+    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 64 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some((buf, f)))
+            }
+            Err(e) => Err(std::io::Error::other(e)),
+        }
+    });
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&desc.size_bytes.to_string()) {
+        resp_headers.insert(axum::http::header::CONTENT_LENGTH, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&desc.binary_sha256) {
+        resp_headers.insert("x-anvil-binary-sha256", v);
+    }
+    (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response()
+}
+
+async fn peer_update_status(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let st = state.mesh.updater().local_status();
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(st).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+async fn peer_update_apply(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerUpdateApplyRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let resp = state.mesh.updater().handle_peer_apply(req).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+async fn peer_update_rollback(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(req): Json<PeerUpdateRollbackRequest>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    let resp = state.mesh.updater().handle_peer_rollback(req).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
     )
 }
