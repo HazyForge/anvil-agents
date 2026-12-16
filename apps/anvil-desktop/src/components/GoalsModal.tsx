@@ -825,6 +825,66 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                 </div>
               </div>
             )}
+
+            {overview?.model_expertise_kb && (
+              <div className="quota-card" style={{ marginTop: 10 }}>
+                <div className="quota-card-header">
+                  <strong>
+                    Model Expertise KB & Intelligence Guardrails (
+                    {overview.model_expertise_kb.models.length} models ·{" "}
+                    {overview.model_expertise_kb.recent_changes.length} swaps)
+                  </strong>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 6, fontSize: 12 }}>
+                  <div style={{ opacity: 0.9, lineHeight: 1.45 }}>
+                    {overview.model_expertise_kb.operator_philosophy}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                    {overview.model_expertise_kb.slot_policies.map((sp) => (
+                      <span key={sp.slot_key} className="pill-chip" title={sp.notes || sp.label}>
+                        {sp.slot_key}: ≥ {sp.min_intelligence_tier}
+                      </span>
+                    ))}
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    {overview.model_expertise_kb.models.map((m) => (
+                      <div
+                        key={m.model_id}
+                        style={{
+                          padding: "5px 8px",
+                          borderRadius: 6,
+                          border: "1px solid var(--border-subtle, rgba(148,163,184,0.2))",
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                          <code>{m.model_id}</code>
+                          <span style={{ fontSize: 11, opacity: 0.75 }}>
+                            {m.intelligence_tier} · {m.provider_pool}
+                          </span>
+                        </div>
+                        {m.operational_tips && (
+                          <div style={{ fontSize: 11, opacity: 0.78, marginTop: 2 }}>
+                            {m.operational_tips}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  {overview.model_expertise_kb.recent_changes.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <div className="section-label">Recent Fleet Model Swaps</div>
+                      {overview.model_expertise_kb.recent_changes.slice(0, 8).map((c) => (
+                        <div key={c.id} style={{ fontSize: 11.5 }}>
+                          <strong>[{c.target_kind}]</strong> <code>{c.target_id}</code>:{" "}
+                          <code>{c.previous_model ?? "default"}</code> → <code>{c.new_model}</code>{" "}
+                          <span style={{ opacity: 0.75 }}>— {c.rationale}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>

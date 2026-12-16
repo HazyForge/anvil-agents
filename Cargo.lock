@@ -58,13 +58,16 @@ dependencies = [
  "anvil-projects",
  "anvil-tools",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "harness",
+ "reqwest 0.12.28",
  "schemars",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

@@ -3258,6 +3258,36 @@ impl AnvilRuntime {
             }
         }
 
+        // Append Quota Strategist's live verbatim Model Expertise Knowledge Base so 100% of its
+        // model playbook, operator philosophy, and slot intelligence floors remain transparent.
+        {
+            let kb = self.model_expertise_kb();
+            let kb_text = format!(
+                "# Operator Model Philosophy\n{}\n\n{}\n\n# Registered Model Profiles ({})\n{}",
+                kb.operator_philosophy,
+                kb.playbook_markdown,
+                kb.models.len(),
+                serde_json::to_string_pretty(&kb.models).unwrap_or_else(|_| "[]".into())
+            );
+            let chars = kb_text.chars().count();
+            entries.push(SystemPromptCatalogEntryDto {
+                id: "quota_strategist:model_expertise_kb".to_string(),
+                building_id: "quota_strategist".to_string(),
+                building_label: "Quota Strategist AI".to_string(),
+                role_id: "quota_strategist".to_string(),
+                title: "Quota Strategist Model Expertise Knowledge Base".to_string(),
+                category: "model_expertise_kb".to_string(),
+                source_crate: "daemon.db".to_string(),
+                source_file: "daemon.db -> daemon_meta/model_expertise_kb_json".to_string(),
+                source_symbol: "ModelExpertiseKbDto".to_string(),
+                injection_channel: "system_prompt + read_model_expertise_kb tool".to_string(),
+                summary: "Living fleet-wide model operations knowledge base, intelligence-floor guardrails, and per-provider playbook maintained by Quota Strategist.".to_string(),
+                prompt_text: kb_text,
+                chars,
+                estimated_tokens: estimate_tokens(chars),
+            });
+        }
+
         let total_prompts = entries.len();
         let total_chars: usize = entries.iter().map(|e| e.chars).sum();
         let total_estimated_tokens: u64 = entries.iter().map(|e| e.estimated_tokens).sum();
@@ -8680,6 +8710,20 @@ pub(crate) fn all_builtin_system_prompts() -> Vec<SystemPromptCatalogEntryDto> {
             crate::quota_strategist::QUOTA_STRATEGIST_SYSTEM_PROMPT,
         ),
         make_catalog_entry(
+            "decisions_router",
+            "belt",
+            "Router / Categorizer Belt (System One)",
+            "categorizer",
+            "System One / Decisions API Router Specification",
+            "routing_spec",
+            "anvil-categorizer",
+            "crates/anvil-categorizer/src/decisions_router.rs",
+            "DECISIONS_ROUTER_PROMPT_SPEC",
+            "POST /v1beta/decisions (Gemini) or POST /v1/systemone (TypeSafe Jev)",
+            "Typed choice/noul questions used when Categorizer runs on Gemini Decisions API (gemini-decision-1) or TypeSafe Jev (jev-latest) with 0 output tokens and automatic LLM escalation.",
+            anvil_categorizer::DECISIONS_ROUTER_PROMPT_SPEC,
+        ),
+        make_catalog_entry(
             "inbox_steward",
             "inbox_steward",
             "Inbox Steward AI",
@@ -8702,7 +8746,7 @@ fn builtin_prompts_for_role(
 ) -> Vec<SystemPromptCatalogEntryDto> {
     let all = all_builtin_system_prompts();
     let wanted_ids: &[&str] = match canonical_role {
-        "categorizer" => &["categorizer", "discovery"],
+        "categorizer" => &["categorizer", "decisions_router", "discovery"],
         "discovery" => &["discovery"],
         "general_q" => &["general_q", "project_question"],
         "project_question" => &["project_question"],
@@ -9074,6 +9118,7 @@ mod prompt_transparency_tests {
         let entries = all_builtin_system_prompts();
         let expected_ids = [
             "categorizer",
+            "decisions_router",
             "discovery",
             "general_q",
             "project_question",

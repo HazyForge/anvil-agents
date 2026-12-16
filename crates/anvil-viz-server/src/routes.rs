@@ -303,6 +303,10 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/goals/upsert", post(upsert_global_goal_api))
         .route("/api/goals/delete", post(delete_global_goal_api))
         .route("/api/goals/config", post(update_goal_director_config_api))
+        .route(
+            "/api/goals/model-kb",
+            get(get_model_expertise_kb_api).post(update_model_expertise_kb_api),
+        )
         .route("/api/goals/sweep", post(trigger_goal_director_sweep_api))
         .route("/api/goals/dispatches/veto", post(veto_goal_dispatch_api))
         .route("/api/goals/dispatches/run-now", post(execute_goal_dispatch_now_api))
@@ -2871,6 +2875,29 @@ async fn update_goal_director_config_api(
 ) -> impl IntoResponse {
     match bridge.update_goal_director_config(config).await {
         Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "config": saved }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn get_model_expertise_kb_api(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.get_model_expertise_kb().await {
+        Ok(kb) => (StatusCode::OK, Json(json!({ "ok": true, "kb": kb }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn update_model_expertise_kb_api(
+    State(bridge): State<LiveBridge>,
+    Json(kb): Json<anvil_protocol::ModelExpertiseKbDto>,
+) -> impl IntoResponse {
+    match bridge.update_model_expertise_kb(kb).await {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "kb": saved }))),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": err })),

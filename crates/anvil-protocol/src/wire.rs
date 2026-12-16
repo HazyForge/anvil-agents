@@ -17,7 +17,7 @@ use crate::cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopi
 use crate::events::{DaemonEventEnvelope, WorkspaceHostStatus};
 use crate::goals::{
     DailyUsageAnalyticsDto, GlobalGoalDto, GoalDirectorConfigDto, GoalDirectorOverviewDto,
-    GoalDispatchDto,
+    GoalDispatchDto, ModelExpertiseKbDto,
 };
 use crate::node::{
     ClusterHealthState, ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodePlatform,
@@ -304,6 +304,12 @@ pub enum ClientRequest {
     GetDailyUsageAnalytics {
         #[serde(default = "default_usage_days")]
         days: u32,
+    },
+    /// Read Quota Strategist's durable Model Expertise Knowledge Base.
+    GetModelExpertiseKb,
+    /// Replace/update Quota Strategist's durable Model Expertise Knowledge Base.
+    UpdateModelExpertiseKb {
+        kb: ModelExpertiseKbDto,
     },
     /// Inspect this node's active Ops code execution policy, mode, and detected script interpreters.
     GetOpsPolicy,
@@ -1201,6 +1207,7 @@ pub enum ClientResponsePayload {
     GoalDirectorConfig(GoalDirectorConfigDto),
     GoalDispatch(GoalDispatchDto),
     DailyUsageAnalytics(DailyUsageAnalyticsDto),
+    ModelExpertiseKb(ModelExpertiseKbDto),
     BuildingDebugSnapshot(BuildingDebugSnapshotDto),
     ContextComposition(ContextCompositionReportDto),
     SystemPromptCatalog(SystemPromptCatalogDto),

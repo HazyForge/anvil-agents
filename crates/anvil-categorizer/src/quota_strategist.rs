@@ -36,6 +36,7 @@ pub struct QuotaStrategistOutput {
     pub model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cached_input_tokens: u64,
     pub tool_calls_executed: usize,
 }
 

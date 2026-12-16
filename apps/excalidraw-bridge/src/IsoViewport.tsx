@@ -338,13 +338,22 @@ const BUILDER_MODEL_PRESETS: Record<string, BuildingModelPreset[]> = {
 };
 
 const LLM_BUILDING_MODEL_PRESETS: BuildingModelPreset[] = [
-  { label: "gpt-6.3-astra", model: "gpt-6.3-astra" },
-  { label: "gpt-6.2-sol", model: "gpt-6.2-sol" },
-  { label: "gpt-5.4", model: "gpt-5.4" },
-  { label: "gpt-5.4-mini", model: "gpt-5.4-mini" },
-  { label: "gpt-5.3-codex", model: "gpt-5.3-codex" },
-  { label: "o3", model: "o3" },
-  { label: "o4-mini", model: "o4-mini" },
+  { label: "Pi · Gemini 4 Neon (XHigh)", model: "pi/google-ai-ultra/gemini-4-neon:xhigh" },
+  { label: "Pi · Gemini 4 Neon", model: "pi/google-ai-ultra/gemini-4-neon" },
+  { label: "Pi · Gemini 4 Hydrogen (Fast)", model: "pi/google-ai-ultra/gemini-4-hydrogen" },
+  { label: "Agy 3P · Claude Opus 5.5 (High)", model: "agy/claude-opus-5-5-high" },
+  { label: "Agy 3P · Claude Sonnet 5.5 (High)", model: "agy/claude-sonnet-5-5-high" },
+  { label: "Agy 3P · Claude Sonnet 5.5 (Low)", model: "agy/claude-sonnet-5-5-low" },
+  { label: "Agy · Gemini 4 Neon (XHigh)", model: "agy/gemini-4-neon-xhigh" },
+  { label: "Agy · Gemini 4 Hydrogen (Med)", model: "agy/gemini-4-hydrogen-medium" },
+  { label: "Decisions API · gemini-decision-1 (Router)", model: "decisions/gemini-decision-1" },
+  { label: "TypeSafe Jev · jev-latest (Router)", model: "jev/jev-latest" },
+  { label: "Claude CLI · Opus", model: "claude-cli/opus" },
+  { label: "Claude CLI · Sonnet", model: "claude-cli/sonnet" },
+  { label: "Codex · GPT-6.3 Astra (XHigh)", model: "codex/gpt-6.3-astra:xhigh" },
+  { label: "Codex · GPT-6.3 Astra", model: "codex/gpt-6.3-astra" },
+  { label: "OpenAI API · GPT-5.4", model: "openai/gpt-5.4" },
+  { label: "Local · Ollama Auto", model: "local/ollama-auto" },
 ];
 
 interface IsoViewportProps {

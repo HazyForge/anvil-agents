@@ -1026,7 +1026,7 @@ pub enum GoalDirectorTool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, AnvilToolCatalog)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaStrategistTool {
-    // Row 0 — Live Pacing, Goals & Project/Agent Inspection (3 cols)
+    // Row 0 — Live Pacing, Goals, Projects & Fleet Model Inspection (4 cols)
     #[tool(
         name = "inspect_quota_pacing",
         label = "pace",
@@ -1035,7 +1035,7 @@ pub enum QuotaStrategistTool {
         row = 0,
         col = 0,
         mutates_stack = false,
-        desc = "Inspect live weekly subscription quotas, remaining-to-time ratios, pacing urgency bands, recommended entropy postures, effective reserve floors, low 5h guardrails, and 7-day daily model usage."
+        desc = "Inspect live weekly subscription quotas, remaining-to-time ratios, pacing urgency bands, over-burn conserve alerts, recommended entropy postures, effective reserve floors, low 5h guardrails, and today's top model usage."
     )]
     InspectQuotaPacing,
     #[tool(
@@ -1046,7 +1046,7 @@ pub enum QuotaStrategistTool {
         row = 0,
         col = 1,
         mutates_stack = false,
-        desc = "Read active Global Goals, recent progress notes, pending pre-flight dispatches, and current Quota Strategist policy."
+        desc = "Read active Global Goals, recent progress notes, compact pending/recent dispatches, and current Quota Strategist policy."
     )]
     InspectGlobalGoals,
     #[tool(
@@ -1057,9 +1057,20 @@ pub enum QuotaStrategistTool {
         row = 0,
         col = 2,
         mutates_stack = false,
-        desc = "Inspect tracked projects, coding idle vs specialist eligibility, per-project absorption tiers & emphasis notes, soft quota priority ranks, available Agent Hall profiles (Human Triers, research specialists), and node health."
+        desc = "Inspect tracked projects, coding idle vs specialist eligibility, per-project absorption tiers & emphasis notes, builder harness/model, available Agent Hall profiles (Human Triers, research specialists), and node health."
     )]
     InspectProjectsAndAgents,
+    #[tool(
+        name = "inspect_fleet_models",
+        label = "fltm",
+        group = Inspect,
+        target = RuntimeConfig,
+        row = 0,
+        col = 3,
+        mutates_stack = false,
+        desc = "Inspect EVERY model assignment across the entire application: all control-plane LLM buildings (with current model, quota pool, intelligence tier, and slot minimum floor), all project coding builders, all Agent Hall profiles, and live configured provider backends on this host."
+    )]
+    InspectFleetModels,
 
     // Row 1 — Dispatch Staging, Veto Management & Strategy Tuning (3 cols)
     #[tool(
@@ -1095,6 +1106,76 @@ pub enum QuotaStrategistTool {
         desc = "Tune Quota Strategist pacing mode (reset_ratio_ramp vs steady_daily), cram window, reserve floor taper, daily target, entropy ceiling, soft project shares, per-project absorption tiers/emphasis, or defer the next evaluation."
     )]
     UpdateQuotaStrategy,
+
+    // Row 2 — Model Expertise Knowledge Base (2 cols)
+    #[tool(
+        name = "read_model_expertise_kb",
+        label = "rdKB",
+        group = Inspect,
+        target = RuntimeConfig,
+        row = 2,
+        col = 0,
+        mutates_stack = false,
+        desc = "Read Quota Strategist's durable Model Expertise Knowledge Base: operator intelligence philosophy, living operational playbook, per-model strengths/caching/quota profiles, slot intelligence-floor policies, and recent fleet model changes."
+    )]
+    ReadModelExpertiseKb,
+    #[tool(
+        name = "update_model_expertise_kb",
+        label = "edKB",
+        group = Config,
+        target = RuntimeConfig,
+        row = 2,
+        col = 1,
+        mutates_stack = true,
+        desc = "Persist newly learned empirical model/provider operational knowledge into the Model Expertise Knowledge Base (upsert model profile entries, update living playbook notes, or refine slot notes)."
+    )]
+    UpdateModelExpertiseKb,
+
+    // Row 3 — Fleet-Wide Model Control & Operator Escalation (4 cols)
+    #[tool(
+        name = "update_building_model",
+        label = "bldM",
+        group = Config,
+        target = RuntimeConfig,
+        row = 3,
+        col = 0,
+        mutates_stack = true,
+        desc = "Update ANY control-plane LLM building's model across any configured provider (pi/, agy/, codex/, openai/, claude-cli/, gemini/, anthropic/, decisions/, jev/, local/). Runtime enforces slot intelligence floors — lateral frontier swaps succeed autonomously; downgrading a high-intelligence slot requires operator approval."
+    )]
+    UpdateBuildingModel,
+    #[tool(
+        name = "update_project_builder_model",
+        label = "prjM",
+        group = Builder,
+        target = RuntimeConfig,
+        row = 3,
+        col = 1,
+        mutates_stack = true,
+        desc = "Update ANY project's coding builder preferred harness & model (e.g. lateral frontier swap codex/master -> pi + google-ai-ultra/gemini-4-neon or agy + claude-opus-5-5-high). Runtime hard-blocks blind downgrades to non-frontier/weak models unless operator_approved=true."
+    )]
+    UpdateProjectBuilderModel,
+    #[tool(
+        name = "update_agent_profile_model",
+        label = "agtM",
+        group = Control,
+        target = SpecialistAgent,
+        row = 3,
+        col = 2,
+        mutates_stack = true,
+        desc = "Update ANY Agent Hall profile's harness, model, and reasoning effort (research specialists, Human Triers, Artifact Producers) while preserving intelligence floors."
+    )]
+    UpdateAgentProfileModel,
+    #[tool(
+        name = "ask_operator_model_decision",
+        label = "askM",
+        group = Control,
+        target = ExecutionInbox,
+        row = 3,
+        col = 3,
+        mutates_stack = true,
+        desc = "Send a structured interactive question card to Chat & Execution Inbox asking the operator to approve or choose between model/provider options whenever conserving quota involves an intelligence trade-off or flagship builder change."
+    )]
+    AskOperatorModelDecision,
 }
 
 /// Authoritative tool catalog for the Human Trier AI (`human_trier`).
@@ -1446,18 +1527,18 @@ mod tests {
     }
 
     #[test]
-    fn quota_strategist_catalog_has_six_real_tools_and_valid_slots() {
+    fn quota_strategist_catalog_has_thirteen_real_tools_and_valid_slots() {
         assert_eq!(
             QuotaStrategistTool::ALL.len(),
             QuotaStrategistTool::CATALOG.len()
         );
-        assert_eq!(QuotaStrategistTool::ALL.len(), 6);
+        assert_eq!(QuotaStrategistTool::ALL.len(), 13);
         assert_catalog_well_formed(QuotaStrategistTool::CATALOG);
         assert_eq!(
             HarnessFactoryId::parse("quota_strategist"),
             Some(HarnessFactoryId::QuotaStrategist)
         );
-        assert_eq!(HarnessFactoryId::QuotaStrategist.catalog().len(), 6);
+        assert_eq!(HarnessFactoryId::QuotaStrategist.catalog().len(), 13);
         for tool in QuotaStrategistTool::ALL {
             assert_eq!(tool.kind(), CapabilityKind::Tool);
             assert_eq!(QuotaStrategistTool::from_name(tool.name()), Some(*tool));
@@ -1465,7 +1546,13 @@ mod tests {
         assert!(QuotaStrategistTool::StageQuotaDispatch.mutates_stack());
         assert!(QuotaStrategistTool::ManageQuotaDispatch.mutates_stack());
         assert!(QuotaStrategistTool::UpdateQuotaStrategy.mutates_stack());
+        assert!(QuotaStrategistTool::UpdateBuildingModel.mutates_stack());
+        assert!(QuotaStrategistTool::UpdateProjectBuilderModel.mutates_stack());
+        assert!(QuotaStrategistTool::UpdateAgentProfileModel.mutates_stack());
+        assert!(QuotaStrategistTool::AskOperatorModelDecision.mutates_stack());
         assert!(!QuotaStrategistTool::InspectQuotaPacing.mutates_stack());
+        assert!(!QuotaStrategistTool::InspectFleetModels.mutates_stack());
+        assert!(!QuotaStrategistTool::ReadModelExpertiseKb.mutates_stack());
     }
 
     #[test]

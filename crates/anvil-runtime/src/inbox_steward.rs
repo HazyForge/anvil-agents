@@ -18,8 +18,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anvil_categorizer::{
-    CategorizerEvent, ClauseIntent, DynamicModel, ProjectFloorTrigger, ProjectOrganizeRequest,
-    SLOT_INBOX_STEWARD,
+    CachedTokensHook, CategorizerEvent, ClauseIntent, DynamicModel, ProjectFloorTrigger,
+    ProjectOrganizeRequest, SLOT_INBOX_STEWARD,
 };
 use anvil_projects::ProjectId;
 use anvil_protocol::{
@@ -1036,11 +1036,14 @@ async fn run_steward_harness(
         recorded_tools: Arc::clone(&recorded_tools),
     };
 
+    let cached_hook = CachedTokensHook::new("anvil:building:inbox_steward");
+    let cached_counter = cached_hook.counter();
     let mut builder = Harness::builder(model)
         .system_prompt(system_prompt)
         .max_turns(INBOX_STEWARD_MAX_TURNS)
         .tool_timeout(Some(Duration::from_secs(30)))
         .tool_error_as_result(true)
+        .hook(cached_hook)
         .hook(hook);
 
     let spec_for = |tool: InboxStewardTool, params: Value| -> ToolSpec {
@@ -1089,48 +1092,54 @@ async fn run_steward_harness(
                         .filter(|c| c.user_restored)
                         .map(|c| c.entry_id.as_str())
                         .collect();
+                    let curated_ids: HashSet<&str> = all_curations
+                        .iter()
+                        .filter(|c| !c.user_restored)
+                        .map(|c| c.entry_id.as_str())
+                        .collect();
                     let compact_entries: Vec<Value> = entries
                         .iter()
+                        .filter(|e| !curated_ids.contains(e.id.as_str()))
                         .map(|e| {
                             json!({
                                 "id": e.id,
-                                "category": e.category,
-                                "severity": e.severity,
-                                "project_id": e.project_id,
-                                "work_item_id": e.work_item_id,
-                                "topic_key": e.topic_key,
+                                "cat": e.category,
+                                "sev": e.severity,
+                                "proj": e.project_id,
+                                "wi": e.work_item_id,
+                                "topic": e.topic_key,
                                 "title": e.title,
-                                "summary": e.summary.chars().take(180).collect::<String>(),
-                                "created_at": e.created_at,
-                                "protected_critical": is_protected_critical_entry(e),
-                                "user_restored": restored_ids.contains(e.id.as_str()),
+                                "summary": e.summary.chars().take(120).collect::<String>(),
+                                "protected": is_protected_critical_entry(e),
+                                "restored": restored_ids.contains(e.id.as_str()),
                             })
                         })
                         .collect();
                     let compact_resolved: Vec<Value> = resolved
                         .iter()
+                        .take(10)
                         .map(|q| {
                             json!({
-                                "prompt_id": q.prompt_id,
-                                "project_id": q.project_id,
-                                "topic_key": q.topic_key,
+                                "id": q.prompt_id,
+                                "proj": q.project_id,
+                                "topic": q.topic_key,
                                 "title": q.title,
                                 "status": q.status,
                                 "answer": format_prompt_answer_summary(q),
-                                "resolved_at": q.resolved_at,
                             })
                         })
                         .collect();
                     let payload = json!({
                         "allow_auto_approve_reviews": allow_auto,
-                        "open_entries_count": compact_entries.len(),
-                        "open_entries": compact_entries,
+                        "total_raw_open": entries.len(),
+                        "uncurated_open_count": compact_entries.len(),
+                        "uncurated_open_entries": compact_entries,
                         "recent_resolved_prompts": compact_resolved,
                         "active_inbox_laws": laws,
-                        "active_curations_count": all_curations.iter().filter(|c| !c.user_restored).count(),
+                        "active_curations_count": curated_ids.len(),
                     });
                     Ok(ToolOutput::text(
-                        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+                        serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
                     ))
                 }
             },
@@ -1931,7 +1940,9 @@ async fn run_steward_harness(
         model: model_name,
         input_tokens: out.usage.input_tokens,
         output_tokens: out.usage.output_tokens,
-        cached_input_tokens: 0,
+        cached_input_tokens: cached_counter
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .min(out.usage.input_tokens),
         tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
         mutations_applied: mutations_applied.load(Ordering::SeqCst),
     };

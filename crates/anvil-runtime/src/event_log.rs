@@ -319,6 +319,13 @@ impl DaemonStore {
             CREATE INDEX IF NOT EXISTS idx_project_daily_usage_date
                 ON project_daily_usage(date_utc DESC);
 
+            CREATE TABLE IF NOT EXISTS recorded_usage_events (
+                usage_key TEXT PRIMARY KEY,
+                date_utc TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_recorded_usage_events_date
+                ON recorded_usage_events(date_utc DESC);
+
             CREATE TABLE IF NOT EXISTS execution_spans (
                 span_id TEXT PRIMARY KEY,
                 building_id TEXT NOT NULL,
@@ -2592,6 +2599,11 @@ impl DaemonStore {
                 params![cutoff_date],
             )
             .map_err(sqlite_err)?;
+            tx.execute(
+                "DELETE FROM recorded_usage_events WHERE date_utc < ?1",
+                params![cutoff_date],
+            )
+            .map_err(sqlite_err)?;
 
             tx.commit().map_err(sqlite_err)?;
             Ok(())
@@ -4512,6 +4524,46 @@ pub fn infer_provider_from_harness_or_model(harness: &str, model: &str) -> &'sta
         || m.contains("carbon")
         || m.contains("hydrogen");
 
+    // Explicit multi-provider building prefixes take top precedence so control-plane buildings
+    // running on Pi, Antigravity, Claude CLI, Gemini API, Decisions API, Jev, or Ollama attribute
+    // cleanly to their exact pool without mischarging OpenAI Codex!
+    if m.starts_with("decisions/") || m.contains("gemini-decision") {
+        return "google-gemini-api";
+    }
+    if m.starts_with("jev/") || m.starts_with("typesafe/") {
+        return "typesafe-jev";
+    }
+    if m.starts_with("local/") || m.starts_with("ollama/") {
+        return "local-llm";
+    }
+    if m.starts_with("pi/") || m.starts_with("google-ai-ultra/") {
+        if m.contains("openai-codex/") {
+            return "openai-codex";
+        }
+        return "google-ai-ultra-external";
+    }
+    if let Some(rest) = m.strip_prefix("agy/") {
+        if rest.contains("claude")
+            || rest.contains("opus")
+            || rest.contains("sonnet")
+            || rest.contains("haiku")
+            || rest.contains("gpt-")
+            || rest.contains("astra")
+        {
+            return "antigravity-3p";
+        }
+        return "google-ai-ultra";
+    }
+    if m.starts_with("claude-cli/") || m.starts_with("anthropic/") {
+        return "anthropic-claude";
+    }
+    if m.starts_with("gemini/") {
+        return "google-gemini-api";
+    }
+    if m.starts_with("codex/") || m.starts_with("openai/") {
+        return "openai-codex";
+    }
+
     // Harness-first attribution prevents mischarging Antigravity 3P Claude/GPT models to direct
     // Anthropic/OpenAI subscriptions, or Pi external-harness Gemini runs to Antigravity weekly limits.
     if h == "agy" {
@@ -4540,9 +4592,7 @@ pub fn infer_provider_from_harness_or_model(harness: &str, model: &str) -> &'sta
         return "openai-codex";
     }
 
-    if m.starts_with("google-ai-ultra/") {
-        "google-ai-ultra-external"
-    } else if is_claude_model {
+    if is_claude_model {
         "anthropic-claude"
     } else if is_gemini_model {
         "google-ai-ultra"
@@ -4758,35 +4808,39 @@ fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnve
             ..
         } if *input_tokens > 0 || *output_tokens > 0 => {
             let date_utc = envelope.timestamp.format("%Y-%m-%d").to_string();
-            let ts_str = format_ts(&envelope.timestamp);
-            let norm_model = if model.trim().is_empty() {
-                format!("{harness}:default")
-            } else {
-                model.trim().to_string()
-            };
-            let provider = infer_provider_from_harness_or_model(harness, &norm_model);
-            record_model_usage_tx(
-                tx,
-                &date_utc,
-                provider,
-                harness,
-                &norm_model,
-                *input_tokens,
-                *output_tokens,
-                *cached_input_tokens,
-                &ts_str,
-            )?;
-            record_project_usage_tx(
-                tx,
-                &date_utc,
-                project_id,
-                *input_tokens,
-                *output_tokens,
-                *cached_input_tokens,
-                &ts_str,
-            )?;
+            let usage_key = format!("builder:seq:{}", envelope.cursor.seq);
+            if claim_usage_event_key_tx(tx, &usage_key, &date_utc)? {
+                let ts_str = format_ts(&envelope.timestamp);
+                let norm_model = if model.trim().is_empty() {
+                    format!("{harness}:default")
+                } else {
+                    model.trim().to_string()
+                };
+                let provider = infer_provider_from_harness_or_model(harness, &norm_model);
+                record_model_usage_tx(
+                    tx,
+                    &date_utc,
+                    provider,
+                    harness,
+                    &norm_model,
+                    *input_tokens,
+                    *output_tokens,
+                    *cached_input_tokens,
+                    &ts_str,
+                )?;
+                record_project_usage_tx(
+                    tx,
+                    &date_utc,
+                    project_id,
+                    *input_tokens,
+                    *output_tokens,
+                    *cached_input_tokens,
+                    &ts_str,
+                )?;
+            }
         }
         DaemonEvent::LlmUsageRecorded {
+            call_id,
             lane,
             project_id,
             model,
@@ -4796,35 +4850,42 @@ fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnve
             ..
         } if *input_tokens > 0 || *output_tokens > 0 => {
             let date_utc = envelope.timestamp.format("%Y-%m-%d").to_string();
-            let ts_str = format_ts(&envelope.timestamp);
-            let norm_model = model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("control_plane:default")
-                .to_string();
-            let provider = infer_provider_from_harness_or_model(lane, &norm_model);
-            record_model_usage_tx(
-                tx,
-                &date_utc,
-                provider,
-                &format!("ctrl:{lane}"),
-                &norm_model,
-                *input_tokens,
-                *output_tokens,
-                *cached_input_tokens,
-                &ts_str,
-            )?;
-            if let Some(pid) = project_id.as_deref() {
-                record_project_usage_tx(
+            let usage_key = if !call_id.trim().is_empty() {
+                format!("llm:call:{}:{}", lane.trim(), call_id.trim())
+            } else {
+                format!("llm:seq:{}", envelope.cursor.seq)
+            };
+            if claim_usage_event_key_tx(tx, &usage_key, &date_utc)? {
+                let ts_str = format_ts(&envelope.timestamp);
+                let norm_model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("control_plane:default")
+                    .to_string();
+                let provider = infer_provider_from_harness_or_model(lane, &norm_model);
+                record_model_usage_tx(
                     tx,
                     &date_utc,
-                    pid,
+                    provider,
+                    &format!("ctrl:{lane}"),
+                    &norm_model,
                     *input_tokens,
                     *output_tokens,
                     *cached_input_tokens,
                     &ts_str,
                 )?;
+                if let Some(pid) = project_id.as_deref() {
+                    record_project_usage_tx(
+                        tx,
+                        &date_utc,
+                        pid,
+                        *input_tokens,
+                        *output_tokens,
+                        *cached_input_tokens,
+                        &ts_str,
+                    )?;
+                }
             }
         }
         DaemonEvent::ExecutionSpanRecorded { span } => {
@@ -4918,6 +4979,23 @@ fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnve
     }
 
     Ok(())
+}
+
+/// Atomically claim a usage aggregation key once per SQLite database so event replays,
+/// snapshot restores, or replicated term replacements NEVER double-count `model_daily_usage`
+/// or `project_daily_usage`.
+fn claim_usage_event_key_tx(
+    tx: &rusqlite::Transaction<'_>,
+    usage_key: &str,
+    date_utc: &str,
+) -> Result<bool> {
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO recorded_usage_events (usage_key, date_utc) VALUES (?1, ?2)",
+            params![usage_key, date_utc],
+        )
+        .map_err(sqlite_err)?;
+    Ok(inserted > 0)
 }
 
 #[allow(clippy::too_many_arguments)]

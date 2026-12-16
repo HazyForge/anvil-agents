@@ -1689,6 +1689,117 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
         </details>
       )}
 
+      {/* Quota Strategist · Model Expertise Knowledge Base & Fleet Swaps */}
+      {overview?.model_expertise_kb && (
+        <details className="card" open={(overview.model_expertise_kb.recent_changes?.length ?? 0) > 0}>
+          <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 700 }}>
+            Model Expertise KB & Intelligence Guardrails (
+            {overview.model_expertise_kb.models.length} models ·{" "}
+            {overview.model_expertise_kb.recent_changes.length} fleet swaps)
+          </summary>
+          <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 8, fontSize: 11 }}>
+            <div
+              style={{
+                background: "rgba(37, 99, 235, 0.06)",
+                border: "1px solid rgba(37, 99, 235, 0.18)",
+                borderRadius: 6,
+                padding: "6px 8px",
+                color: "#1e293b",
+                lineHeight: 1.45,
+              }}
+            >
+              <strong style={{ fontSize: 10.5, textTransform: "uppercase", color: "#1d4ed8" }}>
+                Operator Philosophy
+              </strong>
+              <div style={{ marginTop: 2 }}>{overview.model_expertise_kb.operator_philosophy}</div>
+            </div>
+
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 10.5, color: "#475569", marginBottom: 4 }}>
+                Slot Intelligence Floors (Hard Runtime Guardrails)
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                {overview.model_expertise_kb.slot_policies.map((sp) => (
+                  <span
+                    key={sp.slot_key}
+                    title={sp.notes || sp.label}
+                    className="badge"
+                    style={{
+                      fontSize: 10,
+                      background:
+                        sp.min_intelligence_tier === "frontier_xhigh" ||
+                        sp.min_intelligence_tier === "frontier_high"
+                          ? "rgba(220, 38, 38, 0.10)"
+                          : "rgba(15, 23, 42, 0.06)",
+                      color:
+                        sp.min_intelligence_tier === "frontier_xhigh" ||
+                        sp.min_intelligence_tier === "frontier_high"
+                          ? "#991b1b"
+                          : "#334155",
+                    }}
+                  >
+                    {sp.slot_key}: ≥ {sp.min_intelligence_tier}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 10.5, color: "#475569", marginBottom: 4 }}>
+                Known Models & Pools
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                {overview.model_expertise_kb.models.map((m) => (
+                  <div
+                    key={m.model_id}
+                    style={{
+                      border: "1px solid #e2e8f0",
+                      borderRadius: 5,
+                      padding: "5px 7px",
+                      background: "#ffffff",
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                      <code>{m.model_id}</code>
+                      <span className="badge" style={{ fontSize: 9.5 }}>
+                        {m.intelligence_tier} · {m.provider_pool}
+                      </span>
+                    </div>
+                    {m.operational_tips && (
+                      <div style={{ color: "#475569", fontSize: 10.5, marginTop: 2 }}>
+                        {m.operational_tips}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {overview.model_expertise_kb.recent_changes.length > 0 && (
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 10.5, color: "#475569", marginBottom: 4 }}>
+                  Recent Fleet Model Swaps
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  {overview.model_expertise_kb.recent_changes.slice(0, 8).map((c) => (
+                    <div
+                      key={c.id}
+                      style={{ borderBottom: "1px solid #f1f5f9", paddingBottom: 4 }}
+                    >
+                      <div>
+                        <strong>[{c.target_kind}]</strong> <code>{c.target_id}</code>:{" "}
+                        <code>{c.previous_model ?? "default"}</code> → <code>{c.new_model}</code>
+                      </div>
+                      <div style={{ color: "#64748b", fontSize: 10 }}>{c.rationale}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </details>
+      )}
+
       {/* Recent Dispatch History */}
       {recentDispatches.length > 0 && (
         <details className="card">

@@ -2237,6 +2237,58 @@ export interface DailyUsageAnalyticsDto {
   model_daily: DailyModelUsageDto[];
 }
 
+export type ModelIntelligenceTier =
+  | "system_one"
+  | "fast_router"
+  | "balanced"
+  | "frontier_high"
+  | "frontier_xhigh";
+
+export interface ModelExpertiseEntryDto {
+  model_id: string;
+  provider_pool: string;
+  harness: string;
+  intelligence_tier: ModelIntelligenceTier;
+  best_for: string[];
+  avoid_for: string[];
+  quota_characteristics?: string;
+  caching_notes?: string;
+  operational_tips?: string;
+  verified_runs: number;
+  updated_at: string;
+}
+
+export interface SlotIntelligencePolicyDto {
+  slot_key: string;
+  label: string;
+  min_intelligence_tier: ModelIntelligenceTier;
+  autonomous_lateral_swap_allowed: boolean;
+  downgrade_requires_operator_approval: boolean;
+  notes?: string;
+}
+
+export interface ModelExpertiseChangeRecordDto {
+  id: string;
+  target_kind: string;
+  target_id: string;
+  previous_model?: string | null;
+  new_model: string;
+  previous_harness?: string | null;
+  new_harness?: string | null;
+  rationale: string;
+  operator_approved: boolean;
+  changed_at: string;
+}
+
+export interface ModelExpertiseKbDto {
+  operator_philosophy: string;
+  playbook_markdown: string;
+  models: ModelExpertiseEntryDto[];
+  slot_policies: SlotIntelligencePolicyDto[];
+  recent_changes: ModelExpertiseChangeRecordDto[];
+  updated_at: string;
+}
+
 export interface GoalDirectorOverviewDto {
   config: GoalDirectorConfigDto;
   goals: GlobalGoalDto[];
@@ -2246,6 +2298,7 @@ export interface GoalDirectorOverviewDto {
   cluster_idle: boolean;
   idle_secs: number;
   active_builders_count: number;
+  model_expertise_kb?: ModelExpertiseKbDto | null;
 }
 
 export type DoctorSeverity = "pass" | "warn" | "fail";

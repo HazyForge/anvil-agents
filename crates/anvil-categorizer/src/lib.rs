@@ -3,6 +3,7 @@
 //! - Deterministic Router & ProjectStack Todo/Task Builder connecting `anvil-messages` to `anvil-projects`
 
 pub mod capability_hook;
+pub mod decisions_router;
 pub mod discovery;
 pub mod error;
 pub mod goal_director;
@@ -14,10 +15,22 @@ pub mod pipeline;
 pub mod ports;
 pub mod project_organizer;
 pub mod prompt;
+pub mod providers;
 pub mod quota_strategist;
 pub mod responder;
 pub mod system_ops;
 pub mod types;
+
+pub use decisions_router::{
+    DECISIONS_ROUTER_PROMPT_SPEC, DecisionsBackend, DecisionsRouteOutcome,
+    interpret_decisions_response, parse_decisions_backend, try_route_burst_with_decisions,
+};
+pub use providers::{
+    AgyCliModel, AnthropicHttpModel, AvailableProviderInfo, CachedTokensHook,
+    CachingOpenAiResponsesModel, ClaudeCliModel, GeminiHttpModel, META_CACHED_INPUT_TOKENS,
+    META_PROMPT_CACHE_KEY, PiCliModel, detect_available_building_providers,
+    response_cached_input_tokens, split_model_reasoning_effort,
+};
 
 pub use discovery::{
     DISCOVERY_SYSTEM_PROMPT, DISCOVERY_TOOL_NAMES, DiscoveryEntry, DiscoveryGrepHit,

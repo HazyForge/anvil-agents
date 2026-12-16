@@ -750,8 +750,9 @@ pub struct WeeklyLandingVelocityAssessment {
 
 /// Compute closed-loop target-landing velocity (`recent_burn_per_hour` vs `required_burn_per_hour`
 /// to reach `final_reserve_floor_percent` by `target_landing_buffer_hours` before reset) and the
-/// canonical throttle band (`"brake"`, `"throttle"`, `"idle"`, `"light"`, `"moderate"`, `"heavy"`,
-/// `"maximum"`) factoring in any companion 5-hour burst window's live headroom.
+/// canonical throttle band (`"brake"`, `"conserve"`, `"throttle"`, `"idle"`, `"light"`, `"moderate"`,
+/// `"heavy"`, `"maximum"`) factoring in both weekly over-burn risk and any companion 5-hour burst
+/// window's live headroom.
 pub fn evaluate_weekly_landing_velocity(
     remaining_percent: f64,
     reset_after_secs: Option<u64>,
@@ -791,8 +792,19 @@ pub fn evaluate_weekly_landing_velocity(
     let burst_ample =
         burst_guard_remaining_percent.is_none_or(|b| b >= (base_floor + 30.0));
 
+    // Proactive weekly over-burn conservation: detect pools burning far faster than their
+    // sustainable weekly runway (e.g., Codex burning 7%/h with 5+ days left -> projected 0%!)
+    // so Quota Strategist shifts control-plane buildings & builders laterally onto healthy pools
+    // BEFORE the subscription runs dry.
+    let weekly_overburn_risk = reset_hours > 24.0
+        && recent_per_hr >= 0.25
+        && ((velocity_ratio >= 2.0 && projected_at_landing < landing_target)
+            || (remaining_percent < 50.0 && reset_hours > 60.0 && velocity_ratio >= 1.5));
+
     let intensity = if burst_below_floor || !assessment.above_effective_reserve || surplus <= 0.05 {
         "brake"
+    } else if weekly_overburn_risk {
+        "conserve"
     } else if burst_tight {
         "throttle"
     } else if matches!(
@@ -1384,6 +1396,453 @@ pub fn compute_project_quota_allocations_with_profiles(
         .collect()
 }
 
+/// Canonical intelligence tier classification used by Quota Strategist's Model Expertise KB and
+/// runtime intelligence-floor guardrails to prevent blind downgrades into weak/dumb models on
+/// high-intelligence slots (especially Coding Builders, Project Managers, and System Ops).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelIntelligenceTier {
+    /// Ultra-fast typed decision/classification primitive (Gemini Decisions API / TypeSafe Jev).
+    /// Zero output tokens — strictly for routing/classification/gating, NEVER for coding or reasoning.
+    SystemOne,
+    /// Lightweight/fast generative model (e.g. `gpt-6-luna`, `gemini-3.5-flash-lite`, `claude-sonnet-5-5-low`, local Ollama).
+    /// Suitable for outbound composition, routing fallback, inbox triage, and quick Q&A.
+    FastRouter,
+    /// Solid balanced reasoning model (e.g. `gemini-4-hydrogen`, `claude-sonnet-5-5-high`, `gpt-6.3-astra:medium`).
+    /// Suitable for Quota Strategist, Goal Director, Human Trier, Inbox Steward, and lightweight PMs.
+    Balanced,
+    /// Flagship frontier model at high reasoning (e.g. `gemini-4-neon`, `gemini-4-neon-high`, `claude-opus-5-5-high`, `gpt-6.3-astra`).
+    /// Required floor for Project Managers, System Ops, and deep Agent Hall specialists.
+    FrontierHigh,
+    /// Peak frontier model at extra-high reasoning (e.g. `gpt-6.3-astra:xhigh`, `gemini-4-neon-xhigh`, `pi/google-ai-ultra/gemini-4-neon:xhigh`, `claude-opus-5-5-high`).
+    /// Operator's preferred tier for Coding Builders and complex architectural/engineering passes.
+    FrontierXhigh,
+}
+
+impl ModelIntelligenceTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemOne => "system_one",
+            Self::FastRouter => "fast_router",
+            Self::Balanced => "balanced",
+            Self::FrontierHigh => "frontier_high",
+            Self::FrontierXhigh => "frontier_xhigh",
+        }
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::SystemOne => 0,
+            Self::FastRouter => 1,
+            Self::Balanced => 2,
+            Self::FrontierHigh => 3,
+            Self::FrontierXhigh => 4,
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "system_one" | "system-one" | "decisions" | "jev" => Some(Self::SystemOne),
+            "fast_router" | "fast-router" | "fast" | "light" | "mini" => Some(Self::FastRouter),
+            "balanced" | "standard" | "medium" => Some(Self::Balanced),
+            "frontier_high" | "frontier-high" | "frontier" | "high" => Some(Self::FrontierHigh),
+            "frontier_xhigh" | "frontier-xhigh" | "xhigh" | "max" | "flagship" => {
+                Some(Self::FrontierXhigh)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when `self` satisfies `min_required` without an intelligence downgrade.
+    /// Note: `SystemOne` is ONLY permitted on slots whose floor is explicitly `SystemOne` or
+    /// `FastRouter` (router/categorizer), never on `Balanced`+ slots.
+    pub fn satisfies(self, min_required: Self) -> bool {
+        if self == Self::SystemOne {
+            return matches!(min_required, Self::SystemOne | Self::FastRouter);
+        }
+        self.rank() >= min_required.rank()
+    }
+}
+
+/// Infer the canonical [`ModelIntelligenceTier`] of any model identifier (supporting provider
+/// prefixes `pi/`, `agy/`, `codex/`, `openai/`, `claude-cli/`, `anthropic/`, `gemini/`,
+/// `decisions/`, `jev/`, `local/`, `ollama/` and reasoning suffixes `:xhigh`, `-xhigh`, etc.).
+pub fn infer_model_intelligence_tier(model_spec: &str) -> ModelIntelligenceTier {
+    let m = model_spec.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return ModelIntelligenceTier::Balanced;
+    }
+    if m.starts_with("decisions/")
+        || m.starts_with("jev/")
+        || m.contains("gemini-decision")
+        || m.contains("jev-")
+    {
+        return ModelIntelligenceTier::SystemOne;
+    }
+    if m.starts_with("local/") || m.starts_with("ollama/") {
+        return ModelIntelligenceTier::FastRouter;
+    }
+    if m.contains("flash-lite")
+        || m.contains("luna")
+        || m.contains("-mini")
+        || m.contains("_mini")
+        || m.contains("/mini")
+        || m.contains("haiku")
+        || m.contains("-nano")
+        || m.contains("_nano")
+        || m.ends_with("-low")
+        || m.ends_with(":low")
+    {
+        // Note: frontier flagship models at `-low` (like `opus-low` or `neon-low`) are still at
+        // least Balanced; weak/mini/luna models are strictly FastRouter.
+        if m.contains("opus") || m.contains("neon") || m.contains("astra") {
+            return ModelIntelligenceTier::Balanced;
+        }
+        return ModelIntelligenceTier::FastRouter;
+    }
+    if m.contains("xhigh") || m.contains(":max") || m.ends_with("-max") {
+        if m.contains("neon")
+            || m.contains("astra")
+            || m.contains("opus")
+            || m.contains("sol")
+            || m.contains("o3")
+        {
+            return ModelIntelligenceTier::FrontierXhigh;
+        }
+        return ModelIntelligenceTier::FrontierHigh;
+    }
+    if m.contains("opus") || m.contains("claude-cli/opus") {
+        return ModelIntelligenceTier::FrontierXhigh;
+    }
+    if m.contains("gemini-4-neon") || m.contains("gpt-6.3-astra") || m.contains("gpt-6.2-astra") {
+        return ModelIntelligenceTier::FrontierHigh;
+    }
+    if m.contains("gpt-6.2-sol")
+        || m.contains("gpt-6.1-sol")
+        || m.contains("gpt-6-astra")
+        || m.contains("gemini-4-carbon")
+        || m.contains("sonnet-5-5-high")
+        || m.contains("claude-sonnet-5-5")
+        || m.contains("claude-cli/sonnet")
+        || m.contains("deepseek-v4-pro")
+        || m.contains("o3")
+    {
+        return ModelIntelligenceTier::FrontierHigh;
+    }
+    if m.contains("hydrogen") || m.contains("sonnet") || m.contains("gpt-5.4") || m.contains("gpt-6-sol") {
+        return ModelIntelligenceTier::Balanced;
+    }
+    ModelIntelligenceTier::Balanced
+}
+
+/// One empirical model/provider entry maintained inside Quota Strategist's Model Expertise KB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelExpertiseEntryDto {
+    /// Canonical model spec usable in `BuildingModelRegistry`, builders, or Agent Hall
+    /// (e.g. `"pi/google-ai-ultra/gemini-4-neon"`, `"agy/claude-opus-5-5-high"`, `"decisions/gemini-decision-1"`).
+    pub model_id: String,
+    /// Quota pool billed when running this model (e.g. `"google-ai-ultra-external"`, `"antigravity-3p"`, `"openai-codex"`).
+    pub provider_pool: String,
+    /// Harness / backend kind (`"pi"`, `"agy"`, `"codex"`, `"openai"`, `"claude-cli"`, `"gemini"`, `"anthropic"`, `"decisions"`, `"jev"`, `"local"`).
+    pub harness: String,
+    pub intelligence_tier: ModelIntelligenceTier,
+    #[serde(default)]
+    pub best_for: Vec<String>,
+    #[serde(default)]
+    pub avoid_for: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quota_characteristics: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caching_notes: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub operational_tips: String,
+    #[serde(default)]
+    pub verified_runs: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Minimum intelligence guardrail policy for a fleet slot or role class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotIntelligencePolicyDto {
+    pub slot_key: String,
+    pub label: String,
+    pub min_intelligence_tier: ModelIntelligenceTier,
+    #[serde(default = "default_true")]
+    pub autonomous_lateral_swap_allowed: bool,
+    #[serde(default = "default_true")]
+    pub downgrade_requires_operator_approval: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+}
+
+/// Durable audit trail entry recording every fleet model change performed by Quota Strategist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelExpertiseChangeRecordDto {
+    pub id: String,
+    /// `"building"`, `"project_builder"`, or `"agent_profile"`.
+    pub target_kind: String,
+    pub target_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_model: Option<String>,
+    pub new_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_harness: Option<String>,
+    pub rationale: String,
+    #[serde(default)]
+    pub operator_approved: bool,
+    pub changed_at: DateTime<Utc>,
+}
+
+/// Quota Strategist's durable, transparent Model Expertise Knowledge Base.
+/// Exposed verbatim in Context Transparency & Goals/Quota UI so zero prompts or policies are hidden.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelExpertiseKbDto {
+    pub operator_philosophy: String,
+    #[serde(default)]
+    pub playbook_markdown: String,
+    #[serde(default)]
+    pub models: Vec<ModelExpertiseEntryDto>,
+    #[serde(default)]
+    pub slot_policies: Vec<SlotIntelligencePolicyDto>,
+    #[serde(default)]
+    pub recent_changes: Vec<ModelExpertiseChangeRecordDto>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Construct the initial curated Model Expertise KB grounded in the operator's frontier-first philosophy.
+pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
+    ModelExpertiseKbDto {
+        operator_philosophy: "Prefer the best frontier models at extra high (xhigh) for coding builders, complex Project Managers, and deep architectural reasoning. NEVER blindly put weak/dumb models into builders or critical reasoning slots. When a quota pool is over-burning (e.g. Codex burning faster than its weekly runway), perform lateral cross-provider frontier swaps onto healthy/expiring pools (Google AI Ultra Neon, Antigravity Claude Opus/Sonnet 5.5, Claude CLI) and route lightweight slots (Categorizer, Inbox Steward, Outbound Composer) onto System One (Gemini Decisions API / TypeSafe Jev) or fast non-Codex pools. Always ask the operator via Chat/Inbox before lowering intelligence below any slot's floor.".to_string(),
+        playbook_markdown: "## Live Model Operations Playbook\n- **Coding Builders (`project_builder:*`):** Frontier floor (`frontier_high` / `frontier_xhigh`). Safe lateral swaps: `pi` + `google-ai-ultra/gemini-4-neon` (unmetered monthly external pool, ~92% cached), `agy` + `gemini-4-neon-xhigh` (Gemini weekly pool), `agy` + `claude-opus-5-5-high` (Antigravity 3P weekly pool), `codex` + `gpt-6.3-astra:xhigh` (Codex 7-day pool). Reserve `master` multi-agent driver strictly for explicit flagship passes so it does not silently drain Codex.\n- **Project Managers & System Ops (`project_manager`, `system_ops`):** Keep at `frontier_high`+ (e.g. `pi/google-ai-ultra/gemini-4-neon`, `agy/claude-opus-5-5-high`, `agy/claude-sonnet-5-5-high`, or cached `codex/gpt-6.3-astra`). Never downgrade to `gpt-6-luna` or `flash-lite` without operator sign-off.\n- **Control-Plane Strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`):** `balanced`+ tier works reliably (`pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-hydrogen`, `agy/claude-sonnet-5-5-high`). Moving these off Codex eliminates tens of millions of uncached weekly Codex tokens.\n- **Router & Curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`):** Ideal candidates for System One zero-output-token primitives (`decisions/gemini-decision-1` with `GEMINI_API_KEY`, `jev/jev-latest` with `TYPESAFE_API_KEY`) on `categorizer`, or fast low-overhead `pi/google-ai-ultra/gemini-4-hydrogen` / `agy/claude-sonnet-5-5-low`.".to_string(),
+        models: vec![
+            ModelExpertiseEntryDto {
+                model_id: "codex/gpt-6.3-astra:xhigh".to_string(),
+                provider_pool: "openai-codex".to_string(),
+                harness: "codex".to_string(),
+                intelligence_tier: ModelIntelligenceTier::FrontierXhigh,
+                best_for: vec!["coding_builder".into(), "complex_debugging".into(), "project_manager".into()],
+                avoid_for: vec!["high_frequency_sweeps".into(), "routine_inbox_curation".into()],
+                quota_characteristics: "High weekly weight on OpenAI Codex 7-day pool; xhigh reasoning output tokens burn quota quickly when uncached or driving Master loops.".to_string(),
+                caching_notes: "Strong prompt caching when sticky prompt_cache_key is set; coding builders hit 95-98% cache.".to_string(),
+                operational_tips: "Protect for high-leverage coding & deep reasoning; move high-frequency control-plane sweeps off Codex.".to_string(),
+                verified_runs: 0,
+                updated_at: now,
+            },
+            ModelExpertiseEntryDto {
+                model_id: "pi/google-ai-ultra/gemini-4-neon".to_string(),
+                provider_pool: "google-ai-ultra-external".to_string(),
+                harness: "pi".to_string(),
+                intelligence_tier: ModelIntelligenceTier::FrontierHigh,
+                best_for: vec!["coding_builder".into(), "project_manager".into(), "system_ops".into(), "quota_strategist".into()],
+                avoid_for: vec![],
+                quota_characteristics: "Draws from Google AI Ultra External Harnesses monthly pool (large headroom, independent of Codex and Antigravity weekly limits).".to_string(),
+                caching_notes: "Minimal ~520-token CLI overhead in headless --no-tools mode; 90-94% cache hit rate on coding builders.".to_string(),
+                operational_tips: "Top lateral frontier swap for coding builders (e.g. world-economy) and control-plane buildings when Codex is over-burning. Supports `:xhigh` suffix for peak reasoning.".to_string(),
+                verified_runs: 0,
+                updated_at: now,
+            },
+            ModelExpertiseEntryDto {
+                model_id: "pi/google-ai-ultra/gemini-4-neon:xhigh".to_string(),
+                provider_pool: "google-ai-ultra-external".to_string(),
+                harness: "pi".to_string(),
+                intelligence_tier: ModelIntelligenceTier::FrontierXhigh,
+                best_for: vec!["coding_builder".into(), "project_manager".into(), "deep_architecture".into()],
+                avoid_for: vec!["outbound_composer".into(), "categorizer".into()],
+                quota_characteristics: "Separate Google AI Ultra External Harnesses monthly pool at peak xhigh thinking.".to_string(),
+                caching_notes: "Ultra-lean headless prefix (~520 tokens) with native Google Interactions caching.".to_string(),
+                operational_tips: "Best drop-in frontier-xhigh replacement for Codex xhigh builders & complex PMs.".to_string(),
+                verified_runs: 0,
+                updated_at: now,
+            },
+            ModelExpertiseEntryDto {
+                model_id: "pi/google-ai-ultra/gemini-4-hydrogen".to_string(),
+                provider_pool: "google-ai-ultra-external".to_string(),
+                harness: "pi".to_string(),
+                intelligence_tier: ModelIntelligenceTier::Balanced,
+                best_for: vec!["categorizer".into(), "inbox_steward".into(), "outbound_composer".into(), "quota_strategist".into(), "lane_q".into(), "lane_unsure".into()],
+                avoid_for: vec!["coding_builder".into()],
+                quota_characteristics: "Fast, low-latency, separate Google AI Ultra External monthly pool (~1.3s API latency).".to_string(),
+                caching_notes: "Lean ~520-token system overhead; great default for fast control-plane buildings.".to_string(),
+                operational_tips: "Use for control-plane orchestration, routing, and inbox curation to keep Codex free for flagship coding.".to_string(),
+                verified_runs: 0,
+                updated_at: now,
+            },
+            ModelExpertiseEntryDto {
+                model_id: "agy/gemini-4-neon-xhigh".to_string(),
+                provider_pool: "google-ai-ultra".to_string(),
+                harness: "agy".to_string(),
+                intelligence_tier: ModelIntelligenceTier::FrontierXhigh,
+                best_for: vec!["coding_builder".into(), "specialist_research".into(), "qa_pass".into(), "cram_burn".into()],
+                avoid_for: vec!["tiny_single_turn_routing".into()],
+                quota_characteristics: "Antigravity Gemini weekly pool — ideal for heavy cram/final_sprint burn and frontier research/QA/coding.".to_string(),
+                caching_notes: "Reports cache_read_tokens (~50%+ reuse on repeated turns); ~18k built-in agent harness context.".to_string(),
+                operational_tips: "Escalate here during Gemini weekly cram/final_sprint instead of lightweight hydrogen.".to_string(),
+                verified_runs: 0,
+                updated_at: now,
+            },
+            ModelExpertiseEntryDto {
+                model_id: "agy/claude-opus-5-5-high".to_string(),
+                provider_pool: "antigravity-3p".to_string(),
+                harness: "agy".to_string(),
+                intelligence_tier: ModelIntelligenceTier::FrontierXhigh,
+                best_for: vec!["coding_builder".into(), "project_manager".into(), "system_ops".into(), "deep_review".into()],
+                avoid_for: vec!["tiny_single_turn_routing".into()],
+                quota_characteristics: "Separate Antigravity 3P Claude & GPT weekly pool (often 90%+ untouched headroom!).".to_string(),
+                caching_notes: "Strong Anthropic cache_read_tokens reuse on multi-turn sessions.".to_string(),
+                operational_tips: "Prime frontier lateral swap when Codex is over-burning or Gemini weekly is near its floor.".to_string(),
+                verified_runs: 0,
+                updated_at: now,
+            },
+            ModelExpertiseEntryDto {
+                model_id: "agy/claude-sonnet-5-5-high".to_string(),
+                provider_pool: "antigravity-3p".to_string(),
+                harness: "agy".to_string(),
+                intelligence_tier: ModelIntelligenceTier::FrontierHigh,
+                best_for: vec!["project_manager".into(), "quota_strategist".into(), "goal_director".into(), "inbox_steward".into()],
+                avoid_for: vec![],
+                quota_characteristics: "Separate Antigravity 3P Claude & GPT weekly pool — fast (~1.5s) and high intelligence.".to_string(),
+                caching_notes: "Reports cache_read_tokens (~50%+ cached).".to_string(),
+                operational_tips: "Great high-intelligence control-plane option using the abundant Antigravity 3P pool.".to_string(),
+                verified_runs: 0,
+                updated_at: now,
+            },
+            ModelExpertiseEntryDto {
+                model_id: "decisions/gemini-decision-1".to_string(),
+                provider_pool: "google-gemini-api".to_string(),
+                harness: "decisions".to_string(),
+                intelligence_tier: ModelIntelligenceTier::SystemOne,
+                best_for: vec!["categorizer".into(), "intent_routing".into(), "triage_gating".into()],
+                avoid_for: vec!["coding_builder".into(), "project_manager".into(), "prose_generation".into()],
+                quota_characteristics: "Google Gemini Decisions API (POST /v1beta/decisions, GEMINI_API_KEY): evaluates parallel choice/noul/score judgments in 1 pass with ZERO output tokens.".to_string(),
+                caching_notes: "Single forward pass over shared input; automatically escalates multi-intent or low-confidence messages to fallback LLM.".to_string(),
+                operational_tips: "Best specialized System One backend for the Router/Categorizer building when GEMINI_API_KEY is configured.".to_string(),
+                verified_runs: 0,
+                updated_at: now,
+            },
+            ModelExpertiseEntryDto {
+                model_id: "jev/jev-latest".to_string(),
+                provider_pool: "typesafe-jev".to_string(),
+                harness: "jev".to_string(),
+                intelligence_tier: ModelIntelligenceTier::SystemOne,
+                best_for: vec!["categorizer".into(), "intent_routing".into(), "triage_gating".into()],
+                avoid_for: vec!["coding_builder".into(), "project_manager".into(), "prose_generation".into()],
+                quota_characteristics: "TypeSafe Jev System One API (POST /v1/systemone, TYPESAFE_API_KEY): calibrated choice/noul/score probabilities in 1 pass with minimal latency.".to_string(),
+                caching_notes: "Structured typed answers with confidence thresholds; ambiguous or multi-clause bursts escalate cleanly to fallback LLM.".to_string(),
+                operational_tips: "Alternative specialized System One router primitive when TYPESAFE_API_KEY is configured.".to_string(),
+                verified_runs: 0,
+                updated_at: now,
+            },
+            ModelExpertiseEntryDto {
+                model_id: "codex/gpt-6-luna".to_string(),
+                provider_pool: "openai-codex".to_string(),
+                harness: "codex".to_string(),
+                intelligence_tier: ModelIntelligenceTier::FastRouter,
+                best_for: vec!["outbound_composer".into(), "lane_unsure".into()],
+                avoid_for: vec!["coding_builder".into(), "project_manager".into(), "system_ops".into()],
+                quota_characteristics: "Lightweight OpenAI Codex model — still draws from the Codex 7-day pool; prefer non-Codex pools when Codex is conserving.".to_string(),
+                caching_notes: "Supports prompt_cache_key; much lower intelligence than Astra/Neon/Opus.".to_string(),
+                operational_tips: "NEVER place on coding builders, Project Managers, or System Ops without explicit operator approval.".to_string(),
+                verified_runs: 0,
+                updated_at: now,
+            },
+        ],
+        slot_policies: vec![
+            SlotIntelligencePolicyDto {
+                slot_key: "project_builder".to_string(),
+                label: "Coding Builders (All Projects)".to_string(),
+                min_intelligence_tier: ModelIntelligenceTier::FrontierHigh,
+                autonomous_lateral_swap_allowed: true,
+                downgrade_requires_operator_approval: true,
+                notes: "Prefer frontier_xhigh (gpt-6.3-astra:xhigh, gemini-4-neon:xhigh, claude-opus-5-5-high) or frontier_high (pi/gemini-4-neon). NEVER blindly put weak/dumb models on builders.".to_string(),
+            },
+            SlotIntelligencePolicyDto {
+                slot_key: "project_manager".to_string(),
+                label: "Project Manager Buildings".to_string(),
+                min_intelligence_tier: ModelIntelligenceTier::FrontierHigh,
+                autonomous_lateral_swap_allowed: true,
+                downgrade_requires_operator_approval: true,
+                notes: "Orchestrates architecture, review decisions, and task decomposition; keep at frontier_high or frontier_xhigh.".to_string(),
+            },
+            SlotIntelligencePolicyDto {
+                slot_key: "system_ops".to_string(),
+                label: "System Ops Building".to_string(),
+                min_intelligence_tier: ModelIntelligenceTier::FrontierHigh,
+                autonomous_lateral_swap_allowed: true,
+                downgrade_requires_operator_approval: true,
+                notes: "Runs host diagnostics, DB/infra operations, and recovery; requires frontier_high+.".to_string(),
+            },
+            SlotIntelligencePolicyDto {
+                slot_key: "quota_strategist".to_string(),
+                label: "Quota Strategist Building".to_string(),
+                min_intelligence_tier: ModelIntelligenceTier::Balanced,
+                autonomous_lateral_swap_allowed: true,
+                downgrade_requires_operator_approval: true,
+                notes: "Runs frequent autonomous sweeps; prefers non-Codex balanced/frontier models (pi/gemini-4-neon, pi/gemini-4-hydrogen, agy/claude-sonnet-5-5-high).".to_string(),
+            },
+            SlotIntelligencePolicyDto {
+                slot_key: "goal_director".to_string(),
+                label: "Goal Director Building".to_string(),
+                min_intelligence_tier: ModelIntelligenceTier::Balanced,
+                autonomous_lateral_swap_allowed: true,
+                downgrade_requires_operator_approval: true,
+                notes: "Manages global goal ledger and priorities.".to_string(),
+            },
+            SlotIntelligencePolicyDto {
+                slot_key: "human_trier".to_string(),
+                label: "Human Trier QA Building".to_string(),
+                min_intelligence_tier: ModelIntelligenceTier::Balanced,
+                autonomous_lateral_swap_allowed: true,
+                downgrade_requires_operator_approval: true,
+                notes: "Exploratory QA testing; scales up to frontier_xhigh during cram.".to_string(),
+            },
+            SlotIntelligencePolicyDto {
+                slot_key: "inbox_steward".to_string(),
+                label: "Inbox Steward Building".to_string(),
+                min_intelligence_tier: ModelIntelligenceTier::FastRouter,
+                autonomous_lateral_swap_allowed: true,
+                downgrade_requires_operator_approval: false,
+                notes: "Inbox deduplication & bundling; works cleanly on fast/balanced non-Codex models.".to_string(),
+            },
+            SlotIntelligencePolicyDto {
+                slot_key: "categorizer".to_string(),
+                label: "Router / Categorizer Belt".to_string(),
+                min_intelligence_tier: ModelIntelligenceTier::SystemOne,
+                autonomous_lateral_swap_allowed: true,
+                downgrade_requires_operator_approval: false,
+                notes: "Supports Gemini Decisions API (decisions/gemini-decision-1), TypeSafe Jev (jev/jev-latest) with automatic fallback escalation, or fast/balanced LLMs.".to_string(),
+            },
+            SlotIntelligencePolicyDto {
+                slot_key: "outbound_composer".to_string(),
+                label: "Outbound Composer Bus".to_string(),
+                min_intelligence_tier: ModelIntelligenceTier::FastRouter,
+                autonomous_lateral_swap_allowed: true,
+                downgrade_requires_operator_approval: false,
+                notes: "Formats concise chat replies; fast low-latency non-Codex models excel here.".to_string(),
+            },
+            SlotIntelligencePolicyDto {
+                slot_key: "lane_q".to_string(),
+                label: "General Q&A Building".to_string(),
+                min_intelligence_tier: ModelIntelligenceTier::Balanced,
+                autonomous_lateral_swap_allowed: true,
+                downgrade_requires_operator_approval: false,
+                notes: "Answers general questions cleanly.".to_string(),
+            },
+            SlotIntelligencePolicyDto {
+                slot_key: "lane_unsure".to_string(),
+                label: "Lookback / Clarification Building".to_string(),
+                min_intelligence_tier: ModelIntelligenceTier::FastRouter,
+                autonomous_lateral_swap_allowed: true,
+                downgrade_requires_operator_approval: false,
+                notes: "Asks concise clarifying questions.".to_string(),
+            },
+        ],
+        recent_changes: Vec::new(),
+        updated_at: now,
+    }
+}
+
 /// Unified overview returned by `GetGoalDirectorOverview` for Studio, Desktop, CLI, and Goal Director.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GoalDirectorOverviewDto {
@@ -1399,6 +1858,9 @@ pub struct GoalDirectorOverviewDto {
     pub cluster_idle: bool,
     pub idle_secs: u64,
     pub active_builders_count: usize,
+    /// Quota Strategist's durable, transparent Model Expertise Knowledge Base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_expertise_kb: Option<ModelExpertiseKbDto>,
 }
 
 #[cfg(test)]
@@ -1722,5 +2184,65 @@ mod tests {
         )
         .expect("calm velocity");
         assert_eq!(calm_vel.recommended_intensity, "idle");
+
+        // Real-world Codex over-burn: 37% left with 133.7h left, burning 7.01%/h vs 0.24%/h -> CONSERVE!
+        let codex_pacing =
+            evaluate_weekly_window_pacing(37.0, Some((133.7 * 3600.0) as u64), 35.0, &cfg);
+        let codex_vel = evaluate_weekly_landing_velocity(
+            37.0,
+            Some((133.7 * 3600.0) as u64),
+            7.01,
+            None,
+            &codex_pacing,
+            &cfg,
+        )
+        .expect("codex overburn velocity");
+        assert_eq!(codex_vel.recommended_intensity, "conserve");
+        assert_eq!(codex_vel.projected_remaining_at_landing_percent, 0.0);
+    }
+
+    #[test]
+    fn model_intelligence_tier_guards_builders_and_allows_lateral_frontier_swaps() {
+        assert_eq!(
+            infer_model_intelligence_tier("codex/gpt-6.3-astra:xhigh"),
+            ModelIntelligenceTier::FrontierXhigh
+        );
+        assert_eq!(
+            infer_model_intelligence_tier("pi/google-ai-ultra/gemini-4-neon"),
+            ModelIntelligenceTier::FrontierHigh
+        );
+        assert_eq!(
+            infer_model_intelligence_tier("agy/claude-opus-5-5-high"),
+            ModelIntelligenceTier::FrontierXhigh
+        );
+        assert_eq!(
+            infer_model_intelligence_tier("decisions/gemini-decision-1"),
+            ModelIntelligenceTier::SystemOne
+        );
+        assert_eq!(
+            infer_model_intelligence_tier("jev/jev-latest"),
+            ModelIntelligenceTier::SystemOne
+        );
+        assert_eq!(
+            infer_model_intelligence_tier("gpt-6-luna"),
+            ModelIntelligenceTier::FastRouter
+        );
+        // Builders require FrontierHigh+: pi/gemini-4-neon and claude-opus pass, gpt-6-luna & decisions fail!
+        assert!(
+            infer_model_intelligence_tier("pi/google-ai-ultra/gemini-4-neon")
+                .satisfies(ModelIntelligenceTier::FrontierHigh)
+        );
+        assert!(
+            !infer_model_intelligence_tier("gpt-6-luna")
+                .satisfies(ModelIntelligenceTier::FrontierHigh)
+        );
+        assert!(
+            !infer_model_intelligence_tier("decisions/gemini-decision-1")
+                .satisfies(ModelIntelligenceTier::Balanced)
+        );
+        assert!(
+            infer_model_intelligence_tier("decisions/gemini-decision-1")
+                .satisfies(ModelIntelligenceTier::FastRouter)
+        );
     }
 }

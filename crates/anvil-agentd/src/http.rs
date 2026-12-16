@@ -176,6 +176,10 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/resources", get(inspect_resources))
         .route("/v1/goals", get(get_goals_overview).post(upsert_goal_http))
         .route("/v1/goals/config", post(update_goal_config_http))
+        .route(
+            "/v1/goals/model-kb",
+            get(get_model_expertise_kb_http).post(update_model_expertise_kb_http),
+        )
         .route("/v1/goals/sweep", post(trigger_goal_sweep_http))
         .route("/v1/goals/dispatches/{id}/veto", post(veto_goal_dispatch_http))
         .route(
@@ -2870,6 +2874,83 @@ async fn update_goal_config_http(
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "unexpected goal config response" })),
+        ),
+    }
+}
+
+async fn get_model_expertise_kb_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<DaysQuery>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-get-model-kb".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::GetModelExpertiseKb,
+    };
+    match state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ModelExpertiseKb(kb)),
+            ..
+        } => (
+            StatusCode::OK,
+            Json(serde_json::to_value(kb).unwrap_or_else(|_| json!({}))),
+        ),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected model expertise KB response" })),
+        ),
+    }
+}
+
+async fn update_model_expertise_kb_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<DaysQuery>,
+    Json(kb): Json<anvil_protocol::ModelExpertiseKbDto>,
+) -> impl IntoResponse {
+    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
+        Ok(level) => level,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: "http-update-model-kb".to_string(),
+        idempotency_key: None,
+        request: ClientRequest::UpdateModelExpertiseKb { kb },
+    };
+    match state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ModelExpertiseKb(saved)),
+            ..
+        } => (
+            StatusCode::OK,
+            Json(serde_json::to_value(saved).unwrap_or_else(|_| json!({}))),
+        ),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "unexpected update model expertise KB response" })),
         ),
     }
 }

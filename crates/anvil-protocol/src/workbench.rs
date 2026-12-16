@@ -599,15 +599,15 @@ fn default_steward_enabled() -> bool {
 }
 
 fn default_steward_min_interval_secs() -> u64 {
-    15
+    180
 }
 
 fn default_steward_coalesce_ms() -> u64 {
-    1500
+    2500
 }
 
 fn default_steward_max_entries() -> usize {
-    60
+    35
 }
 
 fn default_topic_reask_cooldown_hours() -> u64 {

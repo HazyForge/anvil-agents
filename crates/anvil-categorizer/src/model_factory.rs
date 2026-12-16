@@ -4,9 +4,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use harness::adapters::{
-    DEFAULT_LOCAL_CHAT_COMPLETIONS_URL, OpenAiChatCompletionsModel, OpenAiResponsesModel,
-};
+use harness::adapters::{DEFAULT_LOCAL_CHAT_COMPLETIONS_URL, OpenAiChatCompletionsModel};
 use harness::prelude::{
     FallbackModel, FallbackTier, HarnessError, Model, ModelRequest, ModelResponse, ModelStream,
     ReloadableModel, RunContext,
@@ -14,7 +12,12 @@ use harness::prelude::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::decisions_router::parse_decisions_backend;
 use crate::error::{CategorizerError, Result};
+use crate::providers::{
+    AgyCliModel, AnthropicHttpModel, CachingOpenAiResponsesModel, ClaudeCliModel, GeminiHttpModel,
+    META_PROMPT_CACHE_KEY, PiCliModel,
+};
 
 pub const DEFAULT_MODEL: &str = "gpt-5.4-mini";
 pub const DEFAULT_CODEX_OAUTH_MODEL: &str = "gpt-6.3-astra";
@@ -300,17 +303,29 @@ impl Model for RoutedBuildingModel {
 
     async fn complete(
         &self,
-        request: ModelRequest,
+        mut request: ModelRequest,
         ctx: &RunContext,
     ) -> harness::prelude::Result<ModelResponse> {
+        if !request.metadata.contains_key(META_PROMPT_CACHE_KEY) {
+            request.metadata.insert(
+                META_PROMPT_CACHE_KEY.to_string(),
+                Value::String(format!("anvil:building:{}", self.slot)),
+            );
+        }
         self.resolve().complete(request, ctx).await
     }
 
     async fn stream(
         &self,
-        request: ModelRequest,
+        mut request: ModelRequest,
         ctx: &RunContext,
     ) -> harness::prelude::Result<ModelStream> {
+        if !request.metadata.contains_key(META_PROMPT_CACHE_KEY) {
+            request.metadata.insert(
+                META_PROMPT_CACHE_KEY.to_string(),
+                Value::String(format!("anvil:building:{}", self.slot)),
+            );
+        }
         self.resolve().stream(request, ctx).await
     }
 }
@@ -402,32 +417,118 @@ pub fn build_outbound_instant_model() -> Result<(FallbackModel, LlmProviderStatu
     build_live_openai_model_with_override(override_model.as_deref())
 }
 
-/// Build the live multi-tier [`FallbackModel`] with an optional explicit `model_override`.
-/// Prefixing `model_override` with `local/` or `ollama/` routes directly to the local
-/// OpenAI-compatible Chat Completions tier first.
+/// Explicit provider route selected by a building model override prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProviderModelRoute {
+    DefaultChain(Option<String>),
+    Codex(String),
+    OpenAiApiKey(String),
+    Local(String),
+    Pi(String),
+    Agy(String),
+    ClaudeCli(String),
+    GeminiHttp(String),
+    AnthropicHttp(String),
+    /// System One / Decisions API routing primitive (`decisions/...` or `jev/...`):
+    /// evaluated directly by `HarnessCategorizer`; when resolved as a generative fallback model,
+    /// routes cleanly to a fast non-Codex generative tier (Pi Hydrogen if available, else default).
+    SystemOneFallback,
+}
+
+fn classify_model_override(model_override: Option<&str>) -> ProviderModelRoute {
+    let Some(raw) = model_override.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ProviderModelRoute::DefaultChain(None);
+    };
+    if parse_decisions_backend(raw).is_some() {
+        return ProviderModelRoute::SystemOneFallback;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("local/")
+        .or_else(|| lower.strip_prefix("ollama/"))
+    {
+        let tail = raw[raw.len() - rest.len()..].trim();
+        if !tail.is_empty() {
+            return ProviderModelRoute::Local(tail.to_string());
+        }
+    }
+    if lower.starts_with("pi/") || lower.starts_with("google-ai-ultra/") {
+        return ProviderModelRoute::Pi(raw.to_string());
+    }
+    if lower.starts_with("agy/") {
+        return ProviderModelRoute::Agy(raw.to_string());
+    }
+    if lower.starts_with("claude-cli/") {
+        return ProviderModelRoute::ClaudeCli(raw.to_string());
+    }
+    if lower.starts_with("gemini/") {
+        return ProviderModelRoute::GeminiHttp(raw.to_string());
+    }
+    if lower.starts_with("anthropic/") {
+        return ProviderModelRoute::AnthropicHttp(raw.to_string());
+    }
+    if let Some(rest) = lower.strip_prefix("codex/") {
+        let tail = raw[raw.len() - rest.len()..].trim();
+        if !tail.is_empty() {
+            return ProviderModelRoute::Codex(tail.to_string());
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("openai/") {
+        let tail = raw[raw.len() - rest.len()..].trim();
+        if !tail.is_empty() {
+            return ProviderModelRoute::OpenAiApiKey(tail.to_string());
+        }
+    }
+    ProviderModelRoute::DefaultChain(Some(raw.to_string()))
+}
+
+/// Build a resilient multi-provider [`FallbackModel`] with an optional explicit `model_override`.
+///
+/// Supports ALL control-plane providers cleanly:
+/// - `pi/<provider>/<model>[:thinking]` / `google-ai-ultra/<model>` -> signed-in Pi CLI (`google-ai-ultra-external`)
+/// - `agy/<model>` -> signed-in Antigravity CLI (`google-ai-ultra` Gemini or `antigravity-3p` Claude 5.5)
+/// - `claude-cli/<model>` -> signed-in Claude Code CLI (`anthropic-claude`)
+/// - `gemini/<model>` -> direct Gemini Developer HTTP API (`GEMINI_API_KEY` / `GOOGLE_API_KEY`)
+/// - `anthropic/<model>` -> direct Anthropic Messages HTTP API (`ANTHROPIC_API_KEY`)
+/// - `codex/<model>[:effort]` or bare `gpt-*` -> Codex OAuth Responses with sticky `prompt_cache_key`
+/// - `openai/<model>[:effort]` -> OpenAI API Key Responses with sticky `prompt_cache_key`
+/// - `local/<model>` / `ollama/<model>` -> local Ollama Chat Completions
+/// - `decisions/<model>` / `jev/<model>` -> System One router (resolves generative fallback chain)
 pub fn build_live_openai_model_with_override(
     model_override: Option<&str>,
 ) -> Result<(FallbackModel, LlmProviderStatus)> {
     let secrets_path = default_secrets_env_path();
     let secrets_exists = secrets_path.as_deref().is_some_and(Path::is_file);
+    let route = classify_model_override(model_override);
 
-    let (prefer_local_override, effective_override) = match model_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => {
-            if let Some(rest) = raw
-                .strip_prefix("local/")
-                .or_else(|| raw.strip_prefix("ollama/"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                (true, Some(rest))
+    let (prefer_local_override, force_api_key, force_codex, openai_override) = match &route {
+        ProviderModelRoute::Local(m) => (true, false, false, Some(m.as_str())),
+        ProviderModelRoute::OpenAiApiKey(m) => (false, true, false, Some(m.as_str())),
+        ProviderModelRoute::Codex(m) => (false, false, true, Some(m.as_str())),
+        ProviderModelRoute::DefaultChain(m) => (false, false, false, m.as_deref()),
+        _ => (false, false, false, None),
+    };
+
+    let primary_external_tier: Option<(FallbackTier, String, String, String)> = match &route {
+        ProviderModelRoute::Pi(spec) => Some(build_pi_cli_tier(spec)),
+        ProviderModelRoute::Agy(spec) => Some(build_agy_cli_tier(spec)),
+        ProviderModelRoute::ClaudeCli(spec) => Some(build_claude_cli_tier(spec)),
+        ProviderModelRoute::GeminiHttp(spec) => {
+            Some(build_gemini_http_tier(secrets_path.clone(), spec))
+        }
+        ProviderModelRoute::AnthropicHttp(spec) => {
+            Some(build_anthropic_http_tier(secrets_path.clone(), spec))
+        }
+        ProviderModelRoute::SystemOneFallback => {
+            // When Decisions API / Jev escalates a multi-intent or ambiguous message, prefer a
+            // fast non-Codex generative tier (`pi` Hydrogen) if available before falling back.
+            if PiCliModel::new("pi/google-ai-ultra/gemini-4-hydrogen").is_ok() {
+                Some(build_pi_cli_tier("pi/google-ai-ultra/gemini-4-hydrogen"))
             } else {
-                (false, Some(raw))
+                None
             }
         }
-        None => (false, None),
+        _ => None,
     };
 
     let codex_auth_path = read_setting("CODEX_AUTH_FILE", secrets_path.as_deref())
@@ -443,29 +544,35 @@ pub fn build_live_openai_model_with_override(
         || read_setting("ANVIL_LOCAL_LLM_MODEL", secrets_path.as_deref()).is_some()
         || read_setting("ANVIL_LOCAL_LLM_URL", secrets_path.as_deref()).is_some();
 
-    if !has_codex_auth && !has_api_key && !has_explicit_local {
+    if primary_external_tier.is_none() && !has_codex_auth && !has_api_key && !has_explicit_local {
         return Err(CategorizerError::NotConfigured(
-            "Set OPENAI_API_KEY (in ~/.config/anvil-agents/secrets.env or env), sign in with Codex CLI (~/.codex/auth.json), or configure ANVIL_LOCAL_LLM_MODEL to enable real LLM inference".to_string(),
+            "Set OPENAI_API_KEY / GEMINI_API_KEY / ANTHROPIC_API_KEY (in ~/.config/anvil-agents/secrets.env or env), sign in with Codex / Pi / Antigravity / Claude CLI, or configure ANVIL_LOCAL_LLM_MODEL to enable real LLM inference".to_string(),
         ));
     }
 
     let primary_pref = read_setting("ANVIL_PRIMARY_AUTH", secrets_path.as_deref())
         .map(|s| s.to_ascii_lowercase());
-    let prefer_api_key_primary = match primary_pref.as_deref() {
-        Some("api_key" | "apikey" | "openai") => true,
-        Some("oauth" | "codex") => false,
-        _ => !has_codex_auth && has_api_key,
+    let prefer_api_key_primary = if force_api_key {
+        true
+    } else if force_codex {
+        false
+    } else {
+        match primary_pref.as_deref() {
+            Some("api_key" | "apikey" | "openai") => true,
+            Some("oauth" | "codex") => false,
+            _ => !has_codex_auth && has_api_key,
+        }
     };
 
     let oauth_tier = codex_auth_path
         .clone()
         .filter(|p| p.is_file())
-        .map(|path| build_codex_oauth_tier(path, secrets_path.clone(), effective_override));
+        .map(|path| build_codex_oauth_tier(path, secrets_path.clone(), openai_override));
 
     let api_key_tier = if has_api_key || secrets_exists {
         Some(build_openai_api_key_tier(
             secrets_path.clone(),
-            effective_override,
+            openai_override,
         ))
     } else {
         None
@@ -475,7 +582,7 @@ pub fn build_live_openai_model_with_override(
         Some(build_local_llm_tier(
             secrets_path.clone(),
             if prefer_local_override {
-                effective_override
+                openai_override
             } else {
                 None
             },
@@ -485,6 +592,9 @@ pub fn build_live_openai_model_with_override(
     };
 
     let mut tiers: Vec<(FallbackTier, String, String, String)> = Vec::new();
+    if let Some(ext) = primary_external_tier {
+        tiers.push(ext);
+    }
     if prefer_local_override {
         if let Some(t) = local_tier {
             tiers.push(t);
@@ -545,6 +655,155 @@ pub fn build_live_openai_model_with_override(
     Ok((model, status))
 }
 
+fn build_pi_cli_tier(spec: &str) -> (FallbackTier, String, String, String) {
+    let spec_owned = spec.trim().to_string();
+    let display = if spec_owned.starts_with("pi/") {
+        spec_owned.clone()
+    } else {
+        format!("pi/{spec_owned}")
+    };
+    let spec_c = spec_owned.clone();
+    let reloadable = Arc::new(ReloadableModel::new(display.clone(), None, move || {
+        let inner = PiCliModel::new(&spec_c)?;
+        Ok(Arc::new(inner) as Arc<dyn Model>)
+    }));
+    let tier = FallbackTier::new("pi-cli", reloadable);
+    (
+        tier,
+        "google-ai-ultra-external".to_string(),
+        display,
+        "~/.pi/agent/auth.json".to_string(),
+    )
+}
+
+fn build_agy_cli_tier(spec: &str) -> (FallbackTier, String, String, String) {
+    let spec_owned = spec.trim().to_string();
+    let display = if spec_owned.starts_with("agy/") {
+        spec_owned.clone()
+    } else {
+        format!("agy/{spec_owned}")
+    };
+    let lower = display.to_ascii_lowercase();
+    let provider_label = if lower.contains("claude") || lower.contains("opus") || lower.contains("sonnet") {
+        "antigravity-3p"
+    } else {
+        "google-ai-ultra"
+    };
+    let spec_c = spec_owned.clone();
+    let reloadable = Arc::new(ReloadableModel::new(display.clone(), None, move || {
+        let inner = AgyCliModel::new(&spec_c)?;
+        Ok(Arc::new(inner) as Arc<dyn Model>)
+    }));
+    let tier = FallbackTier::new("agy-cli", reloadable);
+    (
+        tier,
+        provider_label.to_string(),
+        display,
+        "agy CLI".to_string(),
+    )
+}
+
+fn build_claude_cli_tier(spec: &str) -> (FallbackTier, String, String, String) {
+    let spec_owned = spec.trim().to_string();
+    let display = if spec_owned.starts_with("claude-cli/") {
+        spec_owned.clone()
+    } else {
+        format!("claude-cli/{spec_owned}")
+    };
+    let spec_c = spec_owned.clone();
+    let reloadable = Arc::new(ReloadableModel::new(display.clone(), None, move || {
+        let inner = ClaudeCliModel::new(&spec_c)?;
+        Ok(Arc::new(inner) as Arc<dyn Model>)
+    }));
+    let tier = FallbackTier::new("claude-cli", reloadable);
+    (
+        tier,
+        "anthropic-claude".to_string(),
+        display,
+        "~/.claude/.credentials.json".to_string(),
+    )
+}
+
+fn build_gemini_http_tier(
+    secrets_path: Option<PathBuf>,
+    spec: &str,
+) -> (FallbackTier, String, String, String) {
+    let spec_owned = spec.trim().to_string();
+    let display = if spec_owned.starts_with("gemini/") {
+        spec_owned.clone()
+    } else {
+        format!("gemini/{spec_owned}")
+    };
+    let spec_c = spec_owned.clone();
+    let secrets_c = secrets_path.clone();
+    let reloadable = Arc::new(ReloadableModel::new(
+        display.clone(),
+        secrets_path.clone(),
+        move || {
+            let api_key = read_setting("GEMINI_API_KEY", secrets_c.as_deref())
+                .or_else(|| read_setting("GOOGLE_API_KEY", secrets_c.as_deref()))
+                .ok_or_else(|| {
+                    HarnessError::Model(
+                        "GEMINI_API_KEY not configured (add to ~/.config/anvil-agents/secrets.env)"
+                            .into(),
+                    )
+                })?;
+            let inner = GeminiHttpModel::new(api_key, &spec_c)?;
+            Ok(Arc::new(inner) as Arc<dyn Model>)
+        },
+    ));
+    let mut tier = FallbackTier::new("gemini-api", reloadable);
+    if let Some(ref sp) = secrets_path {
+        tier = tier.with_watch_path(sp);
+    }
+    (
+        tier,
+        "google-gemini-api".to_string(),
+        display,
+        "GEMINI_API_KEY".to_string(),
+    )
+}
+
+fn build_anthropic_http_tier(
+    secrets_path: Option<PathBuf>,
+    spec: &str,
+) -> (FallbackTier, String, String, String) {
+    let spec_owned = spec.trim().to_string();
+    let display = if spec_owned.starts_with("anthropic/") {
+        spec_owned.clone()
+    } else {
+        format!("anthropic/{spec_owned}")
+    };
+    let spec_c = spec_owned.clone();
+    let secrets_c = secrets_path.clone();
+    let reloadable = Arc::new(ReloadableModel::new(
+        display.clone(),
+        secrets_path.clone(),
+        move || {
+            let api_key = read_setting("ANTHROPIC_API_KEY", secrets_c.as_deref()).ok_or_else(
+                || {
+                    HarnessError::Model(
+                        "ANTHROPIC_API_KEY not configured (add to ~/.config/anvil-agents/secrets.env)"
+                            .into(),
+                    )
+                },
+            )?;
+            let inner = AnthropicHttpModel::new(api_key, &spec_c)?;
+            Ok(Arc::new(inner) as Arc<dyn Model>)
+        },
+    ));
+    let mut tier = FallbackTier::new("anthropic-api", reloadable);
+    if let Some(ref sp) = secrets_path {
+        tier = tier.with_watch_path(sp);
+    }
+    (
+        tier,
+        "anthropic-api".to_string(),
+        display,
+        "ANTHROPIC_API_KEY".to_string(),
+    )
+}
+
 fn build_codex_oauth_tier(
     auth_path: PathBuf,
     secrets_path: Option<PathBuf>,
@@ -570,11 +829,13 @@ fn build_codex_oauth_tier(
                     auth_path_c.display()
                 )));
             }
-            let mut builder = OpenAiResponsesModel::builder_oauth_file(&auth_path_c, &model_c);
-            if let Some(ep) = read_setting("CODEX_RESPONSES_URL", secrets_c.as_deref()) {
-                builder = builder.endpoint(ep);
-            }
-            let inner = builder.build()?;
+            let ep = read_setting("CODEX_RESPONSES_URL", secrets_c.as_deref());
+            let inner = CachingOpenAiResponsesModel::from_oauth_file(
+                &auth_path_c,
+                &model_c,
+                ep,
+                Some(format!("anvil:codex:{model_c}")),
+            )?;
             Ok(Arc::new(inner) as Arc<dyn Model>)
         },
     ));
@@ -615,11 +876,13 @@ fn build_openai_api_key_tier(
                 .or_else(|| read_setting("OPENAI_FALLBACK_MODEL", secrets_c.as_deref()))
                 .or_else(|| read_setting("OPENAI_MODEL", secrets_c.as_deref()))
                 .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-            let mut builder = OpenAiResponsesModel::builder(api_key, &model_name);
-            if let Some(ep) = read_setting("OPENAI_RESPONSES_URL", secrets_c.as_deref()) {
-                builder = builder.endpoint(ep);
-            }
-            let inner = builder.build()?;
+            let ep = read_setting("OPENAI_RESPONSES_URL", secrets_c.as_deref());
+            let inner = CachingOpenAiResponsesModel::from_api_key(
+                api_key,
+                &model_name,
+                ep,
+                Some(format!("anvil:openai:{model_name}")),
+            )?;
             Ok(Arc::new(inner) as Arc<dyn Model>)
         },
     ));

@@ -2351,6 +2351,25 @@ impl LiveBridge {
         Ok(saved)
     }
 
+    pub async fn get_model_expertise_kb(&self) -> Result<anvil_protocol::ModelExpertiseKbDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Model Expertise KB requires an attached anvil-agentd daemon".to_string());
+        };
+        cli.get_model_expertise_kb().await
+    }
+
+    pub async fn update_model_expertise_kb(
+        &self,
+        kb: anvil_protocol::ModelExpertiseKbDto,
+    ) -> Result<anvil_protocol::ModelExpertiseKbDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Model Expertise KB requires an attached anvil-agentd daemon".to_string());
+        };
+        let saved = cli.update_model_expertise_kb(kb).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::GoalsUpdated);
+        Ok(saved)
+    }
+
     pub async fn trigger_goal_director_sweep(
         &self,
         reason: Option<String>,

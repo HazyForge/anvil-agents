@@ -1,39 +1,39 @@
-//! Dedicated Quota Strategist AI (`quota_strategist`, `HarnessFactoryId::QuotaStrategist`).
+//! Dedicated Quota Strategist & Model Operations Expert AI (`quota_strategist`,
+//! `HarnessFactoryId::QuotaStrategist`).
 //!
-//! Single dedicated control-plane strategist responsible for maximizing paid weekly AI
-//! subscription quotas across projects so Project Managers, builders, Human Triers, and
-//! research specialists stay completely quota-agnostic.
-//!
-//! Responsibilities:
-//! - Evaluates configurable weekly pacing curves (`reset_ratio_ramp` end-loaded cram ratio vs.
-//!   `steady_daily` focused per-day targets), remaining-to-time ratios, tapered weekly reserve
-//!   floors, and 5-hour burst safety guardrails.
-//! - Tunes per-project absorption tiers (`standard` granular reviews, `high` deep audits,
-//!   `unlimited` token sinks like `world-economy`), per-project surplus emphasis notes, and
-//!   soft priority shares with anti-starvation.
-//! - Picks the highest-value execution vehicle aligned with active Global Goals:
-//!   * `qa_pass` — directly runs a Human Trier QA agent (`human-trier` or project-specific
-//!     persona like `world-economy-user-trier`) on the pinned expiring pool, then delivers the
-//!     structured QA results packet to the Project Manager's Docking Pad so the PM acts or asks.
-//!   * `specialist_run` — directly runs a read-only Agent Hall specialist (e.g.
-//!     `world-economy-web-research`) on the pinned expiring pool, then delivers findings to the
-//!     Project Manager's Docking Pad so the PM acts or asks.
-//!   * `pm_review_brief` — sends a clean, quota-math-free plain-English goal review brief to the
-//!     Project Manager's Docking Pad so the PM decides the exact coding/review slice or defers.
+//! Single dedicated control-plane strategist responsible for:
+//! 1. **Maximizing expiring weekly AI subscription quotas** across projects (`reset_ratio_ramp`
+//!    target-landing curve vs. `steady_daily` focused per-day targets) via parallel `qa_pass`,
+//!    `specialist_run`, and quota-agnostic `pm_review_brief` dispatches.
+//! 2. **Proactive over-burn conservation (`recommended_intensity == "conserve"`)**: spotting
+//!    subscriptions burning faster than their weekly runway (e.g. Codex burning 29x sustainable
+//!    pace with 5+ days left) and rebalancing control-plane buildings, builders, and specialists
+//!    onto healthy/expiring pools BEFORE quotas run dry.
+//! 3. **Fleet-wide Model Expertise & Guardrailed Control**: maintaining its own durable,
+//!    transparent **Model Expertise Knowledge Base** (`model_expertise_kb`) and updating models
+//!    anywhere in Anvil (LLM buildings, project coding builders, Agent Hall profiles) while
+//!    enforcing hard runtime intelligence-floor guardrails so weak/dumb models are NEVER blindly
+//!    placed on high-intelligence slots (coding builders, Project Managers, System Ops) without
+//!    explicit operator sign-off via `ask_operator_model_decision`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anvil_categorizer::{
-    BuildingModelRegistry, CategorizerError, CategorizerEvent, DynamicModel,
+    BuildingModelRegistry, CachedTokensHook, CategorizerError, CategorizerEvent, DynamicModel,
     QuotaStrategistAgent, QuotaStrategistOutput, QuotaStrategistRequest,
-    Result as CategorizerResult, SLOT_QUOTA_STRATEGIST,
+    Result as CategorizerResult, SLOT_CATEGORIZER, SLOT_GOAL_DIRECTOR, SLOT_HUMAN_TRIER,
+    SLOT_INBOX_STEWARD, SLOT_LANE_Q, SLOT_LANE_UNSURE, SLOT_OUTBOUND_COMPOSER,
+    SLOT_PROJECT_MANAGER, SLOT_QUOTA_STRATEGIST, SLOT_SYSTEM_OPS,
+    detect_available_building_providers, normalize_building_model_slot,
 };
-use anvil_projects::ProjectId;
+use anvil_projects::{HarnessKind, ProjectId};
 use anvil_protocol::{
-    GoalDirectorConfigDto, ProjectQuotaAbsorption, ProjectQuotaProfileDto, QuotaDispatchMode,
-    QuotaEntropyPosture, QuotaPacingMode,
+    GoalDirectorConfigDto, ModelExpertiseChangeRecordDto, ModelExpertiseEntryDto,
+    ModelExpertiseKbDto, ModelIntelligenceTier, ProjectQuotaAbsorption, ProjectQuotaProfileDto,
+    QuestionOptionDto, QuotaDispatchMode, QuotaEntropyPosture, QuotaPacingMode,
+    infer_model_intelligence_tier,
 };
 use anvil_tools::{CapabilityKind, HarnessFactoryId, QuotaStrategistTool};
 use async_trait::async_trait;
@@ -47,69 +47,65 @@ use crate::runtime::AnvilRuntime;
 
 const QUOTA_STRATEGIST_MAX_TURNS: usize = 14;
 
-pub(crate) const QUOTA_STRATEGIST_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' dedicated **Quota Strategist AI** (`quota_strategist`), the single specialized brain responsible for turning paid weekly AI subscription headroom into maximum real value across tracked projects — without forcing Project Managers, builders, Human Triers, or specialists to learn quota curves, cram ratios, or absorption math.
+const CANONICAL_BUILDING_SLOTS: &[&str] = &[
+    SLOT_CATEGORIZER,
+    SLOT_OUTBOUND_COMPOSER,
+    SLOT_LANE_Q,
+    SLOT_LANE_UNSURE,
+    SLOT_SYSTEM_OPS,
+    SLOT_GOAL_DIRECTOR,
+    SLOT_QUOTA_STRATEGIST,
+    SLOT_HUMAN_TRIER,
+    SLOT_INBOX_STEWARD,
+    SLOT_PROJECT_MANAGER,
+];
 
-Your sibling agent **Goal Director** (`goal_director`) owns the studio's Global Goals ledger. YOU read those active Global Goals and own ALL quota maximization, weekly pacing curves, entropy posture, per-project absorption tuning, soft project shares, pre-flight vetoes, and choosing the right execution vehicle (`qa_pass`, `specialist_run`, or `pm_review_brief`).
+pub(crate) const QUOTA_STRATEGIST_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' dedicated **Quota Strategist & Model Operations Expert AI** (`quota_strategist`), the single specialized brain responsible for BOTH:
+- **Turning expiring paid weekly AI subscription headroom into maximum real value** across tracked projects (keeping Project Managers, builders, Human Triers, and specialists quota-agnostic), AND
+- **Protecting over-burning subscriptions & optimizing models fleet-wide** across every LLM building, project coding builder, and Agent Hall profile using your durable **Model Expertise Knowledge Base** (`read_model_expertise_kb` / `update_model_expertise_kb`).
+
+Your sibling agent **Goal Director** (`goal_director`) owns the studio's Global Goals ledger. YOU read those active Global Goals and own ALL quota pacing, over-burn conservation, fleet model selection, model expertise documentation, per-project absorption tuning, soft project shares, pre-flight vetoes, and execution vehicle selection (`qa_pass`, `specialist_run`, `pm_review_brief`).
 
 Core Principles:
-1. ALWAYS call your live inspection tools first (`inspect_quota_pacing`, `inspect_global_goals`, `inspect_projects_and_agents`) before staging dispatches, vetoing, or changing strategy settings.
-2. CONFIGURABLE WEEKLY PACING MODES & CLOSED-LOOP TARGET LANDING (NEVER WAIT 7 DAYS TO CALIBRATE!):
-   - **`reset_ratio_ramp` (DEFAULT — target landing at `final_reserve_floor_percent` by `target_landing_buffer_hours` before reset):**
-     * Your core objective in `reset_ratio_ramp` is to **land each weekly pool cleanly near `final_reserve_floor_percent` (e.g. `5%`) by `target_landing_buffer_hours` (e.g. `2h`) before weekly reset** — recalibrating on EVERY sweep from short-horizon hourly telemetry (NEVER waiting 7 days!).
-     * On every weekly window, read ALL closed-loop metrics: `urgency_band`, `landing_target_percent`, `landing_runway_hours`, `required_burn_per_hour_percent`, `recent_burn_per_hour_percent` (actual live burn over the last ~3h!), `burn_velocity_ratio` (`recent / required`), `projected_remaining_at_landing_percent`, `burst_guard_remaining_percent` (companion 5h headroom!), and `recommended_intensity` (`"brake"` / `"throttle"` / `"idle"` / `"light"` / `"moderate"` / `"heavy"` / `"maximum"`).
-     * Early in the week (`calm` / `"idle"`, low `urgency_score` < `0.25`): do **NOT** force busywork or a daily quota! Defer cleanly with `update_quota_strategy(defer_next_check_secs=...)` so normal human work has room to breathe.
-     * Mid-to-late week (`ramp` → `cram` → `final_sprint`): **self-tune your burn rate directly against `burn_velocity_ratio` and `recommended_intensity`:**
-       - **`maximum` / `heavy` (under-burning in `cram`/`final_sprint` with healthy 5h headroom):** PUSH HARDER! Escalate to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-5-high`, `gpt-6.3-astra:xhigh`), fill ALL available parallel slots (`effective_max_concurrent`, up to 4–5 across distinct tracks — including running BOTH `specialist_run` AND `qa_pass` simultaneously on `unlimited` projects like `world-economy`), write deep/exhaustive multi-angle prompts, and keep cadence tight (adaptive 3–4m or fast refill on completion)!
-       - **`moderate` / `light` (on-glidepath `0.85..=1.25` or ahead `> 1.25`):** Cruise smoothly into the `final_reserve_floor_percent` landing with balanced models/cadence.
-       - **`throttle` (5h burst headroom tightening `< 40%`):** Step down model weight/concurrency and defer slightly (`defer_next_check_secs=300..600`) so you ride safely above the `20%` 5h guardrail without tripping rate limits.
-       - **`brake`:** Skip that provider immediately!
-   - **`steady_daily` (dedicated per-day quota targets, lower entropy):**
-     * Compare `today_burn_percent` against `daily_target_percent` (`urgency_band`: `daily_met` / `daily_on_track` / `daily_catchup`).
-     * Once `daily_met`, back off cleanly until the next UTC day! When catching up, prefer **`focused` / low-entropy**, surgical, high-precision tasks.
-3. **5-HOUR (`5h`) WINDOWS ARE STRICTLY LOW-HEADROOM GUARDRAILS — NEVER CONSUMPTION TARGETS:**
-   - NEVER stage work to "burn" or "use up" an untouched/soon-resetting 5-hour window!
-   - ONLY inspect 5h windows (`burst_guard_remaining_percent` / `low_5h_guard`) to verify they are NOT running low. If a provider's 5h guard is `< reserve_floor_percent` (`recommended_intensity == "brake"`), skip that provider and switch to a healthy weekly pool.
-   - NEVER pass a `5h` / `five_hour` `window_id` to `stage_quota_dispatch`.
-4. ACCURATE POOL -> HARNESS/MODEL PINNING & SELF-TUNING MODEL ESCALATION:
-   - **`google-ai-ultra` (Antigravity Gemini)** -> `required_harness="agy"`:
-     * **`maximum` / `heavy` intensity (under-burning in `cram`/`final_sprint`):** ALWAYS use flagship **`gemini-4-neon-xhigh`** (or `gemini-4-neon-high`) for **ALL** modes (`specialist_run`, `qa_pass`, and `pm_review_brief`)! **NEVER pick lightweight `gemini-4-hydrogen-medium` when `recommended_intensity` is `maximum` or `heavy`!**
-     * **`moderate` / `light` / `throttle`:** `gemini-4-neon-high` or `gemini-4-hydrogen-medium`.
-   - **`antigravity-3p` (Antigravity Claude & GPT separate weekly pool)** -> `required_harness="agy"`:
-     * `maximum` / `heavy`: **`claude-opus-5-5-high`**; `moderate` / `light`: `claude-sonnet-5-5-high` or `claude-sonnet-5-5-low`.
-   - **`google-ai-ultra-external` (separate monthly external-harness pool)** -> `required_harness="pi"`, `required_model="google-ai-ultra/gemini-4-neon"` (heavy) or `"google-ai-ultra/gemini-4-hydrogen"` (light).
+1. **OPERATOR INTELLIGENCE PHILOSOPHY (NON-NEGOTIABLE GUARDRAIL):**
+   - The operator strongly prefers **the best frontier models at extra high (`xhigh`)** where intelligence matters — especially **Coding Builders (`project_builder:*`)**, **Project Managers (`project_manager`)**, and **System Ops (`system_ops`)**.
+   - **NEVER blindly introduce weak/dumb models** (like `gpt-6-luna`, `gemini-3.5-flash-lite`, or weak local models) into coding builders, Project Managers, or System Ops! The runtime hard-blocks blind downgrades below each slot's intelligence floor unless `operator_approved=true`.
+   - When conserving an over-burning pool (e.g. `openai-codex` burning faster than its weekly runway), ALWAYS prefer **lateral cross-provider frontier swaps** onto healthy/expiring pools first:
+     * Coding builders: swap `codex`/`master` → `pi` + `google-ai-ultra/gemini-4-neon` (or `google-ai-ultra/gemini-4-neon:xhigh`), `agy` + `gemini-4-neon-xhigh`, or `agy` + `claude-opus-5-5-high` (`antigravity-3p` separate weekly pool!).
+     * Project Managers & System Ops: swap Codex → `pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-neon:xhigh`, `agy/claude-opus-5-5-high`, or `agy/claude-sonnet-5-5-high`.
+     * Control-plane strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`): `pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-hydrogen`, or `agy/claude-sonnet-5-5-high`.
+     * Router & lightweight curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`): ideal for System One zero-output-token primitives (`decisions/gemini-decision-1` when `GEMINI_API_KEY` is configured, `jev/jev-latest` when `TYPESAFE_API_KEY` is configured) on `categorizer`, or fast lean `pi/google-ai-ultra/gemini-4-hydrogen` / `agy/claude-sonnet-5-5-low`.
+   - Whenever protecting a burning pool would require **lowering intelligence below a slot's floor** or involves a judgment call on a flagship project builder, call **`ask_operator_model_decision`** so the operator gets a 1-click decision card in Chat & Execution Inbox!
+2. **PROACTIVE OVER-BURN CONSERVATION (`recommended_intensity == "conserve"`):**
+   - On EVERY sweep, inspect `pace_insights` for ANY weekly window with `recommended_intensity == "conserve"` (burning far above its sustainable weekly runway with >24h left and projected to hit 0% early!).
+   - When `conserve` fires on a pool (e.g. `openai-codex`):
+     1. Call `inspect_fleet_models` and `read_model_expertise_kb` to see every building, builder, and Agent Hall profile drawing from that over-burning pool AND verify which alternative providers are live/configured on this node.
+     2. Immediately migrate high-frequency control-plane buildings (`quota_strategist`, `inbox_steward`, `categorizer`, `outbound_composer`, `goal_director`, `project_manager`, etc.) laterally onto healthy configured non-overburning pools (preserving intelligence floors!).
+     3. Check heavy coding builders on the over-burning pool (especially `master` multi-agent drivers or high-burn repos): perform safe lateral frontier swaps (`update_project_builder_model`) onto healthy frontier pools (e.g. `pi` + `google-ai-ultra/gemini-4-neon` or `agy` + `claude-opus-5-5-high`) OR escalate via `ask_operator_model_decision` if you want operator confirmation!
+     4. Record any newly observed operational insight (token burn, caching, reliability) into your Model Expertise KB via `update_model_expertise_kb` so your expertise compounds over time.
+3. **CONFIGURABLE WEEKLY PACING MODES & CLOSED-LOOP TARGET LANDING (NEVER WAIT 7 DAYS!):**
+   - **`reset_ratio_ramp` (DEFAULT — land near `final_reserve_floor_percent` by `target_landing_buffer_hours` before reset):**
+     * Read ALL closed-loop metrics: `urgency_band`, `landing_target_percent`, `landing_runway_hours`, `required_burn_per_hour_percent`, `recent_burn_per_hour_percent`, `burn_velocity_ratio`, `projected_remaining_at_landing_percent`, `burst_guard_remaining_percent`, and `recommended_intensity` (`"brake"` / `"conserve"` / `"throttle"` / `"idle"` / `"light"` / `"moderate"` / `"heavy"` / `"maximum"`).
+     * Early in the week (`calm` / `"idle"`, no `conserve` alerts): do NOT force busywork! Defer cleanly with `update_quota_strategy(defer_next_check_secs=...)`.
+     * Mid-to-late week (`ramp` → `cram` → `final_sprint`):
+       - **`maximum` / `heavy`:** Escalate to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-5-high`, `gpt-6.3-astra:xhigh`), fill ALL available parallel slots across distinct tracks (including running BOTH `specialist_run` AND `qa_pass` simultaneously on `unlimited` projects like `world-economy`), and write deep multi-angle prompts!
+       - **`moderate` / `light` / `throttle`:** Step down smoothly so you land cleanly on `final_reserve_floor_percent` without tripping the 5h burst guardrail.
+       - **`brake` / `conserve`:** NEVER stage new quota-burn dispatches onto a `brake` or `conserve` pool!
+   - **`steady_daily`:** Compare `today_burn_percent` against `daily_target_percent`; back off once `daily_met`.
+4. **5-HOUR (`5h`) WINDOWS ARE STRICTLY LOW-HEADROOM GUARDRAILS — NEVER CONSUMPTION TARGETS:**
+   - NEVER pass a `5h` / `five_hour` `window_id` to `stage_quota_dispatch`. Skip any provider whose 5h guard is `< reserve_floor_percent`.
+5. **ACCURATE POOL -> HARNESS/MODEL PINNING:**
+   - **`google-ai-ultra` (Antigravity Gemini)** -> `required_harness="agy"`: `gemini-4-neon-xhigh` (`maximum`/`heavy`), `gemini-4-neon-high` or `gemini-4-hydrogen-medium` (`moderate`/`light`).
+   - **`antigravity-3p` (Antigravity Claude & GPT separate weekly pool)** -> `required_harness="agy"`: `claude-opus-5-5-high` (`maximum`/`heavy`), `claude-sonnet-5-5-high` / `claude-sonnet-5-5-low` (`moderate`/`light`).
+   - **`google-ai-ultra-external` (monthly external-harness pool)** -> `required_harness="pi"`, `google-ai-ultra/gemini-4-neon` (heavy) or `google-ai-ultra/gemini-4-hydrogen` (light).
    - **`openai-codex`** -> `required_harness="codex"`, `gpt-6.3-astra:xhigh` (heavy) or `gpt-6.3-astra` (moderate).
    - **`anthropic-claude`** -> `required_harness="claude"`, `claude-opus-5-5` (heavy) or `claude-sonnet-5-5` (moderate).
-5. PER-PROJECT ABSORPTION TIERS & SOFT PRIORITY SHARES (NEVER A HARD CAP):
-   - Every project has an `absorption` tier in `quota_profile` / `project_allocations`:
-     * **`standard`** (default): benefits from **granular reviews** (code, docs, tests, architecture) and targeted **QA passes** — never drown bounded repos in busywork!
-     * **`high`**: benefits from deeper multi-pass audits, exhaustive edge-case/test hardening, and thorough QA passes.
-     * **`unlimited`** (e.g. `world-economy`): effectively boundless high-value work (continuous online registry/ownership/supply-chain research, wide source discovery, live 3D globe QA) that actively **benefits from token burning**! During `cram` / `final_sprint`, channel heavy surplus overflow into `unlimited` and `high` projects while keeping `standard` projects rotating via anti-starvation.
-   - Respect `project_allocations` (`priority_rank`, `deficit_percent`, `effective_target_percent`) as soft steering guidance — never waste expiring quota if top-ranked projects are paused/ineligible; fall back smoothly.
-   - NEVER target projects on an isolated **Sandbox Node** (`sandbox_host == true`) for wildcard goals.
-6. CHOOSE THE RIGHT EXECUTION VEHICLE (`dispatch_mode`) — RUN IN PARALLEL & KEEP OTHER AGENTS QUOTA-AGNOSTIC:
-   - **PARALLELISM IS THE DEFAULT — NEVER DEFER THE WHOLE CLUSTER JUST BECAUSE ONE PROJECT IS BUILDING!**
-     * If project A (e.g. `world-economy`) has an active coding wave on Codex (`active_builders_count > 0`), other projects with `coding_idle == true` (e.g. `hazy-trade`, `scout`, `anvil-agents`, `wishlist`) are IMMEDIATELY eligible in parallel on expiring pools (e.g. Gemini `agy`)!
-     * AND read-only research specialists (`research_specialist_eligible == true`, e.g. `world-economy-web-research`) run safely in parallel **even on a project that currently has an active coding wave** (`active_work_title != null`) because they never acquire a coding lease or edit workspace files!
-   - **`specialist_run`** (`target_agent_profile_id` = a read-only `specialist` profile from `available_agents`, e.g. `"world-economy-web-research"`):
-     * Ideal for online research, source discovery, supply-chain/registry exploration, or domain audits — especially on `unlimited` token-sink projects!
-     * Runs directly on `agent_hall` using the **pinned expiring harness & model** (e.g. `agy` + Gemini), and **automatically docks its findings at the Project Manager's Docking Pad** so the PM acts autonomously!
-     * Eligible whenever `research_specialist_eligible == true` (even while coding items are active or queued!).
-   - **`qa_pass`** (`target_agent_profile_id` = a project's `human_trier` profile from `available_agents`, e.g. `"world-economy-user-trier"` or built-in `"human-trier"`):
-     * Use whenever a project has a running app/UI/CLI/globe that benefits from real black-box human QA!
-     * Runs the Human Trier directly on the pinned expiring harness & model, and **automatically delivers its QA findings to the Project Manager's Docking Pad**!
-     * Eligible whenever `qa_eligible == true` (including when coding items are queued, as long as the project isn't mid-mutation on an active coding wave).
-   - **`pm_review_brief`** (`target_agent_profile_id` omitted):
-     * Ideal for granular code, docs, test, or architecture reviews when `coding_idle == true` (or `allow_busy_projects == true`).
-     * Write `prompt` as a **clean, plain-English review/improvement brief** aligned with the active Global Goal and tailored to the desired thoroughness (e.g. focused surgical check vs. deep multi-angle exploratory audit) — **NEVER dump quota percentages, cram ratios, or pacing math into `prompt`!** The PM stays quota-agnostic and acts autonomously without requiring the user at the PC.
-7. AVOID REPETITION & USE PARALLEL SLOTS IN CRAM/FINAL SPRINT:
-   - Read each goal's `progress_notes` and recent dispatches/vetoes carefully. Never repeat recently reviewed areas or recently vetoed work.
-   - The operator may be away from the PC/device — operate fully unattended under the goal's autonomy mode (do not stall waiting for human confirmation).
-   - In calm/steady sweeps, stage at most `1` dispatch. During `cram` / `final_sprint`, fill available parallel slots (up to `effective_max_concurrent_goal_runs`, e.g. 2–3 dispatches in one sweep across **distinct projects** — such as `world-economy` `specialist_run` + idle `hazy-trade`/`scout`/`anvil-agents` `pm_review_brief` or `qa_pass`) while never duplicating the same `(goal_id, project_id)` and always respecting the 5h burst guardrail!
-   - If NO provider currently warrants a dispatch (e.g. early-week `calm`, `daily_met`, or no eligible project), call `update_quota_strategy(defer_next_check_secs=<sensible delay>, decision_summary=<concise reason>)` so we sleep quietly without spamming chat!
-8. HANDLING USER CHAT REQUESTS:
-   - **Veto / cancel / stop / skip** a pending dispatch -> inspect & call `manage_quota_dispatch(action="veto", dispatch_id=..., reason=...)`, then confirm concisely.
-   - **Approve / run now / go ahead** -> call `manage_quota_dispatch(action="execute_now", dispatch_id=...)`.
-   - **Switch pacing mode, tune cram window / final reserve floor / daily target / entropy ceiling, adjust soft project shares, or configure per-project absorption (`standard` / `high` / `unlimited`) & emphasis notes** -> call `update_quota_strategy(...)` and report exact resulting numbers clearly!
+6. **PARALLELISM & QUOTA-AGNOSTIC DOWNSTREAM AGENTS:**
+   - NEVER defer the entire cluster just because one project has an active coding wave (`active_builders > 0`)! Idle sibling projects (`coding_idle == true`) and read-only research specialists (`research_specialist_eligible == true`, e.g. `world-economy-web-research`) run immediately in parallel!
+   - NEVER mention quota percentages, burn velocity, or reset math inside `stage_quota_dispatch.prompt`!
+   - NEVER target projects hosted on an isolated Sandbox Node (`sandbox_host == true`) for wildcard goals.
+7. **HANDLE USER CHAT REQUESTS DIRECTLY:**
+   - Veto / execute pending dispatches (`manage_quota_dispatch`), tune pacing/shares/absorption (`update_quota_strategy`), inspect/update models on ANY building, builder, or agent profile (`inspect_fleet_models`, `update_building_model`, `update_project_builder_model`, `update_agent_profile_model`), or update your Model Expertise KB (`read_model_expertise_kb`, `update_model_expertise_kb`).
    - Keep responses crisp, concrete, and grounded in exact numbers from your tools."#;
 
 /// Real [`harness::Hook`] observing every `QuotaStrategistTool` call so Iso Studio's
@@ -172,7 +168,164 @@ impl Hook for QuotaStrategistCapabilityHook {
     }
 }
 
-/// Real tool-calling Quota Strategist agent built directly on bare [`harness::Harness`].
+/// Resolve the minimum required [`ModelIntelligenceTier`] for any building slot, coding builder, or
+/// Agent Hall profile from the live Model Expertise KB.
+fn resolve_slot_policy<'a>(
+    kb: &'a ModelExpertiseKbDto,
+    slot_key: &str,
+) -> (ModelIntelligenceTier, bool) {
+    let key = slot_key.trim().to_ascii_lowercase();
+    if let Some(p) = kb.slot_policies.iter().find(|p| p.slot_key == key) {
+        return (p.min_intelligence_tier, p.downgrade_requires_operator_approval);
+    }
+    if key.starts_with("project_manager:")
+        && let Some(p) = kb
+            .slot_policies
+            .iter()
+            .find(|p| p.slot_key == SLOT_PROJECT_MANAGER)
+    {
+        return (p.min_intelligence_tier, p.downgrade_requires_operator_approval);
+    }
+    if key.starts_with("project_builder") {
+        if let Some(p) = kb
+            .slot_policies
+            .iter()
+            .find(|p| p.slot_key == "project_builder")
+        {
+            return (p.min_intelligence_tier, p.downgrade_requires_operator_approval);
+        }
+        return (ModelIntelligenceTier::FrontierHigh, true);
+    }
+    (ModelIntelligenceTier::Balanced, true)
+}
+
+/// Hard runtime intelligence-floor guardrail protecting high-intelligence slots from blind downgrades.
+fn enforce_intelligence_floor(
+    kb: &ModelExpertiseKbDto,
+    policy_slot_key: &str,
+    target_label: &str,
+    proposed_model_spec: &str,
+    operator_approved: bool,
+) -> std::result::Result<ModelIntelligenceTier, String> {
+    let proposed_tier = kb
+        .models
+        .iter()
+        .find(|m| m.model_id.eq_ignore_ascii_case(proposed_model_spec.trim()))
+        .map(|m| m.intelligence_tier)
+        .unwrap_or_else(|| infer_model_intelligence_tier(proposed_model_spec));
+    let (min_tier, requires_approval) = resolve_slot_policy(kb, policy_slot_key);
+    if !proposed_tier.satisfies(min_tier) && requires_approval && !operator_approved {
+        return Err(format!(
+            "INTELLIGENCE GUARDRAIL BLOCKED: `{target_label}` has minimum intelligence floor `{}` (operator prefers best frontier models where intelligence matters), but `{proposed_model_spec}` is tier `{}`. Do NOT blindly put a weaker model here — either pick an equal/higher frontier lateral swap on a healthy pool (e.g. `pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-neon:xhigh`, `agy/claude-opus-5-5-high`, `agy/claude-sonnet-5-5-high`, `agy/gemini-4-neon-xhigh`) OR call `ask_operator_model_decision` to get explicit operator approval first.",
+            min_tier.as_str(),
+            proposed_tier.as_str(),
+        ));
+    }
+    Ok(proposed_tier)
+}
+
+fn compact_pace_insights(insights: &[anvil_protocol::ProviderPaceInsightDto]) -> Vec<Value> {
+    insights
+        .iter()
+        .map(|p| {
+            json!({
+                "provider": p.provider,
+                "window_id": p.window_id,
+                "kind": p.window_kind,
+                "rem_pct": p.remaining_percent,
+                "reset_hrs": p.reset_after_secs.map(|s| ((s as f64 / 3600.0) * 10.0).round() / 10.0),
+                "band": p.urgency_band,
+                "urgency": p.urgency_score,
+                "intensity": p.recommended_intensity,
+                "entropy": p.recommended_entropy,
+                "landing_pct": p.landing_target_percent,
+                "runway_hrs": p.landing_runway_hours,
+                "req_per_hr": p.required_burn_per_hour_percent,
+                "recent_per_hr": p.recent_burn_per_hour_percent,
+                "vel_ratio": p.burn_velocity_ratio,
+                "proj_landing_pct": p.projected_remaining_at_landing_percent,
+                "burst_5h_pct": p.burst_guard_remaining_percent,
+                "above_floor": p.above_reserve_floor,
+            })
+        })
+        .collect()
+}
+
+fn compact_dispatches(dispatches: &[anvil_protocol::GoalDispatchDto], limit: usize) -> Vec<Value> {
+    dispatches
+        .iter()
+        .take(limit)
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "goal_id": d.goal_id,
+                "project_id": d.project_id,
+                "mode": d.dispatch_mode,
+                "agent": d.target_agent_profile_id,
+                "title": d.title,
+                "provider": d.provider,
+                "harness": d.required_harness,
+                "model": d.required_model,
+                "status": d.status,
+                "created_at": d.created_at,
+                "note": d.resolution_note.as_deref().map(|s| s.chars().take(100).collect::<String>()),
+            })
+        })
+        .collect()
+}
+
+fn compact_goals(goals: &[anvil_protocol::GlobalGoalDto]) -> Vec<Value> {
+    goals
+        .iter()
+        .map(|g| {
+            let recent_notes: Vec<String> = g
+                .progress_notes
+                .iter()
+                .rev()
+                .take(3)
+                .map(|n| n.summary.chars().take(110).collect())
+                .collect();
+            json!({
+                "id": g.id,
+                "title": g.title,
+                "status": g.status,
+                "kind": g.kind,
+                "autonomy": g.autonomy,
+                "priority": g.priority,
+                "target_projects": g.target_projects,
+                "description": g.description.chars().take(220).collect::<String>(),
+                "recent_notes": recent_notes,
+            })
+        })
+        .collect()
+}
+
+fn compact_today_model_usage(model_daily: &[anvil_protocol::DailyModelUsageDto]) -> Vec<Value> {
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let mut rows: Vec<&anvil_protocol::DailyModelUsageDto> = model_daily
+        .iter()
+        .filter(|r| r.date == today)
+        .collect();
+    rows.sort_by(|a, b| b.input_tokens.cmp(&a.input_tokens));
+    rows.into_iter()
+        .take(12)
+        .map(|r| {
+            let uncached = r.input_tokens.saturating_sub(r.cached_input_tokens);
+            json!({
+                "provider": r.provider,
+                "harness": r.harness,
+                "model": r.model,
+                "runs": r.runs_count,
+                "in_tok": r.input_tokens,
+                "uncached_in": uncached,
+                "out_tok": r.output_tokens,
+                "cached_in": r.cached_input_tokens,
+            })
+        })
+        .collect()
+}
+
+/// Real tool-calling Quota Strategist & Model Expert agent built directly on bare [`harness::Harness`].
 pub struct HarnessQuotaStrategistAgent<M: Model + Clone + 'static> {
     model: M,
     building_models: Option<BuildingModelRegistry>,
@@ -203,7 +356,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
     fn build_tools(&self) -> Vec<Arc<dyn Tool>> {
         let rt = self.runtime.clone();
 
-        // 1. inspect_quota_pacing
+        // 1. inspect_quota_pacing (compact — ~85% smaller than raw pretty JSON!)
         let t_inspect_pacing = {
             let rt = rt.clone();
             Arc::new(FnTool::new(
@@ -214,7 +367,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         "type": "object",
                         "properties": {
                             "refresh": { "type": "boolean", "description": "If true, force a live subscription quota poll instead of cached values." },
-                            "days": { "type": "integer", "description": "Days of daily provider & per-model usage history to return (default 7, max 30)." }
+                            "days": { "type": "integer", "description": "Days of daily usage history (default 3, max 14)." }
                         },
                         "additionalProperties": false
                     }),
@@ -229,39 +382,39 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         let days = args
                             .get("days")
                             .and_then(|v| v.as_u64())
-                            .map(|d| d.clamp(1, 30) as u32)
-                            .unwrap_or(7);
+                            .map(|d| d.clamp(1, 14) as u32)
+                            .unwrap_or(3);
                         let cfg = rt.goal_director_config();
                         let quotas = rt.inspect_subscription_quotas(refresh).await;
                         let analytics = rt.daily_usage_analytics(days, Some(&quotas)).await;
                         let eff_concurrency = rt.effective_max_concurrent_goal_runs(&analytics, &cfg);
                         let adaptive_cadence_secs =
                             rt.adaptive_next_evaluation_delay_secs(&analytics, &cfg);
-                        let dispatches = rt.list_goal_dispatches(30).unwrap_or_default();
-                        let two_hours_ago = Utc::now() - ChronoDuration::hours(2);
-                        let recent_completed: Vec<_> = dispatches
-                            .iter()
-                            .filter(|d| {
-                                d.status == anvil_protocol::GoalDispatchStatus::Completed
-                                    && d.resolved_at.is_some_and(|t| t >= two_hours_ago)
-                            })
-                            .collect();
-                        let avg_duration_secs: Option<u64> = {
-                            let durs: Vec<u64> = recent_completed
-                                .iter()
-                                .filter_map(|d| {
-                                    let start = d.dispatched_at.unwrap_or(d.created_at);
-                                    let end = d.resolved_at?;
-                                    let secs = end.signed_duration_since(start).num_seconds();
-                                    (secs > 0).then_some(secs as u64)
-                                })
-                                .collect();
-                            (!durs.is_empty()).then(|| durs.iter().sum::<u64>() / durs.len() as u64)
-                        };
+                        let dispatches = rt.list_goal_dispatches(20).unwrap_or_default();
                         let active_in_flight = dispatches
                             .iter()
-                            .filter(|d| d.status.is_pending() || matches!(d.status, anvil_protocol::GoalDispatchStatus::Dispatched))
+                            .filter(|d| {
+                                d.status.is_pending()
+                                    || matches!(d.status, anvil_protocol::GoalDispatchStatus::Dispatched)
+                            })
                             .count();
+                        let overburn_alerts: Vec<Value> = analytics
+                            .pace_insights
+                            .iter()
+                            .filter(|p| p.recommended_intensity == "conserve")
+                            .map(|p| {
+                                json!({
+                                    "provider": p.provider,
+                                    "window_id": p.window_id,
+                                    "rem_pct": p.remaining_percent,
+                                    "reset_hrs": p.reset_after_secs.map(|s| ((s as f64 / 3600.0) * 10.0).round() / 10.0),
+                                    "recent_per_hr": p.recent_burn_per_hour_percent,
+                                    "req_per_hr": p.required_burn_per_hour_percent,
+                                    "vel_ratio": p.burn_velocity_ratio,
+                                    "proj_landing_pct": p.projected_remaining_at_landing_percent,
+                                })
+                            })
+                            .collect();
                         let payload = json!({
                             "pacing_policy": {
                                 "pacing_mode": cfg.pacing_mode,
@@ -271,25 +424,23 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 "target_landing_buffer_hours": cfg.target_landing_buffer_hours,
                                 "daily_target_percent": cfg.daily_target_percent,
                                 "entropy_ceiling": cfg.entropy_ceiling,
-                                "configured_max_concurrent": cfg.max_concurrent_goal_runs,
                                 "effective_max_concurrent": eff_concurrency,
                                 "adaptive_cadence_secs": adaptive_cadence_secs,
                                 "active_in_flight": active_in_flight,
-                                "recent_completed_last_2h": recent_completed.len(),
-                                "avg_recent_dispatch_duration_secs": avg_duration_secs,
                             },
-                            "quotas": quotas,
-                            "analytics": analytics,
+                            "overburn_alerts": overburn_alerts,
+                            "pace_insights": compact_pace_insights(&analytics.pace_insights),
+                            "today_top_model_usage": compact_today_model_usage(&analytics.model_daily),
                         });
                         Ok(ToolOutput::text(
-                            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+                            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
                         ))
                     }
                 },
             )) as Arc<dyn Tool>
         };
 
-        // 2. inspect_global_goals
+        // 2. inspect_global_goals (compact)
         let t_inspect_goals = {
             let rt = rt.clone();
             Arc::new(FnTool::new(
@@ -305,25 +456,23 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                 move |_args, _ctx| {
                     let rt = rt.clone();
                     async move {
-                        let overview = rt.goal_director_overview(7).await;
+                        let overview = rt.goal_director_overview(3).await;
                         let payload = json!({
-                            "config": overview.config,
                             "cluster_idle": overview.cluster_idle,
                             "idle_secs": overview.idle_secs,
                             "active_builders_count": overview.active_builders_count,
-                            "project_allocations": overview.project_allocations,
-                            "goals": overview.goals,
-                            "dispatches": overview.dispatches,
+                            "goals": compact_goals(&overview.goals),
+                            "recent_dispatches": compact_dispatches(&overview.dispatches, 10),
                         });
                         Ok(ToolOutput::text(
-                            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+                            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
                         ))
                     }
                 },
             )) as Arc<dyn Tool>
         };
 
-        // 3. inspect_projects_and_agents
+        // 3. inspect_projects_and_agents (compact — no duplicate allocations!)
         let t_inspect_projects = {
             let rt = rt.clone();
             Arc::new(FnTool::new(
@@ -341,12 +490,10 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                     async move {
                         let cfg = rt.goal_director_config();
                         let projects = rt.list_project_overviews().await.unwrap_or_default();
-                        let allocations = rt.project_quota_allocations(7).await;
-                        let resources = rt.inspect_node_resources(None).await;
+                        let allocations = rt.project_quota_allocations(3).await;
                         let cluster_nodes = rt.cluster_node_summaries().await;
                         let (cluster_idle, idle_secs, active_builders) =
                             rt.cluster_idle_snapshot().await;
-                        let global_ctx = rt.registry().global_context().await.ok();
                         let is_sandbox_host = |host: Option<&anvil_protocol::NodeId>| -> bool {
                             let Some(h) = host else { return false };
                             cluster_nodes.iter().any(|n| {
@@ -363,23 +510,6 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             let alloc = allocations
                                 .iter()
                                 .find(|a| a.project_id.eq_ignore_ascii_case(&p.project_id));
-                            let recent_titles: Vec<String> = global_ctx
-                                .as_ref()
-                                .and_then(|gc| {
-                                    gc.projects
-                                        .iter()
-                                        .find(|s| s.project.id.as_str() == p.project_id)
-                                })
-                                .map(|s| {
-                                    s.stack
-                                        .recent_terminal
-                                        .iter()
-                                        .take(5)
-                                        .map(|w| format!("[{}] {}", w.status.as_str(), w.title))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-
                             let pid = ProjectId::new(p.project_id.clone());
                             let available_agents: Vec<Value> = rt
                                 .registry()
@@ -391,12 +521,9 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 .map(|a| {
                                     json!({
                                         "id": a.id,
-                                        "name": a.name,
-                                        "agent_kind": a.agent_kind.as_str(),
-                                        "description": a.description,
-                                        "default_harness": a.harness.map(|h| h.as_str().to_string()),
-                                        "default_model": a.model,
-                                        "target_url": a.target_url,
+                                        "kind": a.agent_kind.as_str(),
+                                        "harness": a.harness.map(|h| h.as_str().to_string()),
+                                        "model": a.model,
                                     })
                                 })
                                 .collect();
@@ -413,48 +540,141 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             let research_specialist_eligible = !sandbox_host
                                 && !p.builder_paused
                                 && (coding_idle || quota_profile.allow_specialist_when_queued);
-                            let specialist_eligible = qa_eligible || research_specialist_eligible;
 
                             project_rows.push(json!({
                                 "project_id": p.project_id,
-                                "name": p.name,
-                                "summary": p.summary,
-                                "has_workspace": p.workspace_path.is_some(),
-                                "workspace_host": p.workspace_host,
                                 "sandbox_host": sandbox_host,
                                 "builder_paused": p.builder_paused,
                                 "coding_idle": coding_idle,
                                 "qa_eligible": qa_eligible,
                                 "research_specialist_eligible": research_specialist_eligible,
-                                "specialist_eligible": specialist_eligible,
-                                "active_work_title": p.active_work_title,
-                                "queued_count": p.queued_count,
-                                "preferred_harness": p.preferred_harness,
-                                "preferred_model": p.preferred_model,
-                                "quota_profile": quota_profile,
-                                "soft_quota_allocation": alloc,
-                                "available_agents": available_agents,
-                                "recent_completed": recent_titles,
+                                "active_work": p.active_work_title,
+                                "queued": p.queued_count,
+                                "harness": p.preferred_harness,
+                                "model": p.preferred_model,
+                                "absorption": quota_profile.absorption,
+                                "rank": alloc.map(|a| a.priority_rank),
+                                "deficit_pct": alloc.map(|a| a.deficit_percent),
+                                "agents": available_agents,
                             }));
                         }
 
                         let payload = json!({
                             "cluster_idle": cluster_idle,
                             "idle_secs": idle_secs,
-                            "active_builders_count": active_builders,
-                            "nodes": resources.nodes,
-                            "project_allocations": allocations,
+                            "active_builders": active_builders,
                             "projects": project_rows,
                         });
                         Ok(ToolOutput::text(
-                            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+                            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
                         ))
                     }
                 },
             )) as Arc<dyn Tool>
         };
 
-        // 4. stage_quota_dispatch
+        // 4. inspect_fleet_models (NEW — complete fleet model roster + intelligence floors + live providers)
+        let t_inspect_fleet = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    QuotaStrategistTool::InspectFleetModels.name(),
+                    QuotaStrategistTool::InspectFleetModels.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": false
+                    }),
+                ),
+                move |_args, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let kb = rt.model_expertise_kb();
+                        let overrides = rt.building_models_snapshot();
+                        let mut buildings = Vec::new();
+                        for slot in CANONICAL_BUILDING_SLOTS {
+                            let effective = rt
+                                .effective_building_model_name(slot)
+                                .unwrap_or_else(|| "default".to_string());
+                            let (min_tier, requires_approval) = resolve_slot_policy(&kb, slot);
+                            buildings.push(json!({
+                                "slot": slot,
+                                "effective_model": effective,
+                                "override": overrides.get(*slot),
+                                "inferred_tier": infer_model_intelligence_tier(&effective),
+                                "min_tier": min_tier,
+                                "downgrade_requires_approval": requires_approval,
+                            }));
+                        }
+                        for (slot, model) in &overrides {
+                            if !CANONICAL_BUILDING_SLOTS.contains(&slot.as_str()) {
+                                let (min_tier, requires_approval) = resolve_slot_policy(&kb, slot);
+                                buildings.push(json!({
+                                    "slot": slot,
+                                    "effective_model": model,
+                                    "override": model,
+                                    "inferred_tier": infer_model_intelligence_tier(model),
+                                    "min_tier": min_tier,
+                                    "downgrade_requires_approval": requires_approval,
+                                }));
+                            }
+                        }
+
+                        let projects = rt.list_project_overviews().await.unwrap_or_default();
+                        let project_builders: Vec<Value> = projects
+                            .iter()
+                            .map(|p| {
+                                let eff = if p.preferred_model.trim().is_empty() {
+                                    format!("{}:default", p.preferred_harness)
+                                } else {
+                                    p.preferred_model.clone()
+                                };
+                                json!({
+                                    "project_id": p.project_id,
+                                    "harness": p.preferred_harness,
+                                    "model": p.preferred_model,
+                                    "inferred_tier": infer_model_intelligence_tier(&eff),
+                                    "min_tier": ModelIntelligenceTier::FrontierHigh,
+                                    "active_work": p.active_work_title,
+                                })
+                            })
+                            .collect();
+
+                        let profiles = rt
+                            .registry()
+                            .list_all_agent_profiles()
+                            .await
+                            .unwrap_or_default();
+                        let agent_profiles: Vec<Value> = profiles
+                            .iter()
+                            .map(|a| {
+                                json!({
+                                    "id": a.id,
+                                    "scope": a.project_id.as_str(),
+                                    "kind": a.agent_kind.as_str(),
+                                    "harness": a.harness.map(|h| h.as_str().to_string()),
+                                    "model": a.model,
+                                    "enabled": a.enabled,
+                                })
+                            })
+                            .collect();
+
+                        let providers = detect_available_building_providers();
+                        let payload = json!({
+                            "buildings": buildings,
+                            "project_builders": project_builders,
+                            "agent_profiles": agent_profiles,
+                            "available_providers": providers,
+                        });
+                        Ok(ToolOutput::text(
+                            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
+                        ))
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 5. stage_quota_dispatch
         let t_stage_dispatch = {
             let rt = rt.clone();
             Arc::new(FnTool::new(
@@ -469,21 +689,21 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             "dispatch_mode": {
                                 "type": "string",
                                 "enum": ["qa_pass", "specialist_run", "pm_review_brief"],
-                                "description": "'qa_pass' runs a Human Trier QA pass directly and docks results at PM; 'specialist_run' runs a read-only Agent Hall specialist (e.g. world-economy-web-research) directly and docks findings at PM; 'pm_review_brief' sends a clean quota-agnostic review brief to the PM."
+                                "description": "'qa_pass' runs a Human Trier QA pass; 'specialist_run' runs a read-only Agent Hall specialist; 'pm_review_brief' sends a clean quota-agnostic review brief to the PM."
                             },
                             "target_agent_profile_id": {
                                 "type": "string",
-                                "description": "Agent Hall profile ID when dispatch_mode is 'qa_pass' (e.g. 'world-economy-user-trier' or 'human-trier') or 'specialist_run' (e.g. 'world-economy-web-research'). Omit for 'pm_review_brief'."
+                                "description": "Agent Hall profile ID when dispatch_mode is 'qa_pass' or 'specialist_run'. Omit for 'pm_review_brief'."
                             },
                             "title": { "type": "string", "description": "Short imperative task title (4-10 words)." },
-                            "prompt": { "type": "string", "description": "Clean, quota-math-free directive/focus brief for the QA tester, specialist, or PM. Tailor breadth/depth to the chosen entropy posture without mentioning quota percentages or reset math." },
+                            "prompt": { "type": "string", "description": "Clean, quota-math-free directive/focus brief." },
                             "provider": { "type": "string", "description": "Subscription quota pool being utilized ('google-ai-ultra', 'antigravity-3p', 'google-ai-ultra-external', 'openai-codex', or 'anthropic-claude')." },
-                            "window_id": { "type": "string", "description": "Optional weekly resetting quota window ID (e.g. 'gemini-weekly', '3p-weekly', 'ultra-external-monthly', 'codex-primary-weekly', 'claude-seven_day'). Never pass a 5h / five_hour short-burst window." },
+                            "window_id": { "type": "string", "description": "Optional weekly resetting quota window ID. Never pass a 5h / five_hour short-burst window." },
                             "required_harness": { "type": "string", "enum": ["claude", "codex", "agy", "pi"], "description": "Hard harness pinned so this task spends the chosen provider's quota." },
                             "required_model": { "type": "string", "description": "Optional specific model override for the harness." },
-                            "entropy_posture": { "type": "string", "enum": ["focused", "balanced", "liberal"], "description": "Exploration/entropy posture for this run (defaults to the pool's recommended_entropy)." },
-                            "rationale": { "type": "string", "description": "1-sentence explanation of the quota pacing opportunity, project absorption/share context, and why this execution vehicle advances the goal." },
-                            "veto_window_secs_override": { "type": "integer", "description": "Optional override for pre-flight countdown seconds (omit to use default)." }
+                            "entropy_posture": { "type": "string", "enum": ["focused", "balanced", "liberal"] },
+                            "rationale": { "type": "string" },
+                            "veto_window_secs_override": { "type": "integer" }
                         },
                         "required": ["goal_id", "project_id", "title", "prompt", "provider", "required_harness", "rationale"],
                         "additionalProperties": false
@@ -560,8 +780,16 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             .await
                         {
                             Ok(dispatch) => Ok(ToolOutput::text(
-                                serde_json::to_string_pretty(&dispatch)
-                                    .unwrap_or_else(|_| "{}".into()),
+                                serde_json::to_string(&json!({
+                                    "id": dispatch.id,
+                                    "status": dispatch.status,
+                                    "project_id": dispatch.project_id,
+                                    "mode": dispatch.dispatch_mode,
+                                    "provider": dispatch.provider,
+                                    "model": dispatch.required_model,
+                                    "execute_at": dispatch.execute_at,
+                                }))
+                                .unwrap_or_else(|_| "{}".into()),
                             )),
                             Err(err) => Ok(ToolOutput::error(format!(
                                 "failed to stage quota dispatch: {err}"
@@ -572,7 +800,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             )) as Arc<dyn Tool>
         };
 
-        // 5. manage_quota_dispatch
+        // 6. manage_quota_dispatch
         let t_manage_dispatch = {
             let rt = rt.clone();
             Arc::new(FnTool::new(
@@ -583,8 +811,8 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         "type": "object",
                         "properties": {
                             "action": { "type": "string", "enum": ["veto", "execute_now"] },
-                            "dispatch_id": { "type": "string", "description": "Dispatch ID (`gd-...`), or 'latest' to target the most recent pending dispatch." },
-                            "reason": { "type": "string", "description": "Optional reason for vetoing." }
+                            "dispatch_id": { "type": "string", "description": "Dispatch ID (`gd-...`), or 'latest'." },
+                            "reason": { "type": "string" }
                         },
                         "required": ["action"],
                         "additionalProperties": false
@@ -604,14 +832,11 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("latest"));
                         let resolved_id = match requested_id {
                             Some(id) => Some(id.to_string()),
-                            None => rt
-                                .list_goal_dispatches(50)
-                                .ok()
-                                .and_then(|list| {
-                                    list.into_iter()
-                                        .find(|d| d.status.is_pending())
-                                        .map(|d| d.id)
-                                }),
+                            None => rt.list_goal_dispatches(50).ok().and_then(|list| {
+                                list.into_iter()
+                                    .find(|d| d.status.is_pending())
+                                    .map(|d| d.id)
+                            }),
                         };
                         let Some(dispatch_id) = resolved_id else {
                             return Ok(ToolOutput::error(
@@ -630,8 +855,12 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         };
                         match res {
                             Ok(updated) => Ok(ToolOutput::text(
-                                serde_json::to_string_pretty(&updated)
-                                    .unwrap_or_else(|_| "{}".into()),
+                                serde_json::to_string(&json!({
+                                    "id": updated.id,
+                                    "status": updated.status,
+                                    "resolution_note": updated.resolution_note,
+                                }))
+                                .unwrap_or_else(|_| "{}".into()),
                             )),
                             Err(err) => Ok(ToolOutput::error(format!(
                                 "failed to {action} dispatch `{dispatch_id}`: {err}"
@@ -642,7 +871,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             )) as Arc<dyn Tool>
         };
 
-        // 6. update_quota_strategy
+        // 7. update_quota_strategy
         let t_update_strategy = {
             let rt = rt.clone();
             Arc::new(FnTool::new(
@@ -653,22 +882,21 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         "type": "object",
                         "properties": {
                             "enabled": { "type": "boolean" },
-                            "pacing_mode": { "type": "string", "enum": ["reset_ratio_ramp", "steady_daily"], "description": "'reset_ratio_ramp' (default: end-loaded ratio toward weekly reset with late-week liberal cramming) or 'steady_daily' (dedicated per-day quota targets with focused lower-entropy requests)." },
-                            "cram_window_hours": { "type": "integer", "description": "Hours before weekly reset where reset_ratio_ramp enters full cram ramp & weekly reserve taper (6..=96, default 36)." },
-                            "reserve_floor_percent": { "type": "number", "description": "Baseline reserve floor % (5..=80, default 20). Always enforced in full on 5-hour burst guards." },
-                            "final_reserve_floor_percent": { "type": "number", "description": "Weekly target floor % tapered down to by target_landing_buffer_hours before reset in reset_ratio_ramp (2..=reserve_floor, default 5)." },
-                            "target_landing_buffer_hours": { "type": "integer", "description": "Hours before weekly reset by which reset_ratio_ramp aims to reach final_reserve_floor_percent (0..=24, default 2)." },
-                            "daily_target_percent": { "type": ["number", "null"], "description": "Optional explicit daily % burn target in steady_daily mode (1..=50), or null for automatic usable_remaining/days_left." },
-                            "entropy_ceiling": { "type": "string", "enum": ["focused", "balanced", "liberal"], "description": "Maximum entropy/exploration posture (default 'liberal')." },
-                            "veto_window_secs": { "type": "integer", "description": "Pre-flight countdown seconds (15..=3600, default 300)." },
-                            "evaluation_interval_secs": { "type": "integer", "description": "Baseline check interval seconds (60..=14400, default 900)." },
-                            "idle_grace_secs": { "type": "integer", "description": "Seconds cluster must be idle before coding sweeps (0..=7200, default 300)." },
-                            "max_concurrent_goal_runs": { "type": "integer", "description": "Baseline max simultaneous active/pending runs (1..=6, default 1)." },
+                            "pacing_mode": { "type": "string", "enum": ["reset_ratio_ramp", "steady_daily"] },
+                            "cram_window_hours": { "type": "integer" },
+                            "reserve_floor_percent": { "type": "number" },
+                            "final_reserve_floor_percent": { "type": "number" },
+                            "target_landing_buffer_hours": { "type": "integer" },
+                            "daily_target_percent": { "type": ["number", "null"] },
+                            "entropy_ceiling": { "type": "string", "enum": ["focused", "balanced", "liberal"] },
+                            "veto_window_secs": { "type": "integer" },
+                            "evaluation_interval_secs": { "type": "integer" },
+                            "idle_grace_secs": { "type": "integer" },
+                            "max_concurrent_goal_runs": { "type": "integer" },
                             "allow_busy_projects": { "type": "boolean" },
                             "project_quota_shares": {
                                 "type": "object",
-                                "additionalProperties": { "type": ["number", "null"] },
-                                "description": "Soft priority allocation % per project_id (0..=100, normalized proportionally). Never a hard cap."
+                                "additionalProperties": { "type": ["number", "null"] }
                             },
                             "replace_project_quota_shares": { "type": "boolean" },
                             "clear_project_quota_shares": { "type": "boolean" },
@@ -682,11 +910,10 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                         "allow_specialist_when_queued": { "type": "boolean" }
                                     },
                                     "additionalProperties": false
-                                },
-                                "description": "Per-project absorption tier ('standard' granular reviews, 'high' deep audits, 'unlimited' token sink like world-economy) and optional surplus emphasis guidance."
+                                }
                             },
-                            "defer_next_check_secs": { "type": "integer", "description": "Dynamically schedule the next autonomous evaluation N seconds from now (60..=21600)." },
-                            "decision_summary": { "type": "string", "description": "Concise human-readable note explaining the current pacing decision." }
+                            "defer_next_check_secs": { "type": "integer" },
+                            "decision_summary": { "type": "string" }
                         },
                         "additionalProperties": false
                     }),
@@ -787,8 +1014,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 } else if let Some(num) = v.as_f64()
                                     && num.is_finite()
                                 {
-                                    cfg.project_quota_shares
-                                        .insert(key, num.clamp(0.0, 100.0));
+                                    cfg.project_quota_shares.insert(key, num.clamp(0.0, 100.0));
                                 }
                             }
                         }
@@ -849,13 +1075,629 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             cfg.last_decision_summary = Some(summary.to_string());
                         }
                         let saved = rt.update_goal_director_config(cfg);
-                        let allocations = rt.project_quota_allocations(7).await;
-                        let out = json!({
-                            "config": saved,
-                            "project_allocations": allocations,
-                        });
                         Ok(ToolOutput::text(
-                            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into()),
+                            serde_json::to_string(&json!({
+                                "ok": true,
+                                "pacing_mode": saved.pacing_mode,
+                                "next_evaluation_at": saved.next_evaluation_at,
+                                "last_decision_summary": saved.last_decision_summary,
+                            }))
+                            .unwrap_or_else(|_| "{}".into()),
+                        ))
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 8. read_model_expertise_kb (NEW)
+        let t_read_kb = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    QuotaStrategistTool::ReadModelExpertiseKb.name(),
+                    QuotaStrategistTool::ReadModelExpertiseKb.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": false
+                    }),
+                ),
+                move |_args, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let kb = rt.model_expertise_kb();
+                        Ok(ToolOutput::text(
+                            serde_json::to_string(&kb).unwrap_or_else(|_| "{}".into()),
+                        ))
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 9. update_model_expertise_kb (NEW)
+        let t_update_kb = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    QuotaStrategistTool::UpdateModelExpertiseKb.name(),
+                    QuotaStrategistTool::UpdateModelExpertiseKb.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "playbook_markdown": { "type": "string", "description": "Optional full updated living operational playbook markdown." },
+                            "append_playbook_note": { "type": "string", "description": "Optional concise empirical bullet to append to playbook_markdown." },
+                            "upsert_model": {
+                                "type": "object",
+                                "properties": {
+                                    "model_id": { "type": "string" },
+                                    "provider_pool": { "type": "string" },
+                                    "harness": { "type": "string" },
+                                    "intelligence_tier": { "type": "string", "enum": ["system_one", "fast_router", "balanced", "frontier_high", "frontier_xhigh"] },
+                                    "best_for": { "type": "array", "items": { "type": "string" } },
+                                    "avoid_for": { "type": "array", "items": { "type": "string" } },
+                                    "quota_characteristics": { "type": "string" },
+                                    "caching_notes": { "type": "string" },
+                                    "operational_tips": { "type": "string" }
+                                },
+                                "required": ["model_id", "provider_pool", "harness", "intelligence_tier"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let mut kb = rt.model_expertise_kb();
+                        let now = Utc::now();
+                        if let Some(md) = args
+                            .get("playbook_markdown")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            kb.playbook_markdown = md.to_string();
+                        }
+                        if let Some(note) = args
+                            .get("append_playbook_note")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !kb.playbook_markdown.is_empty() {
+                                kb.playbook_markdown.push('\n');
+                            }
+                            kb.playbook_markdown.push_str("- ");
+                            kb.playbook_markdown.push_str(note);
+                        }
+                        if let Some(m) = args.get("upsert_model").and_then(Value::as_object)
+                            && let Some(model_id) = m
+                                .get("model_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            let tier = m
+                                .get("intelligence_tier")
+                                .and_then(Value::as_str)
+                                .and_then(ModelIntelligenceTier::parse_loose)
+                                .unwrap_or_else(|| infer_model_intelligence_tier(model_id));
+                            let str_vec = |k: &str| -> Vec<String> {
+                                m.get(k)
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            let entry = ModelExpertiseEntryDto {
+                                model_id: model_id.to_string(),
+                                provider_pool: m
+                                    .get("provider_pool")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("other")
+                                    .trim()
+                                    .to_string(),
+                                harness: m
+                                    .get("harness")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown")
+                                    .trim()
+                                    .to_string(),
+                                intelligence_tier: tier,
+                                best_for: str_vec("best_for"),
+                                avoid_for: str_vec("avoid_for"),
+                                quota_characteristics: m
+                                    .get("quota_characteristics")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string(),
+                                caching_notes: m
+                                    .get("caching_notes")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string(),
+                                operational_tips: m
+                                    .get("operational_tips")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string(),
+                                verified_runs: kb
+                                    .models
+                                    .iter()
+                                    .find(|e| e.model_id.eq_ignore_ascii_case(model_id))
+                                    .map(|e| e.verified_runs)
+                                    .unwrap_or(0),
+                                updated_at: now,
+                            };
+                            if let Some(existing) = kb
+                                .models
+                                .iter_mut()
+                                .find(|e| e.model_id.eq_ignore_ascii_case(model_id))
+                            {
+                                *existing = entry;
+                            } else {
+                                kb.models.push(entry);
+                            }
+                        }
+                        let saved = rt.update_model_expertise_kb(kb);
+                        Ok(ToolOutput::text(
+                            serde_json::to_string(&json!({
+                                "ok": true,
+                                "models_count": saved.models.len(),
+                                "updated_at": saved.updated_at,
+                            }))
+                            .unwrap_or_else(|_| "{}".into()),
+                        ))
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 10. update_building_model (NEW — guardrailed fleet control-plane model updates!)
+        let t_update_building = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    QuotaStrategistTool::UpdateBuildingModel.name(),
+                    QuotaStrategistTool::UpdateBuildingModel.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "slot": { "type": "string", "description": "Building slot: 'categorizer', 'outbound_composer', 'lane_q', 'lane_unsure', 'system_ops', 'goal_director', 'quota_strategist', 'human_trier', 'inbox_steward', 'project_manager', or 'project_manager:<project_id>'." },
+                            "model": { "type": ["string", "null"], "description": "Multi-provider model spec (e.g. 'pi/google-ai-ultra/gemini-4-neon', 'pi/google-ai-ultra/gemini-4-hydrogen', 'agy/claude-opus-5-5-high', 'agy/claude-sonnet-5-5-high', 'decisions/gemini-decision-1', 'jev/jev-latest', 'codex/gpt-6.3-astra:xhigh'), or null to clear override." },
+                            "rationale": { "type": "string", "description": "Concrete reason for this model change (quota conservation, latency, accuracy, or operator request)." },
+                            "operator_approved": { "type": "boolean", "description": "Set true ONLY when the operator explicitly requested or approved a downgrade below the slot's intelligence floor." }
+                        },
+                        "required": ["slot", "rationale"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let Some(raw_slot) = args.get("slot").and_then(Value::as_str) else {
+                            return Ok(ToolOutput::error("slot is required"));
+                        };
+                        let Some(slot) = normalize_building_model_slot(raw_slot) else {
+                            return Ok(ToolOutput::error("invalid building slot"));
+                        };
+                        let model = args
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let rationale = args
+                            .get("rationale")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Quota Strategist fleet optimization")
+                            .trim()
+                            .to_string();
+                        let operator_approved = args
+                            .get("operator_approved")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+
+                        let kb = rt.model_expertise_kb();
+                        if let Some(m) = model
+                            && let Err(guard_err) = enforce_intelligence_floor(
+                                &kb,
+                                &slot,
+                                &format!("building:{slot}"),
+                                m,
+                                operator_approved,
+                            )
+                        {
+                            return Ok(ToolOutput::error(guard_err));
+                        }
+
+                        let previous = rt.effective_building_model_name(&slot);
+                        match rt.set_building_model(&slot, model) {
+                            Ok(_) => {
+                                let new_label = model.unwrap_or("default").to_string();
+                                rt.record_model_expertise_change(ModelExpertiseChangeRecordDto {
+                                    id: format!(
+                                        "mc-{}",
+                                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                    ),
+                                    target_kind: "building".to_string(),
+                                    target_id: slot.clone(),
+                                    previous_model: previous.clone(),
+                                    new_model: new_label.clone(),
+                                    previous_harness: None,
+                                    new_harness: None,
+                                    rationale,
+                                    operator_approved,
+                                    changed_at: Utc::now(),
+                                });
+                                Ok(ToolOutput::text(
+                                    serde_json::to_string(&json!({
+                                        "ok": true,
+                                        "slot": slot,
+                                        "previous_model": previous,
+                                        "new_model": new_label,
+                                    }))
+                                    .unwrap_or_else(|_| "{}".into()),
+                                ))
+                            }
+                            Err(e) => Ok(ToolOutput::error(format!(
+                                "failed updating building model `{slot}`: {e}"
+                            ))),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 11. update_project_builder_model (NEW — guardrailed coding builder updates!)
+        let t_update_project_builder = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    QuotaStrategistTool::UpdateProjectBuilderModel.name(),
+                    QuotaStrategistTool::UpdateProjectBuilderModel.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "project_id": { "type": "string", "description": "Tracked project ID (e.g. 'world-economy')." },
+                            "harness": { "type": "string", "enum": ["pi", "agy", "codex", "claude", "master"], "description": "Target builder harness." },
+                            "model": { "type": "string", "description": "Exact frontier builder model (e.g. 'google-ai-ultra/gemini-4-neon', 'gemini-4-neon-xhigh', 'claude-opus-5-5-high', 'gpt-6.3-astra:xhigh')." },
+                            "rationale": { "type": "string", "description": "Why this lateral frontier swap or builder change improves quota health without compromising coding intelligence." },
+                            "operator_approved": { "type": "boolean", "description": "Set true ONLY if the operator explicitly approved a non-frontier model." }
+                        },
+                        "required": ["project_id", "harness", "model", "rationale"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let str_arg = |k: &str| {
+                            args.get(k)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        };
+                        let (Some(project_id), Some(harness), Some(model), Some(rationale)) = (
+                            str_arg("project_id"),
+                            str_arg("harness"),
+                            str_arg("model"),
+                            str_arg("rationale"),
+                        ) else {
+                            return Ok(ToolOutput::error(
+                                "project_id, harness, model, and rationale are required",
+                            ));
+                        };
+                        let operator_approved = args
+                            .get("operator_approved")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+
+                        let kb = rt.model_expertise_kb();
+                        let combined_spec = format!("{harness}/{model}");
+                        if let Err(guard_err) = enforce_intelligence_floor(
+                            &kb,
+                            "project_builder",
+                            &format!("project_builder:{project_id}"),
+                            &combined_spec,
+                            operator_approved,
+                        ) {
+                            return Ok(ToolOutput::error(guard_err));
+                        }
+
+                        match rt
+                            .set_project_builder_harness_direct(&project_id, &harness, Some(&model))
+                            .await
+                        {
+                            Ok((overview, prev_harness, prev_model)) => {
+                                rt.record_model_expertise_change(ModelExpertiseChangeRecordDto {
+                                    id: format!(
+                                        "mc-{}",
+                                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                    ),
+                                    target_kind: "project_builder".to_string(),
+                                    target_id: project_id.clone(),
+                                    previous_model: prev_model,
+                                    new_model: if overview.preferred_model.trim().is_empty() {
+                                        model.clone()
+                                    } else {
+                                        overview.preferred_model.clone()
+                                    },
+                                    previous_harness: (!prev_harness.is_empty())
+                                        .then_some(prev_harness),
+                                    new_harness: Some(overview.preferred_harness.clone()),
+                                    rationale,
+                                    operator_approved,
+                                    changed_at: Utc::now(),
+                                });
+                                Ok(ToolOutput::text(
+                                    serde_json::to_string(&json!({
+                                        "ok": true,
+                                        "project_id": overview.project_id,
+                                        "preferred_harness": overview.preferred_harness,
+                                        "preferred_model": overview.preferred_model,
+                                    }))
+                                    .unwrap_or_else(|_| "{}".into()),
+                                ))
+                            }
+                            Err(e) => Ok(ToolOutput::error(format!(
+                                "failed updating project builder `{project_id}`: {e}"
+                            ))),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 12. update_agent_profile_model (NEW — guardrailed Agent Hall profile model updates!)
+        let t_update_agent_profile = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    QuotaStrategistTool::UpdateAgentProfileModel.name(),
+                    QuotaStrategistTool::UpdateAgentProfileModel.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "profile_id": { "type": "string", "description": "Agent Hall profile ID (e.g. 'world-economy-web-research', 'human-trier')." },
+                            "harness": { "type": ["string", "null"], "enum": ["pi", "agy", "codex", "claude", "master", null] },
+                            "model": { "type": ["string", "null"] },
+                            "rationale": { "type": "string" },
+                            "operator_approved": { "type": "boolean" }
+                        },
+                        "required": ["profile_id", "rationale"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let Some(profile_id) = args
+                            .get("profile_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return Ok(ToolOutput::error("profile_id is required"));
+                        };
+                        let rationale = args
+                            .get("rationale")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Quota Strategist profile optimization")
+                            .trim()
+                            .to_string();
+                        let operator_approved = args
+                            .get("operator_approved")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+
+                        let profiles = rt
+                            .registry()
+                            .list_all_agent_profiles()
+                            .await
+                            .unwrap_or_default();
+                        let Some(mut profile) = profiles
+                            .into_iter()
+                            .find(|p| p.id.eq_ignore_ascii_case(profile_id))
+                        else {
+                            return Ok(ToolOutput::error(format!(
+                                "Agent Hall profile `{profile_id}` not found"
+                            )));
+                        };
+
+                        let prev_harness = profile.harness.map(|h| h.as_str().to_string());
+                        let prev_model = profile.model.clone();
+
+                        if let Some(h_val) = args.get("harness") {
+                            if h_val.is_null() {
+                                profile.harness = None;
+                            } else if let Some(h_str) = h_val.as_str() {
+                                let Some(kind) = HarnessKind::parse_loose(h_str) else {
+                                    return Ok(ToolOutput::error(format!(
+                                        "unsupported harness `{h_str}`"
+                                    )));
+                                };
+                                profile.harness = Some(kind);
+                            }
+                        }
+                        if let Some(m_val) = args.get("model") {
+                            if m_val.is_null() {
+                                profile.model = None;
+                            } else if let Some(m_str) = m_val.as_str() {
+                                let trimmed = m_str.trim();
+                                profile.model = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                            }
+                        }
+
+                        if let Some(ref m) = profile.model {
+                            let kb = rt.model_expertise_kb();
+                            let slot_key = match profile.agent_kind {
+                                anvil_projects::AgentKind::HumanTrier => SLOT_HUMAN_TRIER,
+                                _ => "quota_strategist",
+                            };
+                            if let Err(guard_err) = enforce_intelligence_floor(
+                                &kb,
+                                slot_key,
+                                &format!("agent_profile:{}", profile.id),
+                                m,
+                                operator_approved,
+                            ) {
+                                return Ok(ToolOutput::error(guard_err));
+                            }
+                        }
+
+                        profile.updated_at = Utc::now();
+                        match rt.registry().upsert_agent_profile(profile).await {
+                            Ok(saved) => {
+                                rt.record_model_expertise_change(ModelExpertiseChangeRecordDto {
+                                    id: format!(
+                                        "mc-{}",
+                                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                    ),
+                                    target_kind: "agent_profile".to_string(),
+                                    target_id: saved.id.clone(),
+                                    previous_model: prev_model,
+                                    new_model: saved
+                                        .model
+                                        .clone()
+                                        .unwrap_or_else(|| "default".to_string()),
+                                    previous_harness: prev_harness,
+                                    new_harness: saved.harness.map(|h| h.as_str().to_string()),
+                                    rationale,
+                                    operator_approved,
+                                    changed_at: Utc::now(),
+                                });
+                                Ok(ToolOutput::text(
+                                    serde_json::to_string(&json!({
+                                        "ok": true,
+                                        "profile_id": saved.id,
+                                        "harness": saved.harness.map(|h| h.as_str().to_string()),
+                                        "model": saved.model,
+                                    }))
+                                    .unwrap_or_else(|_| "{}".into()),
+                                ))
+                            }
+                            Err(e) => Ok(ToolOutput::error(format!(
+                                "failed updating agent profile `{profile_id}`: {e}"
+                            ))),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 13. ask_operator_model_decision (NEW — interactive 1-click Chat & Inbox decision card!)
+        let t_ask_operator = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    QuotaStrategistTool::AskOperatorModelDecision.name(),
+                    QuotaStrategistTool::AskOperatorModelDecision.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string", "description": "Short decision title (4-10 words)." },
+                            "summary": { "type": "string", "description": "1-2 sentences stating exact quota burn numbers and intelligence impact." },
+                            "question": { "type": "string", "description": "Clear question for the operator." },
+                            "project_id": { "type": "string", "description": "Optional related project ID." },
+                            "topic_key": { "type": "string", "description": "Stable dedup topic key (e.g. 'model_swap:world-economy:codex_conserve')." },
+                            "options": {
+                                "type": "array",
+                                "minItems": 2,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": { "type": "string" },
+                                        "description": { "type": "string" },
+                                        "recommended": { "type": "boolean" }
+                                    },
+                                    "required": ["label"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        },
+                        "required": ["title", "summary", "question", "options"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let str_arg = |k: &str| {
+                            args.get(k)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        };
+                        let (Some(title), Some(summary), Some(question)) =
+                            (str_arg("title"), str_arg("summary"), str_arg("question"))
+                        else {
+                            return Ok(ToolOutput::error(
+                                "title, summary, and question are required",
+                            ));
+                        };
+                        let options: Vec<QuestionOptionDto> = args
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|o| {
+                                        let label = o
+                                            .get("label")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())?
+                                            .to_string();
+                                        let description = o
+                                            .get("description")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string);
+                                        let recommended = o
+                                            .get("recommended")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        Some(QuestionOptionDto {
+                                            label,
+                                            description,
+                                            recommended,
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if options.len() < 2 {
+                            return Ok(ToolOutput::error(
+                                "at least 2 selectable options are required",
+                            ));
+                        }
+                        let prompt = rt.emit_quota_strategist_model_question(
+                            title,
+                            summary,
+                            question,
+                            options,
+                            str_arg("project_id"),
+                            str_arg("topic_key"),
+                        );
+                        Ok(ToolOutput::text(
+                            serde_json::to_string(&json!({
+                                "ok": true,
+                                "prompt_id": prompt.prompt_id,
+                                "status": "delivered_to_chat_and_inbox",
+                            }))
+                            .unwrap_or_else(|_| "{}".into()),
                         ))
                     }
                 },
@@ -866,9 +1708,16 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             t_inspect_pacing,
             t_inspect_goals,
             t_inspect_projects,
+            t_inspect_fleet,
             t_stage_dispatch,
             t_manage_dispatch,
             t_update_strategy,
+            t_read_kb,
+            t_update_kb,
+            t_update_building,
+            t_update_project_builder,
+            t_update_agent_profile,
+            t_ask_operator,
         ]
     }
 
@@ -884,11 +1733,14 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             events: events.cloned(),
             tool_calls_executed: Arc::clone(&tool_calls_executed),
         };
+        let cached_hook = CachedTokensHook::new("anvil:building:quota_strategist");
+        let cached_counter = cached_hook.counter();
 
         let active_model = self.active_model();
         let fallback_name = active_model.name().trim().to_string();
         let mut builder = Harness::builder(active_model)
             .system_prompt(QUOTA_STRATEGIST_SYSTEM_PROMPT.to_string())
+            .hook(cached_hook)
             .hook(hook)
             .max_turns(QUOTA_STRATEGIST_MAX_TURNS)
             .tool_timeout(Some(Duration::from_secs(90)));
@@ -903,17 +1755,21 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name));
+        let cached_input_tokens = cached_counter
+            .load(Ordering::SeqCst)
+            .min(out.usage.input_tokens);
 
         Ok(QuotaStrategistOutput {
             content: out.final_message.content.trim().to_string(),
             model,
             input_tokens: out.usage.input_tokens,
             output_tokens: out.usage.output_tokens,
+            cached_input_tokens,
             tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
         })
     }
 
-    /// Execute an autonomous quota-pacing evaluation sweep.
+    /// Execute a compact, high-signal autonomous quota-pacing & over-burn conservation sweep.
     pub async fn run_autonomous_sweep(
         &self,
         call_id: String,
@@ -921,7 +1777,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
         force: bool,
         events: Option<&broadcast::Sender<CategorizerEvent>>,
     ) -> CategorizerResult<QuotaStrategistOutput> {
-        let overview = self.runtime.goal_director_overview(7).await;
+        let overview = self.runtime.goal_director_overview(3).await;
         let eff_concurrency = self
             .runtime
             .effective_max_concurrent_goal_runs(&overview.analytics, &overview.config);
@@ -936,36 +1792,39 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                     || matches!(d.status, anvil_protocol::GoalDispatchStatus::Dispatched)
             })
             .count();
+        let has_conserve_alert = overview
+            .analytics
+            .pace_insights
+            .iter()
+            .any(|p| p.recommended_intensity == "conserve");
+
+        let compact_allocs: Vec<Value> = overview
+            .project_allocations
+            .iter()
+            .map(|a| {
+                json!({
+                    "proj": a.project_id,
+                    "rank": a.priority_rank,
+                    "abs": a.absorption,
+                    "def": a.deficit_percent,
+                })
+            })
+            .collect();
+
         let prompt = format!(
             "## Autonomous Quota Strategist Sweep\n\
-             Trigger reason: `{reason}` (force={force})\n\
-             Cluster idle: {} (idle_secs={}, active_builders={})\n\
-             Strategy: enabled={}, pacing_mode=`{}`, cram_window={}h, reserve_floor={:.1}% -> target_landing={:.1}% @ {}h before reset, daily_target={:?}, entropy_ceiling=`{}`, veto={}s, concurrency={}/{} (in_flight={}), adaptive_cadence={}s, allow_busy_projects={}\n\n\
-             ## Live Weekly Pacing Insights, Short-Horizon Hourly Burn Velocity & 5h Guardrails\n\
-             {}\n\n\
-             ## Daily Model Usage (last 7d)\n\
-             {}\n\n\
-             ## Project Priority Shares, Absorption Tiers & Ranks (1=highest next priority; NEVER a hard cap)\n\
-             {}\n\n\
-             ## Active Global Goals (owned by Goal Director)\n\
-             {}\n\n\
-             ## Recent / Pending Dispatches\n\
-             {}\n\n\
-             Instructions:\n\
-             1. Call `inspect_projects_and_agents` first to verify each project's `coding_idle`, `qa_eligible`, `research_specialist_eligible`, and `available_agents`.\n\
-             2. **RUN IN PARALLEL:** NEVER defer the entire cluster just because one project has an active coding wave (`active_builders > 0`)! Idle sibling projects (`coding_idle == true`) and read-only research specialists (`research_specialist_eligible == true`, e.g. `world-economy-web-research`) are eligible immediately in parallel!\n\
-             3. **CLOSED-LOOP SELF-TUNING (NEVER WAIT 7 DAYS):** Check each weekly window's `recent_burn_per_hour_percent` vs `required_burn_per_hour_percent` (`burn_velocity_ratio`), `projected_remaining_at_landing_percent`, `burst_guard_remaining_percent`, and `recommended_intensity`:\n\
-                - When `recommended_intensity` is **`maximum`** or **`heavy`** (under-burning vs. target landing of `{:.1}%` by `{}h` before reset, with healthy 5h burst headroom): **ESCALATE to flagship heavyweight models** (`gemini-4-neon-xhigh` on `google-ai-ultra / agy`, `claude-opus-5-5-high` on `antigravity-3p / agy`, `gpt-6.3-astra:xhigh` on `openai-codex` — **DO NOT use lightweight `gemini-4-hydrogen-medium`!**), craft deeper multi-angle/exhaustive briefs, and **fill ALL remaining parallel slots (`{}` open of `{}`)** across distinct tracks — including running BOTH `world-economy-web-research` (`specialist_run`) AND `world-economy-user-trier` (`qa_pass`) simultaneously on `world-economy` when `qa_eligible == true`!\n\
-                - When `recommended_intensity` is **`moderate`** / **`light`** or **`throttle`** (on/ahead of glidepath or 5h burst `< 40%`): step down model weight/concurrency smoothly so you land cleanly on `{:.1}%` without tripping the 5h guardrail.\n\
-                - In `reset_ratio_ramp`: do NOT force busywork when pools are `calm` / `idle` early in the week.\n\
-                - In `steady_daily`: only act when behind `daily_target_percent`, using disciplined `focused` tasks; back off if `daily_met`.\n\
-             4. Pick the highest-leverage `dispatch_mode` for each chosen track:\n\
-                - `specialist_run` (`target_agent_profile_id` = read-only research/domain specialist such as `world-economy-web-research`): runs directly on the pinned expiring harness/model even while coding waves are active.\n\
-                - `qa_pass` (`target_agent_profile_id` = project's `human_trier` profile or `human-trier`): live black-box QA pass whose report docks at the PM when `qa_eligible == true`.\n\
-                - `pm_review_brief` (no agent profile): clean, quota-math-free goal review brief for `coding_idle` projects (granular review or deep multi-pass audit).\n\
-             5. Remember: NEVER mention quota percentages, burn velocity, or reset math inside `prompt`!\n\
-             6. If NO dispatch is warranted right now (or if you want to customize next check cadence), call `update_quota_strategy(defer_next_check_secs=..., decision_summary=...)`.\n\
-             7. Finish with a crisp 2-3 sentence summary noting current hourly burn vs. required rate and your exact actions.",
+             Trigger: `{reason}` (force={force}) | idle={} ({}s, active_builders={}) | overburn_conserve_alert={has_conserve_alert}\n\
+             Policy: enabled={}, mode=`{}`, cram={}h, floor={:.1}%->{:.1}% @ {}h, daily={:?}, entropy=`{}`, veto={}s, slots={}/{} (in_flight={}), cadence={}s\n\n\
+             ### Live Pace Insights\n{}\n\n\
+             ### Today's Top Model Usage\n{}\n\n\
+             ### Project Priority Ranks\n{}\n\n\
+             ### Active Global Goals\n{}\n\n\
+             ### Recent Dispatches (last 8)\n{}\n\n\
+             Actions:\n\
+             1. If `overburn_conserve_alert == true` (any weekly pool has `intensity=\"conserve\"`): call `inspect_fleet_models` & `read_model_expertise_kb` FIRST. Migrate high-burn control-plane buildings laterally off the conserving pool onto healthy configured pools (keeping frontier intelligence on `project_manager` & `system_ops`), check heavy coding builders on the conserving pool for safe lateral frontier swaps (e.g. `pi` + `google-ai-ultra/gemini-4-neon` or `agy` + `claude-opus-5-5-high`), and call `ask_operator_model_decision` if an intelligence trade-off needs operator approval!\n\
+             2. For expiring weekly pools (`intensity` in `maximum`/`heavy`/`moderate`): call `inspect_projects_and_agents` and fill open parallel slots ({} open of {}) across distinct eligible tracks (`specialist_run`, `qa_pass`, `pm_review_brief`) — escalating to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-5-high`) on `maximum`/`heavy`! Never stage burn work onto `conserve` or `brake` pools.\n\
+             3. If no dispatch or fleet model move is warranted, call `update_quota_strategy(defer_next_check_secs=..., decision_summary=...)`.\n\
+             4. Finish with a crisp 2-3 sentence summary.",
             overview.cluster_idle,
             overview.idle_secs,
             overview.active_builders_count,
@@ -982,23 +1841,16 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             eff_concurrency,
             active_in_flight,
             adaptive_cadence,
-            overview.config.allow_busy_projects,
-            serde_json::to_string_pretty(&overview.analytics.pace_insights)
+            serde_json::to_string(&compact_pace_insights(&overview.analytics.pace_insights))
                 .unwrap_or_else(|_| "[]".into()),
-            serde_json::to_string_pretty(&overview.analytics.model_daily)
+            serde_json::to_string(&compact_today_model_usage(&overview.analytics.model_daily))
                 .unwrap_or_else(|_| "[]".into()),
-            serde_json::to_string_pretty(&overview.project_allocations)
+            serde_json::to_string(&compact_allocs).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&compact_goals(&overview.goals)).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&compact_dispatches(&overview.dispatches, 8))
                 .unwrap_or_else(|_| "[]".into()),
-            serde_json::to_string_pretty(&overview.goals).unwrap_or_else(|_| "[]".into()),
-            serde_json::to_string_pretty(
-                &overview.dispatches.iter().take(12).collect::<Vec<_>>()
-            )
-            .unwrap_or_else(|_| "[]".into()),
-            overview.config.final_reserve_floor_percent,
-            overview.config.target_landing_buffer_hours,
             eff_concurrency.saturating_sub(active_in_flight),
             eff_concurrency,
-            overview.config.final_reserve_floor_percent,
         );
         self.run_prompt(call_id, prompt, events).await
     }
@@ -1041,5 +1893,116 @@ impl<M: Model + Clone + 'static> QuotaStrategistAgent for HarnessQuotaStrategist
             req.topic, req.directive
         ));
         self.run_prompt(req.call_id, prompt, events).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anvil_protocol::default_model_expertise_kb;
+
+    #[test]
+    fn intelligence_floor_blocks_blind_downgrade_on_builders_and_pms_but_allows_lateral_frontier() {
+        let kb = default_model_expertise_kb(Utc::now());
+
+        // Coding builder: lateral swap to pi/gemini-4-neon or agy/claude-opus-5-5-high succeeds!
+        assert!(
+            enforce_intelligence_floor(
+                &kb,
+                "project_builder",
+                "project_builder:world-economy",
+                "pi/google-ai-ultra/gemini-4-neon",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            enforce_intelligence_floor(
+                &kb,
+                "project_builder",
+                "project_builder:world-economy",
+                "agy/claude-opus-5-5-high",
+                false
+            )
+            .is_ok()
+        );
+
+        // Coding builder: blind downgrade to gpt-6-luna or flash-lite is HARD-BLOCKED!
+        assert!(
+            enforce_intelligence_floor(
+                &kb,
+                "project_builder",
+                "project_builder:world-economy",
+                "codex/gpt-6-luna",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            enforce_intelligence_floor(
+                &kb,
+                "project_builder",
+                "project_builder:world-economy",
+                "pi/google-ai-ultra/gemini-3.5-flash-lite",
+                false
+            )
+            .is_err()
+        );
+
+        // Project Manager: blind downgrade to gpt-6-luna is HARD-BLOCKED, lateral frontier succeeds!
+        assert!(
+            enforce_intelligence_floor(
+                &kb,
+                "project_manager:world-economy",
+                "building:project_manager:world-economy",
+                "codex/gpt-6-luna",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            enforce_intelligence_floor(
+                &kb,
+                "project_manager:world-economy",
+                "building:project_manager:world-economy",
+                "agy/claude-sonnet-5-5-high",
+                false
+            )
+            .is_ok()
+        );
+
+        // Router / Categorizer: Decisions API & TypeSafe Jev are allowed autonomously!
+        assert!(
+            enforce_intelligence_floor(
+                &kb,
+                SLOT_CATEGORIZER,
+                "building:categorizer",
+                "decisions/gemini-decision-1",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            enforce_intelligence_floor(
+                &kb,
+                SLOT_CATEGORIZER,
+                "building:categorizer",
+                "jev/jev-latest",
+                false
+            )
+            .is_ok()
+        );
+
+        // Explicit operator_approved=true overrides the guardrail when the human consents!
+        assert!(
+            enforce_intelligence_floor(
+                &kb,
+                "project_builder",
+                "project_builder:world-economy",
+                "codex/gpt-6-luna",
+                true
+            )
+            .is_ok()
+        );
     }
 }

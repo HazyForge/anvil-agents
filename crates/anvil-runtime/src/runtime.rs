@@ -68,8 +68,8 @@ use anvil_protocol::{
     DailyUsageAnalyticsDto, DiscoveredMeshPeer, EventCursor, ExecutionSpanDto, FailoverPolicy, GlobalGoalDto,
     GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto, GoalDirectorOverviewDto,
     GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchStatus, GoalProgressNoteDto,
-    InboxStewardConfigDto, MeshProviderKind, NodeActiveBuilderDto, NodeId, NodeIdentity,
-    NodePlatform,
+    InboxStewardConfigDto, MeshProviderKind, ModelExpertiseChangeRecordDto, ModelExpertiseKbDto,
+    NodeActiveBuilderDto, NodeId, NodeIdentity, NodePlatform,
     NodeResourceSnapshot, OperationalProjectDigest, OperationalStateSummaryDto, OpsCallerPrincipal,
     OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeLanguage, OpsCodeNodeResult, OpsPolicySummary,
     PROTOCOL_VERSION, PeerBrowserRpcRequest, PeerBrowserRpcResponse, PeerChatActivity,
@@ -84,8 +84,8 @@ use anvil_protocol::{
     SubscriptionQuotasSnapshot,
     TelemetryThresholdBreach, TelemetryWatchConfig, WireError, WireErrorCode, WorkspaceHostStatus,
     WorkspaceReplicaDto, WorkspaceSyncConflictDto, WorkspaceSyncResolution,
-    compute_project_quota_allocations_with_profiles, effective_weekly_reserve_floor,
-    evaluate_weekly_window_pacing,
+    compute_project_quota_allocations_with_profiles, default_model_expertise_kb,
+    effective_weekly_reserve_floor, evaluate_weekly_window_pacing,
 };
 use anvil_workers::{
     BuilderQuestionAnswer, BuilderQuestionItem, BuilderUserInputResolution, CanonicalThreadEvent,
@@ -863,6 +863,161 @@ impl AnvilRuntime {
             models: updated.clone(),
         });
         Ok(updated)
+    }
+
+    /// Read Quota Strategist's durable, transparent Model Expertise Knowledge Base from `daemon.db`,
+    /// seeding the initial curated frontier-first knowledge base if not yet persisted.
+    pub fn model_expertise_kb(&self) -> ModelExpertiseKbDto {
+        if let Ok(Some(raw)) = self.daemon_store.get_meta("model_expertise_kb_json")
+            && let Ok(parsed) = serde_json::from_str::<ModelExpertiseKbDto>(&raw)
+        {
+            return parsed;
+        }
+        default_model_expertise_kb(Utc::now())
+    }
+
+    /// Persist an updated Model Expertise Knowledge Base to `daemon.db`.
+    pub fn update_model_expertise_kb(&self, mut kb: ModelExpertiseKbDto) -> ModelExpertiseKbDto {
+        kb.updated_at = Utc::now();
+        if kb.recent_changes.len() > 40 {
+            kb.recent_changes.truncate(40);
+        }
+        if let Ok(raw) = serde_json::to_string(&kb) {
+            let _ = self.daemon_store.set_meta("model_expertise_kb_json", &raw);
+        }
+        kb
+    }
+
+    /// Append one fleet model change record onto Quota Strategist's Model Expertise KB audit trail.
+    pub fn record_model_expertise_change(
+        &self,
+        record: ModelExpertiseChangeRecordDto,
+    ) -> ModelExpertiseKbDto {
+        let mut kb = self.model_expertise_kb();
+        kb.recent_changes.insert(0, record);
+        if kb.recent_changes.len() > 40 {
+            kb.recent_changes.truncate(40);
+        }
+        self.update_model_expertise_kb(kb)
+    }
+
+    /// Update a tracked project's coding builder preferred harness & model cleanly (shared by both
+    /// `ClientRequest::SetBuilderHarness` and Quota Strategist's `update_project_builder_model`).
+    pub async fn set_project_builder_harness_direct(
+        &self,
+        project_id: &str,
+        harness: &str,
+        model: Option<&str>,
+    ) -> Result<(ProjectOverviewDto, String, Option<String>)> {
+        let pid = ProjectId::new(project_id.trim());
+        let Some(kind) = HarnessKind::parse_loose(harness) else {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "unsupported harness '{harness}'"
+            )));
+        };
+        let prev = self
+            .registry()
+            .get_project(&pid)
+            .await
+            .ok()
+            .flatten();
+        let prev_harness = prev
+            .as_ref()
+            .map(|p| p.properties.preferred_harness.to_string())
+            .unwrap_or_default();
+        let prev_model = prev
+            .map(|p| p.properties.preferred_model)
+            .filter(|s| !s.trim().is_empty());
+
+        let resolved_model = match model.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(raw) => match kind {
+                HarnessKind::Pi => normalize_pi_model(raw),
+                HarnessKind::Codex => normalize_codex_model(raw),
+                HarnessKind::Claude => normalize_claude_model(raw),
+                HarnessKind::Agy => normalize_agy_model(raw),
+                HarnessKind::OpenCode => raw.to_string(),
+                HarnessKind::Master => MasterHarnessSpec::parse(raw)
+                    .map_err(RuntimeError::InvalidArgument)?
+                    .canonical_spec(),
+            },
+            None => kind.default_model().to_string(),
+        };
+        let saved = self
+            .registry()
+            .set_preferred_builder(&pid, kind, Some(resolved_model))
+            .await
+            .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?;
+        self.workers().shutdown_all_for_project(&pid).await;
+        Ok((self.project_overview(&saved).await, prev_harness, prev_model))
+    }
+
+    /// Publish an interactive operator decision prompt from Quota Strategist into Chat & Execution
+    /// Inbox so the operator can approve or pick between model trade-offs in 1 click.
+    pub fn emit_quota_strategist_model_question(
+        &self,
+        title: String,
+        summary: String,
+        question_text: String,
+        options: Vec<QuestionOptionDto>,
+        project_id: Option<String>,
+        topic_key: Option<String>,
+    ) -> QuestionPromptDto {
+        let now = Utc::now();
+        let prompt_id = format!("qp-qs-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let prompt = QuestionPromptDto {
+            prompt_id: prompt_id.clone(),
+            source: QuestionPromptSource::AnvilAgent,
+            title: title.clone(),
+            summary: Some(summary.clone()),
+            project_id: project_id.clone(),
+            harness: Some("quota_strategist".to_string()),
+            worker_id: None,
+            thread_id: None,
+            destination: Some("local_chat".to_string()),
+            topic_key: topic_key
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some(format!("quota_model_decision:{prompt_id}"))),
+            fingerprint: Some(format!("qs_model:{}", title.trim().to_ascii_lowercase())),
+            superseded_by: None,
+            questions: vec![StructuredQuestionDto {
+                id: "model_decision".to_string(),
+                header: Some("Model Operations".to_string()),
+                question: question_text.clone(),
+                options,
+                multi_select: false,
+                allow_other: true,
+                is_secret: false,
+            }],
+            status: QuestionPromptStatus::Pending,
+            answers: Vec::new(),
+            resolved_by: None,
+            created_at: now,
+            resolved_at: None,
+        };
+        let msg_id = format!("qs-ask-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+            destination: "local_chat".to_string(),
+            prompt: prompt.clone(),
+        });
+        let _ = self.emit_event(DaemonEvent::OutboundDelivered {
+            delivery_id: format!("del-qs-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            message_id: msg_id,
+            history_seq: self.head_cursor().seq + 1,
+            destination: "local_chat".to_string(),
+            project_id,
+            lane: "quota_strategist".to_string(),
+            content: format!("**Quota Strategist · {title}**\n{summary}\n\n{question_text}"),
+            widgets: vec![ChatWidgetDto::QuestionPrompt(prompt.clone())],
+            items: Vec::new(),
+            requires_reply: true,
+            composed: false,
+            fallback_used: false,
+            model: self.effective_building_model_name(anvil_categorizer::SLOT_QUOTA_STRATEGIST),
+            input_tokens: 0,
+            output_tokens: 0,
+            metadata_json: None,
+        });
+        prompt
     }
 
     pub fn outbound_bus(&self) -> OutboundChatBus {
@@ -4130,6 +4285,7 @@ impl AnvilRuntime {
             let target_secs = match p.recommended_intensity.as_str() {
                 "maximum" => 180,
                 "heavy" => 240,
+                "conserve" => 300,
                 "moderate" if p.urgency_score >= 0.60 => 300,
                 _ if p.urgency_score >= 0.85
                     && !matches!(p.recommended_intensity.as_str(), "brake" | "throttle") =>
@@ -4221,6 +4377,7 @@ impl AnvilRuntime {
             .project_quota_allocations_with_analytics(days, &analytics)
             .await;
         let (cluster_idle, idle_secs, active_builders_count) = self.cluster_idle_snapshot().await;
+        let model_expertise_kb = Some(self.model_expertise_kb());
         GoalDirectorOverviewDto {
             config,
             goals,
@@ -4230,6 +4387,7 @@ impl AnvilRuntime {
             cluster_idle,
             idle_secs,
             active_builders_count,
+            model_expertise_kb,
         }
     }
 
@@ -5780,7 +5938,7 @@ impl AnvilRuntime {
                         model: out.model.clone(),
                         input_tokens: out.input_tokens,
                         output_tokens: out.output_tokens,
-                        cached_input_tokens: 0,
+                        cached_input_tokens: out.cached_input_tokens.min(out.input_tokens),
                     });
                 }
                 let mut updated_cfg = self.goal_director_config();
@@ -10527,6 +10685,14 @@ impl AnvilRuntime {
             ClientRequest::UpdateGoalDirectorConfig { config } => {
                 let saved = self.update_goal_director_config(config);
                 DaemonWireFrame::ok(req_id, ClientResponsePayload::GoalDirectorConfig(saved))
+            }
+            ClientRequest::GetModelExpertiseKb => {
+                let kb = self.model_expertise_kb();
+                DaemonWireFrame::ok(req_id, ClientResponsePayload::ModelExpertiseKb(kb))
+            }
+            ClientRequest::UpdateModelExpertiseKb { kb } => {
+                let saved = self.update_model_expertise_kb(kb);
+                DaemonWireFrame::ok(req_id, ClientResponsePayload::ModelExpertiseKb(saved))
             }
             ClientRequest::TriggerGoalDirectorSweep { reason, force } => {
                 let why = reason.as_deref().unwrap_or("manual_trigger");
@@ -19788,6 +19954,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::InspectNodeResources { .. }
         | ClientRequest::GetGoalDirectorOverview { .. }
         | ClientRequest::GetDailyUsageAnalytics { .. }
+        | ClientRequest::GetModelExpertiseKb
         | ClientRequest::GetOpsPolicy
         | ClientRequest::ListBrowserHandoffs
         | ClientRequest::CaptureBrowserHandoffFrame { .. }
@@ -19919,6 +20086,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::UpsertGlobalGoal { .. }
         | ClientRequest::DeleteGlobalGoal { .. }
         | ClientRequest::UpdateGoalDirectorConfig { .. }
+        | ClientRequest::UpdateModelExpertiseKb { .. }
         | ClientRequest::UpdateInboxStewardConfig { .. }
         | ClientRequest::CreatePairingCode { .. }
         | ClientRequest::ListDevices
@@ -20016,6 +20184,8 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::DeleteComposableContext { .. }
             | ClientRequest::UpdateProjectContextConfig { .. }
             | ClientRequest::GetGoalDirectorOverview { .. }
+            | ClientRequest::GetModelExpertiseKb
+            | ClientRequest::UpdateModelExpertiseKb { .. }
             | ClientRequest::UpsertGlobalGoal { .. }
             | ClientRequest::DeleteGlobalGoal { .. }
             | ClientRequest::UpdateGoalDirectorConfig { .. }

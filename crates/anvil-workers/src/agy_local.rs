@@ -1584,6 +1584,7 @@ pub fn extract_agy_result_usage(val: &Value) -> Option<(u64, u64, u64)> {
     let cached = u
         .get("cached_input_tokens")
         .or_else(|| u.get("cache_read_input_tokens"))
+        .or_else(|| u.get("cache_read_tokens"))
         .or_else(|| u.get("cachedInputTokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);

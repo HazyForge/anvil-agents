@@ -1632,6 +1632,44 @@ impl DaemonClient {
         }
     }
 
+    pub async fn get_model_expertise_kb(&self) -> Result<anvil_protocol::ModelExpertiseKbDto, String> {
+        match self.call(ClientRequest::GetModelExpertiseKb, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ModelExpertiseKb(kb)),
+                ..
+            } => Ok(kb),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected model expertise KB response: {other:?}")),
+        }
+    }
+
+    pub async fn update_model_expertise_kb(
+        &self,
+        kb: anvil_protocol::ModelExpertiseKbDto,
+    ) -> Result<anvil_protocol::ModelExpertiseKbDto, String> {
+        match self
+            .call(ClientRequest::UpdateModelExpertiseKb { kb }, None)
+            .await?
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::ModelExpertiseKb(saved)),
+                ..
+            } => Ok(saved),
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => Err(format!("{:?}: {}", err.code, err.message)),
+            other => Err(format!("unexpected update model expertise KB response: {other:?}")),
+        }
+    }
+
     pub async fn trigger_goal_director_sweep(
         &self,
         reason: Option<String>,

@@ -8,10 +8,14 @@ use harness::prelude::*;
 use tokio::sync::broadcast;
 
 use crate::capability_hook::{CapabilitySink, MiniFactoryCapabilityHook, emit_capability_step};
+use crate::decisions_router::{
+    DecisionsRouteOutcome, parse_decisions_backend, try_route_burst_with_decisions,
+};
 use crate::error::{CategorizerError, Result};
 use crate::model_factory::{BuildingModelRegistry, DynamicModel, SLOT_CATEGORIZER};
 use crate::ports::BurstCategorizer;
 use crate::prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
+use crate::providers::CachedTokensHook;
 use crate::types::{CategorizerEvent, CutBurst, StrictCutBurst, strict_openai_schema};
 
 /// Real LLM-backed Cutter & Categorizer built directly on bare [`harness::Harness`]
@@ -81,10 +85,60 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
             format!("prompt built ({} chars)", user_prompt.len()),
         );
 
+        // System One / Decisions API fast-path: when SLOT_CATEGORIZER is configured to
+        // `decisions/gemini-decision-1` or `jev/jev-latest`, evaluate structured choice/noul
+        // judgments in a single pass (0 output tokens) and escalate seamlessly on multi-intent
+        // or low-confidence bursts.
+        if let Some(ref reg) = self.building_models
+            && let Some(backend) = parse_decisions_backend(&reg.effective_model_name(SLOT_CATEGORIZER))
+        {
+            match try_route_burst_with_decisions(&backend, burst, history_tail, global_context).await
+            {
+                DecisionsRouteOutcome::Routed {
+                    cut_burst,
+                    telemetry_summary,
+                } => {
+                    emit_capability_step(
+                        sink.as_ref(),
+                        HarnessFactoryId::Categorizer,
+                        &call_id,
+                        CategorizerCapability::StrictClauseParser.descriptor(),
+                        backend.display_name(),
+                        true,
+                        telemetry_summary,
+                    );
+                    return Ok(cut_burst);
+                }
+                DecisionsRouteOutcome::Escalate { reason, .. } => {
+                    emit_capability_step(
+                        sink.as_ref(),
+                        HarnessFactoryId::Categorizer,
+                        &call_id,
+                        CategorizerCapability::StrictClauseParser.descriptor(),
+                        backend.display_name(),
+                        true,
+                        format!("Escalated to LLM fallback: {reason}"),
+                    );
+                }
+                DecisionsRouteOutcome::NotConfigured(msg) | DecisionsRouteOutcome::Failed(msg) => {
+                    emit_capability_step(
+                        sink.as_ref(),
+                        HarnessFactoryId::Categorizer,
+                        &call_id,
+                        CategorizerCapability::StrictClauseParser.descriptor(),
+                        backend.display_name(),
+                        false,
+                        format!("System One fallback ({msg})"),
+                    );
+                }
+            }
+        }
+
         let active_model = self.active_model();
         let active_model_name = active_model.name().to_string();
         let mut builder = Harness::builder(active_model)
             .system_prompt(&self.system_prompt)
+            .hook(CachedTokensHook::new("anvil:building:categorizer"))
             .hook(JsonSchemaHook::new(
                 CategorizerCapability::JsonSchemaGuard.name(),
                 self.schema.clone(),
