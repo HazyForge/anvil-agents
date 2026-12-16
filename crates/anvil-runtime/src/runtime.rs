@@ -67,7 +67,7 @@ use anvil_protocol::{
     DEFAULT_PROFILE_ID, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame,
     DailyUsageAnalyticsDto, DiscoveredMeshPeer, EventCursor, ExecutionSpanDto, FailoverPolicy, GlobalGoalDto,
     GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto, GoalDirectorOverviewDto,
-    GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchStatus, GoalProgressNoteDto,
+    GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchOrigin, GoalDispatchStatus, GoalProgressNoteDto,
     InboxStewardConfigDto, MeshProviderKind, ModelExpertiseChangeRecordDto, ModelExpertiseKbDto,
     ModelProofKind, ModelProofRecordDto, NodeActiveBuilderDto, NodeId, NodeIdentity, NodePlatform,
     NodeResourceSnapshot, OperationalProjectDigest, OperationalStateSummaryDto, OpsCallerPrincipal,
@@ -4962,7 +4962,7 @@ impl AnvilRuntime {
         rationale: String,
         veto_window_secs_override: Option<u64>,
     ) -> Result<GoalDispatchDto> {
-        self.stage_quota_dispatch(
+        self.stage_dispatch_with_origin(
             goal_id,
             project_id,
             title,
@@ -4976,6 +4976,7 @@ impl AnvilRuntime {
             QuotaDispatchMode::PmReviewBrief,
             None,
             None,
+            GoalDispatchOrigin::GoalDirector,
         )
         .await
     }
@@ -4998,6 +4999,45 @@ impl AnvilRuntime {
         dispatch_mode: QuotaDispatchMode,
         target_agent_profile_id: Option<String>,
         entropy_posture_override: Option<QuotaEntropyPosture>,
+    ) -> Result<GoalDispatchDto> {
+        self.stage_dispatch_with_origin(
+            goal_id,
+            project_id,
+            title,
+            prompt,
+            provider,
+            window_id,
+            required_harness,
+            required_model,
+            rationale,
+            veto_window_secs_override,
+            dispatch_mode,
+            target_agent_profile_id,
+            entropy_posture_override,
+            GoalDispatchOrigin::QuotaStrategist,
+        )
+        .await
+    }
+
+    /// Shared staging path for Goal Director and Quota Strategist dispatches. `origin` is
+    /// persisted on the dispatch so execution attributes the Docking Pad signal correctly.
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_dispatch_with_origin(
+        &self,
+        goal_id: String,
+        project_id: String,
+        title: String,
+        prompt: String,
+        provider: String,
+        window_id: Option<String>,
+        required_harness: String,
+        required_model: Option<String>,
+        rationale: String,
+        veto_window_secs_override: Option<u64>,
+        dispatch_mode: QuotaDispatchMode,
+        target_agent_profile_id: Option<String>,
+        entropy_posture_override: Option<QuotaEntropyPosture>,
+        origin: GoalDispatchOrigin,
     ) -> Result<GoalDispatchDto> {
         let mut goal = self
             .daemon_store
@@ -5302,6 +5342,7 @@ impl AnvilRuntime {
             pm_outcome: None,
             dispatch_mode,
             target_agent_profile_id: resolved_profile_id,
+            origin: Some(origin),
         };
 
         self.daemon_store.upsert_goal_dispatch(&dispatch)?;
@@ -5765,13 +5806,28 @@ impl AnvilRuntime {
                     dispatch.prompt,
                     dispatch.id,
                 );
+                // Attribute the brief to whichever entry point staged it (legacy records
+                // without a recorded origin keep Quota Strategist attribution).
+                let (source_kind, source_label, trigger_reason) = match dispatch.effective_origin()
+                {
+                    GoalDispatchOrigin::GoalDirector => (
+                        ProjectSignalSourceKind::GoalDirector,
+                        format!("Goal Director: {}", dispatch.goal_title),
+                        "goal_director_quota_dispatch",
+                    ),
+                    GoalDispatchOrigin::QuotaStrategist => (
+                        ProjectSignalSourceKind::QuotaStrategist,
+                        format!("Quota Strategist: {}", dispatch.goal_title),
+                        "quota_strategist_review_brief",
+                    ),
+                };
                 let mut packet = ProjectSignalPacket::new(
                     signal_id.clone(),
                     pid.clone(),
-                    ProjectSignalSourceKind::QuotaStrategist,
+                    source_kind,
                     dispatch.goal_id.clone(),
-                    format!("Quota Strategist: {}", dispatch.goal_title),
-                    "quota_strategist_review_brief",
+                    source_label.clone(),
+                    trigger_reason,
                     packet_summary,
                 );
                 packet.required_harness = Some(dispatch.required_harness.clone());
@@ -5780,10 +5836,10 @@ impl AnvilRuntime {
                 let _ = self.emit_event(DaemonEvent::ProjectSignalEmitted {
                     signal_id: signal_id.clone(),
                     project_id: dispatch.project_id.clone(),
-                    source_kind: ProjectSignalSourceKind::QuotaStrategist.as_str().to_string(),
+                    source_kind: source_kind.as_str().to_string(),
                     source_id: dispatch.goal_id.clone(),
-                    source_label: format!("Quota Strategist: {}", dispatch.goal_title),
-                    trigger_reason: "quota_strategist_review_brief".to_string(),
+                    source_label,
+                    trigger_reason: trigger_reason.to_string(),
                     summary: format!("{} ({})", dispatch.title, dispatch.required_harness),
                     completed_work_ids: Vec::new(),
                     proposed_work_titles: vec![dispatch.title.clone()],
@@ -23226,54 +23282,37 @@ mod builder_error_tests {
         ));
     }
 
-    #[tokio::test]
-    async fn five_hour_quota_is_only_a_low_headroom_guard_in_summary_and_goal_dispatch() {
-        use anvil_protocol::{GlobalGoalKind, QuotaWindowDto, SubscriptionQuotaDto};
+    fn weekly_review_goal(rt: &AnvilRuntime) -> GlobalGoalDto {
+        use anvil_protocol::GlobalGoalKind;
 
-        let dir = std::env::temp_dir().join(format!(
-            "anvil-5h-guard-test-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
-            data_dir: Some(dir.clone()),
-            node_id: Some("node-5h-test".into()),
-            node_label: Some("test-host".into()),
-            enable_live_llm: false,
-            ..AnvilRuntimeConfig::default()
+        rt.upsert_global_goal(GlobalGoalDto {
+            id: String::new(),
+            title: "Weekly quota review".into(),
+            description: "Review docs using expiring weekly quota".into(),
+            kind: GlobalGoalKind::Evergreen,
+            status: GlobalGoalStatus::Active,
+            priority: 10,
+            target_projects: vec!["*".into()],
+            excluded_projects: Vec::new(),
+            preferred_providers: Vec::new(),
+            preferred_harnesses: Vec::new(),
+            autonomy: GoalAutonomyMode::PreFlightVeto,
+            cooldown_secs: 600,
+            last_dispatched_at: None,
+            dispatch_count: 0,
+            completed_count: 0,
+            vetoed_count: 0,
+            progress_notes: Vec::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
         })
-        .await
-        .expect("start runtime");
+        .expect("upsert goal")
+    }
 
-        let pid = ProjectId::new("anvil-agents");
-        rt.registry()
-            .register_project(Project::new(pid.clone(), "Anvil Agents"))
-            .await
-            .unwrap();
-        let goal = rt
-            .upsert_global_goal(GlobalGoalDto {
-                id: String::new(),
-                title: "Weekly quota review".into(),
-                description: "Review docs using expiring weekly quota".into(),
-                kind: GlobalGoalKind::Evergreen,
-                status: GlobalGoalStatus::Active,
-                priority: 10,
-                target_projects: vec!["*".into()],
-                excluded_projects: Vec::new(),
-                preferred_providers: Vec::new(),
-                preferred_harnesses: Vec::new(),
-                autonomy: GoalAutonomyMode::PreFlightVeto,
-                cooldown_secs: 600,
-                last_dispatched_at: None,
-                dispatch_count: 0,
-                completed_count: 0,
-                vetoed_count: 0,
-                progress_notes: Vec::new(),
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-            })
-            .expect("upsert goal");
+    fn review_quota(weekly_rem: f64, five_h_rem: f64) -> SubscriptionQuotasSnapshot {
+        use anvil_protocol::{QuotaWindowDto, SubscriptionQuotaDto};
 
-        let mk_snap = |weekly_rem: f64, five_h_rem: f64| SubscriptionQuotasSnapshot {
+        SubscriptionQuotasSnapshot {
             fetched_at: Utc::now().to_rfc3339(),
             cached: false,
             subscriptions: vec![SubscriptionQuotaDto {
@@ -23320,13 +23359,230 @@ mod builder_error_tests {
                 error: None,
                 fetched_at: Utc::now().to_rfc3339(),
             }],
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_dispatch_preserves_goal_director_attribution() {
+        check_goal_dispatch(Some(GoalDispatchOrigin::GoalDirector)).await;
+    }
+
+    #[tokio::test]
+    async fn goal_dispatch_preserves_quota_strategist_attribution() {
+        check_goal_dispatch(Some(GoalDispatchOrigin::QuotaStrategist)).await;
+    }
+
+    #[tokio::test]
+    async fn goal_dispatch_legacy_brief_keeps_quota_strategist_attribution() {
+        check_goal_dispatch(None).await;
+    }
+
+    async fn check_goal_dispatch(origin: Option<GoalDispatchOrigin>) {
+        use anvil_categorizer::{ProjectOrganizeRequest, ProjectOrganizerOutput};
+
+        struct Capture(tokio::sync::mpsc::UnboundedSender<Box<ProjectSignalPacket>>);
+
+        #[async_trait]
+        impl ProjectStackOrganizer for Capture {
+            async fn organize(
+                &self,
+                _: ProjectOrganizeRequest,
+                _: &ProjectRegistry,
+                _: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+                unreachable!("review briefs arrive as internal signals")
+            }
+
+            async fn handle_trigger(
+                &self,
+                trigger: ProjectFloorTrigger,
+                _: &ProjectRegistry,
+                _: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+                if let ProjectFloorTrigger::InternalSignal { signal, .. } = trigger {
+                    self.0.send(signal).unwrap();
+                }
+                Ok(None)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("anvil-attr-{}", uuid::Uuid::new_v4()));
+        let (tx, mut packets) = tokio::sync::mpsc::unbounded_channel();
+        let rt = AnvilRuntime::start_with_overrides(
+            AnvilRuntimeConfig {
+                data_dir: Some(dir.clone()),
+                enable_live_llm: false,
+                ..Default::default()
+            },
+            AnvilRuntimeOverrides {
+                organizer: Some(Arc::new(Capture(tx))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        rt.registry()
+            .register_project(Project::new(ProjectId::new("docs"), "Docs"))
+            .await
+            .unwrap();
+        let goal = weekly_review_goal(&rt);
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), review_quota(85.0, 90.0)));
+        let mut staged = match origin {
+            Some(GoalDispatchOrigin::QuotaStrategist) => {
+                rt.stage_quota_dispatch(
+                    goal.id.clone(),
+                    "docs".into(),
+                    "Review docs".into(),
+                    "Audit README".into(),
+                    "anthropic-claude".into(),
+                    None,
+                    "claude".into(),
+                    None,
+                    "Weekly review".into(),
+                    Some(300),
+                    QuotaDispatchMode::PmReviewBrief,
+                    None,
+                    None,
+                )
+                .await
+            }
+            _ => {
+                rt.stage_goal_dispatch(
+                    goal.id.clone(),
+                    "docs".into(),
+                    "Review docs".into(),
+                    "Audit README".into(),
+                    "anthropic-claude".into(),
+                    None,
+                    "claude".into(),
+                    None,
+                    "Weekly review".into(),
+                    Some(300),
+                )
+                .await
+            }
+        }
+        .unwrap();
+
+        let raw_json = |id: &str| -> String {
+            rusqlite::Connection::open(dir.join("daemon.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT dispatch_json FROM goal_dispatches WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
         };
+        let mut untouched = None;
+        if origin.is_none() {
+            // Simulate two pre-origin records. Only the executed one may change.
+            staged.origin = None;
+            rt.daemon_store.upsert_goal_dispatch(&staged).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&raw_json(&staged.id)).unwrap();
+            assert!(json.get("origin").is_none());
+            let mut other = staged.clone();
+            other.id = "legacy-unrelated".into();
+            other.status = GoalDispatchStatus::Completed;
+            rt.daemon_store.upsert_goal_dispatch(&other).unwrap();
+            // Keep noncanonical whitespace so a deserialize/reserialize pass is visible.
+            rusqlite::Connection::open(dir.join("daemon.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE goal_dispatches SET dispatch_json = ' ' || dispatch_json WHERE id = ?1",
+                    [&other.id],
+                )
+                .unwrap();
+            untouched = Some(raw_json(&other.id));
+        }
+        let stored = rt
+            .daemon_store
+            .get_goal_dispatch(&staged.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.origin, origin);
+        assert_eq!(
+            stored.effective_origin(),
+            origin.unwrap_or(GoalDispatchOrigin::QuotaStrategist)
+        );
+        let (kind, wire, label, reason) = match origin {
+            Some(GoalDispatchOrigin::GoalDirector) => (
+                ProjectSignalSourceKind::GoalDirector,
+                "goal_director",
+                format!("Goal Director: {}", goal.title),
+                "goal_director_quota_dispatch",
+            ),
+            _ => (
+                ProjectSignalSourceKind::QuotaStrategist,
+                "quota_strategist",
+                format!("Quota Strategist: {}", goal.title),
+                "quota_strategist_review_brief",
+            ),
+        };
+        let mut events = rt.subscribe();
+        let executed = rt.execute_goal_dispatch_now(&staged.id).await.unwrap();
+        assert_eq!(executed.status, GoalDispatchStatus::Dispatched);
+        let packet = tokio::time::timeout(std::time::Duration::from_secs(5), packets.recv())
+            .await
+            .expect("missing internal signal")
+            .unwrap();
+        assert_eq!(Some(&packet.signal_id), executed.signal_id.as_ref());
+        assert_eq!(packet.source_kind, kind);
+        assert_eq!(packet.source_label, label);
+        assert_eq!(packet.trigger_reason, reason);
+        loop {
+            if let DaemonEvent::ProjectSignalEmitted {
+                signal_id,
+                source_kind,
+                source_label,
+                trigger_reason,
+                ..
+            } = events.try_recv().expect("missing signal event").event
+                && signal_id == packet.signal_id
+            {
+                assert_eq!(source_kind, wire);
+                assert_eq!(source_label, label);
+                assert_eq!(trigger_reason, reason);
+                break;
+            }
+        }
+        if let Some(before) = untouched {
+            assert_eq!(raw_json("legacy-unrelated"), before);
+        }
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn five_hour_quota_is_only_a_low_headroom_guard_in_summary_and_goal_dispatch() {
+        use anvil_protocol::{QuotaWindowDto, SubscriptionQuotaDto};
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-5h-guard-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-5h-test".into()),
+            node_label: Some("test-host".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let pid = ProjectId::new("anvil-agents");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "Anvil Agents"))
+            .await
+            .unwrap();
+        let goal = weekly_review_goal(&rt);
 
         // 1. Healthy weekly (85%) + healthy 5h (98%):
         //    - cached_quota_summary_line omits healthy 5h (shows weekly only)
         //    - stage_goal_dispatch REJECTS targeting `claude-five_hour` as consumption target
         //    - stage_goal_dispatch ALLOWS targeting `claude-seven_day`
-        *rt.quota_cache.write().await = Some((std::time::Instant::now(), mk_snap(85.0, 98.0)));
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), review_quota(85.0, 98.0)));
         let summary_healthy = rt.cached_quota_summary_line().await.unwrap();
         assert!(summary_healthy.contains("weekly 85%"), "got: {summary_healthy}");
         assert!(
@@ -23357,7 +23613,7 @@ mod builder_error_tests {
         // 2. Healthy weekly (85%) + LOW 5h (12% < 20% reserve floor):
         //    - cached_quota_summary_line SURFACES `5h 12% LOW - switch pool`
         //    - stage_goal_dispatch BLOCKS dispatching onto anthropic-claude so we switch providers
-        *rt.quota_cache.write().await = Some((std::time::Instant::now(), mk_snap(85.0, 12.0)));
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), review_quota(85.0, 12.0)));
         let summary_low = rt.cached_quota_summary_line().await.unwrap();
         assert!(summary_low.contains("weekly 85%"), "got: {summary_low}");
         assert!(
@@ -23386,7 +23642,7 @@ mod builder_error_tests {
         );
 
         // 3. Healthy weekly (85%) + healthy 5h (65%): dispatch succeeds targeting weekly window!
-        *rt.quota_cache.write().await = Some((std::time::Instant::now(), mk_snap(85.0, 65.0)));
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), review_quota(85.0, 65.0)));
         let ok_dispatch = rt
             .stage_goal_dispatch(
                 goal.id.clone(),
@@ -23595,6 +23851,7 @@ mod builder_error_tests {
             pm_outcome: None,
             dispatch_mode: QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
+            origin: None,
         };
         rt.daemon_store.upsert_goal_dispatch(&failed_dispatch).unwrap();
 
@@ -24019,6 +24276,7 @@ mod builder_error_tests {
             pm_outcome: None,
             dispatch_mode: QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
+            origin: None,
         };
 
         // 1. wi-4 regression: 5h = 90%, weekly = 19%, floor = 20% with triggering window set to

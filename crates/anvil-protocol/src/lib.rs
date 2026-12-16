@@ -54,7 +54,7 @@ pub use events::{DaemonEvent, DaemonEventEnvelope, PmInboxItemDto, WorkspaceHost
 pub use goals::{
     DailyModelUsageDto, DailyProviderUsageDto, DailyUsageAnalyticsDto, GlobalGoalDto,
     GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto,
-    GoalDirectorOverviewDto, GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchStatus,
+    GoalDirectorOverviewDto, GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchOrigin, GoalDispatchStatus,
     GoalProgressNoteDto, ModelExpertiseChangeRecordDto, ModelExpertiseEntryDto,
     ModelExpertiseKbDto, ModelIntelligenceTier, ModelProofKind, ModelProofRecordDto,
     ProjectQuotaAbsorption, ProjectQuotaAllocationInput, ProjectQuotaAllocationInsightDto,

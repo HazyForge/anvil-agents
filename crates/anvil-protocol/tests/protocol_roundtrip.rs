@@ -288,7 +288,7 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
         DailyProviderUsageDto, DailyUsageAnalyticsDto, DaemonEvent, DaemonWireFrame,
         GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode,
         GoalDirectorConfigDto, GoalDirectorOverviewDto, GoalDispatchDto,
-        GoalDispatchNoticeDto, GoalDispatchStatus, GoalProgressNoteDto,
+        GoalDispatchNoticeDto, GoalDispatchOrigin, GoalDispatchStatus, GoalProgressNoteDto,
         ProjectQuotaAbsorption, ProjectQuotaProfileDto, ProviderPaceInsightDto,
         QuotaDispatchMode, QuotaEntropyPosture, QuotaPacingMode, SubscriptionTopic,
     };
@@ -371,7 +371,26 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
         pm_outcome: None,
         dispatch_mode: QuotaDispatchMode::QaPass,
         target_agent_profile_id: Some("human-trier".into()),
+        origin: None,
     };
+    for (origin, wire) in [
+        (GoalDispatchOrigin::GoalDirector, "goal_director"),
+        (GoalDispatchOrigin::QuotaStrategist, "quota_strategist"),
+    ] {
+        let mut record = dispatch.clone();
+        record.origin = Some(origin);
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["origin"], wire);
+        let decoded: GoalDispatchDto = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.origin, Some(origin));
+        assert_eq!(decoded.effective_origin(), origin);
+    }
+    let legacy_json = serde_json::to_value(&dispatch).unwrap();
+    assert!(legacy_json.get("origin").is_none());
+    let legacy: GoalDispatchDto = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(legacy.origin, None);
+    assert_eq!(legacy.effective_origin(), GoalDispatchOrigin::QuotaStrategist);
+
     let analytics = DailyUsageAnalyticsDto {
         generated_at: now,
         days: 7,

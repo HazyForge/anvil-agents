@@ -3300,6 +3300,7 @@ async fn follower_replicates_schedules_models_and_clean_profile_switches_and_rec
         pm_outcome: None,
         dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
         target_agent_profile_id: None,
+        origin: None,
     };
     leader.store().upsert_goal_dispatch(&stalled).unwrap();
 
@@ -3658,6 +3659,7 @@ async fn anv06_atomic_goal_cancellation_parent_delete_and_duplicate_dispatch_pre
         pm_outcome: None,
         dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
         target_agent_profile_id: None,
+        origin: None,
     };
 
     // 1. Vetoed goal dispatch CANNOT execute even if ExecuteGoalDispatchNow is called immediately.
@@ -5067,6 +5069,7 @@ async fn goal_director_project_quota_shares_track_usage_and_soft_rank_without_st
             pm_outcome: None,
             dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
+            origin: None,
         })
         .unwrap();
     rt.store()
@@ -5098,6 +5101,7 @@ async fn goal_director_project_quota_shares_track_usage_and_soft_rank_without_st
             pm_outcome: None,
             dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
+            origin: None,
         })
         .unwrap();
 

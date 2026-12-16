@@ -355,6 +355,25 @@ impl QuotaDispatchMode {
     }
 }
 
+/// Which autonomous entry point staged a [`GoalDispatchDto`]; drives Docking Pad attribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalDispatchOrigin {
+    /// Staged through the Goal Director goal-dispatch entry point (`stage_goal_dispatch`).
+    GoalDirector,
+    /// Staged by the Quota Strategist (`stage_quota_dispatch`).
+    QuotaStrategist,
+}
+
+impl GoalDispatchOrigin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GoalDirector => "goal_director",
+            Self::QuotaStrategist => "quota_strategist",
+        }
+    }
+}
+
 /// Lifecycle state of one Quota Strategist planned/staged/dispatched work slice.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -458,6 +477,17 @@ pub struct GoalDispatchDto {
     /// `world-economy-user-trier`) or `specialist_run` (e.g. `world-economy-web-research`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_agent_profile_id: Option<String>,
+    /// Entry point that staged this dispatch. Legacy records without this field are attributed
+    /// to the Quota Strategist (see [`GoalDispatchDto::effective_origin`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<GoalDispatchOrigin>,
+}
+
+impl GoalDispatchDto {
+    /// Recorded dispatch origin, defaulting legacy (field-less) records to the Quota Strategist.
+    pub fn effective_origin(&self) -> GoalDispatchOrigin {
+        self.origin.unwrap_or(GoalDispatchOrigin::QuotaStrategist)
+    }
 }
 
 /// Inline interactive chat card emitted when the Goal Director stages a pre-flight dispatch.
