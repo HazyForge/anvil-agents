@@ -759,24 +759,6 @@ pub struct RemotePeerWorkerAdapter {
 }
 
 impl RemotePeerWorkerAdapter {
-    pub fn new(
-        worker_id: WorkerId,
-        harness_kind: HarnessKind,
-        peer_addr: String,
-        cluster_token: Option<String>,
-        relay_if_primary: Option<Arc<PeerWorkerEventRelay>>,
-    ) -> Self {
-        Self::new_with_fencing(
-            worker_id,
-            harness_kind,
-            peer_addr,
-            cluster_token,
-            relay_if_primary,
-            None,
-            None,
-        )
-    }
-
     pub fn new_with_fencing(
         worker_id: WorkerId,
         harness_kind: HarnessKind,

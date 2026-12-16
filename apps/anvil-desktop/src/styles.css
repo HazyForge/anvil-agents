@@ -1203,13 +1203,6 @@ button {
   color: var(--text-primary);
 }
 
-.inbox-card-badges {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
 .pending-label {
   font-weight: 700;
   color: var(--amber);
@@ -3334,17 +3327,6 @@ button {
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--teal);
-}
-
-.ops-tray-cmd {
-  padding: 5px 10px;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-secondary);
-  border-bottom: 1px solid var(--border-hairline);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .ops-cmd-bar-wrap {

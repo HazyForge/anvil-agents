@@ -297,7 +297,7 @@ const VERIFICATION_SCENARIOS: VerificationScenario[] = [
     tag: "real repo · claude opus 5.5 · 4 acts",
     fixture: "local_repo",
     realRepoNotice:
-      "Touches your REAL WSL Ubuntu repo at /home/palehazy/CodingFiles/HAZYFORGE/hazy-sites (on branch feat/anvil-agents-rust-redesign; never deletes or pushes, main stays clean).",
+      "Touches your local hazy-sites repo (set ANVIL_HAZY_SITES_PATH; runs on branch feat/anvil-agents-rust-redesign; never deletes or pushes, main stays clean).",
     expectation:
       "Adopts your real local WSL Ubuntu `hazy-sites` monorepo via the Burst Belt (read-only first + live 3D FS Tree) → switches `hazy-sites` builder to Claude Code (`claude-opus-5-5`) for UI/visual design → creates/checks out `feat/anvil-agents-rust-redesign` → redesigns `apps/anvil-agents` (`src/site.ts`, `HomePage.tsx`, `globals.css`) from the legacy K8s operator into the new local-first Rust Anvil Agents harness → runs mid-build Q + non-interrupting `SiteHeader`/`SiteFooter` polish pass → verifies real `pnpm --filter @hazyforge/site-anvil-agents lint && build` with live 3D visual diffs!",
     preview:

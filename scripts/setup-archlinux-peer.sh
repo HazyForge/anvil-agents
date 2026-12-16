@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Idempotent setup / upgrade / fresh-start script for the Arch Linux WSL peer (`archlinux`).
 # Run inside the `archlinux` WSL distro as root:
-#   bash setup-archlinux-peer.sh [--binary /path/to/anvil-agentd] [--leader http://10.0.0.83:4180] [--advertise http://10.0.0.83:4181] [--fresh-start]
+#   bash setup-archlinux-peer.sh [--binary /path/to/anvil-agentd] [--leader http://127.0.0.1:4180] [--advertise http://127.0.0.1:4181] [--fresh-start]
 #
 # What it fixes & configures:
 # 1. Installs /etc/binfmt.d/WSLInterop.conf so Arch's systemd-binfmt never clears
@@ -69,7 +69,7 @@ systemctl restart systemd-binfmt.service || true
 echo "[2/5] Stopping any running anvil-agentd on archlinux..."
 systemctl stop anvil-agentd.service 2>/dev/null || true
 pkill -f '/usr/local/bin/anvil-agentd' 2>/dev/null || true
-rm -f /tmp/anvil-arch.sock "$SOCKET_PATH"
+rm -f "$SOCKET_PATH"
 
 if [[ -n "$BINARY_SRC" ]]; then
   if [[ ! -f "$BINARY_SRC" ]]; then

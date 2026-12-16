@@ -5321,14 +5321,14 @@ impl LiveBridge {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
+            .or_else(|| {
                 std::env::var("HOME")
                     .ok()
                     .map(|h| format!("{h}/CodingFiles/HAZYFORGE/hazy-sites"))
-                    .unwrap_or_else(|| {
-                        "/home/palehazy/CodingFiles/HAZYFORGE/hazy-sites".to_string()
-                    })
-            });
+            })
+            .ok_or_else(|| {
+                "Set ANVIL_HAZY_SITES_PATH to a local hazy-sites git repository".to_string()
+            })?;
         let report = crate::fs_tree::inspect_and_adopt_local_repo(&candidate).map_err(|e| {
             format!(
                 "Real hazy-sites repo not accessible at `{candidate}` (override with ANVIL_HAZY_SITES_PATH): {e}"

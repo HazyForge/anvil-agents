@@ -5,8 +5,8 @@ use anvil_projects::{HarnessKind, ProjectId, WorkerId, WorkspaceBinding};
 use anvil_workers::{
     AgyLocalAdapter, AgyStreamParserState, CanonicalThreadEvent, DEFAULT_AGY_MODEL, DispatchMode,
     WorkerHarnessAdapter, WorkerRegistry, discover_agy_external_sessions, normalize_agy_model,
-    normalize_agy_tool_name, parse_agy_json_result, parse_agy_stream_events,
-    summarize_agy_raw_event, workspace_uris_match,
+    normalize_agy_tool_name, parse_agy_stream_events, summarize_agy_raw_event,
+    workspace_uris_match,
 };
 use serde_json::json;
 
@@ -181,18 +181,6 @@ fn agy_stream_json_parser_maps_tools_steps_deltas_and_results() {
         [CanonicalThreadEvent::AgentSettled { aborted: false, last_assistant_text: Some(t), .. }]
             if t == "Implemented agy adapter cleanly."
     ));
-
-    // Side-thread json envelope parser
-    let ok_json = r#"{"conversation_id":"c1","status":"SUCCESS","response":"Uses rusqlite read-only."}"#;
-    assert_eq!(
-        parse_agy_json_result(ok_json),
-        Some(Ok("Uses rusqlite read-only.".to_string()))
-    );
-    let err_json = r#"{"conversation_id":"","status":"ERROR","response":"","error":"unknown model"}"#;
-    assert_eq!(
-        parse_agy_json_result(err_json),
-        Some(Err("unknown model".to_string()))
-    );
 }
 
 #[test]
@@ -305,13 +293,19 @@ argv_log = {argv_path:?}
 with open(argv_log, "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
 
-# One-shot side consultation: `agy -p <question> --output-format json --mode plan ...`
-if "-p" in sys.argv[1:]:
+# One-shot side consultation: `agy --input-format stream-json --output-format stream-json --mode plan ...`
+if "--mode" in sys.argv[1:] and "plan" in sys.argv[1:]:
+    for raw in sys.stdin:
+        if raw.strip():
+            break
     print(json.dumps({{
-        "conversation_id": "agy-side-1",
-        "status": "SUCCESS",
-        "response": "WorkerRegistry routes by (WorkerId, HarnessKind).",
-        "num_turns": 1
+        "event": "result",
+        "result": {{
+            "conversation_id": "agy-side-1",
+            "status": "SUCCESS",
+            "response": "WorkerRegistry routes by (WorkerId, HarnessKind).",
+            "num_turns": 1
+        }}
     }}), flush=True)
     sys.exit(0)
 
@@ -565,8 +559,9 @@ for raw in sys.stdin:
     assert!(argv_lines[0].contains(&"--dangerously-skip-permissions".to_string()));
     assert!(argv_lines[0].contains(&"--disable-slash-commands".to_string()));
 
-    assert!(argv_lines[1].contains(&"-p".to_string()));
-    assert!(argv_lines[1].contains(&"json".to_string()));
+    assert!(!argv_lines[1].contains(&"-p".to_string()));
+    assert!(argv_lines[1].contains(&"--input-format".to_string()));
+    assert!(argv_lines[1].contains(&"stream-json".to_string()));
     assert!(argv_lines[1].contains(&"plan".to_string()));
     assert!(argv_lines[1].contains(&"gemini-4-neon-low".to_string()));
 

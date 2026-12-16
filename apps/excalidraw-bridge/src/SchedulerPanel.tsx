@@ -78,9 +78,9 @@ const SCHEDULE_PRESETS: SchedulePreset[] = [
     draft: {
       project_id: SYSTEM_OPS_SCOPE,
       excluded_projects: [],
-      title: "WSL safe disk hygiene & cache cleanup",
+      title: "Host safe disk hygiene & cache cleanup",
       prompt:
-        "Run a safe host disk-hygiene pass on ubuntu-wsl: record `df -h /` before, prune regenerable caches (`uv cache prune`, `pnpm store prune`, `npm cache clean --force`, `pip cache purge`, stale `/tmp` files older than 24h not held open), and clean stale Rust `target/` directories under `~/CodingFiles/HAZYFORGE` whose `target/` has not been modified in > 24h and has no active `cargo`/`rustc` process targeting that repo (ignore unrelated IDE/agent processes in other repos; never touch `anvil-agents/target` if modified recently or persisted Anvil data). Record `df -h /` after and report exact GiB freed, remaining free space, and the largest non-regenerable directories (`~/.local/state/*`, `_checkout-archive`, `_worktrees`) for operator approval before deleting them.",
+        "Run a safe host disk-hygiene pass on the target node: record `df -h /` before, prune regenerable caches (`uv cache prune`, `pnpm store prune`, `npm cache clean --force`, `pip cache purge`, stale `/tmp` files older than 24h not held open), and clean stale Rust `target/` directories across tracked workspace repos whose `target/` has not been modified in > 24h and has no active `cargo`/`rustc` process targeting that repo (ignore unrelated IDE/agent processes in other repos; never touch active daemon checkouts or persisted Anvil data). Record `df -h /` after and report exact GiB freed, remaining free space, and the largest non-regenerable directories for operator approval before deleting them.",
       schedule_kind: "interval",
       duration_value: 12,
       duration_unit: "hours",
@@ -88,7 +88,7 @@ const SCHEDULE_PRESETS: SchedulePreset[] = [
       target_agent_id: "",
       target_url: "",
       launch_hint: "",
-      target_node: "ubuntu-wsl",
+      target_node: "",
       skip_if_unchanged: false,
       enabled: true,
       required_harness: "",

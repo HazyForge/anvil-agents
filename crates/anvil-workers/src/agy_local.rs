@@ -2088,41 +2088,6 @@ pub fn parse_agy_stream_events(
     out
 }
 
-/// Extract final response (or explicit error) from `agy -p --output-format json` stdout.
-pub fn parse_agy_json_result(stdout: &str) -> Option<std::result::Result<String, String>> {
-    // Parse either the entire stdout as a single JSON object or the last valid JSON line.
-    let val: Value = serde_json::from_str(stdout.trim()).ok().or_else(|| {
-        stdout
-            .lines()
-            .rev()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .find_map(|l| serde_json::from_str::<Value>(l).ok())
-    })?;
-    let obj = val.get("result").unwrap_or(&val);
-    let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
-    if let Some(err) = obj
-        .get("error")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(Err(err.to_string()));
-    }
-    if let Some(resp) = obj
-        .get("response")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(Ok(resp.to_string()));
-    }
-    if status == "ERROR" {
-        return Some(Err("agy returned status ERROR".to_string()));
-    }
-    None
-}
-
 /// Classify substantive Antigravity CLI `stream-json` events for durable verbatim persistence.
 pub fn summarize_agy_raw_event(val: &Value) -> Option<(String, String)> {
     let ev_name = val.get("event").and_then(|v| v.as_str())?;

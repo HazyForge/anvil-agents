@@ -1929,11 +1929,6 @@ fn truncate_preview(raw: &str, max_chars: usize) -> String {
     }
 }
 
-#[allow(dead_code)]
-pub fn is_project_host_online(status: &WorkspaceHostStatus) -> bool {
-    matches!(status, WorkspaceHostStatus::Online { .. })
-}
-
 fn is_generic_blocker_question(q: &str) -> bool {
     let normalized = q
         .trim()

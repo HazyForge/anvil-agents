@@ -16,7 +16,7 @@ use crate::decisions_router::parse_decisions_backend;
 use crate::error::{CategorizerError, Result};
 use crate::providers::{
     AgyCliModel, AnthropicHttpModel, CachingOpenAiResponsesModel, ClaudeCliModel, GeminiHttpModel,
-    META_PROMPT_CACHE_KEY, PiCliModel,
+    PiCliModel,
 };
 
 pub const DEFAULT_MODEL: &str = "gpt-5.4-mini";
@@ -226,18 +226,6 @@ impl BuildingModelRegistry {
             Err(_) => self.default_model.clone(),
         }
     }
-
-    /// Construct a [`Model`]-implementing handle pinned to `slot` that dynamically resolves the
-    /// latest override on every call.
-    pub fn slot_model(&self, slot: impl Into<String>) -> RoutedBuildingModel {
-        let raw = slot.into();
-        let key = normalize_building_model_slot(&raw).unwrap_or(raw);
-        RoutedBuildingModel {
-            registry: self.clone(),
-            slot: key,
-            default_name: self.default_model_name.clone(),
-        }
-    }
 }
 
 /// Type-erased cloneable [`Model`] wrapper preserving the underlying model's exact `.name()`.
@@ -274,59 +262,6 @@ impl Model for DynamicModel {
         ctx: &RunContext,
     ) -> harness::prelude::Result<ModelStream> {
         self.0.stream(request, ctx).await
-    }
-}
-
-/// Dynamic [`Model`] handle backed by [`BuildingModelRegistry`] for one building slot.
-#[derive(Clone)]
-pub struct RoutedBuildingModel {
-    registry: BuildingModelRegistry,
-    slot: String,
-    default_name: String,
-}
-
-impl RoutedBuildingModel {
-    pub fn effective_model_name(&self) -> String {
-        self.registry.effective_model_name(&self.slot)
-    }
-
-    pub fn resolve(&self) -> FallbackModel {
-        self.registry.resolve_model_for_slot(&self.slot)
-    }
-}
-
-#[async_trait]
-impl Model for RoutedBuildingModel {
-    fn name(&self) -> &str {
-        &self.default_name
-    }
-
-    async fn complete(
-        &self,
-        mut request: ModelRequest,
-        ctx: &RunContext,
-    ) -> harness::prelude::Result<ModelResponse> {
-        if !request.metadata.contains_key(META_PROMPT_CACHE_KEY) {
-            request.metadata.insert(
-                META_PROMPT_CACHE_KEY.to_string(),
-                Value::String(format!("anvil:building:{}", self.slot)),
-            );
-        }
-        self.resolve().complete(request, ctx).await
-    }
-
-    async fn stream(
-        &self,
-        mut request: ModelRequest,
-        ctx: &RunContext,
-    ) -> harness::prelude::Result<ModelStream> {
-        if !request.metadata.contains_key(META_PROMPT_CACHE_KEY) {
-            request.metadata.insert(
-                META_PROMPT_CACHE_KEY.to_string(),
-                Value::String(format!("anvil:building:{}", self.slot)),
-            );
-        }
-        self.resolve().stream(request, ctx).await
     }
 }
 

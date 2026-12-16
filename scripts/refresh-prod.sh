@@ -85,10 +85,6 @@ while [[ $# -gt 0 ]]; do
       ROLLBACK_ONLY=1
       shift
       ;;
-    --leader-ip)
-      # Legacy flag retained as no-op alias; local peer mesh uses loopback.
-      shift 2
-      ;;
     *)
       echo "Unknown argument: $1" >&2
       exit 2

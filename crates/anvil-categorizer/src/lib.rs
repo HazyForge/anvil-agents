@@ -54,10 +54,10 @@ pub use human_trier::{
     HumanTrierStepRecord,
 };
 pub use model_factory::{
-    BuildingModelRegistry, DEFAULT_MODEL, DynamicModel, LlmProviderStatus, RoutedBuildingModel,
-    SLOT_CATEGORIZER, SLOT_GOAL_DIRECTOR, SLOT_HUMAN_TRIER, SLOT_INBOX_STEWARD, SLOT_LANE_Q,
-    SLOT_LANE_UNSURE, SLOT_OUTBOUND_COMPOSER, SLOT_PROJECT_MANAGER, SLOT_QUOTA_STRATEGIST,
-    SLOT_SYSTEM_OPS, build_direct_single_provider_model, build_live_openai_model,
+    BuildingModelRegistry, DEFAULT_MODEL, DynamicModel, LlmProviderStatus, SLOT_CATEGORIZER,
+    SLOT_GOAL_DIRECTOR, SLOT_HUMAN_TRIER, SLOT_INBOX_STEWARD, SLOT_LANE_Q, SLOT_LANE_UNSURE,
+    SLOT_OUTBOUND_COMPOSER, SLOT_PROJECT_MANAGER, SLOT_QUOTA_STRATEGIST, SLOT_SYSTEM_OPS,
+    build_direct_single_provider_model, build_live_openai_model,
     build_live_openai_model_with_override, build_outbound_instant_model,
     normalize_building_model_slot, project_manager_slot,
 };

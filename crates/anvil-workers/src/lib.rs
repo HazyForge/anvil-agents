@@ -28,7 +28,7 @@ pub mod workspace_sync;
 pub use agy_local::{
     AgyLocalAdapter, AgyStreamParserState, DEFAULT_AGY_MODEL, extract_agy_result_usage,
     normalize_agy_model, normalize_agy_model_and_effort, normalize_agy_tool_name,
-    parse_agy_json_result, parse_agy_stream_events, summarize_agy_raw_event,
+    parse_agy_stream_events, summarize_agy_raw_event,
 };
 pub use agy_sessions::{
     default_agy_summaries_db, discover_agy_external_sessions, parse_agy_timestamp,

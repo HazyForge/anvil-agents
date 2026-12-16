@@ -500,7 +500,7 @@ export const ConnectionsModal: React.FC<ConnectionsModalProps> = ({
                   className="text-input mono-input"
                   value={pairUrl}
                   onChange={(e) => setPairUrl(e.target.value)}
-                  placeholder="http://anvil-agents.hazyforge.private:4180"
+                  placeholder="http://anvil-host.local:4180"
                   required
                 />
               </label>

@@ -10,7 +10,7 @@
   %LOCALAPPDATA%\Programs\AnvilAgentsDesktop, and creates a Start Menu shortcut.
 
   Works from both a native Windows checkout and directly over WSL UNC:
-    powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu\home\palehazy\CodingFiles\HAZYFORGE\anvil-agents\scripts\build-desktop.ps1" -Launch
+    powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu\home\<user>\path\to\anvil-agents\scripts\build-desktop.ps1" -Launch
 
 .PARAMETER NoInstall
   Build the release executable without installing to %LOCALAPPDATA%\Programs or creating shortcuts.

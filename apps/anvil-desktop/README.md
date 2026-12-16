@@ -33,7 +33,7 @@ anvil-desktop
 Run in Windows PowerShell (from this repo or via `\\wsl.localhost\...`):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu\home\palehazy\CodingFiles\HAZYFORGE\anvil-agents\scripts\build-desktop.ps1" -Launch
+powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu\home\<user>\path\to\anvil-agents\scripts\build-desktop.ps1" -Launch
 ```
 
 This builds `anvil-desktop.exe` with your Windows Rust MSVC toolchain, installs it to `%LOCALAPPDATA%\Programs\AnvilAgentsDesktop\anvil-desktop.exe`, and adds **Anvil Agents** to your Start Menu.

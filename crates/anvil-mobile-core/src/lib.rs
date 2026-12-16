@@ -1,11 +1,11 @@
 //! Canonical Rust mobile client core (`anvil-mobile-core`) with UniFFI Swift/Kotlin bindings
-//! (`native` feature, default) and WASM bindings (`wasm` feature) for the local React iOS simulator.
+//! (`native` feature, default).
 //!
 //! Keeps 100% of mobile chat business logic inside Rust — pairing, bearer auth, HTTP/WS
 //! transport, self-healing reconnects, `(term, seq)` cursor catch-up, optimistic sends with
 //! `idempotency_key`, queue-receipt/pending-reply state reduction, and Follower -> Leader
-//! topology resolution — so SwiftUI (iOS), Compose (Android), and the local React simulator
-//! remain strictly visual shells over the exact same Rust state model.
+//! topology resolution — so SwiftUI (iOS) and Compose (Android) remain strictly visual shells
+//! over the exact same Rust state model.
 
 #[cfg(feature = "native")]
 uniffi::setup_scaffolding!();
@@ -16,8 +16,6 @@ pub mod state;
 #[cfg(feature = "native")]
 pub mod transport;
 pub mod types;
-#[cfg(feature = "wasm")]
-pub mod wasm;
 
 #[cfg(feature = "native")]
 pub use client::AnvilMobileClient;

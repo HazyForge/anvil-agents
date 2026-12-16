@@ -198,14 +198,15 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
   const applyTemplate = (
     kind: "novice_trier" | "analyst_trier" | "web_researcher" | "videographer",
   ) => {
-    const firstProj = projects.find((p) => p.project.id === "world-economy")?.project.id ?? defaultProj;
-    const mediaProj = projects.find((p) => p.project.id === "hazy-media-suite")?.project.id ?? "hazy-media-suite";
+    const firstProj = defaultProj;
+    const mediaProj =
+      projects.find((p) => p.project.id.toLowerCase().includes("media"))?.project.id ?? "";
     if (kind === "videographer") {
       setDraft({
         id: "videographer",
         name: "Videographer",
         description:
-          "Produces polished app walkthroughs, product demos, and motion videos for any project using Hazy Media Suite techniques and accumulated user taste feedback.",
+          "Produces polished app walkthroughs, product demos, and motion videos for any project using a backing media studio project and accumulated user taste feedback.",
         pm_context:
           "Use via `invoke_agent(profile_id=\"videographer\", task=..., work_id=..., target_url=..., launch_hint=..., requested_by_user=true)` whenever the user asks for a video, walkthrough, demo, or crafted media artifact. Never delegate creative recording to System Ops.",
         agent_kind: "artifact_producer",
@@ -217,7 +218,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         target_url: "",
         launch_hint: "",
         job_instructions:
-          "Produce the best-looking video deliverable for the client project while strictly keeping the client repo read-only. Always read `taste-and-feedback.md` and `golden-paths.md` from `hazy-media-suite` first, rehearse interactions before capture, visually inspect key frames with `inspect_media_frame`, commit verified H.264 MP4 deliverables directly to the client project's Artifact Store, and debrief `hazy-media-suite` with what worked well and what can improve.",
+          "Produce the best-looking video deliverable for the client project while strictly keeping the client repo read-only. Read `taste-and-feedback.md` and `golden-paths.md` from the backing media project first when configured, rehearse interactions before capture, visually inspect key frames with `inspect_media_frame`, commit verified H.264 MP4 deliverables directly to the client project's Artifact Store, and debrief the backing project with what worked well and what can improve.",
         allowed_tools: [],
         enabled: true,
       });
@@ -235,11 +236,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         auto_debrief_backing_project: true,
         harness: "native",
         model: "gpt-6-luna",
-        target_url: firstProj === "world-economy" ? "http://127.0.0.1:8080/" : "",
-        launch_hint:
-          firstProj === "world-economy"
-            ? "./scripts/serve-dist.py --host 127.0.0.1 --port 8080"
-            : "",
+        target_url: "",
+        launch_hint: "",
         job_instructions:
           "Act as a curious first-time user who has never seen this codebase. Open the live app, explore the main features without guessing hidden shortcuts, click real controls, try searching/filtering/zooming, resize to mobile and desktop, and report anything confusing, slow, visually clipped, broken, or missing in plain English.",
         allowed_tools: [],
@@ -259,11 +257,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         auto_debrief_backing_project: true,
         harness: "agy",
         model: "gemini-4-neon-high",
-        target_url: firstProj === "world-economy" ? "http://127.0.0.1:8080/" : "",
-        launch_hint:
-          firstProj === "world-economy"
-            ? "./scripts/serve-dist.py --host 127.0.0.1 --port 8080"
-            : "",
+        target_url: "",
+        launch_hint: "",
         job_instructions:
           "Act as a meticulous power analyst evaluating data integrity, edge cases, multi-hop workflows, state persistence, browser console errors, and layout polish. Verify concrete numbers and interactive states against what the UI claims, logging reproducible bug/visual/UX observations with exact steps and evidence.",
         allowed_tools: [],

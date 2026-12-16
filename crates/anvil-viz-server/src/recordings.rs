@@ -270,7 +270,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
     let remote_node_id = "node-archlinux-wsl".to_string();
     let leader_node_id = "node-ubuntu-leader".to_string();
     let ws_remote = "/srv/repos/edge-telemetry".to_string();
-    let ws_local = "/home/palehazy/CodingFiles/HAZYFORGE/anvil-agents".to_string();
+    let ws_local = "/srv/repos/anvil-agents".to_string();
 
     let mut events: Vec<VizEvent> = Vec::new();
     let mut offsets_ms: Vec<u64> = Vec::new();
@@ -300,7 +300,7 @@ pub fn build_remote_machine_worker_walkthrough_recording() -> RecordedSimulation
             workspace_path: Some(ws_local.clone()),
             verified_git: true,
             preferred_harness: "codex".into(),
-            preferred_model: "gpt-6.2-sol".into(),
+            preferred_model: "gpt-6.3-astra".into(),
             builder_paused: false,
             desired_worktree_limit: 3,
         },
