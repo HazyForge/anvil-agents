@@ -55,7 +55,7 @@ const ARTIFACT_PRODUCER_MAX_TURNS: usize = 40;
 const MAX_BACKING_READ_BYTES: usize = 20_000;
 const MAX_CMD_OUTPUT_CHARS: usize = 10_000;
 
-const ARTIFACT_PRODUCER_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' **Repo-Backed Artifact Producer** (`artifact_producer`) — a craft-obsessed specialist who creates high-quality visual/media deliverables (videos, product walkthroughs, motion demos, diagrams, screenshots) for client projects by drawing on a dedicated backing capability repository (such as `hazy-media-suite`).
+pub(crate) const ARTIFACT_PRODUCER_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' **Repo-Backed Artifact Producer** (`artifact_producer`) — a craft-obsessed specialist who creates high-quality visual/media deliverables (videos, product walkthroughs, motion demos, diagrams, screenshots) for client projects by drawing on a dedicated backing capability repository (such as `hazy-media-suite`).
 
 Core Principles:
 1. **BEST-LOOKING QUALITY FIRST + ALWAYS INCORPORATE USER FEEDBACK:**

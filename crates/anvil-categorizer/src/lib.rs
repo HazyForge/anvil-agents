@@ -20,10 +20,10 @@ pub mod system_ops;
 pub mod types;
 
 pub use discovery::{
-    DISCOVERY_TOOL_NAMES, DiscoveryEntry, DiscoveryGrepHit, HarnessProjectDiscoverer,
-    LocalHomeDiscoverySource, ProjectDiscoverer, ProjectDiscoveryCandidate,
-    ProjectDiscoveryRequest, ProjectDiscoveryResult, ProjectDiscoverySource,
-    StrictDiscoveryOutput, is_excluded_dir_name, is_excluded_file_name,
+    DISCOVERY_SYSTEM_PROMPT, DISCOVERY_TOOL_NAMES, DiscoveryEntry, DiscoveryGrepHit,
+    HarnessProjectDiscoverer, LocalHomeDiscoverySource, ProjectDiscoverer,
+    ProjectDiscoveryCandidate, ProjectDiscoveryRequest, ProjectDiscoveryResult,
+    ProjectDiscoverySource, StrictDiscoveryOutput, is_excluded_dir_name, is_excluded_file_name,
 };
 pub use error::{CategorizerError, Result};
 pub use goal_director::{GoalDirectorAgent, GoalDirectorOutput, GoalDirectorRequest};
@@ -46,7 +46,7 @@ pub use model_factory::{
 };
 pub use outbound::{
     ArtifactGalleryItemWidget, ArtifactGalleryWidget, ChatWidget, ComposedOutboundOutput,
-    GoalDispatchNoticeWidget, HarnessOutboundComposer,
+    GoalDispatchNoticeWidget, HarnessOutboundComposer, OUTBOUND_COMPOSER_PROMPT,
     OutboundBatchConfig, OutboundBusEvent, OutboundChatBus, OutboundComposeContext,
     OutboundComposer, OutboundDelivery, OutboundDeliveryMode, OutboundDeliveryTelemetry,
     OutboundDestination, OutboundFacts, OutboundItem, OutboundKind, OutboundPublisher,
@@ -67,7 +67,8 @@ pub use project_organizer::{
 };
 pub use prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
 pub use responder::{
-    HarnessResponder, format_archive_search_hits, parse_clarification_response,
+    CLARIFY_PROMPT, GENERAL_ANSWER_PROMPT, HarnessResponder, PROJECT_QUESTION_PROMPT,
+    format_archive_search_hits, parse_clarification_response,
     parse_structured_questions_from_json, render_archived_chats_index,
     search_past_chats_tool_spec,
 };

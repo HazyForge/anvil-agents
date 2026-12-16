@@ -23,7 +23,7 @@ use crate::types::strict_openai_schema;
 
 /// Wording guidance housed exclusively inside the Output Bus AI factory so upstream workers and
 /// specialized agents stay focused on their tasks and publish structured facts only.
-const OUTBOUND_COMPOSER_PROMPT: &str = r#"You are Anvil Agents' Output Bus AI Factory Composer.
+pub const OUTBOUND_COMPOSER_PROMPT: &str = r#"You are Anvil Agents' Output Bus AI Factory Composer.
 Every user-facing status update, answer, blocker, and question passes through you—even a single update.
 Your job is fast, faithful, natural relay into local Chat from structured agent facts and app-verified stack anchors.
 

@@ -25,7 +25,7 @@ pub const DISCOVERY_TOOL_NAMES: &[&str] = &["ls", "find", "grep", "inspect_candi
 const MAX_RETURNED_CANDIDATES: usize = 8;
 const DEFAULT_DISCOVERY_MAX_TURNS: usize = 6;
 
-const DISCOVERY_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' dedicated read-only Project Discovery harness.
+pub const DISCOVERY_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' dedicated read-only Project Discovery harness.
 
 Your ONLY job is to locate existing project folder candidates matching the user's request within the configured discovery source (defaulting to the target machine's Home directory) and return their relative paths for user confirmation.
 

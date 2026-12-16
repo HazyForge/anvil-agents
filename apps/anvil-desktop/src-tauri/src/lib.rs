@@ -101,6 +101,8 @@ pub fn run() {
             commands::close_handoff,
             commands::inspect_workspace_tree,
             commands::inspect_workspace_file_diff,
+            commands::inspect_context_composition,
+            commands::list_system_prompts,
             commands::open_iso_studio,
             commands::open_external_url,
             commands::quit_app,

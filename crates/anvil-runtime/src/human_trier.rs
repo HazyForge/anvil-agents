@@ -54,7 +54,7 @@ use crate::system_ops::run_hybrid_browser_cua;
 const HUMAN_TRIER_MAX_TURNS: usize = 20;
 const MAX_DOC_READ_BYTES: usize = 14_000;
 
-const HUMAN_TRIER_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' **Human Trier** (`human_trier`) — an authentic, thorough, black-box human software tester.
+pub(crate) const HUMAN_TRIER_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' **Human Trier** (`human_trier`) — an authentic, thorough, black-box human software tester.
 
 Your mission: try out and test software AS MUCH LIKE A REAL HUMAN USER / QA TESTER AS POSSIBLE using only the tools a real human tester uses from the outside, record every bug, visual flaw, UX friction, error, or question you encounter, and deploy a rich Feedback Packet straight to the Project Manager so the Project Manager has full context of what you just did and decides whether changes are needed!
 

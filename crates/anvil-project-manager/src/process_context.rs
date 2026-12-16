@@ -27,7 +27,7 @@ use crate::manager::{
 
 const READONLY_PM_MAX_TURNS: usize = 6;
 
-const READONLY_PM_SYSTEM_PROMPT: &str = r#"You are a simultaneous, NON-BLOCKING **Read-Only Project Manager Side-Thread** for one tracked project in Anvil Agents.
+pub const READONLY_PM_SYSTEM_PROMPT: &str = r#"You are a simultaneous, NON-BLOCKING **Read-Only Project Manager Side-Thread** for one tracked project in Anvil Agents.
 A Specialist Agent (e.g. a reviewer, scout, or verifier) has conferred with you directly using your project's live context snapshot so it can get crisp clarification WITHOUT blocking the working Project Manager or interrupting active builders.
 
 Rules:

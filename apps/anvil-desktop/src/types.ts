@@ -934,3 +934,82 @@ export interface PeerFsDiffResponse {
   diff?: PeerFileVisualDiff | null;
   error?: string | null;
 }
+
+export interface ContextSelectionItemDto {
+  id: string;
+  category: string;
+  title: string;
+  source: string;
+  chars: number;
+  estimated_tokens: number;
+  selection_reason: string;
+  preview?: string | null;
+  full_content?: string | null;
+  origin_kind?: string | null;
+  origin_label?: string | null;
+  origin_location?: string | null;
+  injection_channel?: string | null;
+  source_node_id?: string | null;
+}
+
+export interface ContextExclusionItemDto {
+  id: string;
+  category: string;
+  title: string;
+  source: string;
+  chars: number;
+  estimated_tokens: number;
+  exclusion_reason: string;
+}
+
+export interface ContextTokenBreakdownDto {
+  kb_tokens: number;
+  project_history_tokens: number;
+  skills_tokens: number;
+  instructions_tokens: number;
+  conversations_tokens: number;
+  total_estimated_tokens: number;
+  excluded_estimated_tokens: number;
+}
+
+export interface ContextCompositionReportDto {
+  target_role: string;
+  project_id?: string | null;
+  harness?: string | null;
+  context_policy: string;
+  included_kb_docs: ContextSelectionItemDto[];
+  project_history: ContextSelectionItemDto[];
+  selected_skills: ContextSelectionItemDto[];
+  active_instructions: ContextSelectionItemDto[];
+  relevant_conversations: ContextSelectionItemDto[];
+  excluded_context: ContextExclusionItemDto[];
+  token_breakdown: ContextTokenBreakdownDto;
+  composed_prompt_preview: string;
+  stable_prefix_estimated_tokens?: number;
+  generated_at: string;
+}
+
+export interface SystemPromptCatalogEntryDto {
+  id: string;
+  building_id: string;
+  building_label: string;
+  role_id: string;
+  title: string;
+  category: string;
+  source_crate: string;
+  source_file: string;
+  source_symbol: string;
+  injection_channel: string;
+  summary: string;
+  prompt_text: string;
+  chars: number;
+  estimated_tokens: number;
+}
+
+export interface SystemPromptCatalogDto {
+  entries: SystemPromptCatalogEntryDto[];
+  total_prompts: number;
+  total_chars: number;
+  total_estimated_tokens: number;
+  generated_at: string;
+}

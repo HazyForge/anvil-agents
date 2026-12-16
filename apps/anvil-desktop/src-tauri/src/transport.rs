@@ -6,10 +6,11 @@ use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto, ChatArchiveSearchHitDto,
     ChatStackSummaryDto, ChatTimelinePage, ClaimedDeviceTokenDto, ClientIdentity, ClientRequest,
     ClientRequestFrame, ClientResponsePayload, ClientSurface, ClusterResourcesSnapshot,
-    ClusterStatus, DaemonHealthDto, DaemonWireFrame, DiscoveredMeshPeer, EventCursor,
-    ExecutionInboxDto, GoalDirectorOverviewDto, PROTOCOL_VERSION, PeerFsDiffResponse,
-    PeerFsTreeResponse, PendingReplyItem, ProfileCatalogDto, ProjectOverviewDto,
-    SubscriptionQuotasSnapshot, SubscriptionTopic, WireErrorCode,
+    ClusterStatus, ContextCompositionReportDto, DaemonHealthDto, DaemonWireFrame,
+    DiscoveredMeshPeer, EventCursor, ExecutionInboxDto, GoalDirectorOverviewDto, PROTOCOL_VERSION,
+    PeerFsDiffResponse, PeerFsTreeResponse, PendingReplyItem, ProfileCatalogDto,
+    ProjectOverviewDto, SubscriptionQuotasSnapshot, SubscriptionTopic, SystemPromptCatalogDto,
+    WireErrorCode,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -796,6 +797,55 @@ pub async fn inspect_fs_tree(
         ClientResponsePayload::WorkspaceFsTree(tree) => Ok(tree),
         other => Err(TransportError::Protocol(format!(
             "Unexpected workspace tree payload: {other:?}"
+        ))),
+    }
+}
+
+pub async fn inspect_context_composition(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+    project_id: Option<String>,
+    target_role: String,
+    harness: Option<String>,
+) -> Result<ContextCompositionReportDto, TransportError> {
+    match call_rpc(
+        http,
+        base_url,
+        token,
+        ClientRequest::InspectContextComposition {
+            project_id,
+            target_role,
+            harness,
+        },
+        None,
+    )
+    .await?
+    {
+        ClientResponsePayload::ContextComposition(report) => Ok(report),
+        other => Err(TransportError::Protocol(format!(
+            "Unexpected context composition payload: {other:?}"
+        ))),
+    }
+}
+
+pub async fn list_system_prompts(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+) -> Result<SystemPromptCatalogDto, TransportError> {
+    match call_rpc(
+        http,
+        base_url,
+        token,
+        ClientRequest::ListSystemPrompts,
+        None,
+    )
+    .await?
+    {
+        ClientResponsePayload::SystemPromptCatalog(catalog) => Ok(catalog),
+        other => Err(TransportError::Protocol(format!(
+            "Unexpected system prompts catalog payload: {other:?}"
         ))),
     }
 }

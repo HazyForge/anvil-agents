@@ -19,6 +19,7 @@ import type {
   ComposableContext,
   ComposedContextsPreviewResponse,
   ContextCompositionReportDto,
+  SystemPromptCatalogDto,
   DaemonClusterSnapshot,
   DaemonHealthSnapshot,
   DailyUsageAnalyticsDto,
@@ -864,6 +865,10 @@ export const bridgeApi = {
       `/api/context/composition${qs}`
     );
   },
+  listSystemPrompts: () =>
+    getJson<{ ok: boolean; catalog: SystemPromptCatalogDto }>(
+      "/api/context/system-prompts"
+    ),
   listRecentMessageTraces: (limit = 30) =>
     getJson<{ ok: boolean; traces: MessageTraceSummaryDto[] }>(
       `/api/traces/messages?limit=${limit}`

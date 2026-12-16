@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import type {
   BuildingModelTarget,
+  ContextCompositionReportDto,
+  ContextSelectionItemDto,
   DraggableNodeInfo,
   EditorOption,
   InspectInfo,
@@ -11,6 +13,14 @@ import type {
   RouteDecisionViz,
   WorktreeHoverMeta,
 } from "./types";
+import { bridgeApi } from "./client";
+import {
+  flattenContextPieces,
+  getContextOriginStyle,
+  isSystemPromptPiece,
+  resolveIsoBuildingContextQuery,
+  resolveSourceIsoNodeId,
+} from "./contextProvenance";
 import {
   drawConveyorParcel,
   drawIsoBeltRun,
@@ -346,6 +356,7 @@ interface IsoViewportProps {
   traceHighlight?: IsoTraceHighlight | null;
   onClearTraceHighlight?: () => void;
   onInspectBuilding?: (nodeId: string, primId: string, inspect: InspectInfo) => void;
+  onInspectBuildingContext?: (nodeId: string, primId: string, inspect: InspectInfo) => void;
   onOpenIntervention?: (nodeId: string, inspect?: InspectInfo) => void;
   onOpenCapacity?: () => void;
   replayNonce?: number;
@@ -436,6 +447,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       traceHighlight = null,
       onClearTraceHighlight,
       onInspectBuilding,
+      onInspectBuildingContext,
       onOpenIntervention,
       onOpenCapacity,
       replayNonce = 0,
@@ -628,6 +640,70 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     }, [pinnedNodeId]);
     const [pinnedPrimId, setPinnedPrimId] = useState<string | null>(null);
     const [pinnedModelTargetId, setPinnedModelTargetId] = useState<string | null>(null);
+    const [pinnedContextReport, setPinnedContextReport] =
+      useState<ContextCompositionReportDto | null>(null);
+    const [pinnedContextLoading, setPinnedContextLoading] = useState(false);
+    const [hoveredContextPiece, setHoveredContextPiece] =
+      useState<ContextSelectionItemDto | null>(null);
+    const [lockedContextPiece, setLockedContextPiece] =
+      useState<ContextSelectionItemDto | null>(null);
+    const [copiedContextPieceId, setCopiedContextPieceId] = useState<string | null>(null);
+    const activeContextPiece = hoveredContextPiece ?? lockedContextPiece;
+    const activeContextPieceRef = useRef<ContextSelectionItemDto | null>(null);
+    activeContextPieceRef.current = activeContextPiece;
+    useEffect(() => {
+      requestRenderRef.current();
+    }, [activeContextPiece]);
+
+    const pinnedContextQuery = useMemo(
+      () => resolveIsoBuildingContextQuery(pinnedNodeId, pinnedPrimId, scene),
+      [pinnedNodeId, pinnedPrimId, scene]
+    );
+
+    useEffect(() => {
+      setHoveredContextPiece(null);
+      setLockedContextPiece(null);
+      if (!pinnedContextQuery) {
+        setPinnedContextReport(null);
+        setPinnedContextLoading(false);
+        return;
+      }
+      let cancelled = false;
+      setPinnedContextLoading(true);
+      bridgeApi
+        .inspectContextComposition({
+          project_id: pinnedContextQuery.project_id,
+          target_role: pinnedContextQuery.target_role,
+          harness: pinnedContextQuery.harness,
+        })
+        .then((res) => {
+          if (!cancelled) {
+            setPinnedContextReport(res.report);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setPinnedContextReport(null);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setPinnedContextLoading(false);
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [
+      pinnedContextQuery?.project_id,
+      pinnedContextQuery?.target_role,
+      pinnedContextQuery?.harness,
+    ]);
+
+    const pinnedContextPieces = useMemo(
+      () => (pinnedContextReport ? flattenContextPieces(pinnedContextReport) : []),
+      [pinnedContextReport]
+    );
     const [draftHarness, setDraftHarness] = useState<string>("pi");
     const [draftModel, setDraftModel] = useState<string>("");
     const [savingBuildingModel, setSavingBuildingModel] = useState<boolean>(false);
@@ -2876,18 +2952,33 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         // Overhead Composable Context / Law Wires (`contexts_hub` -> Project Managers, Builder Bays,
         // Specialist Agents, and System Ops). Hidden by default to keep the factory map crisp and
         // uncluttered; revealed immediately when hovering a specific law/context slab, hovering or
-        // pinning the Laws & Contexts hub itself, or spotlighting a context from the Contexts panel.
+        // pinning `contexts_hub`, hovering or pinning any target LLM building, or spotlighting a
+        // context piece from the building's Context Deck / Contexts panel.
         let anyContextWireVisible = false;
+        const hoveredPieceForBeam = activeContextPieceRef.current;
         if (contextWires.length > 0) {
-          const activeContextId = hoveredContextIdRef.current ?? highlightedContextIdRef.current;
+          const pieceContextId =
+            hoveredPieceForBeam?.origin_kind === "composable_context"
+              ? hoveredPieceForBeam.id
+              : null;
+          const activeContextId =
+            pieceContextId ?? hoveredContextIdRef.current ?? highlightedContextIdRef.current;
           const contextsHubActive =
             hoveredNodeIdRef.current === "contexts_hub" ||
             pinnedNodeIdRef.current === "contexts_hub";
+          const targetHoverNode = hoveredNodeIdRef.current;
+          const targetPinnedNode = pinnedNodeIdRef.current;
           const orderedWires = activeContextId
             ? contextWires.filter((w) => w.context_id === activeContextId)
             : contextsHubActive
               ? contextWires
-              : [];
+              : targetHoverNode || targetPinnedNode
+                ? contextWires.filter(
+                    (w) =>
+                      (targetHoverNode && w.to_node_id === targetHoverNode) ||
+                      (targetPinnedNode && w.to_node_id === targetPinnedNode)
+                  )
+                : [];
           anyContextWireVisible = orderedWires.length > 0;
 
           for (const wire of orderedWires) {
@@ -2958,6 +3049,116 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                 accent: wire.color,
                 contextId: wire.context_id,
               });
+            }
+          }
+        }
+
+        // Live 3D Context Origin Beam: when hovering/pinning any context piece inside an LLM
+        // building's Context Pieces deck, trace an animated glowing arc from the exact origin
+        // station (`contexts_hub`, `history`, `global`, `cluster_mesh`, `agent_hall`, `project:N`,
+        // etc.) directly into the inspected building (or pulse a crate beacon when built-in!).
+        if (hoveredPieceForBeam && pinnedNodeIdRef.current && sceneRef.current) {
+          const curScene = sceneRef.current;
+          const dstNode = findSceneNode(curScene.nodes, pinnedNodeIdRef.current);
+          const resolvedSrcId = resolveSourceIsoNodeId(
+            hoveredPieceForBeam.source_node_id,
+            curScene
+          );
+          const srcNode = resolvedSrcId ? findSceneNode(curScene.nodes, resolvedSrcId) : undefined;
+          const pieceStyle = getContextOriginStyle(hoveredPieceForBeam);
+          if (dstNode) {
+            anyContextWireVisible = true;
+            const dstDx = activeDrag?.nodeId === dstNode.node_id ? dragIsoDelta.x : 0;
+            const dstDy = activeDrag?.nodeId === dstNode.node_id ? dragIsoDelta.y : 0;
+            const dstPt = toScreen(
+              dstNode.anchor.x + dstNode.width * 0.5 + dstDx,
+              dstNode.anchor.y + dstNode.depth * 0.5 + dstDy,
+              dstNode.anchor.z + 4.4
+            );
+            const pulse = 0.55 + 0.45 * Math.sin(now * 0.007);
+
+            if (srcNode && srcNode.node_id !== dstNode.node_id) {
+              const srcDx = activeDrag?.nodeId === srcNode.node_id ? dragIsoDelta.x : 0;
+              const srcDy = activeDrag?.nodeId === srcNode.node_id ? dragIsoDelta.y : 0;
+              const srcIsoX = srcNode.anchor.x + srcNode.width * 0.5 + srcDx;
+              const srcIsoY = srcNode.anchor.y + srcNode.depth * 0.5 + srcDy;
+              const dstIsoX = dstNode.anchor.x + dstNode.width * 0.5 + dstDx;
+              const dstIsoY = dstNode.anchor.y + dstNode.depth * 0.5 + dstDy;
+              const srcPt = toScreen(srcIsoX, srcIsoY, srcNode.anchor.z + 4.4);
+              const ctrlPt = toScreen(
+                (srcIsoX + dstIsoX) * 0.5,
+                (srcIsoY + dstIsoY) * 0.5,
+                Math.max(srcNode.anchor.z, dstNode.anchor.z) + 12.5
+              );
+
+              ctx.save();
+              ctx.lineCap = "round";
+              ctx.strokeStyle = pieceStyle.color;
+              ctx.globalAlpha = 0.28 + 0.18 * pulse;
+              ctx.lineWidth = Math.max(5, 8 * cam.zoom);
+              ctx.beginPath();
+              ctx.moveTo(srcPt.x, srcPt.y);
+              ctx.quadraticCurveTo(ctrlPt.x, ctrlPt.y, dstPt.x, dstPt.y);
+              ctx.stroke();
+
+              ctx.globalAlpha = 0.96;
+              ctx.lineWidth = Math.max(2.2, 3.0 * cam.zoom);
+              ctx.setLineDash([8, 6]);
+              ctx.lineDashOffset = -(now * 0.045);
+              ctx.beginPath();
+              ctx.moveTo(srcPt.x, srcPt.y);
+              ctx.quadraticCurveTo(ctrlPt.x, ctrlPt.y, dstPt.x, dstPt.y);
+              ctx.stroke();
+              ctx.setLineDash([]);
+
+              // Animated glowing packet riding from origin -> LLM building
+              const t = (now * 0.00075) % 1;
+              const inv = 1 - t;
+              const bx = inv * inv * srcPt.x + 2 * inv * t * ctrlPt.x + t * t * dstPt.x;
+              const by = inv * inv * srcPt.y + 2 * inv * t * ctrlPt.y + t * t * dstPt.y;
+              ctx.fillStyle = "#ffffff";
+              ctx.beginPath();
+              ctx.arc(bx, by, Math.max(3.5, 4.8 * cam.zoom), 0, Math.PI * 2);
+              ctx.fill();
+              ctx.strokeStyle = pieceStyle.color;
+              ctx.lineWidth = 2;
+              ctx.stroke();
+
+              // Floating origin label on curve apex
+              const apexX = 0.25 * srcPt.x + 0.5 * ctrlPt.x + 0.25 * dstPt.x;
+              const apexY = 0.25 * srcPt.y + 0.5 * ctrlPt.y + 0.25 * dstPt.y - 10;
+              const beamTag = `FROM: ${pieceStyle.label}`;
+              ctx.font = `700 ${Math.max(10, Math.min(13, 11 * cam.zoom))}px ui-sans-serif, system-ui, sans-serif`;
+              const tw = ctx.measureText(beamTag).width;
+              roundRect(ctx, apexX - tw * 0.5 - 8, apexY - 10, tw + 16, 20, 10);
+              ctx.fillStyle = pieceStyle.color;
+              ctx.fill();
+              ctx.fillStyle = "#ffffff";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(beamTag, apexX, apexY);
+              ctx.restore();
+            } else {
+              // Built-in / local crate prompt: pulse a crisp halo beacon right over the building
+              ctx.save();
+              ctx.strokeStyle = pieceStyle.color;
+              ctx.globalAlpha = 0.55 + 0.35 * pulse;
+              ctx.lineWidth = Math.max(2.5, 3.2 * cam.zoom);
+              ctx.beginPath();
+              ctx.arc(dstPt.x, dstPt.y, (14 + pulse * 7) * Math.max(0.7, cam.zoom), 0, Math.PI * 2);
+              ctx.stroke();
+              const tag = `${pieceStyle.shortTag}: ${pieceStyle.label}`;
+              ctx.font = `700 ${Math.max(10, Math.min(13, 11 * cam.zoom))}px ui-sans-serif, system-ui, sans-serif`;
+              const tw = ctx.measureText(tag).width;
+              roundRect(ctx, dstPt.x - tw * 0.5 - 8, dstPt.y - 28, tw + 16, 20, 10);
+              ctx.fillStyle = pieceStyle.color;
+              ctx.globalAlpha = 0.96;
+              ctx.fill();
+              ctx.fillStyle = "#ffffff";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(tag, dstPt.x, dstPt.y - 18);
+              ctx.restore();
             }
           }
         }
@@ -4127,7 +4328,150 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                 </form>
               </div>
             )}
-            {pinnedNodeId && (onInspectBuilding || onOpenIntervention || onOpenCapacity || onFocusOnlyProject || onToggleProjectHidden) && (() => {
+            {pinnedContextQuery && (
+              <div className="building-context-deck">
+                <div className="building-context-deck-head">
+                  <span>
+                    Context Pieces &amp; System Prompts{" "}
+                    {pinnedContextReport ? `(${pinnedContextPieces.length})` : ""}
+                  </span>
+                  <span className="building-context-deck-tok">
+                    {pinnedContextLoading
+                      ? "loading…"
+                      : pinnedContextReport
+                        ? `~${pinnedContextReport.token_breakdown.total_estimated_tokens.toLocaleString()} tok`
+                        : "—"}
+                  </span>
+                </div>
+                {pinnedContextPieces.length > 0 ? (
+                  <div className="building-context-chip-grid">
+                    {pinnedContextPieces.map((piece) => {
+                      const st = getContextOriginStyle(piece);
+                      const isActive = activeContextPiece?.id === piece.id;
+                      const isLocked = lockedContextPiece?.id === piece.id;
+                      const isSys = isSystemPromptPiece(piece);
+                      return (
+                        <button
+                          key={piece.id}
+                          type="button"
+                          className={`building-context-chip ${isActive ? "active" : ""} ${isSys ? "sys" : ""}`}
+                          style={{
+                            borderColor: isActive ? st.color : st.border,
+                            background: isActive ? st.bg : undefined,
+                          }}
+                          onMouseEnter={() => setHoveredContextPiece(piece)}
+                          onMouseLeave={() =>
+                            setHoveredContextPiece((cur) => (cur?.id === piece.id ? null : cur))
+                          }
+                          onFocus={() => setHoveredContextPiece(piece)}
+                          onClick={() =>
+                            setLockedContextPiece((cur) => (cur?.id === piece.id ? null : piece))
+                          }
+                          title={`From: ${st.label}${piece.origin_location ? ` (${piece.origin_location})` : ""} — click to lock & view full verbatim text`}
+                        >
+                          <span
+                            className="building-context-chip-tag"
+                            style={{ background: st.color }}
+                          >
+                            {st.shortTag}
+                          </span>
+                          <span className="building-context-chip-title">{piece.title}</span>
+                          {isLocked && <span className="building-context-chip-pin">📌</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  !pinnedContextLoading && (
+                    <div className="building-context-empty">
+                      No active context items reported for this building.
+                    </div>
+                  )
+                )}
+                {activeContextPiece && (() => {
+                  const st = getContextOriginStyle(activeContextPiece);
+                  const verbatim =
+                    activeContextPiece.full_content ?? activeContextPiece.preview ?? "";
+                  const isLocked = lockedContextPiece?.id === activeContextPiece.id;
+                  return (
+                    <div
+                      className="building-context-popover"
+                      style={{ borderLeftColor: st.color }}
+                    >
+                      <div className="building-context-popover-head">
+                        <span
+                          className="building-context-chip-tag"
+                          style={{ background: st.color }}
+                        >
+                          {st.label}
+                        </span>
+                        <strong>{activeContextPiece.title}</strong>
+                        <span className="building-context-popover-meta">
+                          {activeContextPiece.chars.toLocaleString()} ch · ~
+                          {activeContextPiece.estimated_tokens.toLocaleString()} tok
+                        </span>
+                        {verbatim && (
+                          <button
+                            type="button"
+                            className="iso-tooltip-btn"
+                            style={{ padding: "2px 6px", fontSize: 10 }}
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(verbatim);
+                              setCopiedContextPieceId(activeContextPiece.id);
+                              window.setTimeout(
+                                () =>
+                                  setCopiedContextPieceId((id) =>
+                                    id === activeContextPiece.id ? null : id
+                                  ),
+                                1500
+                              );
+                            }}
+                          >
+                            {copiedContextPieceId === activeContextPiece.id ? "Copied ✓" : "Copy"}
+                          </button>
+                        )}
+                        {isLocked && (
+                          <button
+                            type="button"
+                            className="pin-close"
+                            onClick={() => setLockedContextPiece(null)}
+                            title="Unlock popover"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                      <div className="building-context-provenance-grid">
+                        <div>
+                          <span>Where from:</span>{" "}
+                          <code>
+                            {activeContextPiece.origin_location || activeContextPiece.source}
+                          </code>
+                        </div>
+                        {activeContextPiece.injection_channel && (
+                          <div>
+                            <span>Injected via:</span>{" "}
+                            <code>{activeContextPiece.injection_channel}</code>
+                          </div>
+                        )}
+                        <div>
+                          <span>Why included:</span> {activeContextPiece.selection_reason}
+                        </div>
+                      </div>
+                      {verbatim && (
+                        <pre className="building-context-verbatim">{verbatim}</pre>
+                      )}
+                      {!isLocked && (
+                        <div className="building-context-hint">
+                          Click chip to lock popover &amp; scroll full verbatim text
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+            {pinnedNodeId && (onInspectBuilding || onInspectBuildingContext || onOpenIntervention || onOpenCapacity || onFocusOnlyProject || onToggleProjectHidden) && (() => {
               const allProjs = scene?.all_projects ?? [];
               const pinnedProject =
                 allProjs.length > 1
@@ -4156,6 +4500,18 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                     }
                   >
                     Execution Debugger
+                  </button>
+                )}
+                {onInspectBuildingContext && pinnedContextQuery && (
+                  <button
+                    type="button"
+                    className="iso-tooltip-btn"
+                    onClick={() =>
+                      onInspectBuildingContext(pinnedNodeId, pinnedPrimId ?? pinnedNodeId, pinned)
+                    }
+                    title="Open full Context & System Prompt Breakdown in Debugger"
+                  >
+                    Prompts &amp; Context
                   </button>
                 )}
                 {pinnedProject && onFocusOnlyProject && (

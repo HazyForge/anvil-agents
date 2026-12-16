@@ -2318,6 +2318,37 @@ export interface ContextSelectionItemDto {
   estimated_tokens: number;
   selection_reason: string;
   preview?: string | null;
+  full_content?: string | null;
+  origin_kind?: string | null;
+  origin_label?: string | null;
+  origin_location?: string | null;
+  injection_channel?: string | null;
+  source_node_id?: string | null;
+}
+
+export interface SystemPromptCatalogEntryDto {
+  id: string;
+  building_id: string;
+  building_label: string;
+  role_id: string;
+  title: string;
+  category: string;
+  source_crate: string;
+  source_file: string;
+  source_symbol: string;
+  injection_channel: string;
+  summary: string;
+  prompt_text: string;
+  chars: number;
+  estimated_tokens: number;
+}
+
+export interface SystemPromptCatalogDto {
+  entries: SystemPromptCatalogEntryDto[];
+  total_prompts: number;
+  total_chars: number;
+  total_estimated_tokens: number;
+  generated_at: string;
 }
 
 export interface ContextExclusionItemDto {

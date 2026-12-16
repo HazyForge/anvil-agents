@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
-    ClientRequest, ClientResponsePayload, ClientSurface, DaemonEvent, DaemonWireFrame,
-    DiscoveredMeshPeer, ExecutionInboxDto, GlobalGoalDto, GoalDirectorConfigDto,
+    ClientRequest, ClientResponsePayload, ClientSurface, ContextCompositionReportDto, DaemonEvent,
+    DaemonWireFrame, DiscoveredMeshPeer, ExecutionInboxDto, GlobalGoalDto, GoalDirectorConfigDto,
     GoalDirectorOverviewDto, GoalDispatchDto, InterventionActionDto, PeerFsDiffResponse,
     PeerFsTreeResponse, QuestionAnswerDto, QuestionPromptDto, ReconciliationStrategy,
-    WorkspaceSyncResolution,
+    SystemPromptCatalogDto, WorkspaceSyncResolution,
 };
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -1557,6 +1557,36 @@ impl DesktopEngine {
             &conn.base_url,
             conn.bearer_token.as_deref(),
             project_id,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn inspect_context_composition(
+        &self,
+        project_id: Option<String>,
+        target_role: String,
+        harness: Option<String>,
+    ) -> Result<ContextCompositionReportDto, String> {
+        let conn = self.active_connection()?;
+        transport::inspect_context_composition(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            project_id,
+            target_role,
+            harness,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn list_system_prompts(&self) -> Result<SystemPromptCatalogDto, String> {
+        let conn = self.active_connection()?;
+        transport::list_system_prompts(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
         )
         .await
         .map_err(|e| e.to_string())

@@ -35,7 +35,8 @@ use crate::workbench::{
     BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto, CheckpointResumeResultDto,
     ClusterCapacityReportDto, ContextCompositionReportDto, ExecutionCheckpointDto,
     ExecutionInboxDto, HistoricalBranchResultDto, InboxStewardConfigDto, InterventionActionDto,
-    InterventionRecordDto, MessageTraceDto, MessageTraceSummaryDto, WorkItemDetailDto,
+    InterventionRecordDto, MessageTraceDto, MessageTraceSummaryDto, SystemPromptCatalogDto,
+    WorkItemDetailDto,
     WorkVerificationEvidenceDto,
 };
 
@@ -927,6 +928,8 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         harness: Option<String>,
     },
+    /// Return the complete, zero-omission verbatim catalog of every system prompt across all LLM buildings.
+    ListSystemPrompts,
     /// Trace a user message end-to-end across bursts, clauses, routes, projects, work items, agents, files, verification, and reply (`ANV-15`).
     GetMessageTrace {
         message_id: String,
@@ -1200,6 +1203,7 @@ pub enum ClientResponsePayload {
     DailyUsageAnalytics(DailyUsageAnalyticsDto),
     BuildingDebugSnapshot(BuildingDebugSnapshotDto),
     ContextComposition(ContextCompositionReportDto),
+    SystemPromptCatalog(SystemPromptCatalogDto),
     MessageTrace(MessageTraceDto),
     MessageTraces {
         traces: Vec<MessageTraceSummaryDto>,

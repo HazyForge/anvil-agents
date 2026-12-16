@@ -11,14 +11,21 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use anvil_categorizer::CategorizerEvent;
+use anvil_categorizer::{
+    CATEGORIZER_SYSTEM_PROMPT, CLARIFY_PROMPT, CategorizerEvent, DISCOVERY_SYSTEM_PROMPT,
+    GENERAL_ANSWER_PROMPT, OUTBOUND_COMPOSER_PROMPT, PROJECT_QUESTION_PROMPT,
+};
 use anvil_project_manager::{
-    ProjectFloorTrigger, build_stack_contract_markdown_for_harness, compose_project_contexts,
+    PROJECT_FLOOR_SYSTEM_PROMPT, ProjectFloorTrigger, READONLY_PM_SYSTEM_PROMPT,
+    SPECIALIST_BASE_SYSTEM_PROMPT_TEMPLATE, SPECIALIST_BROWSEROS_RULES,
+    SPECIALIST_WEB_RESEARCH_RULES, build_stack_contract_markdown_for_harness,
+    compose_project_contexts, format_specialist_base_system_prompt,
 };
 use anvil_projects::{
-    ContextPolicy, HarnessKind, LeaseAccess, LeaseState, NodePlacementDecision, ProjectId,
-    ThreadStatus, WorkItem, WorkItemId, WorkItemStatus, WorkReviewStatus,
-    WorkVerificationEvidence, WorkerId, resolve_node_placement_detailed,
+    AgentKind, ContextPolicy, DEFAULT_MASTER_PAIR_SPEC, HarnessKind, LeaseAccess, LeaseState,
+    MasterHarnessSpec, NodePlacementDecision, ProjectId, ThreadStatus, WorkItem, WorkItemId,
+    WorkItemStatus, WorkReviewStatus, WorkVerificationEvidence, WorkerId,
+    resolve_node_placement_detailed,
 };
 use anvil_protocol::{
     BrowserHandoffSessionDto, BrowserHandoffStatus, BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto,
@@ -29,16 +36,16 @@ use anvil_protocol::{
     InboxCategory, InboxEntryDto, InboxSeverity, InterventionAckStatus, InterventionActionDto,
     InterventionRecordDto, MachineActiveAgentDto, MachineCapacityDto, MachinePressureLevel,
     MessageTraceDto, MessageTraceSummaryDto, PlacementCandidateScoreDto,
-    PlacementDecisionRecordDto, QuestionPromptStatus, TraceAgentDispatchDto, TraceBurstDto,
-    TraceClauseDto, TraceFileChangeDto, TraceMessageDto, TraceProjectDto, TraceResponseDto,
-    TraceRouteDto, TraceVerificationDto, TraceWorkItemDto, WorkDependencyStatusDto,
-    WorkItemDetailDto, WorkLifecycleEntryDto, WorkSteeringEntryDto, WorkVerificationEvidenceDto,
-    WorkspaceHostStatus,
+    PlacementDecisionRecordDto, QuestionPromptStatus, SystemPromptCatalogDto,
+    SystemPromptCatalogEntryDto, TraceAgentDispatchDto, TraceBurstDto, TraceClauseDto,
+    TraceFileChangeDto, TraceMessageDto, TraceProjectDto, TraceResponseDto, TraceRouteDto,
+    TraceVerificationDto, TraceWorkItemDto, WorkDependencyStatusDto, WorkItemDetailDto,
+    WorkLifecycleEntryDto, WorkSteeringEntryDto, WorkVerificationEvidenceDto, WorkspaceHostStatus,
 };
-use anvil_tools::CompositionRole;
+use anvil_tools::{CompositionRole, builtin_process_contexts};
 use anvil_workers::{
     DispatchMode, capture_local_workspace_checkpoint, discover_available_skills,
-    read_project_root_instructions,
+    read_project_root_instructions, split_master_and_subordinate_contract,
 };
 use chrono::Utc;
 use serde_json::json;
@@ -1855,14 +1862,18 @@ impl AnvilRuntime {
         let normalized_role = target_role.trim().to_ascii_lowercase();
         let canonical_role = match normalized_role.as_str() {
             "builder" | "coding_builder" => "builder",
+            "builder_master" | "master_builder" => "builder_master",
             "specialist" | "specialist_agent" | "agent_hall" => "specialist",
             "system_ops" | "ops" | "lane_ops" => "system_ops",
+            "browser_ops" | "browser_subagent" => "browser_ops",
             "readonly_pm" | "ro_pm" => "readonly_pm",
             "human_trier" | "trier" => "human_trier",
             "artifact_producer" | "producer" | "videographer" => "artifact_producer",
             "categorizer" | "belt" => "categorizer",
+            "discovery" | "project_discovery" => "discovery",
             "general_q" | "lane_q" | "q" => "general_q",
-            "lookback" | "lane_unsure" | "unsure" => "lookback",
+            "project_question" | "project_qa" => "project_question",
+            "lookback" | "lane_unsure" | "unsure" | "clarify" => "lookback",
             "goal_director" => "goal_director",
             "quota_strategist" => "quota_strategist",
             "outbound_composer" | "outbound_bus" | "outbound" => "outbound_composer",
@@ -1870,30 +1881,43 @@ impl AnvilRuntime {
             _ => "project_manager",
         };
         let role_enum = match canonical_role {
-            "builder" => CompositionRole::Builder,
+            "builder" | "builder_master" => CompositionRole::Builder,
             "specialist" => CompositionRole::Specialist,
-            "system_ops" => CompositionRole::SystemOps,
+            "system_ops" | "browser_ops" => CompositionRole::SystemOps,
             "readonly_pm" => CompositionRole::ReadOnlyPm,
             "human_trier" => CompositionRole::HumanTrier,
             "artifact_producer" => CompositionRole::ArtifactProducer,
             "inbox_steward" => CompositionRole::InboxSteward,
             _ => CompositionRole::ProjectManager,
         };
+        let is_builder_role = matches!(canonical_role, "builder" | "builder_master");
         let role_injects_kb = matches!(
             canonical_role,
-            "project_manager" | "builder" | "readonly_pm" | "specialist"
+            "project_manager"
+                | "builder"
+                | "builder_master"
+                | "readonly_pm"
+                | "specialist"
+                | "project_question"
+                | "artifact_producer"
         );
         let role_injects_history = matches!(
             canonical_role,
-            "project_manager" | "builder" | "readonly_pm" | "specialist" | "goal_director"
+            "project_manager"
+                | "builder"
+                | "builder_master"
+                | "readonly_pm"
+                | "specialist"
+                | "project_question"
+                | "goal_director"
                 | "quota_strategist"
         );
-        let role_injects_root_md = canonical_role == "builder";
-        let role_injects_skills = matches!(canonical_role, "builder" | "specialist");
+        let role_injects_root_md = is_builder_role;
+        let role_injects_skills = matches!(canonical_role, "builder" | "builder_master" | "specialist");
         let role_chat_tail_window: usize = match canonical_role {
             "categorizer" => 8,
             "lookback" => 20,
-            "project_manager" | "general_q" => HISTORY_TAIL_WINDOW,
+            "project_manager" | "general_q" | "project_question" => HISTORY_TAIL_WINDOW,
             "outbound_composer" => 4,
             _ => 0,
         };
@@ -1910,6 +1934,25 @@ impl AnvilRuntime {
             .as_ref()
             .map(|p| p.properties.default_context_policy)
             .unwrap_or(ContextPolicy::ProjectOnly);
+        let effective_harness_kind = if canonical_role == "builder_master" {
+            HarnessKind::Master
+        } else {
+            harness
+                .and_then(HarnessKind::parse_loose)
+                .or_else(|| project.as_ref().map(|p| p.properties.preferred_harness))
+                .unwrap_or_default()
+        };
+        let builder_channel = match effective_harness_kind {
+            HarnessKind::Claude => "stack-contract.md -> --append-system-prompt + turn delta",
+            HarnessKind::Codex => "stack-contract.md -> developerInstructions + turn inject",
+            HarnessKind::Pi => "stack-contract.md -> before_agent_start systemPromptOptions",
+            HarnessKind::Agy => "stack-contract.md -> authoritative turn prefix delta",
+            HarnessKind::Master => {
+                "split_master_and_subordinate_contract -> Master (anvil-drive) + Subordinate"
+            }
+            HarnessKind::OpenCode => "stack-contract.md -> managed harness contract",
+        };
+        let project_node_id = pid_opt.as_ref().map(|p| format!("project:{p}"));
 
         let mut included_kb_docs = Vec::new();
         let mut project_history = Vec::new();
@@ -1957,7 +2000,13 @@ impl AnvilRuntime {
                             selection_reason:
                                 "Specialist receives 12-doc KB slug/title index (full body read on demand)"
                                     .to_string(),
-                            preview: Some(line),
+                            preview: Some(line.clone()),
+                            full_content: Some(line),
+                            origin_kind: Some("project_kb".to_string()),
+                            origin_label: Some("Project KB Index".to_string()),
+                            origin_location: Some(format!("projects/{pid}/kb/{}.md", doc.slug)),
+                            injection_channel: Some("user_prompt (specialist KB title index)".to_string()),
+                            source_node_id: project_node_id.clone(),
                         });
                         if full_chars > line_chars {
                             excluded_context.push(ContextExclusionItemDto {
@@ -1995,6 +2044,7 @@ impl AnvilRuntime {
                         let taken = doc_chars.min(remaining);
                         let truncated = doc_chars > remaining;
                         used_chars += taken + header_overhead;
+                        let taken_body: String = doc.content.chars().take(taken).collect();
                         included_kb_docs.push(ContextSelectionItemDto {
                             id: format!("kb:{}", doc.slug),
                             category: "kb".to_string(),
@@ -2012,6 +2062,16 @@ impl AnvilRuntime {
                                 format!("Fits within {KB_BUDGET_CHARS}-char project KB budget")
                             },
                             preview: Some(truncate_preview(&doc.content, 240)),
+                            full_content: Some(taken_body),
+                            origin_kind: Some("project_kb".to_string()),
+                            origin_label: Some("Project KB".to_string()),
+                            origin_location: Some(format!("projects/{pid}/kb/{}.md", doc.slug)),
+                            injection_channel: Some(if is_builder_role {
+                                builder_channel.to_string()
+                            } else {
+                                format!("user_prompt ({canonical_role} project plinth KB)")
+                            }),
+                            source_node_id: project_node_id.clone(),
                         });
                         if truncated {
                             let dropped = doc_chars - taken;
@@ -2075,9 +2135,11 @@ impl AnvilRuntime {
                 let mut completed_seen = 0usize;
                 for wi in all_items {
                     let text = format!(
-                        "{}: {} {}",
+                        "{}: {}\nStatus: {} (priority {})\n{}",
                         wi.id,
                         wi.title,
+                        wi.status.as_str(),
+                        wi.priority,
                         wi.result_summary
                             .as_deref()
                             .or(wi.progress_note.as_deref())
@@ -2098,6 +2160,19 @@ impl AnvilRuntime {
                                 wi.status.as_str()
                             ),
                             preview: Some(truncate_preview(&wi.prompt, 180)),
+                            full_content: Some(text),
+                            origin_kind: Some("stack_state".to_string()),
+                            origin_label: Some("Project Stack DB".to_string()),
+                            origin_location: Some(format!(
+                                "projects.db -> work_items/{pid}/{}",
+                                wi.id
+                            )),
+                            injection_channel: Some(if is_builder_role {
+                                builder_channel.to_string()
+                            } else {
+                                format!("user_prompt ({canonical_role} active stack)")
+                            }),
+                            source_node_id: project_node_id.clone(),
                         });
                     } else if wi.status == WorkItemStatus::Completed {
                         completed_seen += 1;
@@ -2113,6 +2188,19 @@ impl AnvilRuntime {
                                     "Within most recent {completed_window} completed work items for `{canonical_role}`"
                                 ),
                                 preview: wi.result_summary.as_deref().map(|s| truncate_preview(s, 180)),
+                                full_content: Some(text),
+                                origin_kind: Some("stack_state".to_string()),
+                                origin_label: Some("Project Stack History".to_string()),
+                                origin_location: Some(format!(
+                                    "projects.db -> work_items/{pid}/{}",
+                                    wi.id
+                                )),
+                                injection_channel: Some(if is_builder_role {
+                                    builder_channel.to_string()
+                                } else {
+                                    format!("user_prompt ({canonical_role} completed history)")
+                                }),
+                                source_node_id: project_node_id.clone(),
                             });
                         } else {
                             excluded_context.push(ContextExclusionItemDto {
@@ -2145,7 +2233,8 @@ impl AnvilRuntime {
             }
         }
 
-        // 3. Active instructions & Composable Contexts (included vs disabled/out-of-scope excluded)
+        // 3. Active instructions, Built-in System Prompts (100% verbatim), Sub-Agent Prompts,
+        //    Agent Hall Profiles, Built-in Process Contexts & Composable Contexts
         let bundle = compose_project_contexts(
             &self.registry(),
             pid_opt.as_ref(),
@@ -2161,20 +2250,316 @@ impl AnvilRuntime {
             .map(|c| c.id.clone())
             .collect();
 
-        // Built-in role system instruction with authentic description & sizing
-        let (builtin_title, builtin_source, builtin_preview, role_sys_chars) =
-            builtin_prompt_metadata(canonical_role);
-        active_instructions.push(ContextSelectionItemDto {
-            id: format!("builtin:{canonical_role}"),
-            category: "instructions".to_string(),
-            title: builtin_title.to_string(),
-            source: builtin_source.to_string(),
-            chars: role_sys_chars,
-            estimated_tokens: estimate_tokens(role_sys_chars),
-            selection_reason: format!("Mandatory core system prompt for role `{canonical_role}`"),
-            preview: Some(builtin_preview.to_string()),
-        });
+        // 3a. Exact verbatim built-in system prompts (+ companion sub-agent prompts owned by this building)
+        let mut live_builder_contract: Option<String> = None;
+        if is_builder_role
+            && let Some(ref pid) = pid_opt
+        {
+            let rendered = build_stack_contract_markdown_for_harness(
+                &self.registry(),
+                pid,
+                effective_harness_kind,
+            )
+            .await;
+            if !rendered.trim().is_empty() {
+                live_builder_contract = Some(rendered);
+            }
+        }
 
+        for entry in builtin_prompts_for_role(canonical_role, effective_harness_kind) {
+            let content = if entry.id == "builder_stack_contract" {
+                live_builder_contract
+                    .clone()
+                    .unwrap_or_else(|| entry.prompt_text.clone())
+            } else {
+                entry.prompt_text.clone()
+            };
+            let chars = content.chars().count();
+            let is_sub = entry.category == "sub_agent_prompt";
+            let is_contract = entry.category == "harness_contract";
+            active_instructions.push(ContextSelectionItemDto {
+                id: format!("sys:{}", entry.id),
+                category: "instructions".to_string(),
+                title: entry.title.clone(),
+                source: format!("{} ({})", entry.source_crate, entry.source_symbol),
+                chars,
+                estimated_tokens: estimate_tokens(chars),
+                selection_reason: if is_sub {
+                    format!(
+                        "Companion sub-agent system prompt invoked by `{canonical_role}` — {}",
+                        entry.summary
+                    )
+                } else {
+                    format!(
+                        "Mandatory core system prompt for role `{canonical_role}` — {}",
+                        entry.summary
+                    )
+                },
+                preview: Some(truncate_preview(&content, 240)),
+                full_content: Some(content),
+                origin_kind: Some(if is_sub {
+                    "sub_agent_prompt".to_string()
+                } else if is_contract {
+                    "harness_contract".to_string()
+                } else {
+                    "built_in_prompt".to_string()
+                }),
+                origin_label: Some(if is_sub {
+                    "Built-in Sub-Agent Prompt".to_string()
+                } else if is_contract {
+                    "Harness Contract Template".to_string()
+                } else {
+                    "Built-in Crate Prompt".to_string()
+                }),
+                origin_location: Some(format!("{} :: {}", entry.source_file, entry.source_symbol)),
+                injection_channel: Some(if is_builder_role && entry.id == "builder_stack_contract" {
+                    builder_channel.to_string()
+                } else {
+                    entry.injection_channel.clone()
+                }),
+                source_node_id: Some(if entry.building_id == "project:*" || entry.building_id == "builder:*" {
+                    project_node_id
+                        .clone()
+                        .unwrap_or_else(|| entry.building_id.clone())
+                } else {
+                    entry.building_id.clone()
+                }),
+            });
+        }
+
+        // For Master paired builders, explicitly expose BOTH the split Master Supervisor contract
+        // (`anvil-drive`) and the Subordinate Execution Role contract verbatim!
+        if is_builder_role && effective_harness_kind.is_master() {
+            let raw_spec = project
+                .as_ref()
+                .filter(|p| p.properties.preferred_harness.is_master())
+                .map(|p| p.properties.preferred_model.as_str())
+                .unwrap_or(DEFAULT_MASTER_PAIR_SPEC);
+            let master_spec = MasterHarnessSpec::parse_or_default(raw_spec);
+            let base_contract = live_builder_contract.as_deref().unwrap_or("");
+            let (master_md, sub_md) = split_master_and_subordinate_contract(base_contract, &master_spec);
+            let m_chars = master_md.chars().count();
+            let s_chars = sub_md.chars().count();
+            active_instructions.push(ContextSelectionItemDto {
+                id: "sys:builder_master_supervisor".to_string(),
+                category: "instructions".to_string(),
+                title: format!(
+                    "Master Supervisor Protocol ({} · anvil-drive)",
+                    master_spec.master_harness.as_str()
+                ),
+                source: "anvil-workers (split_master_and_subordinate_contract)".to_string(),
+                chars: m_chars,
+                estimated_tokens: estimate_tokens(m_chars),
+                selection_reason: format!(
+                    "Injected into Master supervisor ({}) with access mode {:?}",
+                    master_spec.master_model, master_spec.master_access
+                ),
+                preview: Some(truncate_preview(&master_md, 240)),
+                full_content: Some(master_md),
+                origin_kind: Some("harness_contract".to_string()),
+                origin_label: Some("Master Bridge Contract".to_string()),
+                origin_location: Some(
+                    "crates/anvil-workers/src/master_local.rs :: split_master_and_subordinate_contract"
+                        .to_string(),
+                ),
+                injection_channel: Some(format!(
+                    "Master {} stack-contract.md (includes MASTER-ONLY + anvil-drive bridge)",
+                    master_spec.master_harness.as_str()
+                )),
+                source_node_id: project_node_id.clone(),
+            });
+            active_instructions.push(ContextSelectionItemDto {
+                id: "sys:builder_subordinate_role".to_string(),
+                category: "instructions".to_string(),
+                title: format!(
+                    "Subordinate Execution Role ({})",
+                    master_spec.subordinate_harness.as_str()
+                ),
+                source: "anvil-workers (split_master_and_subordinate_contract)".to_string(),
+                chars: s_chars,
+                estimated_tokens: estimate_tokens(s_chars),
+                selection_reason: format!(
+                    "Injected into managed Subordinate ({}) with Master-only playbooks stripped",
+                    master_spec.subordinate_model
+                ),
+                preview: Some(truncate_preview(&sub_md, 240)),
+                full_content: Some(sub_md),
+                origin_kind: Some("harness_contract".to_string()),
+                origin_label: Some("Subordinate Bridge Contract".to_string()),
+                origin_location: Some(
+                    "crates/anvil-workers/src/master_local.rs :: split_master_and_subordinate_contract"
+                        .to_string(),
+                ),
+                injection_channel: Some(format!(
+                    "Subordinate {} stack-contract.md (clean execution role)",
+                    master_spec.subordinate_harness.as_str()
+                )),
+                source_node_id: project_node_id.clone(),
+            });
+        }
+
+        // 3b. Dynamic Agent Hall profiles & PM-facing usage context (`pm_context` / `job_instructions`)
+        let all_profiles = self
+            .registry()
+            .list_all_agent_profiles()
+            .await
+            .unwrap_or_default();
+        if canonical_role == "project_manager" {
+            for prof in &all_profiles {
+                if !prof.enabled {
+                    continue;
+                }
+                let applies = if let Some(ref pid) = pid_opt {
+                    prof.bound_projects.is_empty()
+                        || prof
+                            .bound_projects
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(pid.as_str()))
+                } else {
+                    true
+                };
+                if !applies {
+                    continue;
+                }
+                if let Some(ref pm_ctx) = prof.pm_context
+                    && !pm_ctx.trim().is_empty()
+                {
+                    let body = format!(
+                        "Agent `{}` ({}, kind={:?}): {}\n{}",
+                        prof.id, prof.name, prof.agent_kind, prof.description, pm_ctx
+                    );
+                    let chars = body.chars().count();
+                    active_instructions.push(ContextSelectionItemDto {
+                        id: format!("agent_pm_ctx:{}", prof.id),
+                        category: "instructions".to_string(),
+                        title: format!("Agent Hall Guide: {}", prof.name),
+                        source: format!("agent_profile:{}", prof.id),
+                        chars,
+                        estimated_tokens: estimate_tokens(chars),
+                        selection_reason:
+                            "Agent Hall profile `pm_context` injected so PM knows when & how to invoke this agent"
+                                .to_string(),
+                        preview: Some(truncate_preview(pm_ctx, 200)),
+                        full_content: Some(body),
+                        origin_kind: Some("agent_profile".to_string()),
+                        origin_label: Some("Agent Hall Profile".to_string()),
+                        origin_location: Some(format!("Agent Hall -> {} (pm_context)", prof.id)),
+                        injection_channel: Some(
+                            "user_prompt (available Agent Hall specialists roster)".to_string(),
+                        ),
+                        source_node_id: Some("agent_hall".to_string()),
+                    });
+                }
+            }
+        } else if matches!(
+            canonical_role,
+            "specialist" | "human_trier" | "artifact_producer"
+        ) {
+            let wanted_kind = match canonical_role {
+                "human_trier" => AgentKind::HumanTrier,
+                "artifact_producer" => AgentKind::ArtifactProducer,
+                _ => AgentKind::Specialist,
+            };
+            let mut attached_pc_ids: BTreeSet<String> = BTreeSet::new();
+            for prof in &all_profiles {
+                if prof.agent_kind != wanted_kind {
+                    continue;
+                }
+                for pc in &prof.process_contexts {
+                    attached_pc_ids.insert(pc.clone());
+                }
+                let rendered_prompt = if wanted_kind == AgentKind::Specialist {
+                    format_specialist_base_system_prompt(prof)
+                } else {
+                    let mut out = format!(
+                        "Profile `{}` ({})\nDescription: {}\n",
+                        prof.id, prof.name, prof.description
+                    );
+                    if let Some(ref url) = prof.target_url {
+                        out.push_str(&format!("Default Target URL: {url}\n"));
+                    }
+                    if let Some(ref backing) = prof.backing_project_id {
+                        out.push_str(&format!("Backing Capability Repo: {backing}\n"));
+                    }
+                    out.push_str("\n## Profile Job Instructions\n");
+                    out.push_str(&prof.job_instructions);
+                    out
+                };
+                let chars = rendered_prompt.chars().count();
+                active_instructions.push(ContextSelectionItemDto {
+                    id: format!("agent_profile:{}", prof.id),
+                    category: "instructions".to_string(),
+                    title: format!(
+                        "Profile Prompt: {} ({})",
+                        prof.name,
+                        if prof.enabled { "enabled" } else { "disabled" }
+                    ),
+                    source: format!("agent_hall:{}", prof.id),
+                    chars,
+                    estimated_tokens: estimate_tokens(chars),
+                    selection_reason: format!(
+                        "Registered {:?} profile on Shared Agent Hall (scope: {})",
+                        prof.agent_kind,
+                        if prof.bound_projects.is_empty() {
+                            "all projects".to_string()
+                        } else {
+                            prof.bound_projects.join(", ")
+                        }
+                    ),
+                    preview: Some(truncate_preview(&prof.job_instructions, 220)),
+                    full_content: Some(rendered_prompt),
+                    origin_kind: Some("agent_profile".to_string()),
+                    origin_label: Some("Agent Hall Profile".to_string()),
+                    origin_location: Some(format!(
+                        "projects.db -> agent_profiles/{} (origin={:?})",
+                        prof.id, prof.origin
+                    )),
+                    injection_channel: Some(
+                        "system_prompt (profile job_instructions appended to base harness prompt)"
+                            .to_string(),
+                    ),
+                    source_node_id: Some("agent_hall".to_string()),
+                });
+            }
+            for spec in builtin_process_contexts() {
+                if attached_pc_ids.contains(spec.id) || canonical_role == "specialist" {
+                    let chars = spec.directive.chars().count();
+                    active_instructions.push(ContextSelectionItemDto {
+                        id: format!("process_ctx:{}", spec.id),
+                        category: "instructions".to_string(),
+                        title: format!("[Process Context] {}", spec.name),
+                        source: format!("anvil-tools/process_context::{}", spec.id),
+                        chars,
+                        estimated_tokens: estimate_tokens(chars),
+                        selection_reason: if attached_pc_ids.contains(spec.id) {
+                            format!(
+                                "Attached to active Agent Hall profile(s) — {}",
+                                spec.description
+                            )
+                        } else {
+                            format!(
+                                "Available built-in Process Context attachable to specialists — {}",
+                                spec.description
+                            )
+                        },
+                        preview: Some(truncate_preview(spec.directive, 200)),
+                        full_content: Some(spec.directive.to_string()),
+                        origin_kind: Some("process_context".to_string()),
+                        origin_label: Some("Built-in Process Context".to_string()),
+                        origin_location: Some(format!(
+                            "crates/anvil-tools/src/process_context.rs :: {}",
+                            spec.id
+                        )),
+                        injection_channel: Some(
+                            "system_prompt (process context directives_markdown)".to_string(),
+                        ),
+                        source_node_id: Some("contexts_hub".to_string()),
+                    });
+                }
+            }
+        }
+
+        // 3c. Application-level Composable Contexts (Laws / Guardrails / Guidance from Contexts Hub)
         let all_contexts = self
             .registry()
             .list_composable_contexts()
@@ -2186,7 +2571,15 @@ impl AnvilRuntime {
             .unwrap_or_default();
         let applies_composable_contexts = matches!(
             canonical_role,
-            "project_manager" | "builder" | "specialist" | "system_ops" | "readonly_pm" | "human_trier"
+            "project_manager"
+                | "builder"
+                | "builder_master"
+                | "specialist"
+                | "system_ops"
+                | "readonly_pm"
+                | "human_trier"
+                | "artifact_producer"
+                | "inbox_steward"
         );
         for ctx in &all_contexts {
             let chars = ctx.directive.chars().count();
@@ -2203,6 +2596,19 @@ impl AnvilRuntime {
                         ctx.scope, ctx.priority
                     ),
                     preview: Some(truncate_preview(&ctx.directive, 200)),
+                    full_content: Some(ctx.directive.clone()),
+                    origin_kind: Some("composable_context".to_string()),
+                    origin_label: Some("Laws & Contexts Hub".to_string()),
+                    origin_location: Some(format!(
+                        "Contexts Hub -> {} ({:?}, priority {})",
+                        ctx.id, ctx.kind, ctx.priority
+                    )),
+                    injection_channel: Some(if is_builder_role {
+                        builder_channel.to_string()
+                    } else {
+                        "system_prompt (appended composable context)".to_string()
+                    }),
+                    source_node_id: Some("contexts_hub".to_string()),
                 });
             } else {
                 let reason = if !applies_composable_contexts {
@@ -2229,6 +2635,235 @@ impl AnvilRuntime {
                     exclusion_reason: reason,
                 });
             }
+        }
+
+        // 3d. Live Operational Context Inputs injected per control-plane building
+        match canonical_role {
+            "categorizer" | "general_q" | "lookback" => {
+                if let Ok(global_ctx) = self.registry().global_context().await {
+                    let lines: Vec<String> = global_ctx
+                        .projects
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "- {} (`{}`): {}",
+                                p.project.name,
+                                p.project.id,
+                                truncate_preview(&p.project.summary, 110)
+                            )
+                        })
+                        .collect();
+                    let body = if lines.is_empty() {
+                        "(no tracked projects registered yet)".to_string()
+                    } else {
+                        lines.join("\n")
+                    };
+                    let chars = body.chars().count();
+                    active_instructions.push(ContextSelectionItemDto {
+                        id: "runtime:global_project_context".to_string(),
+                        category: "instructions".to_string(),
+                        title: format!(
+                            "Live GlobalProjectContext ({} projects)",
+                            global_ctx.projects.len()
+                        ),
+                        source: "anvil-projects/GlobalProjectContext".to_string(),
+                        chars,
+                        estimated_tokens: estimate_tokens(chars),
+                        selection_reason: format!(
+                            "Injected live into `{canonical_role}` so it knows every tracked project, summary, and active stack"
+                        ),
+                        preview: Some(truncate_preview(&body, 220)),
+                        full_content: Some(body),
+                        origin_kind: Some("cluster_state".to_string()),
+                        origin_label: Some("Global Project Directory".to_string()),
+                        origin_location: Some(
+                            "projects.db -> ProjectRegistry::global_context()".to_string(),
+                        ),
+                        injection_channel: Some("user_prompt (live GlobalProjectContext block)".to_string()),
+                        source_node_id: Some("global".to_string()),
+                    });
+                }
+            }
+            "system_ops" => {
+                let cluster = self.cluster_status().await;
+                let peer_lines: Vec<String> = cluster
+                    .peers
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "- {} ({}): role={:?}, online={}",
+                            p.label, p.node_id, p.role, p.online
+                        )
+                    })
+                    .collect();
+                let body = format!(
+                    "Self Node: {} ({})\nRole: {:?} (term {})\nPeers ({}):\n{}",
+                    cluster.self_node.label,
+                    cluster.self_node.node_id,
+                    cluster.role,
+                    cluster.term,
+                    cluster.peers.len(),
+                    if peer_lines.is_empty() {
+                        "(single-node mode)".to_string()
+                    } else {
+                        peer_lines.join("\n")
+                    }
+                );
+                let chars = body.chars().count();
+                active_instructions.push(ContextSelectionItemDto {
+                    id: "runtime:cluster_mesh_snapshot".to_string(),
+                    category: "instructions".to_string(),
+                    title: format!(
+                        "Live Cluster & Mesh State ({} peers)",
+                        cluster.peers.len()
+                    ),
+                    source: "anvil-runtime/cluster_status".to_string(),
+                    chars,
+                    estimated_tokens: estimate_tokens(chars),
+                    selection_reason:
+                        "Read dynamically by System Ops tools (inspect_cluster_nodes, quotas, host resources)"
+                            .to_string(),
+                    preview: Some(truncate_preview(&body, 220)),
+                    full_content: Some(body),
+                    origin_kind: Some("cluster_state".to_string()),
+                    origin_label: Some("Cluster Mesh".to_string()),
+                    origin_location: Some("AnvilRuntime::cluster_status()".to_string()),
+                    injection_channel: Some("tool responses (inspect_cluster_nodes / quotas)".to_string()),
+                    source_node_id: Some("cluster_mesh".to_string()),
+                });
+            }
+            "goal_director" | "quota_strategist" => {
+                let goals = self.list_global_goals().unwrap_or_default();
+                let goal_lines: Vec<String> = goals
+                    .iter()
+                    .map(|g| {
+                        format!(
+                            "- {} [{} · {:?} · p={} · {:?}]: {}",
+                            g.id,
+                            g.status.as_str(),
+                            g.kind,
+                            g.priority,
+                            g.autonomy,
+                            g.title
+                        )
+                    })
+                    .collect();
+                let body = if goal_lines.is_empty() {
+                    "(no global goals configured yet)".to_string()
+                } else {
+                    goal_lines.join("\n")
+                };
+                let chars = body.chars().count();
+                active_instructions.push(ContextSelectionItemDto {
+                    id: "runtime:global_goals_ledger".to_string(),
+                    category: "instructions".to_string(),
+                    title: format!("Active Global Goals Ledger ({} goals)", goals.len()),
+                    source: "daemon.db -> global_goals".to_string(),
+                    chars,
+                    estimated_tokens: estimate_tokens(chars),
+                    selection_reason:
+                        "Read on every sweep via `inspect_global_goals` to align work with studio objectives"
+                            .to_string(),
+                    preview: Some(truncate_preview(&body, 220)),
+                    full_content: Some(body),
+                    origin_kind: Some("stack_state".to_string()),
+                    origin_label: Some("Goal Director Ledger".to_string()),
+                    origin_location: Some("daemon.db -> global_goals".to_string()),
+                    injection_channel: Some("tool response (inspect_global_goals)".to_string()),
+                    source_node_id: Some("goal_director".to_string()),
+                });
+
+                if canonical_role == "quota_strategist" {
+                    let quotas = self.inspect_subscription_quotas(false).await;
+                    let analytics = self.daily_usage_analytics(7, Some(&quotas)).await;
+                    let lines: Vec<String> = analytics
+                        .pace_insights
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "- {} [{}]: rem={:.1}% | urgency={:.0}% ({}) | intensity={} | recent={:.2}%/h vs need={:.2}%/h",
+                                p.display_name,
+                                p.window_label,
+                                p.remaining_percent,
+                                p.urgency_score * 100.0,
+                                p.urgency_band,
+                                p.recommended_intensity,
+                                p.recent_burn_per_hour_percent.unwrap_or(0.0),
+                                p.required_burn_per_hour_percent.unwrap_or(0.0),
+                            )
+                        })
+                        .collect();
+                    let q_body = if lines.is_empty() {
+                        "(awaiting live quota telemetry samples)".to_string()
+                    } else {
+                        lines.join("\n")
+                    };
+                    let q_chars = q_body.chars().count();
+                    active_instructions.push(ContextSelectionItemDto {
+                        id: "runtime:quota_velocity_telemetry".to_string(),
+                        category: "instructions".to_string(),
+                        title: format!(
+                            "Live Subscription Quotas & 3h Velocity ({} windows)",
+                            analytics.pace_insights.len()
+                        ),
+                        source: "daemon.db -> quota_usage_samples".to_string(),
+                        chars: q_chars,
+                        estimated_tokens: estimate_tokens(q_chars),
+                        selection_reason:
+                            "Closed-loop short-horizon burn telemetry read via `inspect_quota_pacing` on every sweep"
+                                .to_string(),
+                        preview: Some(truncate_preview(&q_body, 220)),
+                        full_content: Some(q_body),
+                        origin_kind: Some("cluster_state".to_string()),
+                        origin_label: Some("Live Quota Telemetry".to_string()),
+                        origin_location: Some(
+                            "daemon.db -> quota_usage_samples + live provider probes".to_string(),
+                        ),
+                        injection_channel: Some(
+                            "tool response (inspect_quota_pacing)".to_string(),
+                        ),
+                        source_node_id: Some("cluster_mesh".to_string()),
+                    });
+                }
+            }
+            "inbox_steward" => {
+                if let Ok(inbox) = self.get_execution_inbox().await {
+                    let lines: Vec<String> = inbox
+                        .entries
+                        .iter()
+                        .take(15)
+                        .map(|e| format!("- [{}] {:?}: {}", e.id, e.category, e.title))
+                        .collect();
+                    let body = if lines.is_empty() {
+                        "(Execution Inbox is currently clean — 0 open entries)".to_string()
+                    } else {
+                        lines.join("\n")
+                    };
+                    let chars = body.chars().count();
+                    active_instructions.push(ContextSelectionItemDto {
+                        id: "runtime:execution_inbox_snapshot".to_string(),
+                        category: "instructions".to_string(),
+                        title: format!(
+                            "Open Execution Inbox Snapshot ({} entries)",
+                            inbox.entries.len()
+                        ),
+                        source: "anvil-runtime/get_execution_inbox".to_string(),
+                        chars,
+                        estimated_tokens: estimate_tokens(chars),
+                        selection_reason:
+                            "Live attention queue supplied to Inbox Steward during curation passes"
+                                .to_string(),
+                        preview: Some(truncate_preview(&body, 220)),
+                        full_content: Some(body),
+                        origin_kind: Some("stack_state".to_string()),
+                        origin_label: Some("Execution Inbox State".to_string()),
+                        origin_location: Some("AnvilRuntime::get_execution_inbox()".to_string()),
+                        injection_channel: Some("user_prompt (curation snapshot)".to_string()),
+                        source_node_id: Some("inbox_steward".to_string()),
+                    });
+                }
+            }
+            _ => {}
         }
 
         // Project root instructions (CLAUDE.md / AGENTS.md) — only Builders inject repository root markdown!
@@ -2288,12 +2923,18 @@ impl AnvilRuntime {
                             context_policy
                         ),
                         preview: Some(truncate_preview(&root_md, 200)),
+                        full_content: Some(root_md),
+                        origin_kind: Some("repo_file".to_string()),
+                        origin_label: Some("Repository Root".to_string()),
+                        origin_location: Some(format!("{}/AGENTS.md | CLAUDE.md", binding.path)),
+                        injection_channel: Some(builder_channel.to_string()),
+                        source_node_id: pid_opt.as_ref().map(|p| format!("fs:{p}")),
                     });
                 }
             }
         }
 
-        // 4. Skills (role-accurate: only Builder and Specialist inject skills; size from actual SKILL.md when present)
+        // 4. Skills (role-accurate: only Builder and Specialist inject skills; load actual SKILL.md when present)
         let workspace_path = project
             .as_ref()
             .and_then(|p| p.properties.git_repo.as_acquired())
@@ -2305,19 +2946,18 @@ impl AnvilRuntime {
             .iter()
             .map(|s| s.to_ascii_lowercase())
             .collect();
-        let skill_body_chars = |path: &str, desc: &str| -> usize {
-            std::fs::read_to_string(path)
-                .map(|s| s.chars().count())
-                .unwrap_or_else(|_| desc.chars().count().max(120))
+        let read_skill_body = |path: &str, desc: &str| -> String {
+            std::fs::read_to_string(path).unwrap_or_else(|_| desc.to_string())
         };
         if role_injects_skills {
             for skill in &bundle_skill_names {
                 let matching = available_skills
                     .iter()
                     .find(|a| a.name.eq_ignore_ascii_case(skill));
-                let chars = matching
-                    .map(|m| skill_body_chars(&m.path, &m.description))
-                    .unwrap_or(160);
+                let body = matching
+                    .map(|m| read_skill_body(&m.path, &m.description))
+                    .unwrap_or_default();
+                let chars = body.chars().count().max(160);
                 selected_skills.push(ContextSelectionItemDto {
                     id: format!("skill:{skill}"),
                     category: "skills".to_string(),
@@ -2331,11 +2971,28 @@ impl AnvilRuntime {
                         "Explicitly attached via project default_skills or active ComposableContext"
                             .to_string(),
                     preview: matching.map(|m| m.description.clone()),
+                    full_content: (!body.trim().is_empty()).then_some(body),
+                    origin_kind: Some("skill".to_string()),
+                    origin_label: Some("Composed Skill".to_string()),
+                    origin_location: Some(
+                        matching
+                            .map(|m| m.path.clone())
+                            .unwrap_or_else(|| format!("skill:{skill}")),
+                    ),
+                    injection_channel: Some(if is_builder_role {
+                        builder_channel.to_string()
+                    } else {
+                        "system_prompt (specialist composed skills_md)".to_string()
+                    }),
+                    source_node_id: Some("contexts_hub".to_string()),
                 });
             }
             for avail in available_skills.iter().take(24) {
                 if !selected_skill_set.contains(&avail.name.to_ascii_lowercase()) {
-                    let chars = skill_body_chars(&avail.path, &avail.description);
+                    let chars = read_skill_body(&avail.path, &avail.description)
+                        .chars()
+                        .count()
+                        .max(120);
                     let reason = match context_policy {
                         ContextPolicy::HostDefault => format!(
                             "Not explicitly attached to stack-contract (available via host skill discovery under ContextPolicy::HostDefault)"
@@ -2362,7 +3019,7 @@ impl AnvilRuntime {
                     .iter()
                     .find(|a| a.name.eq_ignore_ascii_case(skill));
                 let chars = matching
-                    .map(|m| skill_body_chars(&m.path, &m.description))
+                    .map(|m| read_skill_body(&m.path, &m.description).chars().count().max(120))
                     .unwrap_or(120);
                 excluded_context.push(ContextExclusionItemDto {
                     id: format!("skill:{skill}"),
@@ -2413,6 +3070,17 @@ impl AnvilRuntime {
                             "Inside active {role_chat_tail_window}-message conversation tail window for `{canonical_role}`"
                         ),
                         preview: Some(truncate_preview(&msg.content, 160)),
+                        full_content: Some(msg.content.clone()),
+                        origin_kind: Some("conversation_tail".to_string()),
+                        origin_label: Some("Chat History Tail".to_string()),
+                        origin_location: Some(format!(
+                            "messages.db -> chat/{} (seq #{})",
+                            msg.destination, msg.seq
+                        )),
+                        injection_channel: Some(format!(
+                            "user_prompt (recent {role_chat_tail_window}-message history tail)"
+                        )),
+                        source_node_id: Some("history".to_string()),
                     });
                 } else {
                     excluded_context.push(ContextExclusionItemDto {
@@ -2452,22 +3120,21 @@ impl AnvilRuntime {
             + instructions_tokens
             + conversations_tokens;
 
-        let composed_prompt_preview = if let (Some(pid), "builder") =
-            (pid_opt.as_ref(), canonical_role)
-        {
-            let h_kind = harness
-                .and_then(HarnessKind::parse_loose)
-                .or_else(|| project.as_ref().map(|p| p.properties.preferred_harness))
-                .unwrap_or_default();
-            build_stack_contract_markdown_for_harness(&self.registry(), pid, h_kind).await
+        let composed_prompt_preview = if let Some(ref contract) = live_builder_contract {
+            contract.clone()
         } else {
             let mut preview_sections = Vec::new();
-            preview_sections.push(format!("### System Prompt ({canonical_role})\n{builtin_preview}"));
-            if !bundle.prompt_markdown.trim().is_empty() {
-                preview_sections.push(format!(
-                    "### Composable Contexts\n{}",
-                    truncate_preview(&bundle.prompt_markdown, 1200)
-                ));
+            for inst in &active_instructions {
+                if let Some(ref full) = inst.full_content {
+                    let origin = inst
+                        .origin_location
+                        .as_deref()
+                        .unwrap_or(inst.source.as_str());
+                    preview_sections.push(format!(
+                        "### {} [{}]\n{}",
+                        inst.title, origin, full
+                    ));
+                }
             }
             if !included_kb_docs.is_empty() {
                 let kb_lines = included_kb_docs
@@ -2522,6 +3189,83 @@ impl AnvilRuntime {
             stable_prefix_estimated_tokens: instructions_tokens,
             tool_schema_estimated_tokens: 0,
             composed_prompt_preview,
+            generated_at: Utc::now(),
+        })
+    }
+
+    /// Return the complete, zero-omission verbatim catalog of every built-in system prompt,
+    /// sub-agent prompt, builder contract wrapper, built-in Process Context, and live Agent Hall
+    /// profile instruction registered across Anvil Agents.
+    pub async fn list_system_prompts(&self) -> Result<SystemPromptCatalogDto> {
+        let mut entries = all_builtin_system_prompts();
+
+        // Append all built-in Process Context directives (`crates/anvil-tools/src/process_context.rs`).
+        for spec in builtin_process_contexts() {
+            let chars = spec.directive.chars().count();
+            entries.push(SystemPromptCatalogEntryDto {
+                id: format!("process_context:{}", spec.id),
+                building_id: "contexts_hub".to_string(),
+                building_label: "Contexts Hub · Process Context".to_string(),
+                role_id: "specialist".to_string(),
+                title: format!("Process Context: {}", spec.name),
+                category: "process_context".to_string(),
+                source_crate: "anvil-tools".to_string(),
+                source_file: "crates/anvil-tools/src/process_context.rs".to_string(),
+                source_symbol: format!("BUILTIN_PROCESS_CONTEXTS[{}]", spec.id),
+                injection_channel: "system_prompt (appended process context directives)".to_string(),
+                summary: spec.description.to_string(),
+                prompt_text: spec.directive.to_string(),
+                chars,
+                estimated_tokens: estimate_tokens(chars),
+            });
+        }
+
+        // Append every registered Agent Hall profile's exact job_instructions (so custom / PM-created
+        // specialists, Human Triers, and Artifact Producers are also 100% visible!).
+        if let Ok(profiles) = self.registry().list_all_agent_profiles().await {
+            for prof in profiles {
+                let role_id = match prof.agent_kind {
+                    AgentKind::HumanTrier => "human_trier",
+                    AgentKind::ArtifactProducer => "artifact_producer",
+                    AgentKind::Specialist => "specialist",
+                };
+                let building_id = match prof.agent_kind {
+                    AgentKind::HumanTrier => "human_trier",
+                    _ => "agent_hall",
+                };
+                let text = if prof.agent_kind == AgentKind::Specialist {
+                    format_specialist_base_system_prompt(&prof)
+                } else {
+                    prof.job_instructions.clone()
+                };
+                let chars = text.chars().count();
+                entries.push(SystemPromptCatalogEntryDto {
+                    id: format!("agent_profile:{}", prof.id),
+                    building_id: building_id.to_string(),
+                    building_label: format!("Agent Hall · {}", prof.name),
+                    role_id: role_id.to_string(),
+                    title: format!("Agent Profile: {} ({:?})", prof.name, prof.agent_kind),
+                    category: "agent_profile_prompt".to_string(),
+                    source_crate: "projects.db".to_string(),
+                    source_file: format!("projects.db -> agent_profiles/{}", prof.id),
+                    source_symbol: format!("AgentProfile::{}::job_instructions", prof.id),
+                    injection_channel: "system_prompt (Agent Hall profile invocation)".to_string(),
+                    summary: prof.description.clone(),
+                    prompt_text: text,
+                    chars,
+                    estimated_tokens: estimate_tokens(chars),
+                });
+            }
+        }
+
+        let total_prompts = entries.len();
+        let total_chars: usize = entries.iter().map(|e| e.chars).sum();
+        let total_estimated_tokens: u64 = entries.iter().map(|e| e.estimated_tokens).sum();
+        Ok(SystemPromptCatalogDto {
+            entries,
+            total_prompts,
+            total_chars,
+            total_estimated_tokens,
             generated_at: Utc::now(),
         })
     }
@@ -7594,12 +8338,17 @@ fn parse_building_dimensions(building_id: &str) -> (Option<String>, Option<Strin
     }
     match building_id {
         "lane_ops" | "system_ops" => (None, None, "system_ops".to_string()),
+        "browser_ops" => (None, None, "browser_ops".to_string()),
         "belt" | "categorizer" => (None, None, "categorizer".to_string()),
+        "discovery" => (None, None, "discovery".to_string()),
         "lane_q" | "general_q" => (None, None, "general_q".to_string()),
+        "project_question" => (None, None, "project_question".to_string()),
         "lane_unsure" | "lookback" => (None, None, "lookback".to_string()),
         "goal_director" => (None, None, "goal_director".to_string()),
         "quota_strategist" => (None, None, "quota_strategist".to_string()),
         "human_trier" => (None, None, "human_trier".to_string()),
+        "artifact_producer" => (None, None, "artifact_producer".to_string()),
+        "readonly_pm" => (None, None, "readonly_pm".to_string()),
         "inbox_steward" | "inbox_curator" => (None, None, "inbox_steward".to_string()),
         "outbound_bus" | "outbound_composer" => (None, None, "outbound_composer".to_string()),
         "agent_hall" => (None, None, "specialist".to_string()),
@@ -7607,93 +8356,380 @@ fn parse_building_dimensions(building_id: &str) -> (Option<String>, Option<Strin
     }
 }
 
-fn builtin_prompt_metadata(role: &str) -> (&'static str, &'static str, &'static str, usize) {
-    match role {
-        "project_manager" => (
-            "Built-in Project Manager system prompt",
-            "anvil-project-manager/core",
-            "Coordinates Outside Stack work items, property stewardship, scoped StackLeases, and coding builder delegation without editing repo files directly.",
-            anvil_project_manager::PROJECT_FLOOR_SYSTEM_PROMPT_CHARS,
-        ),
-        "builder" => (
-            "Built-in Coding Builder stack-contract prompt",
-            "anvil-project-manager/stack-contract",
-            "Receives stack-contract.md, active/queued work items, owned_paths scope, and project KB to execute code changes inside the assigned workspace.",
-            1850,
-        ),
-        "specialist" => (
-            "Built-in Read-Only Specialist Agent prompt",
-            "anvil-runtime/specialist",
-            "Runs read-only audits, verification, or spec checks against a target project and delivers structured findings to the Project Manager Docking Pad.",
-            2100,
-        ),
-        "system_ops" => (
-            "Built-in System Ops & Cluster Gate prompt",
-            "anvil-runtime/system_ops",
-            "Manages cluster nodes, peer mesh, toolchains, resource diagnostics, and host-level ops code execution across Ubuntu, Arch, and Mac peers.",
-            2400,
-        ),
-        "readonly_pm" => (
-            "Built-in Read-Only PM Confer prompt",
-            "anvil-project-manager/readonly_pm",
-            "Non-blocking side consultation answering specialist questions using project plinth, stack snapshot, and KB without mutating state.",
-            1600,
-        ),
-        "human_trier" => (
-            "Built-in Human Trier QA Harness prompt",
-            "anvil-runtime/human_trier",
-            "Black-box human-like QA tester using live browser/CLI observation, screenshots, console/network checks, and feedback packets back to PM.",
-            2600,
-        ),
-        "categorizer" => (
-            "Built-in Cutter & Categorizer schema prompt",
-            "anvil-categorizer/prompt",
-            "Segments incoming chat bursts into atomic typed clauses (`intent`, `subject`, `confidence`, `reasoning`) validated against `anvil_cut_burst` JSON schema.",
-            2900,
-        ),
-        "general_q" => (
-            "Built-in General Q Responder prompt",
-            "anvil-categorizer/responder",
-            "Answers general questions and cross-project architectural queries using GlobalProjectContext and recent chat tail without touching stacks.",
-            1400,
-        ),
-        "lookback" => (
-            "Built-in Deep Lookback & Clarifier prompt",
-            "anvil-categorizer/responder",
-            "Resolves ambiguous references across deep chat history or formulates crisp clarification questions when intent/target is unclear.",
-            1550,
-        ),
-        "goal_director" => (
-            "Built-in Goal Director prompt",
-            "anvil-runtime/goal_director",
-            "Stewards studio-wide Global Goals (finite milestones and ongoing evergreen initiatives).",
-            1800,
-        ),
-        "quota_strategist" => (
-            "Built-in Quota Strategist Autopilot prompt",
-            "anvil-runtime/quota_strategist",
-            "Dedicated weekly quota maximization brain: evaluates reset-ratio cram vs steady-daily pacing curves, per-project absorption tiers, soft priority shares, and dispatches QA passes, research specialists, and plain-English PM review briefs.",
-            2800,
-        ),
-        "outbound_composer" => (
-            "Built-in Outbound Chat Bus Composer prompt",
-            "anvil-categorizer/outbound",
-            "Coalesces verified structured facts, receipts, blockers, and questions into grounded user-facing chat messages with strict anchor verification.",
-            1950,
-        ),
-        "inbox_steward" => (
-            "Built-in Inbox Steward AI Curator prompt",
-            "anvil-runtime/inbox_steward",
-            "Event-driven attention curator that collapses semantic duplicate prompts, auto-resolves sibling questions after operator answers, bundles repetitive reviews/failures, and enforces operator Inbox Laws.",
-            2100,
-        ),
-        _ => (
-            "Built-in system prompt",
-            "anvil-runtime/builtin",
-            "Core Anvil role instructions.",
-            1600,
-        ),
+fn make_catalog_entry(
+    id: &str,
+    building_id: &str,
+    building_label: &str,
+    role_id: &str,
+    title: &str,
+    category: &str,
+    source_crate: &str,
+    source_file: &str,
+    source_symbol: &str,
+    injection_channel: &str,
+    summary: &str,
+    prompt_text: impl Into<String>,
+) -> SystemPromptCatalogEntryDto {
+    let prompt_text = prompt_text.into();
+    let chars = prompt_text.chars().count();
+    SystemPromptCatalogEntryDto {
+        id: id.to_string(),
+        building_id: building_id.to_string(),
+        building_label: building_label.to_string(),
+        role_id: role_id.to_string(),
+        title: title.to_string(),
+        category: category.to_string(),
+        source_crate: source_crate.to_string(),
+        source_file: source_file.to_string(),
+        source_symbol: source_symbol.to_string(),
+        injection_channel: injection_channel.to_string(),
+        summary: summary.to_string(),
+        prompt_text,
+        chars,
+        estimated_tokens: estimate_tokens(chars),
     }
+}
+
+/// Complete canonical registry of EVERY built-in system prompt, companion sub-agent prompt, and
+/// harness contract template in Anvil Agents — sourced verbatim from the exact Rust constants used
+/// at runtime so zero drift and zero hidden system prompts are possible.
+pub(crate) fn all_builtin_system_prompts() -> Vec<SystemPromptCatalogEntryDto> {
+    let default_master_spec = MasterHarnessSpec::parse_or_default(DEFAULT_MASTER_PAIR_SPEC);
+    let (master_ref_md, sub_ref_md) =
+        split_master_and_subordinate_contract("# Project Stack Contract (Reference)", &default_master_spec);
+
+    vec![
+        make_catalog_entry(
+            "categorizer",
+            "belt",
+            "Categorizer (Belt)",
+            "categorizer",
+            "Cutter & Categorizer System Prompt",
+            "core_system_prompt",
+            "anvil-categorizer",
+            "crates/anvil-categorizer/src/prompt.rs",
+            "CATEGORIZER_SYSTEM_PROMPT",
+            "system_prompt (core prefix + strict anvil_cut_burst JSON schema)",
+            "Segments incoming user chat bursts into typed atomic clauses for deterministic routing.",
+            CATEGORIZER_SYSTEM_PROMPT,
+        ),
+        make_catalog_entry(
+            "discovery",
+            "belt",
+            "Categorizer (Belt) · Project Discovery Sub-Harness",
+            "discovery",
+            "Read-Only Project Discovery System Prompt",
+            "sub_agent_prompt",
+            "anvil-categorizer",
+            "crates/anvil-categorizer/src/discovery/harness_discoverer.rs",
+            "DISCOVERY_SYSTEM_PROMPT",
+            "system_prompt (read-only discovery sub-harness)",
+            "Locates candidate local project folders read-only via ls/find/grep/inspect_candidate without auto-adopting.",
+            DISCOVERY_SYSTEM_PROMPT,
+        ),
+        make_catalog_entry(
+            "general_q",
+            "lane_q",
+            "General Q AI",
+            "general_q",
+            "General Q&A Responder System Prompt",
+            "core_system_prompt",
+            "anvil-categorizer",
+            "crates/anvil-categorizer/src/responder.rs",
+            "GENERAL_ANSWER_PROMPT",
+            "system_prompt (core prefix)",
+            "Answers general conceptual questions and cross-project status queries from GlobalProjectContext and archived chats.",
+            GENERAL_ANSWER_PROMPT,
+        ),
+        make_catalog_entry(
+            "project_question",
+            "lane_q",
+            "General Q AI · Project Non-Mutating Q&A",
+            "project_question",
+            "Project Question Responder System Prompt",
+            "sub_agent_prompt",
+            "anvil-categorizer",
+            "crates/anvil-categorizer/src/responder.rs",
+            "PROJECT_QUESTION_PROMPT",
+            "system_prompt (project-scoped non-mutating Q&A)",
+            "Answers read-only project questions strictly from project summary, stack, and local KB without hallucinating code.",
+            PROJECT_QUESTION_PROMPT,
+        ),
+        make_catalog_entry(
+            "lookback",
+            "lane_unsure",
+            "Lookback ? Clarify",
+            "lookback",
+            "Clarification & Deep Lookback System Prompt",
+            "core_system_prompt",
+            "anvil-categorizer",
+            "crates/anvil-categorizer/src/responder.rs",
+            "CLARIFY_PROMPT",
+            "system_prompt (core prefix + optional structured choice JSON)",
+            "Formulates crisp plain-text or interactive choice-card clarifications before mutating any project state.",
+            CLARIFY_PROMPT,
+        ),
+        make_catalog_entry(
+            "outbound_composer",
+            "outbound_bus",
+            "Outbound Bus Composer",
+            "outbound_composer",
+            "Outbound Chat Bus Composer System Prompt",
+            "core_system_prompt",
+            "anvil-categorizer",
+            "crates/anvil-categorizer/src/outbound.rs",
+            "OUTBOUND_COMPOSER_PROMPT",
+            "system_prompt (strict grounded outbound batch composer)",
+            "Coalesces verified structured facts, receipts, blockers, and questions into grounded chat updates.",
+            OUTBOUND_COMPOSER_PROMPT,
+        ),
+        make_catalog_entry(
+            "project_manager",
+            "project:*",
+            "Project Manager (Floor Agent)",
+            "project_manager",
+            "Project Manager System Prompt",
+            "core_system_prompt",
+            "anvil-project-manager",
+            "crates/anvil-project-manager/src/manager.rs",
+            "PROJECT_FLOOR_SYSTEM_PROMPT",
+            "system_prompt (stable KV-cacheable core prefix + Composable Contexts)",
+            "Coordinates Outside Stack work items, scoped StackLeases, KB stewardship, and builder delegation without editing repo files directly.",
+            PROJECT_FLOOR_SYSTEM_PROMPT,
+        ),
+        make_catalog_entry(
+            "readonly_pm",
+            "project:*",
+            "Project Manager · Read-Only Side-Thread",
+            "readonly_pm",
+            "Read-Only Project Manager Confer System Prompt",
+            "sub_agent_prompt",
+            "anvil-project-manager",
+            "crates/anvil-project-manager/src/process_context.rs",
+            "READONLY_PM_SYSTEM_PROMPT",
+            "system_prompt (non-blocking read-only side consultation + Composable Contexts)",
+            "Answers specialist agent confer questions using project plinth, stack snapshot, and read-only KB/diff tools without blocking builders.",
+            READONLY_PM_SYSTEM_PROMPT,
+        ),
+        make_catalog_entry(
+            "builder_stack_contract",
+            "builder:*",
+            "Coding Builder Bay",
+            "builder",
+            "Coding Builder Stack Contract (`stack-contract.md`)",
+            "harness_contract",
+            "anvil-project-manager",
+            "crates/anvil-project-manager/src/manager.rs",
+            "build_stack_contract_markdown_for_harness",
+            "stack-contract.md (per-harness isolated injection: developerInstructions / --append-system-prompt / before_agent_start)",
+            "Dynamically assembled per-project contract carrying lease owned_paths, active/queued work items, Composable Contexts, selected skills, repo AGENTS.md, and KB.",
+            "# Coding Builder Stack Contract (`stack-contract.md`)\n\nSelect a tracked project in the Project selector to inspect the exact live rendered `stack-contract.md` injected into its coding builder (`pi`, `codex`, `claude`, `agy`, or `master`).\n\nEvery builder contract is deterministically assembled by `build_stack_contract_markdown_for_harness` from:\n1. Project identity, workspace binding, lease `owned_paths`, and active/queued stack items\n2. Active `Builder`-scoped Composable Contexts (Guardrails, Laws, Guidance)\n3. Attached Skills (`SKILL.md`)\n4. Repository root `AGENTS.md` / `CLAUDE.md` (when ContextPolicy allows)\n5. Prioritized Project Knowledge Base documents",
+        ),
+        make_catalog_entry(
+            "builder_master_bridge",
+            "builder:*",
+            "Coding Builder Bay · Master Supervisor (`anvil-drive`)",
+            "builder_master",
+            "Master Paired Builder Supervisor Protocol (`anvil-drive`)",
+            "harness_contract",
+            "anvil-workers",
+            "crates/anvil-workers/src/master_local.rs",
+            "split_master_and_subordinate_contract (master_contract)",
+            "Master harness stack-contract.md (appended anvil-drive bridge + access mode rule)",
+            "Supervises a managed subordinate coding harness over the authenticated Unix-socket `anvil-drive` bridge.",
+            master_ref_md,
+        ),
+        make_catalog_entry(
+            "builder_subordinate_bridge",
+            "builder:*",
+            "Coding Builder Bay · Managed Subordinate",
+            "builder_master",
+            "Subordinate Coding Builder Execution Role",
+            "harness_contract",
+            "anvil-workers",
+            "crates/anvil-workers/src/master_local.rs",
+            "split_master_and_subordinate_contract (subordinate_contract)",
+            "Subordinate harness stack-contract.md (Master-only sections stripped)",
+            "Clean execution role appended to a paired subordinate harness driven by a Master supervisor.",
+            sub_ref_md,
+        ),
+        make_catalog_entry(
+            "specialist",
+            "agent_hall",
+            "Shared Agent Hall · Specialist Agent",
+            "specialist",
+            "Floor Specialist Agent Core System Prompt Template",
+            "core_system_prompt",
+            "anvil-project-manager",
+            "crates/anvil-project-manager/src/specialist.rs",
+            "SPECIALIST_BASE_SYSTEM_PROMPT_TEMPLATE",
+            "system_prompt (populated per AgentProfile + skills + Process Contexts)",
+            "Isolated hub-and-spoke read-only specialist harness reporting structured findings and work proposals back to the Project Manager.",
+            SPECIALIST_BASE_SYSTEM_PROMPT_TEMPLATE,
+        ),
+        make_catalog_entry(
+            "specialist_web_rules",
+            "agent_hall",
+            "Shared Agent Hall · Web Research Rules",
+            "specialist",
+            "Specialist Web & Browser Research Evidence Rules",
+            "sub_agent_prompt",
+            "anvil-project-manager",
+            "crates/anvil-project-manager/src/specialist.rs",
+            "SPECIALIST_WEB_RESEARCH_RULES",
+            "system_prompt (appended whenever web_search / web_fetch / browser tools are enabled)",
+            "Enforces top-down registry prioritization, duplicate-avoidance, primary URL citation, and strict factual grounding.",
+            SPECIALIST_WEB_RESEARCH_RULES,
+        ),
+        make_catalog_entry(
+            "specialist_browseros_rules",
+            "agent_hall",
+            "Shared Agent Hall · BrowserOS neo Etiquette",
+            "specialist",
+            "Specialist BrowserOS neo MCP Rules",
+            "sub_agent_prompt",
+            "anvil-project-manager",
+            "crates/anvil-project-manager/src/specialist.rs",
+            "SPECIALIST_BROWSEROS_RULES",
+            "system_prompt (appended whenever live BrowserOS neo MCP tools attach)",
+            "Guides session naming, isolated tabs, anti-bot/CAPTCHA refusal, and credential safety on live browser research.",
+            SPECIALIST_BROWSEROS_RULES,
+        ),
+        make_catalog_entry(
+            "human_trier",
+            "human_trier",
+            "Human Trier (Agent Hall)",
+            "human_trier",
+            "Human Trier Black-Box QA System Prompt",
+            "core_system_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/human_trier.rs",
+            "HUMAN_TRIER_SYSTEM_PROMPT",
+            "system_prompt (core prefix + Composable Contexts + profile job_instructions)",
+            "Authentic black-box human software tester driving live UIs/CLIs, recording visual/UX observations, and docking feedback at PM.",
+            crate::human_trier::HUMAN_TRIER_SYSTEM_PROMPT,
+        ),
+        make_catalog_entry(
+            "artifact_producer",
+            "agent_hall",
+            "Shared Agent Hall · Artifact Producer",
+            "artifact_producer",
+            "Repo-Backed Artifact Producer System Prompt",
+            "core_system_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/artifact_producer.rs",
+            "ARTIFACT_PRODUCER_SYSTEM_PROMPT",
+            "system_prompt (core prefix + Composable Contexts + backing repo KB)",
+            "Produces visually verified videos, motion demos, diagrams, and screenshots using a backing capability repo read-only against client repos.",
+            crate::artifact_producer::ARTIFACT_PRODUCER_SYSTEM_PROMPT,
+        ),
+        make_catalog_entry(
+            "system_ops",
+            "lane_ops",
+            "System Ops & Cluster Gate",
+            "system_ops",
+            "System Ops & Cluster Gate System Prompt",
+            "core_system_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/system_ops.rs",
+            "SYSTEM_OPS_SYSTEM_PROMPT",
+            "system_prompt (core prefix + SystemOps Composable Contexts)",
+            "Manages cluster nodes, peer mesh, quotas, host diagnostics, Composable Contexts, Global Scheduler, and browser handoffs.",
+            crate::system_ops::SYSTEM_OPS_SYSTEM_PROMPT,
+        ),
+        make_catalog_entry(
+            "browser_ops",
+            "lane_ops",
+            "System Ops · Browser / CUA Sub-Agent",
+            "browser_ops",
+            "Computer-Use & Browser Sub-Agent System Prompt",
+            "sub_agent_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/system_ops.rs",
+            "BROWSER_SUBAGENT_SYSTEM_PROMPT_TEMPLATE",
+            "system_prompt (ephemeral browser/CUA sub-agent spawned by System Ops)",
+            "Executes browser/desktop ops tasks with strict anti-CAPTCHA safety and immediate Live Browser Handoff on login/MFA walls.",
+            crate::system_ops::BROWSER_SUBAGENT_SYSTEM_PROMPT_TEMPLATE,
+        ),
+        make_catalog_entry(
+            "goal_director",
+            "goal_director",
+            "Goal Director AI",
+            "goal_director",
+            "Goal Director System Prompt",
+            "core_system_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/goal_director.rs",
+            "GOAL_DIRECTOR_SYSTEM_PROMPT",
+            "system_prompt (core prefix)",
+            "Stewards studio-wide Global Goals (finite milestones and ongoing evergreen initiatives) above individual project stacks.",
+            crate::goal_director::GOAL_DIRECTOR_SYSTEM_PROMPT,
+        ),
+        make_catalog_entry(
+            "quota_strategist",
+            "quota_strategist",
+            "Quota Strategist AI",
+            "quota_strategist",
+            "Quota Strategist Autopilot System Prompt",
+            "core_system_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/quota_strategist.rs",
+            "QUOTA_STRATEGIST_SYSTEM_PROMPT",
+            "system_prompt (core prefix)",
+            "Closed-loop weekly quota burn-rate controller steering target-landing intensity, model escalation, QA passes, specialists, and PM review briefs.",
+            crate::quota_strategist::QUOTA_STRATEGIST_SYSTEM_PROMPT,
+        ),
+        make_catalog_entry(
+            "inbox_steward",
+            "inbox_steward",
+            "Inbox Steward AI",
+            "inbox_steward",
+            "Inbox Steward AI Curator System Prompt",
+            "core_system_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/inbox_steward.rs",
+            "INBOX_STEWARD_SYSTEM_PROMPT",
+            "system_prompt (core prefix + Inbox Laws Composable Contexts)",
+            "Event-driven attention curator collapsing duplicate prompts, auto-resolving sibling questions, bundling repetitive items, and enforcing Inbox Laws.",
+            crate::inbox_steward::INBOX_STEWARD_SYSTEM_PROMPT,
+        ),
+    ]
+}
+
+fn builtin_prompts_for_role(
+    canonical_role: &str,
+    _harness_kind: HarnessKind,
+) -> Vec<SystemPromptCatalogEntryDto> {
+    let all = all_builtin_system_prompts();
+    let wanted_ids: &[&str] = match canonical_role {
+        "categorizer" => &["categorizer", "discovery"],
+        "discovery" => &["discovery"],
+        "general_q" => &["general_q", "project_question"],
+        "project_question" => &["project_question"],
+        "lookback" => &["lookback"],
+        "outbound_composer" => &["outbound_composer"],
+        "project_manager" => &["project_manager", "readonly_pm"],
+        "readonly_pm" => &["readonly_pm"],
+        "builder" => &["builder_stack_contract"],
+        "builder_master" => &["builder_stack_contract"],
+        "specialist" => &[
+            "specialist",
+            "specialist_web_rules",
+            "specialist_browseros_rules",
+        ],
+        "human_trier" => &["human_trier"],
+        "artifact_producer" => &["artifact_producer"],
+        "system_ops" => &["system_ops", "browser_ops"],
+        "browser_ops" => &["browser_ops"],
+        "goal_director" => &["goal_director"],
+        "quota_strategist" => &["quota_strategist"],
+        "inbox_steward" => &["inbox_steward"],
+        _ => &["project_manager"],
+    };
+    wanted_ids
+        .iter()
+        .filter_map(|id| all.iter().find(|e| e.id == *id).cloned())
+        .collect()
 }
 
 fn tool_name_to_db_mutation(tool_name: &str) -> Option<(&'static str, &'static str)> {
@@ -7922,6 +8958,12 @@ fn friendly_building_label(building_id: &str) -> String {
         "lane_q" => "General Q AI".to_string(),
         "lane_unsure" => "? Lookback AI".to_string(),
         "lane_ops" => "System Ops & Cluster Gate".to_string(),
+        "browser_ops" => "System Ops · Browser/CUA Sub-Agent".to_string(),
+        "discovery" => "Project Discovery Sub-Harness".to_string(),
+        "project_question" => "Project Non-Mutating Q&A".to_string(),
+        "artifact_producer" => "Artifact Producer (Agent Hall)".to_string(),
+        "inbox_steward" => "Inbox Steward AI".to_string(),
+        "readonly_pm" => "Read-Only PM Side-Thread".to_string(),
         "cluster_mesh" => "Cluster Mesh Pad".to_string(),
         "contexts_hub" => "Composable Contexts & Laws Deck".to_string(),
         other => other.to_string(),
@@ -8021,4 +9063,95 @@ fn compute_availability(
         }
     };
     (clamped, label)
+}
+
+#[cfg(test)]
+mod prompt_transparency_tests {
+    use super::*;
+
+    #[test]
+    fn every_system_prompt_in_application_is_exposed_verbatim_with_exact_provenance() {
+        let entries = all_builtin_system_prompts();
+        let expected_ids = [
+            "categorizer",
+            "discovery",
+            "general_q",
+            "project_question",
+            "lookback",
+            "outbound_composer",
+            "project_manager",
+            "readonly_pm",
+            "builder_stack_contract",
+            "builder_master_bridge",
+            "builder_subordinate_bridge",
+            "specialist",
+            "specialist_web_rules",
+            "specialist_browseros_rules",
+            "human_trier",
+            "artifact_producer",
+            "system_ops",
+            "browser_ops",
+            "goal_director",
+            "quota_strategist",
+            "inbox_steward",
+        ];
+        assert_eq!(
+            entries.len(),
+            expected_ids.len(),
+            "prompt catalog count must cover every built-in prompt"
+        );
+        for wanted in expected_ids {
+            let entry = entries
+                .iter()
+                .find(|e| e.id == wanted)
+                .unwrap_or_else(|| panic!("missing system prompt `{wanted}` from catalog"));
+            assert!(
+                entry.prompt_text.len() >= 150,
+                "prompt `{wanted}` looks truncated or placeholder ({} bytes)",
+                entry.prompt_text.len()
+            );
+            assert!(
+                !entry.source_file.is_empty() && !entry.source_symbol.is_empty(),
+                "prompt `{wanted}` missing source provenance"
+            );
+            assert!(
+                !entry.injection_channel.is_empty(),
+                "prompt `{wanted}` missing injection channel"
+            );
+            assert_eq!(entry.chars, entry.prompt_text.chars().count());
+        }
+
+        // Verify exact verbatim equality against canonical crate constants (zero drift).
+        let find = |id: &str| entries.iter().find(|e| e.id == id).unwrap().prompt_text.as_str();
+        assert_eq!(find("categorizer"), CATEGORIZER_SYSTEM_PROMPT);
+        assert_eq!(find("discovery"), DISCOVERY_SYSTEM_PROMPT);
+        assert_eq!(find("general_q"), GENERAL_ANSWER_PROMPT);
+        assert_eq!(find("project_question"), PROJECT_QUESTION_PROMPT);
+        assert_eq!(find("lookback"), CLARIFY_PROMPT);
+        assert_eq!(find("outbound_composer"), OUTBOUND_COMPOSER_PROMPT);
+        assert_eq!(find("project_manager"), PROJECT_FLOOR_SYSTEM_PROMPT);
+        assert_eq!(find("readonly_pm"), READONLY_PM_SYSTEM_PROMPT);
+        assert_eq!(find("human_trier"), crate::human_trier::HUMAN_TRIER_SYSTEM_PROMPT);
+        assert_eq!(
+            find("artifact_producer"),
+            crate::artifact_producer::ARTIFACT_PRODUCER_SYSTEM_PROMPT
+        );
+        assert_eq!(find("system_ops"), crate::system_ops::SYSTEM_OPS_SYSTEM_PROMPT);
+        assert_eq!(
+            find("browser_ops"),
+            crate::system_ops::BROWSER_SUBAGENT_SYSTEM_PROMPT_TEMPLATE
+        );
+        assert_eq!(
+            find("goal_director"),
+            crate::goal_director::GOAL_DIRECTOR_SYSTEM_PROMPT
+        );
+        assert_eq!(
+            find("quota_strategist"),
+            crate::quota_strategist::QUOTA_STRATEGIST_SYSTEM_PROMPT
+        );
+        assert_eq!(
+            find("inbox_steward"),
+            crate::inbox_steward::INBOX_STEWARD_SYSTEM_PROMPT
+        );
+    }
 }

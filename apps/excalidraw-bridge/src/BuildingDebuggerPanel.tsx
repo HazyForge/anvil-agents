@@ -1,8 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { bridgeApi } from "./client";
+import {
+  flattenContextPieces,
+  getContextOriginStyle,
+  isSystemPromptPiece,
+} from "./contextProvenance";
 import type {
   BuildingDebugSnapshotDto,
   ContextCompositionReportDto,
+  ContextSelectionItemDto,
   ExecutionSpanDto,
   InspectInfo,
   InterventionActionDto,
@@ -62,6 +68,11 @@ export const ContextBreakdownCard: React.FC<{ report: ContextCompositionReportDt
   report,
 }) => {
   const [showPrompt, setShowPrompt] = useState(false);
+  const [hoveredPiece, setHoveredPiece] = useState<ContextSelectionItemDto | null>(null);
+  const [lockedPiece, setLockedPiece] = useState<ContextSelectionItemDto | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
   const tb = report.token_breakdown;
   const total = Math.max(1, tb.total_estimated_tokens);
   const segs = [
@@ -72,11 +83,32 @@ export const ContextBreakdownCard: React.FC<{ report: ContextCompositionReportDt
     { label: "Conversations", val: tb.conversations_tokens, color: "#db2777" },
   ];
 
+  const allPieces = useMemo(() => flattenContextPieces(report), [report]);
+  const systemPromptItems = useMemo(
+    () => (report.active_instructions ?? []).filter(isSystemPromptPiece),
+    [report.active_instructions]
+  );
+  const otherInstructionItems = useMemo(
+    () => (report.active_instructions ?? []).filter((i) => !isSystemPromptPiece(i)),
+    [report.active_instructions]
+  );
+  const activePiece = hoveredPiece ?? lockedPiece;
+
+  const copyText = (id: string, text: string) => {
+    void navigator.clipboard?.writeText(text);
+    setCopiedId(id);
+    window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1500);
+  };
+
   const renderSection = (
     title: string,
-    items: ContextCompositionReportDto["included_kb_docs"]
+    items: ContextCompositionReportDto["included_kb_docs"],
+    defaultOpenAll = false
   ) => (
-    <details className="wb-collapsible" open={items.length > 0 && items.length <= 6}>
+    <details
+      className="wb-collapsible"
+      open={defaultOpenAll ? items.length > 0 : items.length > 0 && items.length <= 6}
+    >
       <summary>
         <span>{title}</span>
         <span className="wb-pill-muted">{items.length}</span>
@@ -85,17 +117,85 @@ export const ContextBreakdownCard: React.FC<{ report: ContextCompositionReportDt
         <div className="wb-empty-xs">None included.</div>
       ) : (
         <div className="wb-list-compact">
-          {items.map((item) => (
-            <div key={item.id} className="wb-context-item">
-              <div className="wb-context-item-head">
-                <strong>{item.title}</strong>
-                <span className="wb-mono-xs">~{fmtTokens(item.estimated_tokens)} tok</span>
+          {items.map((item) => {
+            const st = getContextOriginStyle(item);
+            const fullText = item.full_content ?? item.preview ?? "";
+            const isExpanded = Boolean(expandedIds[item.id]);
+            const hasLongerFull =
+              Boolean(item.full_content) &&
+              item.full_content!.length > (item.preview?.length ?? 0) + 12;
+            return (
+              <div
+                key={item.id}
+                className="wb-context-item"
+                onMouseEnter={() => setHoveredPiece(item)}
+                onMouseLeave={() =>
+                  setHoveredPiece((cur) => (cur?.id === item.id ? null : cur))
+                }
+              >
+                <div className="wb-context-item-head">
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span
+                      className="wb-origin-pill"
+                      style={{
+                        color: st.color,
+                        background: st.bg,
+                        borderColor: st.border,
+                      }}
+                      title={`Origin: ${st.label}${item.origin_location ? ` · ${item.origin_location}` : ""}`}
+                    >
+                      {st.label}
+                    </span>
+                    <strong>{item.title}</strong>
+                  </div>
+                  <span className="wb-mono-xs">
+                    {item.chars.toLocaleString()} ch · ~{fmtTokens(item.estimated_tokens)} tok
+                  </span>
+                </div>
+                <div className="wb-context-provenance-row">
+                  <span>
+                    <strong>From:</strong>{" "}
+                    <code>{item.origin_location || item.source}</code>
+                  </span>
+                  {item.injection_channel && (
+                    <span>
+                      <strong>Via:</strong> <code>{item.injection_channel}</code>
+                    </span>
+                  )}
+                </div>
+                <div className="wb-context-reason">Why: {item.selection_reason}</div>
+                {fullText && (
+                  <>
+                    <div className="wb-context-actions-row">
+                      {(hasLongerFull || isSystemPromptPiece(item)) && (
+                        <button
+                          type="button"
+                          className="btn-ghost-xs"
+                          onClick={() =>
+                            setExpandedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
+                          }
+                        >
+                          {isExpanded
+                            ? "Collapse Verbatim Text"
+                            : `Show Full Verbatim Text (${fullText.length.toLocaleString()} chars)`}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost-xs"
+                        onClick={() => copyText(item.id, fullText)}
+                      >
+                        {copiedId === item.id ? "Copied ✓" : "Copy"}
+                      </button>
+                    </div>
+                    <pre className={isExpanded ? "wb-code-block" : "wb-code-preview"}>
+                      {isExpanded ? fullText : item.preview ?? fullText}
+                    </pre>
+                  </>
+                )}
               </div>
-              <div className="wb-context-reason">Why: {item.selection_reason}</div>
-              <div className="wb-meta-xs">{item.source}</div>
-              {item.preview && <pre className="wb-code-preview">{item.preview}</pre>}
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </details>
@@ -124,6 +224,112 @@ export const ContextBreakdownCard: React.FC<{ report: ContextCompositionReportDt
         )}
       </div>
 
+      {/* Hoverable Context Pieces Strip — hover any piece to see exact source & provenance */}
+      {allPieces.length > 0 && (
+        <div className="wb-context-pieces-strip">
+          <div className="wb-context-pieces-head">
+            <span>All Context Pieces ({allPieces.length}) — hover to see exact source, click to lock verbatim text</span>
+          </div>
+          <div className="building-context-chip-grid">
+            {allPieces.map((piece) => {
+              const st = getContextOriginStyle(piece);
+              const isActive = activePiece?.id === piece.id;
+              const isLocked = lockedPiece?.id === piece.id;
+              return (
+                <button
+                  key={piece.id}
+                  type="button"
+                  className={`building-context-chip ${isActive ? "active" : ""}`}
+                  style={{
+                    borderColor: isActive ? st.color : st.border,
+                    background: isActive ? st.bg : undefined,
+                  }}
+                  onMouseEnter={() => setHoveredPiece(piece)}
+                  onMouseLeave={() =>
+                    setHoveredPiece((cur) => (cur?.id === piece.id ? null : cur))
+                  }
+                  onFocus={() => setHoveredPiece(piece)}
+                  onClick={() =>
+                    setLockedPiece((cur) => (cur?.id === piece.id ? null : piece))
+                  }
+                  title={`From: ${st.label}${piece.origin_location ? ` (${piece.origin_location})` : ""}`}
+                >
+                  <span
+                    className="building-context-chip-tag"
+                    style={{ background: st.color }}
+                  >
+                    {st.shortTag}
+                  </span>
+                  <span className="building-context-chip-title">{piece.title}</span>
+                  {isLocked && <span className="building-context-chip-pin">📌</span>}
+                </button>
+              );
+            })}
+          </div>
+          {activePiece && (() => {
+            const st = getContextOriginStyle(activePiece);
+            const verbatim = activePiece.full_content ?? activePiece.preview ?? "";
+            const isLocked = lockedPiece?.id === activePiece.id;
+            return (
+              <div
+                className="building-context-popover"
+                style={{ borderLeftColor: st.color }}
+              >
+                <div className="building-context-popover-head">
+                  <span
+                    className="building-context-chip-tag"
+                    style={{ background: st.color }}
+                  >
+                    {st.label}
+                  </span>
+                  <strong>{activePiece.title}</strong>
+                  <span className="building-context-popover-meta">
+                    {activePiece.chars.toLocaleString()} ch · ~
+                    {fmtTokens(activePiece.estimated_tokens)} tok
+                  </span>
+                  {verbatim && (
+                    <button
+                      type="button"
+                      className="btn-ghost-xs"
+                      onClick={() => copyText(`pop:${activePiece.id}`, verbatim)}
+                    >
+                      {copiedId === `pop:${activePiece.id}` ? "Copied ✓" : "Copy"}
+                    </button>
+                  )}
+                  {isLocked && (
+                    <button
+                      type="button"
+                      className="btn-ghost-xs"
+                      onClick={() => setLockedPiece(null)}
+                    >
+                      Unpin ×
+                    </button>
+                  )}
+                </div>
+                <div className="building-context-provenance-grid">
+                  <div>
+                    <span>Where from:</span>{" "}
+                    <code>{activePiece.origin_location || activePiece.source}</code>
+                  </div>
+                  {activePiece.injection_channel && (
+                    <div>
+                      <span>Injected via:</span>{" "}
+                      <code>{activePiece.injection_channel}</code>
+                    </div>
+                  )}
+                  <div>
+                    <span>Why included:</span> {activePiece.selection_reason}
+                  </div>
+                </div>
+                {verbatim && (
+                  <pre className="building-context-verbatim">{verbatim}</pre>
+                )}
+              </div>
+            );
+          })()}
+        </div>
+      )}
+
       <div className="wb-token-bar" title="Estimated token share by context category">
         {segs.map(
           (s) =>
@@ -148,10 +354,11 @@ export const ContextBreakdownCard: React.FC<{ report: ContextCompositionReportDt
         ))}
       </div>
 
+      {renderSection("System Prompts & Harness Contracts (Verbatim)", systemPromptItems, true)}
+      {renderSection("Composable Contexts, Process Contexts & Live Inputs", otherInstructionItems)}
       {renderSection("Included Knowledge-Base Docs", report.included_kb_docs)}
       {renderSection("Project History", report.project_history)}
       {renderSection("Selected Skills", report.selected_skills)}
-      {renderSection("Active Instructions", report.active_instructions)}
       {renderSection("Relevant Conversations", report.relevant_conversations)}
 
       <details className="wb-collapsible" open={report.excluded_context.length > 0}>
@@ -179,13 +386,22 @@ export const ContextBreakdownCard: React.FC<{ report: ContextCompositionReportDt
 
       {report.composed_prompt_preview && (
         <div className="wb-section-box">
-          <button
-            type="button"
-            className="btn-ghost-xs"
-            onClick={() => setShowPrompt((v) => !v)}
-          >
-            {showPrompt ? "Hide" : "Show"} Composed Prompt Preview
-          </button>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <button
+              type="button"
+              className="btn-ghost-xs"
+              onClick={() => setShowPrompt((v) => !v)}
+            >
+              {showPrompt ? "Hide" : "Show"} Full Composed Prompt Preview
+            </button>
+            <button
+              type="button"
+              className="btn-ghost-xs"
+              onClick={() => copyText("composed_preview", report.composed_prompt_preview)}
+            >
+              {copiedId === "composed_preview" ? "Copied ✓" : "Copy All"}
+            </button>
+          </div>
           {showPrompt && (
             <pre className="wb-code-block">{report.composed_prompt_preview}</pre>
           )}

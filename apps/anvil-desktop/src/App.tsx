@@ -14,6 +14,7 @@ import { ConnectionsModal, type ConnectionsModalTab } from "./components/Connect
 import { BrowserHandoffModal } from "./components/BrowserHandoffModal";
 import { QuotasModal } from "./components/QuotasModal";
 import { GoalsModal } from "./components/GoalsModal";
+import { PromptsContextModal } from "./components/PromptsContextModal";
 import { SearchPalette } from "./components/SearchPalette";
 import { FileDiffModal } from "./components/FileDiffModal";
 import { ExecutionInboxPane } from "./components/ExecutionInboxPane";
@@ -69,6 +70,7 @@ export const App: React.FC = () => {
   const [connectionsTab, setConnectionsTab] = useState<ConnectionsModalTab>("connections");
   const [quotasOpen, setQuotasOpen] = useState(false);
   const [goalsOpen, setGoalsOpen] = useState(false);
+  const [promptsOpen, setPromptsOpen] = useState(false);
   const [inboxModalOpen, setInboxModalOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeHandoff, setActiveHandoff] = useState<BrowserHandoffSessionDto | null>(null);
@@ -292,6 +294,7 @@ export const App: React.FC = () => {
           setGoalsOpen(true);
           void desktopApi.refreshGoalsOverview(7).then(setSnapshot);
         }}
+        onOpenPrompts={() => setPromptsOpen(true)}
         onOpenIsoStudio={() => void handleOpenIsoStudio()}
         onSelectProject={handleSelectProject}
         onSwitchRuntimeProfile={(id) => void desktopApi.switchRuntimeProfile(id)}
@@ -427,6 +430,12 @@ export const App: React.FC = () => {
           setSnapshot(next);
         }}
         onClose={() => setQuotasOpen(false)}
+      />
+
+      <PromptsContextModal
+        open={promptsOpen}
+        projects={snapshot.projects}
+        onClose={() => setPromptsOpen(false)}
       />
 
       <GoalsModal

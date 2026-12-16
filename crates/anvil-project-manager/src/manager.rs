@@ -6138,6 +6138,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "Fits within 8,000-char project KB summary budget"
                         },
                         "preview": truncate_str(&doc.content, 200),
+                        "full_content": doc.content.chars().take(taken).collect::<String>(),
+                        "origin_kind": "project_kb",
+                        "origin_label": "Project KB",
+                        "origin_location": format!("projects/{project_id}/kb/{}.md", doc.slug),
+                        "injection_channel": "user_prompt (project plinth KB section)",
+                        "source_node_id": format!("project:{project_id}"),
                     }));
                     if chars > taken {
                         let dropped = chars - taken;
@@ -6195,6 +6201,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "estimated_tokens": tok,
                         "selection_reason": format!("Open stack item (priority {}, status={})", wi.priority, wi.status.as_str()),
                         "preview": truncate_str(&wi.prompt, 160),
+                        "full_content": text,
+                        "origin_kind": "stack_state",
+                        "origin_label": "Project Stack DB",
+                        "origin_location": format!("projects.db -> work_items/{project_id}/{}", wi.id),
+                        "injection_channel": "user_prompt (project plinth stack)",
+                        "source_node_id": format!("project:{project_id}"),
                     }));
                 } else if wi.status == WorkItemStatus::Completed && recent_done < 5 {
                     recent_done += 1;
@@ -6208,6 +6220,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "estimated_tokens": tok,
                         "selection_reason": "Included in compact recent_terminal plinth history",
                         "preview": wi.result_summary.as_deref().map(|s| truncate_str(s, 160)),
+                        "full_content": text,
+                        "origin_kind": "stack_state",
+                        "origin_label": "Project Stack History",
+                        "origin_location": format!("projects.db -> work_items/{project_id}/{}", wi.id),
+                        "injection_channel": "user_prompt (recent completed history)",
+                        "source_node_id": format!("project:{project_id}"),
                     }));
                 } else {
                     excluded_tok_total += tok;
@@ -6227,12 +6245,18 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             json!({
                 "id": "pm:system_prompt",
                 "category": "instructions",
-                "title": "Project Manager compact stable prefix",
+                "title": "Project Manager System Prompt (Core Prefix)",
                 "source": "anvil-project-manager/core",
-                "chars": pm_system_prompt_chars,
-                "estimated_tokens": sys_tok,
-                "selection_reason": "Stable cacheable prefix for PM invocations",
+                "chars": PROJECT_FLOOR_SYSTEM_PROMPT.chars().count(),
+                "estimated_tokens": est_tokens(PROJECT_FLOOR_SYSTEM_PROMPT.chars().count()),
+                "selection_reason": "Stable cacheable core system prompt for PM invocations",
                 "preview": truncate_str(PROJECT_FLOOR_SYSTEM_PROMPT, 220),
+                "full_content": PROJECT_FLOOR_SYSTEM_PROMPT,
+                "origin_kind": "built_in_prompt",
+                "origin_label": "Built-in Crate Prompt",
+                "origin_location": "crates/anvil-project-manager/src/manager.rs :: PROJECT_FLOOR_SYSTEM_PROMPT",
+                "injection_channel": "system_prompt (core stable prefix)",
+                "source_node_id": format!("project:{project_id}"),
             }),
             json!({
                 "id": "pm:tool_schemas",
@@ -6242,6 +6266,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 "chars": tool_schema_chars,
                 "estimated_tokens": tool_tok,
                 "selection_reason": "Trigger-scoped callable PM control-plane tools",
+                "preview": registered_tools.iter().map(|t| t.name()).collect::<Vec<_>>().join(", "),
+                "full_content": registered_tools.iter().map(|t| format!("- `{}`: {}", t.name(), t.description())).collect::<Vec<_>>().join("\n"),
+                "origin_kind": "tool_schema",
+                "origin_label": "PM Tool Registry",
+                "origin_location": "crates/anvil-tools/src/lib.rs :: ProjectManagerTool",
+                "injection_channel": "tools[] JSON schemas (stable prefix)",
+                "source_node_id": format!("project:{project_id}"),
             }),
         ];
         let active_ctx_ids: std::collections::HashSet<&str> =
@@ -6257,6 +6288,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                 "estimated_tokens": est_tokens(chars),
                 "selection_reason": format!("Enabled composable context (scope={:?}, priority={})", ctx.scope, ctx.priority),
                 "preview": truncate_str(&ctx.directive, 180),
+                "full_content": ctx.directive,
+                "origin_kind": "composable_context",
+                "origin_label": "Laws & Contexts Hub",
+                "origin_location": format!("Contexts Hub -> {} ({:?}, p{})", ctx.id, ctx.kind, ctx.priority),
+                "injection_channel": "system_prompt (appended composable law)",
+                "source_node_id": "contexts_hub",
             }));
         }
         if let Ok(all_ctxs) = registry.list_composable_contexts().await {
@@ -8439,7 +8476,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             format!("{}:proposal", req.trigger_reason)
         };
         let mut pkt = ProjectSignalPacket::new(
-            format!("sig-agent-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            format!("sig-agent-{}", uuid::Uuid::new_v4().simple()),
             req.project_id.clone(),
             ProjectSignalSourceKind::Agent,
             profile.id.clone(),

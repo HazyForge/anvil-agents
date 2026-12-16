@@ -333,6 +333,7 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         // ANV-14..ANV-24 Workbench, Debugger, Trace, Inbox, Checkpoints, Interventions, Capacity & Branching
         .route("/api/debug/building/{building_id}", get(inspect_building_execution_api))
         .route("/api/context/composition", get(inspect_context_composition_api))
+        .route("/api/context/system-prompts", get(list_system_prompts_api))
         .route("/api/traces/messages", get(list_message_traces_api))
         .route("/api/traces/messages/{message_id}", get(get_message_trace_api))
         .route("/api/inbox", get(get_execution_inbox_api))
@@ -3227,6 +3228,17 @@ async fn inspect_context_composition_api(
         .await
     {
         Ok(report) => (StatusCode::OK, Json(json!({ "ok": true, "report": report }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn list_system_prompts_api(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.list_system_prompts().await {
+        Ok(catalog) => (StatusCode::OK, Json(json!({ "ok": true, "catalog": catalog }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
     }
 }

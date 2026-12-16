@@ -8,7 +8,7 @@ pub mod local_home;
 pub mod ports;
 
 pub use harness_discoverer::{
-    DISCOVERY_TOOL_NAMES, HarnessProjectDiscoverer, StrictDiscoveryOutput,
+    DISCOVERY_SYSTEM_PROMPT, DISCOVERY_TOOL_NAMES, HarnessProjectDiscoverer, StrictDiscoveryOutput,
 };
 pub use local_home::{LocalHomeDiscoverySource, is_excluded_dir_name, is_excluded_file_name};
 pub use ports::{

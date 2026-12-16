@@ -18,7 +18,8 @@ pub use loop_guard::{
 };
 pub use manager::{
     AgentQuestionAdmission, FastDispatchOutcome, HarnessProjectOrganizer,
-    PROJECT_FLOOR_SYSTEM_PROMPT_CHARS, PmToolScope, ProjectArtifactFeedbackRequest, ProjectArtifactIngestRequest, ProjectArtifactPort,
+    PROJECT_FLOOR_SYSTEM_PROMPT, PROJECT_FLOOR_SYSTEM_PROMPT_CHARS, PmToolScope,
+    ProjectArtifactFeedbackRequest, ProjectArtifactIngestRequest, ProjectArtifactPort,
     ProjectArtifactProducerPort, ProjectArtifactProducerReport, ProjectArtifactProducerRequest,
     ProjectBuilderQuestionAction, ProjectBuilderQuestionAnswer, ProjectBuilderQuestionPort,
     ProjectHumanTrierPort, ProjectHumanTrierReport, ProjectHumanTrierRequest,
@@ -30,12 +31,13 @@ pub use manager::{
     try_fast_dispatch_next_queued_item,
 };
 pub use process_context::{
-    ReadOnlyPmConsultOutput, RenderedProcessContexts, compose_project_contexts,
-    compose_project_contexts_for_agent, compose_project_contexts_with_model,
-    render_full_project_stacks_markdown, resolve_and_render_process_contexts,
-    run_readonly_pm_consult,
+    READONLY_PM_SYSTEM_PROMPT, ReadOnlyPmConsultOutput, RenderedProcessContexts,
+    compose_project_contexts, compose_project_contexts_for_agent,
+    compose_project_contexts_with_model, render_full_project_stacks_markdown,
+    resolve_and_render_process_contexts, run_readonly_pm_consult,
 };
 pub use specialist::{
-    SpecialistBrowserMcpPort, SpecialistBrowserMcpSession, SpecialistRuntimeDeps,
-    run_specialist_agent,
+    SPECIALIST_BASE_SYSTEM_PROMPT_TEMPLATE, SPECIALIST_BROWSEROS_RULES,
+    SPECIALIST_WEB_RESEARCH_RULES, SpecialistBrowserMcpPort, SpecialistBrowserMcpSession,
+    SpecialistRuntimeDeps, format_specialist_base_system_prompt, run_specialist_agent,
 };

@@ -2254,6 +2254,22 @@ impl DaemonClient {
         }
     }
 
+    pub async fn list_system_prompts(
+        &self,
+    ) -> Result<anvil_protocol::SystemPromptCatalogDto, String> {
+        match self.call(ClientRequest::ListSystemPrompts, None).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::SystemPromptCatalog(catalog)),
+                ..
+            } => Ok(catalog),
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => Err(err.message),
+            other => Err(format!("unexpected list_system_prompts response: {other:?}")),
+        }
+    }
+
     pub async fn get_message_trace(
         &self,
         message_id: &str,

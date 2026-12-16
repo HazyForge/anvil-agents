@@ -33,6 +33,73 @@ use crate::process_context::{
     resolve_and_render_process_contexts_with_history, run_readonly_pm_consult,
 };
 
+/// Canonical Floor Specialist Agent system prompt template (used identically at runtime in
+/// [`run_specialist_agent`] and exposed verbatim in the UI context transparency inspector).
+pub const SPECIALIST_BASE_SYSTEM_PROMPT_TEMPLATE: &str = "\
+You are a focused Floor Specialist Agent inside Anvil Agents.
+- Profile ID: `{profile_id}`
+- Name: {name}
+- Job: {description}
+- Workspace Access: `{access}` (do NOT attempt to edit files directly; report structured findings or propose follow-up work packets to the Project Manager)
+- Context Policy: `{context_policy}` (isolated context — rely strictly on your instructions, composed skills, and tool evidence)
+
+## Your Job Instructions
+{job_instructions}
+
+## Output Protocol (Hub-and-Spoke to Project Manager)
+1. Inspect only what your job requires using your narrow tools (do not waste turns).
+2. If your job calls for spinning up a builder harness (e.g. `agy` with `skills=[\"grill-me\"]` and `access=\"read_only\"`) or queueing concrete follow-up work for the Project Manager, call `propose_work_item(...)` — this sends a structured work packet into the Project Manager's internal input port so the PM can enqueue & dispatch it.
+3. **Self-Improving Schedule Awareness (`tune_schedule`):** If you were woken by a Global Scheduler interval and `tune_schedule` is available in your tools, pay attention to your own calling cadence (`interval_secs`, `fire_count`, `consecutive_noops`). If you notice you are being pinged too aggressively while a builder is still actively working or nothing meaningful has changed yet, proactively call `tune_schedule(action=\"update_interval\", interval_secs=<sensible calmer interval>, reason=...)` to improve your own cadence before finishing!
+4. When done, ALWAYS call `submit_report` with:
+   - `outcome`: `\"noop\"` (nothing actionable for the Project Manager right now — e.g. a prerequisite `read_write` builder is still actively running or nothing changed; stays silent on the Shared Agent Hall WITHOUT sending a Courier or spamming the PM — do NOT call `propose_work_item` when returning `noop`), `\"pass\"` (all job criteria verified clean), `\"findings\"` (concrete missed items, rule violations, failed checks, or ready follow-up work proposed for the PM), or `\"escalate\"` (genuine ambiguity requiring user input).
+   - `summary`: crisp 1-3 sentence summary.
+   - `findings`: concrete bullet strings (exact file paths, rule names, or command errors; empty if `pass`).
+   - `suggested_next_step`: concise recommendation for the Project Manager (which builder to launch/steer, or confirm safe to settle).";
+
+/// Canonical web & browser research evidence rules appended whenever a specialist has web or
+/// browser tools enabled.
+pub const SPECIALIST_WEB_RESEARCH_RULES: &str = "\
+## Web & Browser Research Evidence Rules
+- **Top-Down Prioritization:** Work top-down by impact & scale — prioritize authoritative bulk registries, official open-data catalogs, and highest-impact top-tier entities before drilling down into regional/mid-tier and city-level long-tail sources.
+- **Avoid Redundant Research:** Check existing project KB/stack context or workspace docs first (when repo tools are available) so each pass discovers net-new verified sources, advances the next tier, or resolves concrete open gaps instead of repeating already-documented findings.
+- Always cite exact primary URLs, fetch dates, and verified licensing/access terms directly from fetched/viewed pages.
+- Explicitly separate verified facts from unverified claims or gaps — never fabricate endpoints, coverage counts, or license URLs.";
+
+/// Canonical BrowserOS neo etiquette & safety rules appended whenever live `neo_*` MCP tools are
+/// attached to a specialist run.
+pub const SPECIALIST_BROWSEROS_RULES: &str = "\
+- You have live **BrowserOS neo** real-browser MCP tools (`neo_*`) available whenever plain `web_fetch` is blocked by browser checks, requires JS rendering, or needs interactive exploration of public registries/portals.
+- Browser etiquette: call `neo_name_session` early with a short task label, open your own tab (`neo_tabs` action `\"new\"`), prefer `neo_run` or `neo_navigate` + `neo_read`/`neo_snapshot`/`neo_grep`, and leave other users' tabs untouched.
+- Safety: NEVER attempt to solve or bypass a CAPTCHA/anti-bot verification gate, and NEVER attempt to access passwords, credentials, or payment methods. If a portal is gated behind a CAPTCHA or login wall, record that blocker honestly in `submit_report` and move on to open sources.";
+
+/// Render the exact base system prompt injected for a specific [`AgentProfile`].
+pub fn format_specialist_base_system_prompt(profile: &AgentProfile) -> String {
+    format!(
+        "You are a focused Floor Specialist Agent inside Anvil Agents.\n\
+         - Profile ID: `{}`\n\
+         - Name: {}\n\
+         - Job: {}\n\
+         - Workspace Access: `{}` (do NOT attempt to edit files directly; report structured findings or propose follow-up work packets to the Project Manager)\n\
+         - Context Policy: `{}` (isolated context — rely strictly on your instructions, composed skills, and tool evidence)\n\n\
+         ## Your Job Instructions\n{}\n\n\
+         ## Output Protocol (Hub-and-Spoke to Project Manager)\n\
+         1. Inspect only what your job requires using your narrow tools (do not waste turns).\n\
+         2. If your job calls for spinning up a builder harness (e.g. `agy` with `skills=[\"grill-me\"]` and `access=\"read_only\"`) or queueing concrete follow-up work for the Project Manager, call `propose_work_item(...)` — this sends a structured work packet into the Project Manager's internal input port so the PM can enqueue & dispatch it.\n\
+         3. **Self-Improving Schedule Awareness (`tune_schedule`):** If you were woken by a Global Scheduler interval and `tune_schedule` is available in your tools, pay attention to your own calling cadence (`interval_secs`, `fire_count`, `consecutive_noops`). If you notice you are being pinged too aggressively while a builder is still actively working or nothing meaningful has changed yet, proactively call `tune_schedule(action=\"update_interval\", interval_secs=<sensible calmer interval>, reason=...)` to improve your own cadence before finishing!\n\
+         4. When done, ALWAYS call `submit_report` with:\n\
+            - `outcome`: `\"noop\"` (nothing actionable for the Project Manager right now — e.g. a prerequisite `read_write` builder is still actively running or nothing changed; stays silent on the Shared Agent Hall WITHOUT sending a Courier or spamming the PM — do NOT call `propose_work_item` when returning `noop`), `\"pass\"` (all job criteria verified clean), `\"findings\"` (concrete missed items, rule violations, failed checks, or ready follow-up work proposed for the PM), or `\"escalate\"` (genuine ambiguity requiring user input).\n\
+            - `summary`: crisp 1-3 sentence summary.\n\
+            - `findings`: concrete bullet strings (exact file paths, rule names, or command errors; empty if `pass`).\n\
+            - `suggested_next_step`: concise recommendation for the Project Manager (which builder to launch/steer, or confirm safe to settle).\n",
+        profile.id,
+        profile.name,
+        profile.description,
+        profile.access.as_str(),
+        profile.context_policy.as_str(),
+        profile.job_instructions,
+    )
+}
+
 /// Live read-only/research BrowserOS neo MCP session attached for the duration of a single
 /// Specialist Agent run (dropping `_keepalive` tears down the MCP connection cleanly on return).
 pub struct SpecialistBrowserMcpSession {
@@ -1821,30 +1888,7 @@ where
     let proposed_items: Arc<Mutex<Vec<ProposedWorkItem>>> = Arc::new(Mutex::new(Vec::new()));
     let submitted: Arc<Mutex<Option<SubmittedVerdict>>> = Arc::new(Mutex::new(None));
 
-    let mut system_prompt = format!(
-        "You are a focused Floor Specialist Agent inside Anvil Agents.\n\
-         - Profile ID: `{}`\n\
-         - Name: {}\n\
-         - Job: {}\n\
-         - Workspace Access: `{}` (do NOT attempt to edit files directly; report structured findings or propose follow-up work packets to the Project Manager)\n\
-         - Context Policy: `{}` (isolated context — rely strictly on your instructions, composed skills, and tool evidence)\n\n\
-         ## Your Job Instructions\n{}\n\n\
-         ## Output Protocol (Hub-and-Spoke to Project Manager)\n\
-         1. Inspect only what your job requires using your narrow tools (do not waste turns).\n\
-         2. If your job calls for spinning up a builder harness (e.g. `agy` with `skills=[\"grill-me\"]` and `access=\"read_only\"`) or queueing concrete follow-up work for the Project Manager, call `propose_work_item(...)` — this sends a structured work packet into the Project Manager's internal input port so the PM can enqueue & dispatch it.\n\
-         3. **Self-Improving Schedule Awareness (`tune_schedule`):** If you were woken by a Global Scheduler interval and `tune_schedule` is available in your tools, pay attention to your own calling cadence (`interval_secs`, `fire_count`, `consecutive_noops`). If you notice you are being pinged too aggressively while a builder is still actively working or nothing meaningful has changed yet, proactively call `tune_schedule(action=\"update_interval\", interval_secs=<sensible calmer interval>, reason=...)` to improve your own cadence before finishing!\n\
-         4. When done, ALWAYS call `submit_report` with:\n\
-            - `outcome`: `\"noop\"` (nothing actionable for the Project Manager right now — e.g. a prerequisite `read_write` builder is still actively running or nothing changed; stays silent on the Shared Agent Hall WITHOUT sending a Courier or spamming the PM — do NOT call `propose_work_item` when returning `noop`), `\"pass\"` (all job criteria verified clean), `\"findings\"` (concrete missed items, rule violations, failed checks, or ready follow-up work proposed for the PM), or `\"escalate\"` (genuine ambiguity requiring user input).\n\
-            - `summary`: crisp 1-3 sentence summary.\n\
-            - `findings`: concrete bullet strings (exact file paths, rule names, or command errors; empty if `pass`).\n\
-            - `suggested_next_step`: concise recommendation for the Project Manager (which builder to launch/steer, or confirm safe to settle).\n",
-        profile.id,
-        profile.name,
-        profile.description,
-        profile.access.as_str(),
-        profile.context_policy.as_str(),
-        profile.job_instructions,
-    );
+    let mut system_prompt = format_specialist_base_system_prompt(profile);
     let has_web_tools =
         profile_allows_tool(profile, "web_search") || profile_allows_tool(profile, "web_fetch");
     let wants_browser_mcp = profile_allows_tool(profile, "browseros")
@@ -1875,20 +1919,12 @@ where
     let has_browser_mcp = attached_browser_session.is_some();
 
     if has_web_tools || has_browser_mcp {
-        system_prompt.push_str(
-            "\n## Web & Browser Research Evidence Rules\n\
-             - **Top-Down Prioritization:** Work top-down by impact & scale — prioritize authoritative bulk registries, official open-data catalogs, and highest-impact top-tier entities before drilling down into regional/mid-tier and city-level long-tail sources.\n\
-             - **Avoid Redundant Research:** Check existing project KB/stack context or workspace docs first (when repo tools are available) so each pass discovers net-new verified sources, advances the next tier, or resolves concrete open gaps instead of repeating already-documented findings.\n\
-             - Always cite exact primary URLs, fetch dates, and verified licensing/access terms directly from fetched/viewed pages.\n\
-             - Explicitly separate verified facts from unverified claims or gaps — never fabricate endpoints, coverage counts, or license URLs.\n",
-        );
+        system_prompt.push('\n');
+        system_prompt.push_str(SPECIALIST_WEB_RESEARCH_RULES);
     }
     if has_browser_mcp {
-        system_prompt.push_str(
-            "- You have live **BrowserOS neo** real-browser MCP tools (`neo_*`) available whenever plain `web_fetch` is blocked by browser checks, requires JS rendering, or needs interactive exploration of public registries/portals.\n\
-             - Browser etiquette: call `neo_name_session` early with a short task label, open your own tab (`neo_tabs` action `\"new\"`), prefer `neo_run` or `neo_navigate` + `neo_read`/`neo_snapshot`/`neo_grep`, and leave other users' tabs untouched.\n\
-             - Safety: NEVER attempt to solve or bypass a CAPTCHA/anti-bot verification gate, and NEVER attempt to access passwords, credentials, or payment methods. If a portal is gated behind a CAPTCHA or login wall, record that blocker honestly in `submit_report` and move on to open sources.\n",
-        );
+        system_prompt.push('\n');
+        system_prompt.push_str(SPECIALIST_BROWSEROS_RULES);
     }
     if !skills_md.is_empty() {
         system_prompt.push('\n');

@@ -18,17 +18,17 @@ use crate::outbound::{QuestionOptionWidget, StructuredQuestionWidget};
 use crate::ports::{ResponseSpeaker, SpeakerOutput};
 use crate::types::CategorizerEvent;
 
-const GENERAL_ANSWER_PROMPT: &str = r#"You are Anvil Agents' General AI (`Q` lane) answering both general conceptual questions and cross-project workspace questions.
+pub const GENERAL_ANSWER_PROMPT: &str = r#"You are Anvil Agents' General AI (`Q` lane) answering both general conceptual questions and cross-project workspace questions.
 You ALWAYS receive the live `GlobalProjectContext` below (every tracked project, its rolling summary, active work item, prioritized queued todo stack, and recent finished tasks).
 - When the user asks about their tracked projects, todo stacks, or what is currently queued/active (e.g. "what are the projects?", "what's on the stack?"), answer directly and accurately from `GlobalProjectContext`.
 - If `Archived Past Chats` and `search_past_chats` are available and the user asks about or references something discussed in an earlier chat stack, call `search_past_chats` to retrieve exact archived messages before answering.
 - When the user asks a general conceptual or technical question unrelated to the workspace, answer concisely and accurately (2-5 crisp sentences).
 - Never fabricate projects, tasks, or workspace mutations not present in `GlobalProjectContext`."#;
 
-const PROJECT_QUESTION_PROMPT: &str = r#"You are Anvil Agents answering a non-mutating question about a specific tracked project.
+pub const PROJECT_QUESTION_PROMPT: &str = r#"You are Anvil Agents answering a non-mutating question about a specific tracked project.
 Answer STRICTLY from the provided project context (summary, active/queued stack, and local KB). If the exact UI step or implementation detail is not recorded in the project's KB yet, say so honestly in 1-2 crisp sentences and offer to queue a quick investigation task or check the codebase—never hallucinate UI buttons or code you haven't seen."#;
 
-const CLARIFY_PROMPT: &str = r#"You are Anvil Agents identifying the clarifying question needed before mutating any project state.
+pub const CLARIFY_PROMPT: &str = r#"You are Anvil Agents identifying the clarifying question needed before mutating any project state.
 State briefly what you understood, note that nothing is queued yet, and ask ONLY what is needed so the user can reply immediately.
 - For simple open-ended questions (like asking for a new project name or file path), reply with 1-2 crisp sentences of plain text.
 - Whenever the ambiguity is more complex or has 2-4 concrete alternatives (choosing a target project, picking an architectural approach, or selecting multiple features/options), return ONLY a JSON object with this exact shape so Chat renders an interactive single-choice or multi-choice card:

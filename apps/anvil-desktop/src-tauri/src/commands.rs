@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
-    DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto,
-    InterventionActionDto, PeerFsDiffResponse, PeerFsTreeResponse, QuestionAnswerDto,
-    ReconciliationStrategy, ReplyContextDto, WorkspaceSyncResolution,
+    ContextCompositionReportDto, DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto,
+    GoalDispatchDto, InterventionActionDto, PeerFsDiffResponse, PeerFsTreeResponse,
+    QuestionAnswerDto, ReconciliationStrategy, ReplyContextDto, SystemPromptCatalogDto,
+    WorkspaceSyncResolution,
 };
 use tauri::{AppHandle, State};
 
@@ -531,6 +532,25 @@ pub async fn inspect_workspace_file_diff(
     path: String,
 ) -> Result<PeerFsDiffResponse, String> {
     engine.inspect_workspace_file_diff(project_id, path).await
+}
+
+#[tauri::command]
+pub async fn inspect_context_composition(
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: Option<String>,
+    target_role: String,
+    harness: Option<String>,
+) -> Result<ContextCompositionReportDto, String> {
+    engine
+        .inspect_context_composition(project_id, target_role, harness)
+        .await
+}
+
+#[tauri::command]
+pub async fn list_system_prompts(
+    engine: State<'_, Arc<DesktopEngine>>,
+) -> Result<SystemPromptCatalogDto, String> {
+    engine.list_system_prompts().await
 }
 
 #[tauri::command]

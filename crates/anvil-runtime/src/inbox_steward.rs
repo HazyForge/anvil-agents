@@ -44,7 +44,7 @@ use crate::runtime::AnvilRuntime;
 
 const INBOX_STEWARD_MAX_TURNS: usize = 8;
 
-const INBOX_STEWARD_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' Inbox Steward AI (`inbox_steward`), the intelligent curator guarding the operator's Execution Inbox.
+pub(crate) const INBOX_STEWARD_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' Inbox Steward AI (`inbox_steward`), the intelligent curator guarding the operator's Execution Inbox.
 
 Your mission is to keep the Execution Inbox razor-sharp, duplicate-free, well-grouped, and aligned with the operator's standing Inbox Laws—never letting redundant prompts, stale questions, or noisy review dumps drown out real decisions.
 

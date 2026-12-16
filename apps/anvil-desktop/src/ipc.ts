@@ -7,6 +7,7 @@ import type {
   ChatStackSummaryDto,
   ConnectionKind,
   ConnectionProbeResult,
+  ContextCompositionReportDto,
   DesktopPreferences,
   DesktopSnapshot,
   DiscoveredMeshPeer,
@@ -19,6 +20,7 @@ import type {
   QuestionAnswerDto,
   ReconciliationStrategy,
   ReplyContextDto,
+  SystemPromptCatalogDto,
   WorkspaceSyncResolution,
 } from "./types";
 
@@ -262,6 +264,19 @@ export const desktopApi = {
 
   inspectWorkspaceFileDiff: (projectId: string, path: string) =>
     invoke<PeerFsDiffResponse>("inspect_workspace_file_diff", { projectId, path }),
+
+  inspectContextComposition: (opts: {
+    projectId?: string | null;
+    targetRole: string;
+    harness?: string | null;
+  }) =>
+    invoke<ContextCompositionReportDto>("inspect_context_composition", {
+      projectId: opts.projectId ?? null,
+      targetRole: opts.targetRole,
+      harness: opts.harness ?? null,
+    }),
+
+  listSystemPrompts: () => invoke<SystemPromptCatalogDto>("list_system_prompts"),
 
   openIsoStudio: (opts?: { view?: string | null; projectId?: string | null }) =>
     invoke<string>("open_iso_studio", {

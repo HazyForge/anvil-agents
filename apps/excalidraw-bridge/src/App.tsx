@@ -5698,16 +5698,20 @@ export default function App() {
   const availableDebugBuildings = useMemo(() => {
     const base: Array<{ id: string; label: string }> = [
       { id: "belt", label: "Categorizer (Belt)" },
+      { id: "discovery", label: "Project Discovery (Belt Sub-Harness)" },
       { id: "lane_q", label: "General Q AI" },
+      { id: "project_question", label: "Project Q&A (Non-Mutating)" },
       { id: "lane_unsure", label: "Lookback ? Clarify" },
       { id: "lane_ops", label: "System Ops" },
+      { id: "browser_ops", label: "System Ops · Browser/CUA Sub-Agent" },
       { id: "outbound_bus", label: "Outbound Bus Composer" },
       { id: "inbox_steward", label: "Inbox Steward AI" },
       { id: "goal_director", label: "Goal Director" },
       { id: "quota_strategist", label: "Quota Strategist" },
       { id: "scheduler", label: "Scheduler" },
-      { id: "agent_hall", label: "Shared Agent Hall" },
+      { id: "agent_hall", label: "Shared Agent Hall (Specialists)" },
       { id: "human_trier", label: "Human Trier (Agent Hall)" },
+      { id: "artifact_producer", label: "Artifact Producer (Agent Hall)" },
       { id: "contexts_hub", label: "Contexts Hub" },
       { id: "cluster_mesh", label: "Cluster Mesh" },
     ];
@@ -6581,6 +6585,11 @@ export default function App() {
               onInspectBuilding={(nodeId, _primId, inspect) => {
                 if (!showcaseMode) {
                   openBuildingDebugger(nodeId, "debug", inspect);
+                }
+              }}
+              onInspectBuildingContext={(nodeId, _primId, inspect) => {
+                if (!showcaseMode) {
+                  openBuildingDebugger(nodeId, "context", inspect);
                 }
               }}
               onOpenIntervention={(nodeId, inspect) => {

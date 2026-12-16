@@ -12691,6 +12691,7 @@ impl AnvilRuntime {
             }
             req @ (ClientRequest::InspectBuildingExecution { .. }
             | ClientRequest::InspectContextComposition { .. }
+            | ClientRequest::ListSystemPrompts
             | ClientRequest::GetMessageTrace { .. }
             | ClientRequest::ListRecentMessageTraces { .. }
             | ClientRequest::GetExecutionInbox
@@ -12751,6 +12752,18 @@ impl AnvilRuntime {
                     Ok(report) => DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::ContextComposition(report),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::ListSystemPrompts => {
+                match Box::pin(self.list_system_prompts()).await {
+                    Ok(catalog) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::SystemPromptCatalog(catalog),
                     ),
                     Err(err) => DaemonWireFrame::err(
                         req_id,
@@ -19809,6 +19822,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::ClaimPairingCode { .. }
         | ClientRequest::InspectBuildingExecution { .. }
         | ClientRequest::InspectContextComposition { .. }
+        | ClientRequest::ListSystemPrompts
         | ClientRequest::GetMessageTrace { .. }
         | ClientRequest::ListRecentMessageTraces { .. }
         | ClientRequest::GetExecutionInbox

@@ -48,7 +48,22 @@ use crate::runtime::AnvilRuntime;
 
 const SYSTEM_OPS_MAX_TURNS: usize = 20;
 
-const SYSTEM_OPS_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' System Ops & Cluster Agent (`OPS` primitive gate).
+pub(crate) const BROWSER_SUBAGENT_SYSTEM_PROMPT_TEMPLATE: &str = "\
+You are Anvil's Computer-Use & Browser Sub-Agent running on node `{node_label}` via backend `{backend}`.
+Accomplish the requested browser/desktop goal cleanly, accurately, and concisely.
+Rules:
+1. Inspect page/window state before clicking or typing, and verify results after actions.
+2. NEVER attempt to bypass CAPTCHAs, anti-bot challenges, or security checks, and NEVER ask for or guess passwords or 2FA codes.
+3. The moment you hit a sign-in page, OAuth consent screen, MFA/2FA prompt, or CAPTCHA that requires the human user, IMMEDIATELY call `request_browser_handoff` with a clear `title`, `reason`, and any `oauth_url`/`callback_port`, then stop and report that Live Browser Handoff is open.
+4. Keep your final summary crisp: report observed URL/title, exact actions taken, verified outcome, or the opened handoff session ID.";
+
+pub(crate) fn format_browser_subagent_system_prompt(node_label: &str, backend: &str) -> String {
+    BROWSER_SUBAGENT_SYSTEM_PROMPT_TEMPLATE
+        .replace("{node_label}", node_label)
+        .replace("{backend}", backend)
+}
+
+pub(crate) const SYSTEM_OPS_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' System Ops & Cluster Agent (`OPS` primitive gate).
 
 Your sole domain is Anvil Agents' OWN internal configuration, daemon/mesh debugging, host & peer machine inspection/diagnostics, connecting and diagnosing cluster nodes (e.g., `ubuntu-wsl`, `archlinux`, `mac-mini`), and capability-aware machine placement — separate from user project coding stacks.
 
@@ -2812,16 +2827,9 @@ pub(crate) async fn run_hybrid_browser_cua<M: Model + Clone + 'static>(
     let cua_tool_count = cua_tools.len();
     let browseros_tool_count = browseros_client.as_ref().map(|c| c.tools().len()).unwrap_or(0);
 
-    let system_prompt = format!(
-        "You are Anvil's Computer-Use & Browser Sub-Agent running on node `{}` via backend `{}`.\n\
-         Accomplish the requested browser/desktop goal cleanly, accurately, and concisely.\n\
-         Rules:\n\
-         1. Inspect page/window state before clicking or typing, and verify results after actions.\n\
-         2. NEVER attempt to bypass CAPTCHAs, anti-bot challenges, or security checks, and NEVER ask for or guess passwords or 2FA codes.\n\
-         3. The moment you hit a sign-in page, OAuth consent screen, MFA/2FA prompt, or CAPTCHA that requires the human user, IMMEDIATELY call `request_browser_handoff` with a clear `title`, `reason`, and any `oauth_url`/`callback_port`, then stop and report that Live Browser Handoff is open.\n\
-         4. Keep your final summary crisp: report observed URL/title, exact actions taken, verified outcome, or the opened handoff session ID.",
-        resolved_node_label,
-        active_backend.as_str()
+    let system_prompt = format_browser_subagent_system_prompt(
+        &resolved_node_label,
+        active_backend.as_str(),
     );
 
     let mut builder = Harness::builder(model)

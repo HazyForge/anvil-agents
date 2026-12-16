@@ -49,6 +49,60 @@ pub struct ContextSelectionItemDto {
     pub selection_reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    /// Full verbatim text of this context piece or system prompt (never truncated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_content: Option<String>,
+    /// Machine-readable provenance kind (e.g. `"built_in_prompt"`, `"sub_agent_prompt"`,
+    /// `"harness_contract"`, `"composable_context"`, `"process_context"`, `"repo_file"`,
+    /// `"project_kb"`, `"skill"`, `"stack_state"`, `"conversation_tail"`, `"agent_profile"`,
+    /// `"cluster_state"`, `"tool_schema"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_kind: Option<String>,
+    /// Concise human-readable origin badge shown on hover (e.g. `"Built-in Crate Prompt"`,
+    /// `"Laws & Contexts Hub"`, `"Project KB"`, `"Repository Root"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_label: Option<String>,
+    /// Exact source code path + symbol, filesystem path, or durable store origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_location: Option<String>,
+    /// Exact delivery channel into the LLM call (e.g. `"system_prompt (core prefix)"`,
+    /// `"stack-contract.md -> developerInstructions"`, `"user_prompt (live snapshot)"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection_channel: Option<String>,
+    /// Optional Iso 3D node ID where this context originates (e.g. `"contexts_hub"`, `"history"`,
+    /// `"global"`, `"cluster_mesh"`, `"agent_hall"`, `"project:<pid>"`) for visual source beams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_node_id: Option<String>,
+}
+
+/// One verbatim system prompt or prompt contract registered anywhere in Anvil Agents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPromptCatalogEntryDto {
+    pub id: String,
+    pub building_id: String,
+    pub building_label: String,
+    pub role_id: String,
+    pub title: String,
+    pub category: String,
+    pub source_crate: String,
+    pub source_file: String,
+    pub source_symbol: String,
+    pub injection_channel: String,
+    pub summary: String,
+    pub prompt_text: String,
+    pub chars: usize,
+    pub estimated_tokens: u64,
+}
+
+/// Complete, zero-omission catalog of every system prompt & prompt template in Anvil Agents.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPromptCatalogDto {
+    #[serde(default)]
+    pub entries: Vec<SystemPromptCatalogEntryDto>,
+    pub total_prompts: usize,
+    pub total_chars: usize,
+    pub total_estimated_tokens: u64,
+    pub generated_at: DateTime<Utc>,
 }
 
 /// One piece of candidate context that was excluded and why (`ANV-20`).

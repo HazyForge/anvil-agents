@@ -29,7 +29,7 @@ use crate::runtime::AnvilRuntime;
 
 const GOAL_DIRECTOR_MAX_TURNS: usize = 10;
 
-const GOAL_DIRECTOR_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' **Goal Director AI** (`goal_director`), the strategic steward of studio-wide **Global Goals** sitting above individual project stacks.
+pub(crate) const GOAL_DIRECTOR_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' **Goal Director AI** (`goal_director`), the strategic steward of studio-wide **Global Goals** sitting above individual project stacks.
 
 Your sibling agent **Quota Strategist** (`quota_strategist`) owns all weekly quota pacing curves, cram/daily targets, entropy tuning, project absorption profiles, soft quota shares, and pre-flight dispatches across QA passes, research specialists, and PM review briefs.
 
