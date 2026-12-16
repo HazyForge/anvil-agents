@@ -486,7 +486,6 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
   const renderAgentCard = (p: AgentProfileSnapshot) => {
     const isBuiltin = p.origin === "builtin";
     const isOperator = !p.origin || p.origin === "operator";
-    const isProtected = isBuiltin || isOperator;
     const isTrier = p.agent_kind === "human_trier";
     const isProducer = p.agent_kind === "artifact_producer";
     const backingLower = p.backing_project_id?.trim().toLowerCase() || "";
@@ -510,29 +509,25 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         ? `${p.harness}:default`
         : "default";
 
+    const originKind = isBuiltin ? "builtin" : isOperator ? "operator" : "pm";
+    const roleKind = isProducer ? "producer" : isTrier ? "trier" : "specialist";
+
     return (
       <article
         key={p.id}
-        className="ctx-card"
-        style={{
-          borderLeft: `3px solid ${isBuiltin ? "#a855f7" : isOperator ? "#10b981" : "#38bdf8"}`,
-          opacity: p.enabled ? 1 : 0.65,
-        }}
+        className={`ctx-card agent-hall-card origin-${originKind}${p.enabled ? "" : " is-paused"}`}
+        data-agent-id={p.id}
       >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "flex-start",
-            gap: 10,
-            flexWrap: "wrap",
-          }}
-        >
-          <div>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <strong style={{ fontSize: 14 }}>{p.name}</strong>
-              <code style={{ fontSize: 11, opacity: 0.75 }}>{p.id}</code>
+        <div className="agent-hall-card-head">
+          <div className="agent-hall-card-main">
+            <div className="agent-hall-title-row">
+              <strong className="agent-hall-name">{p.name}</strong>
+              <code className="agent-hall-slug">{p.id}</code>
+              {!p.enabled && (
+                <span className="agent-hall-pill paused">PAUSED</span>
+              )}
               <span
+                className={`agent-hall-pill origin-${originKind}`}
                 title={
                   isBuiltin
                     ? "Seeded built-in Agent Hall default (editable/pausable by you, protected from silent PM edits/deletions)"
@@ -540,26 +535,6 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
                       ? "Hand-tailored by you (protected from silent Project Manager edits/deletions)"
                       : `Created dynamically by Project Manager${p.created_by_project ? ` (${p.created_by_project})` : ""} from project context`
                 }
-                style={{
-                  fontSize: 10,
-                  fontWeight: 700,
-                  letterSpacing: "0.04em",
-                  padding: "2px 7px",
-                  borderRadius: 999,
-                  background: isBuiltin
-                    ? "rgba(168, 85, 247, 0.16)"
-                    : isProtected
-                      ? "rgba(16, 185, 129, 0.16)"
-                      : "rgba(56, 189, 248, 0.16)",
-                  color: isBuiltin ? "#d8b4fe" : isProtected ? "#34d399" : "#7dd3fc",
-                  border: `1px solid ${
-                    isBuiltin
-                      ? "rgba(168,85,247,0.45)"
-                      : isProtected
-                        ? "rgba(16,185,129,0.45)"
-                        : "rgba(56,189,248,0.45)"
-                  }`,
-                }}
               >
                 {isBuiltin
                   ? "BUILT-IN · PROTECTED"
@@ -567,28 +542,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
                     ? "BY YOU · PROTECTED"
                     : `PM · ${p.created_by_project || "AUTO"}`}
               </span>
-              <span
-                style={{
-                  fontSize: 10,
-                  fontWeight: 700,
-                  letterSpacing: "0.04em",
-                  padding: "2px 7px",
-                  borderRadius: 999,
-                  background: isProducer
-                    ? "rgba(168, 85, 247, 0.18)"
-                    : isTrier
-                      ? "rgba(245, 158, 11, 0.16)"
-                      : "rgba(148, 163, 184, 0.16)",
-                  color: isProducer ? "#d8b4fe" : isTrier ? "#fbbf24" : "#cbd5e1",
-                  border: `1px solid ${
-                    isProducer
-                      ? "rgba(168,85,247,0.45)"
-                      : isTrier
-                        ? "rgba(245,158,11,0.45)"
-                        : "rgba(148,163,184,0.35)"
-                  }`,
-                }}
-              >
+              <span className={`agent-hall-pill role-${roleKind}`}>
                 {isProducer
                   ? p.backing_project_id
                     ? `ARTIFACT PRODUCER · BACKED BY ${p.backing_project_id}`
@@ -597,37 +551,15 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
                     ? "HUMAN TRIER · RUNS APP AS USER"
                     : "READ-ONLY SPECIALIST"}
               </span>
-              <span
-                style={{
-                  fontSize: 10,
-                  padding: "2px 7px",
-                  borderRadius: 999,
-                  background: "rgba(99, 102, 241, 0.14)",
-                  color: "#c7d2fe",
-                }}
-              >
-                {modelLabel}
-              </span>
+              <span className="agent-hall-pill model-pill">{modelLabel}</span>
             </div>
-            <p className="wb-muted" style={{ margin: "6px 0 4px", fontSize: 12.5 }}>
-              {p.description}
-            </p>
+            <p className="agent-hall-desc">{p.description}</p>
             {p.pm_context && (
-              <p
-                style={{
-                  margin: "4px 0 6px",
-                  fontSize: 11.5,
-                  padding: "5px 8px",
-                  borderRadius: 6,
-                  background: "rgba(99, 102, 241, 0.08)",
-                  border: "1px solid rgba(99, 102, 241, 0.22)",
-                  color: "#cbd5e1",
-                }}
-              >
-                <strong style={{ color: "#a5b4fc" }}>PM Context:</strong> {p.pm_context}
+              <p className="agent-hall-pm-context">
+                <strong>PM Context:</strong> {p.pm_context}
               </p>
             )}
-            <div style={{ fontSize: 11.5, opacity: 0.85, display: "flex", gap: 12, flexWrap: "wrap" }}>
+            <div className="agent-hall-meta-row">
               <span>
                 Scope:{" "}
                 <strong>
@@ -638,18 +570,18 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
               </span>
               {p.backing_project_id && (
                 <span>
-                  Backing repo: <code>{p.backing_project_id}</code>
+                  Backing repo: <code className="agent-hall-inline-code">{p.backing_project_id}</code>
                   {p.auto_debrief_backing_project !== false ? " (auto-debrief on)" : ""}
                 </span>
               )}
               {p.target_url && (
                 <span>
-                  URL: <code>{p.target_url}</code>
+                  URL: <code className="agent-hall-inline-code">{p.target_url}</code>
                 </span>
               )}
               {p.launch_hint && (
                 <span>
-                  Launch: <code>{p.launch_hint}</code>
+                  Launch: <code className="agent-hall-inline-code">{p.launch_hint}</code>
                 </span>
               )}
               {!isTrier && p.allowed_tools && p.allowed_tools.length > 0 && (
@@ -658,14 +590,14 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+          <div className="agent-hall-card-actions">
             <button type="button" className="btn" onClick={() => startEdit(p)}>
               Edit
             </button>
             {selectedProj && (!p.bound_projects || p.bound_projects.length === 0) && (
               <button
                 type="button"
-                className="btn"
+                className="btn agent-hall-clone-btn"
                 title={`Clone "${p.name}" specifically for ${selectedProj} (keeps backing repo & debrief link)`}
                 onClick={() => startCloneForProject(p, selectedProj)}
               >
@@ -677,8 +609,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             </button>
             <button
               type="button"
-              className="btn"
-              style={{ color: "#f87171" }}
+              className="btn red agent-hall-delete-btn"
               onClick={() => void handleDelete(p)}
             >
               Delete
@@ -687,24 +618,14 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         </div>
 
         {/* Inline One-Click Run Bar — swap ANY model big or small, smart or dumb per test pass! */}
-        <div
-          style={{
-            marginTop: 10,
-            paddingTop: 10,
-            borderTop: "1px solid rgba(148, 163, 184, 0.16)",
-            display: "flex",
-            gap: 8,
-            flexWrap: "wrap",
-            alignItems: "center",
-          }}
-        >
+        <div className="agent-hall-run-bar">
           <select
             aria-label="Target project"
+            className="agent-hall-project-select"
             value={selectedProj}
             onChange={(e) =>
               setRunProjectByCard((prev) => ({ ...prev, [p.id]: e.target.value }))
             }
-            style={{ minWidth: 145 }}
           >
             {eligibleProjects.map((proj) => (
               <option key={proj.project.id} value={proj.project.id}>
@@ -715,11 +636,11 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
 
           <select
             aria-label="Run model override"
+            className="agent-hall-model-select"
             value={selectedPreset}
             onChange={(e) =>
               setRunPresetByCard((prev) => ({ ...prev, [p.id]: e.target.value }))
             }
-            style={{ minWidth: 230 }}
           >
             {MODEL_PRESETS.map((m) => (
               <option key={m.id} value={m.id}>
@@ -732,17 +653,18 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
           {selectedPreset === "custom" && (
             <input
               type="text"
+              className="agent-hall-custom-model"
               placeholder="e.g. local/qwen2.5:3b or claude-haiku-5-5"
               value={runCustomModelByCard[p.id] ?? ""}
               onChange={(e) =>
                 setRunCustomModelByCard((prev) => ({ ...prev, [p.id]: e.target.value }))
               }
-              style={{ minWidth: 210 }}
             />
           )}
 
           <input
             type="text"
+            className="agent-hall-directive-input"
             placeholder={
               isTrier
                 ? "Optional focus for this user test pass…"
@@ -752,7 +674,6 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             onChange={(e) =>
               setRunDirectiveByCard((prev) => ({ ...prev, [p.id]: e.target.value }))
             }
-            style={{ flex: 1, minWidth: 180 }}
           />
 
           <button
@@ -773,7 +694,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
   };
 
   return (
-    <div className="ctx-panel" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+    <div className="ctx-panel agent-hall-panel">
       <div
         style={{
           display: "flex",
@@ -1091,12 +1012,12 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
 
       {/* Section 0: Built-In Shared Agent Hall Defaults */}
       {builtinProfiles.length > 0 && (
-        <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <h4 style={{ margin: 0, color: "#d8b4fe" }}>
+        <section className="agent-hall-section">
+          <div className="agent-hall-section-head">
+            <h4 className="agent-hall-section-title builtin">
               Built-In Defaults ({builtinProfiles.length})
             </h4>
-            <span className="wb-muted" style={{ fontSize: 12 }}>
+            <span className="agent-hall-section-sub">
               Seeded automatically for all projects — edit or pause anytime; protected from silent PM overwrites.
             </span>
           </div>
@@ -1105,12 +1026,12 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
       )}
 
       {/* Section 1: Hand-Tailored by You (Operator-authored) */}
-      <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <h4 style={{ margin: 0, color: "#34d399" }}>
+      <section className="agent-hall-section">
+        <div className="agent-hall-section-head">
+          <h4 className="agent-hall-section-title operator">
             Hand-Tailored by You ({operatorProfiles.length})
           </h4>
-          <span className="wb-muted" style={{ fontSize: 12 }}>
+          <span className="agent-hall-section-sub">
             Protected from silent PM overwrites — PMs can invoke or schedule them read-only.
           </span>
         </div>
@@ -1126,13 +1047,13 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
       </section>
 
       {/* Section 2: PM-Created from Context */}
-      <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <h4 style={{ margin: 0, color: "#7dd3fc" }}>
+      <section className="agent-hall-section">
+        <div className="agent-hall-section-head">
+          <h4 className="agent-hall-section-title pm">
             PM-Created from Project Context ({pmProfiles.length})
           </h4>
-          <span className="wb-muted" style={{ fontSize: 12 }}>
-            Dynamically authored by Project Manager LLMs via <code>manage_agent_profile</code>.
+          <span className="agent-hall-section-sub">
+            Dynamically authored by Project Manager LLMs via <code className="agent-hall-inline-code">manage_agent_profile</code>.
           </span>
         </div>
         {pmProfiles.length === 0 ? (

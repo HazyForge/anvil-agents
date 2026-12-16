@@ -35,6 +35,15 @@ body,
   flex: 1;
   height: 100%;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: #fafaf9;
+}
+
+.canvas-pane .iso-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
 }
 
 .iso-viewport {
@@ -240,13 +249,13 @@ body,
 
 .viewport-footer-controls {
   position: absolute;
-  left: 14px;
-  right: 14px;
-  bottom: 14px;
+  left: 12px;
+  right: 12px;
+  bottom: 10px;
   z-index: 15;
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-end;
   gap: 8px;
   pointer-events: none;
 }
@@ -257,9 +266,11 @@ body,
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
-  max-width: calc(100% - 170px);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: calc(100% - 148px);
   padding: 3px 6px;
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.94);
   border: 1px solid #cbd5e1;
   border-radius: 8px;
   box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
@@ -2659,18 +2670,22 @@ label.field-label {
   margin-left: 4px;
 }
 
-/* Bottom Event-Sourced Timeline Scrubber & Slow-Mo Playback Dock */
+/* Bottom Event-Sourced Timeline Scrubber & Slow-Mo Playback Dock
+   Stacked cleanly beneath .iso-viewport inside .canvas-pane so it never overlaps
+   bottom-left .zoom-pill or .project-mats-bar chips (whether Dock is open or hidden). */
 .timeline-dock {
-  position: absolute;
-  left: 146px;
-  right: 14px;
-  bottom: 12px;
+  position: relative;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  flex-shrink: 0;
   z-index: 24;
+  margin: 0 12px 10px;
   padding: 7px 10px;
   border-radius: 11px;
-  background: rgba(255, 255, 255, 0.94);
+  background: rgba(255, 255, 255, 0.96);
   border: 1px solid #cbd5e1;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.11);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.09);
   backdrop-filter: blur(10px);
   display: flex;
   flex-direction: column;
@@ -2680,8 +2695,8 @@ label.field-label {
 .timeline-top-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: nowrap;
+  gap: 6px 8px;
+  flex-wrap: wrap;
   min-width: 0;
 }
 
@@ -2722,8 +2737,8 @@ label.field-label {
 }
 
 .timeline-step-caption {
-  flex: 1;
-  min-width: 0;
+  flex: 1 1 220px;
+  min-width: min(220px, 100%);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2742,6 +2757,7 @@ label.field-label {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
   color: #0f172a;
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
@@ -2759,6 +2775,7 @@ label.field-label {
 .timeline-step-detail {
   color: #475569;
   font-size: 11px;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2768,7 +2785,10 @@ label.field-label {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  flex-wrap: wrap;
   flex-shrink: 0;
+  margin-left: auto;
+  max-width: 100%;
 }
 
 .timeline-speed-btn {
@@ -9596,15 +9616,16 @@ textarea:focus-visible,
   }
 
   .project-mats-bar {
-    max-width: calc(100% - 140px);
+    max-width: 100%;
   }
 
   .timeline-dock {
-    position: static;
+    position: relative;
     left: auto;
     right: auto;
     bottom: auto;
     flex-shrink: 0;
+    margin: 0;
     border-radius: 0;
     border-left: none;
     border-right: none;
@@ -9620,11 +9641,13 @@ textarea:focus-visible,
 
   .timeline-step-caption {
     flex: 1 1 180px;
+    min-width: min(180px, 100%);
   }
 
   .timeline-speed-group {
     flex-wrap: wrap;
     gap: 3px;
+    margin-left: 0;
   }
 
   .system-reply-toast {
@@ -9656,5 +9679,332 @@ textarea:focus-visible,
 
   .studio-resize-handle {
     display: none;
+  }
+}
+
+/* Bounded Dock Windowing Bars (Builders & Chat) */
+.dock-window-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  margin-top: 6px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  font-size: 11px;
+  color: #334155;
+}
+
+.dock-window-bar.chat-older-bar {
+  margin-top: 0;
+  margin-bottom: 8px;
+}
+
+.dock-window-meta {
+  font-weight: 600;
+  color: #334155;
+}
+
+.dock-window-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Shared Agent Hall & Context Card Surfaces (WCAG AA light-mode contrast + compact controls) */
+.ctx-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.ctx-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 14px 16px;
+  color: #0f172a;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+
+.agent-hall-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agent-hall-section-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.agent-hall-section-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+.agent-hall-section-title.builtin {
+  color: #6d28d9;
+}
+
+.agent-hall-section-title.operator {
+  color: #047857;
+}
+
+.agent-hall-section-title.pm {
+  color: #0369a1;
+}
+
+.agent-hall-section-sub {
+  font-size: 12px;
+  color: #475569;
+}
+
+.agent-hall-card {
+  padding: 14px 16px 14px 18px;
+  border-left-width: 4px;
+  border-left-style: solid;
+  border-left-color: #94a3b8;
+}
+
+.agent-hall-card.origin-builtin {
+  border-left-color: #7c3aed;
+}
+
+.agent-hall-card.origin-operator {
+  border-left-color: #059669;
+}
+
+.agent-hall-card.origin-pm {
+  border-left-color: #0284c7;
+}
+
+.agent-hall-card.is-paused {
+  background: #f8fafc;
+  border-style: dashed;
+  border-left-style: solid;
+}
+
+.agent-hall-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px 16px;
+  flex-wrap: nowrap;
+}
+
+.agent-hall-card-main {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.agent-hall-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.agent-hall-name {
+  font-size: 14px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.agent-hall-slug,
+.agent-hall-inline-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  background: #f1f5f9;
+  color: #334155;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid #e2e8f0;
+}
+
+.agent-hall-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.3;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.agent-hall-pill.origin-builtin {
+  background: #f3e8ff;
+  color: #5b21b6;
+  border-color: #d8b4fe;
+}
+
+.agent-hall-pill.origin-operator {
+  background: #d1fae5;
+  color: #065f46;
+  border-color: #6ee7b7;
+}
+
+.agent-hall-pill.origin-pm {
+  background: #e0f2fe;
+  color: #075985;
+  border-color: #7dd3fc;
+}
+
+.agent-hall-pill.role-producer {
+  background: #ede9fe;
+  color: #5b21b6;
+  border-color: #c4b5fd;
+}
+
+.agent-hall-pill.role-trier {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fcd34d;
+}
+
+.agent-hall-pill.role-specialist {
+  background: #f1f5f9;
+  color: #334155;
+  border-color: #cbd5e1;
+}
+
+.agent-hall-pill.model-pill {
+  background: #e0e7ff;
+  color: #3730a3;
+  border-color: #a5b4fc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.01em;
+}
+
+.agent-hall-pill.paused {
+  background: #f1f5f9;
+  color: #475569;
+  border-color: #cbd5e1;
+}
+
+.agent-hall-desc {
+  margin: 6px 0 4px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #334155;
+}
+
+.agent-hall-pm-context {
+  margin: 6px 0 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  color: #1e293b;
+}
+
+.agent-hall-pm-context strong {
+  color: #3730a3;
+}
+
+.agent-hall-meta-row {
+  font-size: 11.5px;
+  color: #334155;
+  display: flex;
+  gap: 6px 14px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.agent-hall-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+
+.agent-hall-card-actions .btn {
+  white-space: nowrap;
+}
+
+.agent-hall-clone-btn {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-hall-delete-btn {
+  background: #fef2f2;
+  border-color: #fca5a5;
+  color: #b91c1c;
+}
+
+.agent-hall-delete-btn:hover {
+  background: #fee2e2;
+  border-color: #f87171;
+  color: #991b1b;
+}
+
+.agent-hall-run-bar {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #e2e8f0;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.agent-hall-run-bar select.agent-hall-project-select {
+  width: auto;
+  flex: 0 1 190px;
+  min-width: 150px;
+  max-width: 240px;
+}
+
+.agent-hall-run-bar select.agent-hall-model-select {
+  width: auto;
+  flex: 0 1 280px;
+  min-width: 210px;
+  max-width: 340px;
+}
+
+.agent-hall-run-bar input.agent-hall-custom-model {
+  width: auto;
+  flex: 0 1 230px;
+  min-width: 180px;
+  max-width: 280px;
+}
+
+.agent-hall-run-bar input.agent-hall-directive-input {
+  width: auto;
+  flex: 1 1 220px;
+  min-width: 180px;
+  max-width: 520px;
+}
+
+.agent-hall-run-bar .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+@media (max-width: 780px) {
+  .agent-hall-card-head {
+    flex-wrap: wrap;
+  }
+
+  .agent-hall-card-actions {
+    flex-wrap: wrap;
+    justify-content: flex-start;
   }
 }

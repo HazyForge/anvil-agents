@@ -47,6 +47,19 @@ import {
   selectScopedBuilderProtocol,
   syncBuilderProtocolProject,
 } from "./builderProtocolState";
+import {
+  BUILDER_MILESTONE_PAGE_STEP,
+  BUILDER_VERBATIM_PAGE_STEP,
+  CHAT_MESSAGE_PAGE_STEP,
+  DEFAULT_BUILDER_MILESTONE_WINDOW,
+  DEFAULT_BUILDER_VERBATIM_WINDOW,
+  DEFAULT_CHAT_MESSAGE_WINDOW,
+  DEFAULT_EVIDENCE_FILES_WINDOW,
+  computeLimitToIncludeId,
+  sliceLatestAscending,
+  sliceLatestDescending,
+  truncatePreview,
+} from "./dockWindowing";
 import { ExecutionInboxView } from "./ExecutionInboxView";
 import { WorkItemsView } from "./WorkItemsView";
 import { ClusterCapacityView } from "./ClusterCapacityView";
@@ -136,6 +149,124 @@ type StudioTab =
   | "behaviors"
   | "events"
   | "recordings";
+
+const KNOWN_HARNESS_PREFIXES = ["master", "claude", "codex", "agy", "pi"] as const;
+
+function inferHarnessFromThreadId(threadIdRaw: unknown, fallback: string): string {
+  if (typeof threadIdRaw !== "string" || threadIdRaw.length < 3) return fallback;
+  const tid = threadIdRaw.toLowerCase();
+  for (let i = 0; i < KNOWN_HARNESS_PREFIXES.length; i++) {
+    const h = KNOWN_HARNESS_PREFIXES[i];
+    if (tid.startsWith(h)) {
+      const sep = tid.charCodeAt(h.length);
+      if (sep === 45 /* '-' */ || sep === 95 /* '_' */) return h;
+    }
+  }
+  return fallback;
+}
+
+function ensureBuilderBay(curr: BuilderProjectTimeState, hRaw?: unknown): BuilderBayTimeState {
+  const h = (typeof hRaw === "string" && hRaw.trim() ? hRaw : curr.harness)
+    .trim()
+    .toLowerCase();
+  let bay = curr.bays[h];
+  if (!bay) {
+    bay = {
+      harness: h,
+      status: curr.gitState === "acquired" ? "idle" : "unbound",
+    };
+    curr.bays[h] = bay;
+  }
+  return bay;
+}
+
+const BUILDER_EVENT_TYPES = new Set([
+  "project_properties_updated",
+  "feeder_dispatched",
+  "builder_thread_updated",
+  "builder_tool_activity",
+  "builder_checkpoint_received",
+  "lease_updated",
+  "specialist_agent_updated",
+  "project_signal_emitted",
+  "agent_profile_changed",
+  "scheduled_task_changed",
+  "scheduler_pinged_agent",
+  "pm_inbox_updated",
+  "read_only_pm_consult_updated",
+  "work_activated",
+  "work_completed",
+]);
+
+type BuilderBayTimeState = {
+  harness: string;
+  model?: string;
+  status: string;
+  activeTool?: string;
+  role?: string;
+  ownedPaths?: string[];
+  worktreePath?: string;
+  access?: string;
+  skills?: string[];
+  contextPolicy?: string;
+  leaseState?: string;
+  claimed?: string[];
+  leaseNote?: string;
+  requestedModel?: string;
+  effectiveAccess?: string;
+  effectiveSandbox?: string;
+};
+
+type BuilderSpecialistTimeState = {
+  profileId: string;
+  profileName: string;
+  trigger: string;
+  access: string;
+  status: string;
+  targetHarness?: string;
+  skills?: string[];
+  summary: string;
+  findings: string[];
+};
+
+type BuilderProjectTimeState = {
+  gitState: string;
+  workerId: string;
+  workspacePath?: string;
+  harness: string;
+  model: string;
+  status: string;
+  activeTool?: string;
+  paused: boolean;
+  lastNote?: string;
+  leaseId?: string;
+  leaseState?: string;
+  leaseClaimed?: string[];
+  leaseRev?: number;
+  leaseRound?: number;
+  leaseNote?: string;
+  desiredWorktreeLimit?: number;
+  worktreeCount?: number;
+  bays: Record<string, BuilderBayTimeState>;
+  specialists: Record<string, BuilderSpecialistTimeState>;
+  triggers: Record<
+    string,
+    {
+      profileId: string;
+      profileName: string;
+      hasStackDrained: boolean;
+      hasAgentSettled: boolean;
+      timerSecs?: number;
+    }
+  >;
+  lastSignal?: {
+    kind: string;
+    label: string;
+    reason: string;
+    summary: string;
+    proposed: string[];
+  };
+};
 
 function formatRecordingAge(unixMs: number): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - unixMs) / 1000));
@@ -809,7 +940,7 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
         findings.length > 0 ? findings[0] : summary || s("trigger");
       return {
         badge,
-        detail: `${pid} · ${name}${targetH ? ` (${targetH})` : ""} → PM${detailTail ? ` · ${detailTail.slice(0, 96)}` : ""}`,
+        detail: `${pid} · ${name}${targetH ? ` (${targetH})` : ""} → PM${detailTail ? ` · ${truncatePreview(detailTail, 96)}` : ""}`,
         color,
       };
     }
@@ -854,7 +985,7 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
             : s("summary");
       return {
         badge,
-        detail: `${pid} · ${label} (${reason}) → DOCK${tail ? ` · ${tail.slice(0, 96)}` : ""}`,
+        detail: `${pid} · ${label} (${reason}) → DOCK${tail ? ` · ${truncatePreview(tail, 96)}` : ""}`,
         color,
       };
     }
@@ -1919,11 +2050,29 @@ export default function App() {
   const [chatReplyTarget, setChatReplyTarget] = useState<ReplyContextDto | null>(null);
   const [highlightedChatMsgId, setHighlightedChatMsgId] = useState<string | null>(null);
   const chatHighlightTimerRef = useRef<number | null>(null);
-  const jumpToStudioChatMessage = useCallback((messageId: string) => {
+  const [chatMessageLimit, setChatMessageLimit] = useState<number>(DEFAULT_CHAT_MESSAGE_WINDOW);
+  const chatMessageLimitRef = useRef<number>(DEFAULT_CHAT_MESSAGE_WINDOW);
+  chatMessageLimitRef.current = chatMessageLimit;
+  const visibleChatMessagesRef = useRef<ChatMessageItem[]>([]);
+  const pendingChatScrollAnchorRef = useRef<{
+    target: "docked" | "detached";
+    prevScrollHeight: number;
+    prevScrollTop: number;
+  } | null>(null);
+  const pendingChatJumpIdRef = useRef<string | null>(null);
+  const [builderMilestoneLimit, setBuilderMilestoneLimit] = useState<number>(
+    DEFAULT_BUILDER_MILESTONE_WINDOW
+  );
+  const [builderVerbatimLimit, setBuilderVerbatimLimit] = useState<number>(
+    DEFAULT_BUILDER_VERBATIM_WINDOW
+  );
+  const [showAllEvidenceFiles, setShowAllEvidenceFiles] = useState<boolean>(false);
+
+  const focusAndHighlightChatDomNode = useCallback((messageId: string): boolean => {
     const target =
       document.getElementById(`studio-chat-msg-${messageId}`) ||
       document.getElementById(`det-chat-msg-${messageId}`);
-    if (!target) return;
+    if (!target) return false;
     chatStickToBottomRef.current = false;
     detachedChatStickToBottomRef.current = false;
     target.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1935,6 +2084,52 @@ export default function App() {
       setHighlightedChatMsgId((cur) => (cur === messageId ? null : cur));
       chatHighlightTimerRef.current = null;
     }, 2400);
+    return true;
+  }, []);
+
+  const jumpToStudioChatMessage = useCallback(
+    (messageId: string) => {
+      if (focusAndHighlightChatDomNode(messageId)) return;
+      const needed = computeLimitToIncludeId(
+        visibleChatMessagesRef.current,
+        messageId,
+        chatMessageLimitRef.current
+      );
+      if (needed > chatMessageLimitRef.current) {
+        chatStickToBottomRef.current = false;
+        detachedChatStickToBottomRef.current = false;
+        pendingChatJumpIdRef.current = messageId;
+        setChatMessageLimit(needed);
+      }
+    },
+    [focusAndHighlightChatDomNode]
+  );
+
+  const handleLoadOlderChatMessages = useCallback((target: "docked" | "detached") => {
+    const el = target === "docked" ? chatMessagesRef.current : detachedChatMessagesRef.current;
+    if (target === "docked") {
+      chatStickToBottomRef.current = false;
+    } else {
+      detachedChatStickToBottomRef.current = false;
+    }
+    if (el) {
+      pendingChatScrollAnchorRef.current = {
+        target,
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+      };
+    }
+    setChatMessageLimit((prev) => prev + CHAT_MESSAGE_PAGE_STEP);
+  }, []);
+
+  const handleResetChatWindow = useCallback((target: "docked" | "detached") => {
+    pendingChatScrollAnchorRef.current = null;
+    if (target === "docked") {
+      chatStickToBottomRef.current = true;
+    } else {
+      detachedChatStickToBottomRef.current = true;
+    }
+    setChatMessageLimit(DEFAULT_CHAT_MESSAGE_WINDOW);
   }, []);
   const [capacityReport, setCapacityReport] = useState<ClusterCapacityReportDto | null>(null);
   const [capacityLoading, setCapacityLoading] = useState(false);
@@ -4780,6 +4975,12 @@ export default function App() {
     () => chatMessages.filter((m) => (m.destination || "local_chat") === activeChatDestination),
     [chatMessages, activeChatDestination]
   );
+  visibleChatMessagesRef.current = visibleChatMessages;
+
+  const chatWindow = useMemo(
+    () => sliceLatestAscending(visibleChatMessages, chatMessageLimit, CHAT_MESSAGE_PAGE_STEP),
+    [visibleChatMessages, chatMessageLimit]
+  );
 
   const handleCreateNewChat = async () => {
     if (creatingChat) return;
@@ -5820,8 +6021,306 @@ export default function App() {
     studioOpen && (showcaseMode || liveIsoMode || activeView === "factory");
   const dockedChatVisible = showSideDock && tab === "chat" && (!detachedPanels.chat.open || showcaseMode);
   const detachedChatVisible = !showcaseMode && detachedPanels.chat.open;
+  const buildersTabVisible =
+    showSideDock && tab === "builder" && (!detachedPanels.builder.open || showcaseMode);
+  const routesLookup = useMemo(() => {
+    const byId = new Map<string, RouteDecisionViz>();
+    const byBurstId = new Map<string, RouteDecisionViz>();
+    for (const r of routes) {
+      byId.set(r.id, r);
+      if (r.burst_id && !byBurstId.has(r.burst_id)) {
+        byBurstId.set(r.burst_id, r);
+      }
+    }
+    return { byId, byBurstId };
+  }, [routes]);
   const hasActiveBurstTimer = Boolean(activeTimer);
   const hasOutboundPending = outboundPending > 0 && !outboundComposerBusy;
+
+  // Reset bounded dock windows when switching stacks/tabs/projects so re-opening
+  // Builders or Chat always mounts a compact, fast DOM slice.
+  useEffect(() => {
+    setChatMessageLimit(DEFAULT_CHAT_MESSAGE_WINDOW);
+    pendingChatScrollAnchorRef.current = null;
+    pendingChatJumpIdRef.current = null;
+  }, [activeChatDestination]);
+
+  useEffect(() => {
+    if (!dockedChatVisible && !detachedChatVisible) {
+      setChatMessageLimit(DEFAULT_CHAT_MESSAGE_WINDOW);
+      pendingChatScrollAnchorRef.current = null;
+      pendingChatJumpIdRef.current = null;
+    }
+  }, [dockedChatVisible, detachedChatVisible]);
+
+  useEffect(() => {
+    if (!buildersTabVisible) {
+      setBuilderMilestoneLimit(DEFAULT_BUILDER_MILESTONE_WINDOW);
+      setBuilderVerbatimLimit(DEFAULT_BUILDER_VERBATIM_WINDOW);
+      setShowAllEvidenceFiles(false);
+    }
+  }, [buildersTabVisible, activeRecording]);
+
+  useEffect(() => {
+    setBuilderVerbatimLimit(DEFAULT_BUILDER_VERBATIM_WINDOW);
+    setShowAllEvidenceFiles(false);
+  }, [activePiProjectId]);
+
+  const builderTimeStateByProject = useMemo(() => {
+    const timeStateByProject = new Map<string, BuilderProjectTimeState>();
+    if (!buildersTabVisible) return timeStateByProject;
+    const lastNoteSpecByProject = new Map<
+      string,
+      { kind: "tool" | "feeder" | "thread" | "literal"; ev?: VizEvent; harness?: string; text?: string }
+    >();
+    const limit = Math.min(timelineCursor, timelineEvents.length);
+    for (let i = 0; i < limit; i++) {
+      const ev = timelineEvents[i];
+      const pid = typeof ev.project_id === "string" ? ev.project_id : null;
+      if (!pid) continue;
+      let curr = timeStateByProject.get(pid);
+      if (!curr) {
+        curr = {
+          gitState: "missing",
+          workerId: "local",
+          harness: "pi",
+          model: "gemini-4-neon",
+          status: "unbound",
+          paused: false,
+          bays: {},
+          specialists: {},
+          triggers: {},
+        };
+        timeStateByProject.set(pid, curr);
+      }
+      const evType = ev.type;
+      if (evType === "builder_tool_activity") {
+        const phase = typeof ev.phase === "string" ? ev.phase : "";
+        const tool = typeof ev.tool_name === "string" ? ev.tool_name : "tool";
+        const inferredHarness = inferHarnessFromThreadId(ev.thread_id, curr.harness);
+        const bay = ensureBuilderBay(curr, inferredHarness);
+        bay.status = "busy";
+        bay.activeTool = phase === "started" ? tool : undefined;
+        curr.status = "busy";
+        curr.activeTool = phase === "started" ? tool : undefined;
+        lastNoteSpecByProject.set(pid, { kind: "tool", ev, harness: bay.harness });
+      } else if (evType === "project_properties_updated") {
+        curr.gitState = String(ev.git_repo_state ?? curr.gitState);
+        curr.workerId = String(ev.worker_id ?? curr.workerId);
+        curr.workspacePath =
+          typeof ev.workspace_path === "string" ? ev.workspace_path : undefined;
+        curr.harness = String(ev.preferred_harness ?? curr.harness);
+        curr.model = String(ev.preferred_model ?? curr.model).split("/").pop() ?? curr.model;
+        curr.paused = Boolean(ev.builder_paused);
+        if (typeof ev.desired_worktree_limit === "number" && ev.desired_worktree_limit > 0) {
+          curr.desiredWorktreeLimit = ev.desired_worktree_limit;
+        }
+        if (curr.gitState === "acquired" && curr.status === "unbound") {
+          curr.status = "idle";
+        }
+        for (const bay of Object.values(curr.bays)) {
+          if (curr.gitState === "acquired" && bay.status === "unbound") {
+            bay.status = "idle";
+          }
+        }
+      } else if (evType === "workspace_worktrees_snapshot") {
+        if (Array.isArray(ev.worktrees)) {
+          curr.worktreeCount = ev.worktrees.length;
+        }
+        if (typeof ev.desired_worktree_limit === "number" && ev.desired_worktree_limit > 0) {
+          curr.desiredWorktreeLimit = ev.desired_worktree_limit;
+        }
+      } else if (evType === "feeder_dispatched") {
+        const bay = ensureBuilderBay(curr, ev.harness);
+        bay.status = "busy";
+        if (typeof ev.model === "string" && ev.model.trim()) {
+          bay.model = ev.model.split("/").pop() ?? ev.model;
+        }
+        if (typeof ev.requested_model === "string" && ev.requested_model.trim()) {
+          bay.requestedModel = ev.requested_model.split("/").pop() ?? ev.requested_model;
+        }
+        if (Array.isArray(ev.work_ids) && ev.work_ids.length > 0) {
+          bay.claimed = ev.work_ids as string[];
+        }
+        curr.harness = bay.harness;
+        curr.status = "busy";
+        lastNoteSpecByProject.set(pid, { kind: "feeder", ev, harness: bay.harness });
+      } else if (evType === "builder_thread_updated" && ev.ownership !== "external") {
+        const bay = ensureBuilderBay(curr, ev.harness);
+        bay.status = String(ev.status ?? bay.status);
+        if (typeof ev.model === "string" && ev.model.trim()) {
+          bay.model = ev.model.split("/").pop() ?? ev.model;
+          curr.model = bay.model;
+        }
+        if (typeof ev.requested_model === "string" && ev.requested_model.trim()) {
+          bay.requestedModel = ev.requested_model.split("/").pop() ?? ev.requested_model;
+        }
+        if (typeof ev.effective_access === "string" && ev.effective_access.trim()) {
+          bay.effectiveAccess = ev.effective_access.trim().toLowerCase();
+        }
+        if (typeof ev.effective_sandbox === "string" && ev.effective_sandbox.trim()) {
+          bay.effectiveSandbox = ev.effective_sandbox.trim();
+        }
+        curr.harness = bay.harness;
+        curr.status = String(ev.status ?? curr.status);
+        if (typeof ev.rolling_summary === "string" && ev.rolling_summary.trim()) {
+          lastNoteSpecByProject.set(pid, { kind: "thread", text: ev.rolling_summary });
+        }
+      } else if (evType === "builder_checkpoint_received") {
+        const bay = ensureBuilderBay(curr, ev.harness);
+        bay.status = "idle";
+        bay.activeTool = undefined;
+        const anyBusy = Object.values(curr.bays).some((b) => b.status === "busy");
+        if (!anyBusy) {
+          curr.status = "idle";
+          curr.activeTool = undefined;
+        }
+        lastNoteSpecByProject.set(pid, {
+          kind: "literal",
+          text: `Checkpoint (${bay.harness} · ${String(ev.reason ?? "settled")}) → Project Floor AI`,
+        });
+      } else if (evType === "lease_updated") {
+        const bay = ensureBuilderBay(curr, ev.harness);
+        bay.leaseState = String(ev.state ?? "active");
+        bay.claimed = Array.isArray(ev.claimed_work_ids)
+          ? (ev.claimed_work_ids as string[])
+          : [];
+        if (typeof ev.role === "string" && ev.role.trim()) {
+          bay.role = ev.role.trim();
+        }
+        if (Array.isArray(ev.owned_paths) && ev.owned_paths.length > 0) {
+          bay.ownedPaths = ev.owned_paths as string[];
+        }
+        if (typeof ev.worktree_path === "string" && ev.worktree_path.trim()) {
+          bay.worktreePath = ev.worktree_path.trim();
+        }
+        if (typeof ev.access === "string" && ev.access.trim()) {
+          bay.access = ev.access.trim().toLowerCase();
+        }
+        if (Array.isArray(ev.skills) && ev.skills.length > 0) {
+          bay.skills = ev.skills as string[];
+        }
+        if (typeof ev.context_policy === "string" && ev.context_policy.trim()) {
+          bay.contextPolicy = ev.context_policy.trim().toLowerCase();
+        }
+        bay.leaseNote = typeof ev.note === "string" ? ev.note : undefined;
+        if (bay.leaseState === "settled" || bay.leaseState === "released") {
+          bay.status = "idle";
+          bay.activeTool = undefined;
+          if (!Object.values(curr.bays).some((b) => b.status === "busy")) {
+            curr.status = "idle";
+            curr.activeTool = undefined;
+          }
+        }
+        curr.leaseId = String(ev.lease_id ?? "");
+        curr.leaseState = bay.leaseState;
+        curr.leaseClaimed = bay.claimed;
+        curr.leaseRev = Number(ev.stack_revision ?? 0);
+        curr.leaseRound = Number(ev.negotiation_round ?? 0);
+        curr.leaseNote = bay.leaseNote;
+      } else if (evType === "specialist_agent_updated") {
+        const spId = String(ev.profile_id ?? "agent");
+        const spStatus = String(ev.status ?? "running");
+        const spName = String(ev.profile_name ?? spId);
+        curr.specialists[spId] = {
+          profileId: spId,
+          profileName: spName,
+          trigger: String(ev.trigger ?? ""),
+          access: String(ev.access ?? "read_only"),
+          status: spStatus,
+          targetHarness:
+            typeof ev.target_harness === "string" ? ev.target_harness : undefined,
+          skills: Array.isArray(ev.skills) ? (ev.skills as string[]) : undefined,
+          summary: String(ev.summary ?? ""),
+          findings: Array.isArray(ev.findings) ? (ev.findings as string[]) : [],
+        };
+        lastNoteSpecByProject.set(pid, {
+          kind: "literal",
+          text: `Specialist ${spName}: ${spStatus} → PM`,
+        });
+      } else if (evType === "agent_profile_changed") {
+        const profId = String(ev.profile_id ?? "");
+        if (profId) {
+          if (ev.action === "deleted" || ev.enabled === false) {
+            delete curr.triggers[profId];
+          } else {
+            curr.triggers[profId] = {
+              profileId: profId,
+              profileName: String(ev.profile_name ?? profId),
+              hasStackDrained: Boolean(ev.has_stack_drained_listener),
+              hasAgentSettled: Boolean(ev.has_agent_settled_listener),
+              timerSecs:
+                typeof ev.timer_interval_secs === "number"
+                  ? ev.timer_interval_secs
+                  : undefined,
+            };
+          }
+        }
+      } else if (evType === "project_signal_emitted") {
+        curr.lastSignal = {
+          kind: String(ev.source_kind ?? "listener"),
+          label: String(ev.source_label ?? ev.source_id ?? "signal"),
+          reason: String(ev.trigger_reason ?? ""),
+          summary: String(ev.summary ?? ""),
+          proposed: Array.isArray(ev.proposed_work_titles)
+            ? (ev.proposed_work_titles as string[])
+            : [],
+        };
+        lastNoteSpecByProject.set(pid, {
+          kind: "literal",
+          text: `Signal (${curr.lastSignal.kind}:${curr.lastSignal.reason}) → SIG port`,
+        });
+      }
+    }
+    for (const [pid, spec] of lastNoteSpecByProject) {
+      const curr = timeStateByProject.get(pid);
+      if (!curr) continue;
+      if (spec.kind === "literal") {
+        curr.lastNote = spec.text;
+      } else if (spec.kind === "thread" && spec.text) {
+        curr.lastNote = truncatePreview(spec.text, 140);
+      } else if (spec.kind === "feeder" && spec.ev) {
+        curr.lastNote = `Fed ${spec.harness ?? curr.harness} (${String(spec.ev.mode ?? "prompt")}): ${truncatePreview(String(spec.ev.prompt_preview ?? ""), 90)}`;
+      } else if (spec.kind === "tool" && spec.ev) {
+        const phase = String(spec.ev.phase ?? "");
+        const tool = String(spec.ev.tool_name ?? "tool");
+        curr.lastNote = `${spec.harness ?? curr.harness} ${phase === "started" ? "▶" : spec.ev.is_error ? "!" : "✓"} ${tool}: ${truncatePreview(String(spec.ev.summary ?? ""), 90)}`;
+      }
+    }
+    return timeStateByProject;
+  }, [buildersTabVisible, timelineEvents, timelineCursor]);
+
+  const builderSteps = useMemo(() => {
+    if (!buildersTabVisible) return [] as Array<{ ev: VizEvent; stepNum: number }>;
+    const out: Array<{ ev: VizEvent; stepNum: number }> = [];
+    for (let i = 0; i < timelineEvents.length; i++) {
+      const ev = timelineEvents[i];
+      if (BUILDER_EVENT_TYPES.has(ev.type)) {
+        out.push({ ev, stepNum: i + 1 });
+      }
+    }
+    return out;
+  }, [buildersTabVisible, timelineEvents]);
+
+  const builderMilestoneWindow = useMemo(
+    () =>
+      sliceLatestDescending(
+        builderSteps,
+        builderMilestoneLimit,
+        BUILDER_MILESTONE_PAGE_STEP
+      ),
+    [builderSteps, builderMilestoneLimit]
+  );
+
+  const builderVerbatimWindow = useMemo(
+    () =>
+      sliceLatestDescending(
+        piHarnessEvents,
+        builderVerbatimLimit,
+        BUILDER_VERBATIM_PAGE_STEP
+      ),
+    [piHarnessEvents, builderVerbatimLimit]
+  );
 
   const handleDockedChatScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
@@ -5849,6 +6348,21 @@ export default function App() {
     chatPrevDockedDestRef.current = activeChatDestination;
     chatPrevDockedCountRef.current = curCount;
 
+    const jumpId = pendingChatJumpIdRef.current;
+    if (jumpId && focusAndHighlightChatDomNode(jumpId)) {
+      pendingChatJumpIdRef.current = null;
+      pendingChatScrollAnchorRef.current = null;
+      return;
+    }
+
+    const anchor = pendingChatScrollAnchorRef.current;
+    if (anchor && anchor.target === "docked") {
+      const delta = el.scrollHeight - anchor.prevScrollHeight;
+      el.scrollTop = anchor.prevScrollTop + Math.max(0, delta);
+      pendingChatScrollAnchorRef.current = null;
+      return;
+    }
+
     if (!wasVisible || destChanged || (prevCount === 0 && curCount > 0)) {
       chatStickToBottomRef.current = true;
       el.scrollTop = el.scrollHeight;
@@ -5863,6 +6377,9 @@ export default function App() {
     showcaseMode,
     activeChatDestination,
     visibleChatMessages,
+    chatWindow.visible,
+    chatMessageLimit,
+    focusAndHighlightChatDomNode,
     chatProcessingFailures.length,
     hasActiveBurstTimer,
     hasOutboundPending,
@@ -5900,6 +6417,21 @@ export default function App() {
     chatPrevDetachedDestRef.current = activeChatDestination;
     chatPrevDetachedCountRef.current = curCount;
 
+    const jumpId = pendingChatJumpIdRef.current;
+    if (jumpId && focusAndHighlightChatDomNode(jumpId)) {
+      pendingChatJumpIdRef.current = null;
+      pendingChatScrollAnchorRef.current = null;
+      return;
+    }
+
+    const anchor = pendingChatScrollAnchorRef.current;
+    if (anchor && anchor.target === "detached") {
+      const delta = el.scrollHeight - anchor.prevScrollHeight;
+      el.scrollTop = anchor.prevScrollTop + Math.max(0, delta);
+      pendingChatScrollAnchorRef.current = null;
+      return;
+    }
+
     if (!wasVisible || destChanged || (prevCount === 0 && curCount > 0)) {
       detachedChatStickToBottomRef.current = true;
       el.scrollTop = el.scrollHeight;
@@ -5914,6 +6446,9 @@ export default function App() {
     showcaseMode,
     activeChatDestination,
     visibleChatMessages,
+    chatWindow.visible,
+    chatMessageLimit,
+    focusAndHighlightChatDomNode,
     browserHandoffs.length,
   ]);
 
@@ -7838,7 +8373,33 @@ export default function App() {
                       )}
                     </div>
                   ) : (
-                    visibleChatMessages.map((m) => {
+                    <>
+                    {chatWindow.hiddenOlderCount > 0 && (
+                      <div className="dock-window-bar chat-older-bar" data-testid="chat-older-bar">
+                        <span className="dock-window-meta">
+                          Showing latest {chatWindow.visible.length} of {chatWindow.totalCount} messages
+                        </span>
+                        <div className="dock-window-actions">
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            onClick={() => handleLoadOlderChatMessages("docked")}
+                          >
+                            Load {chatWindow.nextPageIncrement} older ({chatWindow.hiddenOlderCount} hidden)
+                          </button>
+                          {chatMessageLimit > DEFAULT_CHAT_MESSAGE_WINDOW && (
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              onClick={() => handleResetChatWindow("docked")}
+                            >
+                              Latest {DEFAULT_CHAT_MESSAGE_WINDOW}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    {chatWindow.visible.map((m) => {
                       const isAssistant = m.sender === "assistant";
                       const isClarify =
                         isAssistant &&
@@ -7847,10 +8408,10 @@ export default function App() {
                           Boolean(m.requires_reply));
                       const linkedRoute = isAssistant
                         ? (m.batch_id
-                            ? routes.find((r) => r.id === `bus_out_${m.batch_id}`)
+                            ? routesLookup.byId.get(`bus_out_${m.batch_id}`)
                             : undefined) ??
                           (m.burst_id
-                            ? routes.find((r) => r.burst_id === m.burst_id)
+                            ? routesLookup.byBurstId.get(m.burst_id)
                             : undefined)
                         : undefined;
                       return (
@@ -8058,7 +8619,8 @@ export default function App() {
                           </div>
                         </div>
                       );
-                    })
+                    })}
+                    </>
                   )}
 
                   {chatProcessingFailures
@@ -9273,300 +9835,7 @@ export default function App() {
                   (detachedPanels.builder.open && !showcaseMode
                     ? renderDetachedPlaceholder("builder", "Builders")
                     : (() => {
-                  const builderEventTypes = new Set([
-                    "project_properties_updated",
-                    "feeder_dispatched",
-                    "builder_thread_updated",
-                    "builder_tool_activity",
-                    "builder_checkpoint_received",
-                    "lease_updated",
-                    "specialist_agent_updated",
-                    "project_signal_emitted",
-                    "agent_profile_changed",
-                    "scheduled_task_changed",
-                    "scheduler_pinged_agent",
-                    "pm_inbox_updated",
-                    "read_only_pm_consult_updated",
-                    "work_activated",
-                    "work_completed",
-                  ]);
-                  const pastEvents = timelineEvents.slice(0, timelineCursor);
-                  // Reconstruct per-project Builder + StackLease status at exact timelineCursor so scrubbing rewinds & replays!
-                  type BayTimeState = {
-                    harness: string;
-                    model?: string;
-                    status: string;
-                    activeTool?: string;
-                    role?: string;
-                    ownedPaths?: string[];
-                    worktreePath?: string;
-                    access?: string;
-                    skills?: string[];
-                    contextPolicy?: string;
-                    leaseState?: string;
-                    claimed?: string[];
-                    leaseNote?: string;
-                    requestedModel?: string;
-                    effectiveAccess?: string;
-                    effectiveSandbox?: string;
-                  };
-                  type SpecialistTimeState = {
-                    profileId: string;
-                    profileName: string;
-                    trigger: string;
-                    access: string;
-                    status: string;
-                    targetHarness?: string;
-                    skills?: string[];
-                    summary: string;
-                    findings: string[];
-                  };
-                  const timeStateByProject = new Map<
-                    string,
-                    {
-                      gitState: string;
-                      workerId: string;
-                      workspacePath?: string;
-                      harness: string;
-                      model: string;
-                      status: string;
-                      activeTool?: string;
-                      paused: boolean;
-                      lastNote?: string;
-                      leaseId?: string;
-                      leaseState?: string;
-                      leaseClaimed?: string[];
-                      leaseRev?: number;
-                      leaseRound?: number;
-                      leaseNote?: string;
-                      desiredWorktreeLimit?: number;
-                      worktreeCount?: number;
-                      bays: Record<string, BayTimeState>;
-                      specialists: Record<string, SpecialistTimeState>;
-                      triggers: Record<
-                        string,
-                        {
-                          profileId: string;
-                          profileName: string;
-                          hasStackDrained: boolean;
-                          hasAgentSettled: boolean;
-                          timerSecs?: number;
-                        }
-                      >;
-                      lastSignal?: {
-                        kind: string;
-                        label: string;
-                        reason: string;
-                        summary: string;
-                        proposed: string[];
-                      };
-                    }
-                  >();
-                  for (const ev of pastEvents) {
-                    const pid = typeof ev.project_id === "string" ? ev.project_id : null;
-                    if (!pid) continue;
-                    const curr = timeStateByProject.get(pid) ?? {
-                      gitState: "missing",
-                      workerId: "local",
-                      harness: "pi",
-                      model: "gemini-4-neon",
-                      status: "unbound",
-                      paused: false,
-                      bays: {},
-                      specialists: {},
-                      triggers: {},
-                    };
-                    const ensureBay = (hRaw?: unknown): BayTimeState => {
-                      const h = (typeof hRaw === "string" && hRaw.trim() ? hRaw : curr.harness)
-                        .trim()
-                        .toLowerCase();
-                      if (!curr.bays[h]) {
-                        curr.bays[h] = {
-                          harness: h,
-                          status: curr.gitState === "acquired" ? "idle" : "unbound",
-                        };
-                      }
-                      return curr.bays[h];
-                    };
-                    if (ev.type === "project_properties_updated") {
-                      curr.gitState = String(ev.git_repo_state ?? curr.gitState);
-                      curr.workerId = String(ev.worker_id ?? curr.workerId);
-                      curr.workspacePath =
-                        typeof ev.workspace_path === "string" ? ev.workspace_path : undefined;
-                      curr.harness = String(ev.preferred_harness ?? curr.harness);
-                      curr.model = String(ev.preferred_model ?? curr.model).split("/").pop() ?? curr.model;
-                      curr.paused = Boolean(ev.builder_paused);
-                      if (typeof ev.desired_worktree_limit === "number" && ev.desired_worktree_limit > 0) {
-                        curr.desiredWorktreeLimit = ev.desired_worktree_limit;
-                      }
-                      if (curr.gitState === "acquired" && curr.status === "unbound") {
-                        curr.status = "idle";
-                      }
-                      for (const bay of Object.values(curr.bays)) {
-                        if (curr.gitState === "acquired" && bay.status === "unbound") {
-                          bay.status = "idle";
-                        }
-                      }
-                    } else if (ev.type === "workspace_worktrees_snapshot") {
-                      if (Array.isArray(ev.worktrees)) {
-                        curr.worktreeCount = ev.worktrees.length;
-                      }
-                      if (typeof ev.desired_worktree_limit === "number" && ev.desired_worktree_limit > 0) {
-                        curr.desiredWorktreeLimit = ev.desired_worktree_limit;
-                      }
-                    } else if (ev.type === "feeder_dispatched") {
-                      const bay = ensureBay(ev.harness);
-                      bay.status = "busy";
-                      if (typeof ev.model === "string" && ev.model.trim()) {
-                        bay.model = ev.model.split("/").pop() ?? ev.model;
-                      }
-                      if (typeof ev.requested_model === "string" && ev.requested_model.trim()) {
-                        bay.requestedModel = ev.requested_model.split("/").pop() ?? ev.requested_model;
-                      }
-                      if (Array.isArray(ev.work_ids) && ev.work_ids.length > 0) {
-                        bay.claimed = ev.work_ids as string[];
-                      }
-                      curr.harness = bay.harness;
-                      curr.status = "busy";
-                      curr.lastNote = `Fed ${bay.harness} (${String(ev.mode ?? "prompt")}): ${String(ev.prompt_preview ?? "").slice(0, 90)}`;
-                    } else if (ev.type === "builder_tool_activity") {
-                      const phase = String(ev.phase ?? "");
-                      const tool = String(ev.tool_name ?? "tool");
-                      const tid = String(ev.thread_id ?? "").toLowerCase();
-                      const inferredHarness =
-                        ["master", "claude", "codex", "agy", "pi"].find(
-                          (h) => tid.startsWith(`${h}-`) || tid.startsWith(`${h}_`),
-                        ) ?? curr.harness;
-                      const bay = ensureBay(inferredHarness);
-                      bay.status = "busy";
-                      bay.activeTool = phase === "started" ? tool : undefined;
-                      curr.status = "busy";
-                      curr.activeTool = phase === "started" ? tool : undefined;
-                      curr.lastNote = `${bay.harness} ${phase === "started" ? "▶" : ev.is_error ? "!" : "✓"} ${tool}: ${String(ev.summary ?? "").slice(0, 90)}`;
-                    } else if (ev.type === "builder_thread_updated" && ev.ownership !== "external") {
-                      const bay = ensureBay(ev.harness);
-                      bay.status = String(ev.status ?? bay.status);
-                      if (typeof ev.model === "string" && ev.model.trim()) {
-                        bay.model = ev.model.split("/").pop() ?? ev.model;
-                        curr.model = bay.model;
-                      }
-                      if (typeof ev.requested_model === "string" && ev.requested_model.trim()) {
-                        bay.requestedModel = ev.requested_model.split("/").pop() ?? ev.requested_model;
-                      }
-                      if (typeof ev.effective_access === "string" && ev.effective_access.trim()) {
-                        bay.effectiveAccess = ev.effective_access.trim().toLowerCase();
-                      }
-                      if (typeof ev.effective_sandbox === "string" && ev.effective_sandbox.trim()) {
-                        bay.effectiveSandbox = ev.effective_sandbox.trim();
-                      }
-                      curr.harness = bay.harness;
-                      curr.status = String(ev.status ?? curr.status);
-                      if (typeof ev.rolling_summary === "string" && ev.rolling_summary.trim()) {
-                        curr.lastNote = ev.rolling_summary.slice(0, 140);
-                      }
-                    } else if (ev.type === "builder_checkpoint_received") {
-                      const bay = ensureBay(ev.harness);
-                      bay.status = "idle";
-                      bay.activeTool = undefined;
-                      const anyBusy = Object.values(curr.bays).some((b) => b.status === "busy");
-                      if (!anyBusy) {
-                        curr.status = "idle";
-                        curr.activeTool = undefined;
-                      }
-                      curr.lastNote = `Checkpoint (${bay.harness} · ${String(ev.reason ?? "settled")}) → Project Floor AI`;
-                    } else if (ev.type === "lease_updated") {
-                      const bay = ensureBay(ev.harness);
-                      bay.leaseState = String(ev.state ?? "active");
-                      bay.claimed = Array.isArray(ev.claimed_work_ids)
-                        ? (ev.claimed_work_ids as string[])
-                        : [];
-                      if (typeof ev.role === "string" && ev.role.trim()) {
-                        bay.role = ev.role.trim();
-                      }
-                      if (Array.isArray(ev.owned_paths) && ev.owned_paths.length > 0) {
-                        bay.ownedPaths = ev.owned_paths as string[];
-                      }
-                      if (typeof ev.worktree_path === "string" && ev.worktree_path.trim()) {
-                        bay.worktreePath = ev.worktree_path.trim();
-                      }
-                      if (typeof ev.access === "string" && ev.access.trim()) {
-                        bay.access = ev.access.trim().toLowerCase();
-                      }
-                      if (Array.isArray(ev.skills) && ev.skills.length > 0) {
-                        bay.skills = ev.skills as string[];
-                      }
-                      if (typeof ev.context_policy === "string" && ev.context_policy.trim()) {
-                        bay.contextPolicy = ev.context_policy.trim().toLowerCase();
-                      }
-                      bay.leaseNote = typeof ev.note === "string" ? ev.note : undefined;
-                      if (bay.leaseState === "settled" || bay.leaseState === "released") {
-                        bay.status = "idle";
-                        bay.activeTool = undefined;
-                        if (!Object.values(curr.bays).some((b) => b.status === "busy")) {
-                          curr.status = "idle";
-                          curr.activeTool = undefined;
-                        }
-                      }
-                      curr.leaseId = String(ev.lease_id ?? "");
-                      curr.leaseState = bay.leaseState;
-                      curr.leaseClaimed = bay.claimed;
-                      curr.leaseRev = Number(ev.stack_revision ?? 0);
-                      curr.leaseRound = Number(ev.negotiation_round ?? 0);
-                      curr.leaseNote = bay.leaseNote;
-                    } else if (ev.type === "specialist_agent_updated") {
-                      const spId = String(ev.profile_id ?? "agent");
-                      const spStatus = String(ev.status ?? "running");
-                      const spName = String(ev.profile_name ?? spId);
-                      curr.specialists[spId] = {
-                        profileId: spId,
-                        profileName: spName,
-                        trigger: String(ev.trigger ?? ""),
-                        access: String(ev.access ?? "read_only"),
-                        status: spStatus,
-                        targetHarness:
-                          typeof ev.target_harness === "string" ? ev.target_harness : undefined,
-                        skills: Array.isArray(ev.skills) ? (ev.skills as string[]) : undefined,
-                        summary: String(ev.summary ?? ""),
-                        findings: Array.isArray(ev.findings) ? (ev.findings as string[]) : [],
-                      };
-                      curr.lastNote = `Specialist ${spName}: ${spStatus} → PM`;
-                    } else if (ev.type === "agent_profile_changed") {
-                      const profId = String(ev.profile_id ?? "");
-                      if (profId) {
-                        if (ev.action === "deleted" || ev.enabled === false) {
-                          delete curr.triggers[profId];
-                        } else {
-                          curr.triggers[profId] = {
-                            profileId: profId,
-                            profileName: String(ev.profile_name ?? profId),
-                            hasStackDrained: Boolean(ev.has_stack_drained_listener),
-                            hasAgentSettled: Boolean(ev.has_agent_settled_listener),
-                            timerSecs:
-                              typeof ev.timer_interval_secs === "number"
-                                ? ev.timer_interval_secs
-                                : undefined,
-                          };
-                        }
-                      }
-                    } else if (ev.type === "project_signal_emitted") {
-                      curr.lastSignal = {
-                        kind: String(ev.source_kind ?? "listener"),
-                        label: String(ev.source_label ?? ev.source_id ?? "signal"),
-                        reason: String(ev.trigger_reason ?? ""),
-                        summary: String(ev.summary ?? ""),
-                        proposed: Array.isArray(ev.proposed_work_titles)
-                          ? (ev.proposed_work_titles as string[])
-                          : [],
-                      };
-                      curr.lastNote = `Signal (${curr.lastSignal.kind}:${curr.lastSignal.reason}) → SIG port`;
-                    }
-                    timeStateByProject.set(pid, curr);
-                  }
-
-                  const builderSteps = timelineEvents
-                    .map((ev, idx) => ({ ev, stepNum: idx + 1 }))
-                    .filter(({ ev }) => builderEventTypes.has(ev.type));
-
+                  const timeStateByProject = builderTimeStateByProject;
                   const formatPrettyRaw = (raw: string) => {
                     try {
                       return JSON.stringify(JSON.parse(raw), null, 2);
@@ -9832,7 +10101,9 @@ export default function App() {
                                           </span>
                                         )}
                                         {leaseNote && (
-                                          <span style={{ color: "#475569" }}>— {leaseNote.slice(0, 88)}</span>
+                                          <span style={{ color: "#475569" }} title={leaseNote}>
+                                            — {truncatePreview(leaseNote, 88)}
+                                          </span>
                                         )}
                                       </div>
                                     )
@@ -9888,8 +10159,8 @@ export default function App() {
                                             </span>
                                           </div>
                                           {sp.summary && (
-                                            <div style={{ color: "#334155", marginTop: 2 }}>
-                                              {sp.summary.slice(0, 140)}
+                                            <div style={{ color: "#334155", marginTop: 2 }} title={sp.summary}>
+                                              {truncatePreview(sp.summary, 140)}
                                             </div>
                                           )}
                                           {sp.findings.length > 0 && (
@@ -9969,14 +10240,22 @@ export default function App() {
                                         </span>
                                       ))}
                                     </div>
-                                    {ts?.lastSignal && (
-                                      <div style={{ color: "#4c1d95", fontSize: 10 }}>
-                                        Latest: <strong>{ts.lastSignal.kind.toUpperCase()}</strong> ({ts.lastSignal.reason}) —{" "}
-                                        {ts.lastSignal.proposed.length > 0
+                                    {ts?.lastSignal && (() => {
+                                      const fullSignalText =
+                                        ts.lastSignal.proposed.length > 0
                                           ? `proposes ${ts.lastSignal.proposed.join(", ")}`
-                                          : ts.lastSignal.summary.slice(0, 110)}
-                                      </div>
-                                    )}
+                                          : ts.lastSignal.summary;
+                                      return (
+                                        <div
+                                          className="builder-signal-preview"
+                                          style={{ color: "#4c1d95", fontSize: 10 }}
+                                          title={fullSignalText}
+                                        >
+                                          Latest: <strong>{ts.lastSignal.kind.toUpperCase()}</strong> ({ts.lastSignal.reason}) —{" "}
+                                          {truncatePreview(fullSignalText, 110)}
+                                        </div>
+                                      );
+                                    })()}
                                   </div>
                                 )}
                                 {ts?.workspacePath && (
@@ -10207,8 +10486,11 @@ export default function App() {
                                 </span>
                               </div>
                               {piEvidence.changed_files.length > 0 && (
-                                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                                  {piEvidence.changed_files.map((f) => (
+                                <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+                                  {(showAllEvidenceFiles
+                                    ? piEvidence.changed_files
+                                    : piEvidence.changed_files.slice(0, DEFAULT_EVIDENCE_FILES_WINDOW)
+                                  ).map((f) => (
                                     <span
                                       key={f}
                                       style={{
@@ -10224,6 +10506,17 @@ export default function App() {
                                       {f}
                                     </span>
                                   ))}
+                                  {piEvidence.changed_files.length > DEFAULT_EVIDENCE_FILES_WINDOW && (
+                                    <button
+                                      type="button"
+                                      className="mini-btn"
+                                      onClick={() => setShowAllEvidenceFiles((v) => !v)}
+                                    >
+                                      {showAllEvidenceFiles
+                                        ? `Show fewer (${DEFAULT_EVIDENCE_FILES_WINDOW})`
+                                        : `+${piEvidence.changed_files.length - DEFAULT_EVIDENCE_FILES_WINDOW} more`}
+                                    </button>
+                                  )}
                                 </div>
                               )}
                               {piEvidence.status_short && (
@@ -10375,7 +10668,8 @@ export default function App() {
                               tool-by-tool in real time and scrub through every step.
                             </div>
                           ) : (
-                            [...builderSteps].reverse().map(({ ev, stepNum }) => {
+                            <>
+                            {builderMilestoneWindow.visible.map(({ ev, stepNum }) => {
                               const info = describeTimelineEvent(ev);
                               const isCurrent = stepNum === timelineCursor;
                               const isFuture = stepNum > timelineCursor;
@@ -10396,7 +10690,44 @@ export default function App() {
                                   <div className="event-item-detail">{info.detail}</div>
                                 </div>
                               );
-                            })
+                            })}
+                            {(builderMilestoneWindow.hiddenOlderCount > 0 ||
+                              builderMilestoneLimit > DEFAULT_BUILDER_MILESTONE_WINDOW) && (
+                              <div className="dock-window-bar" data-testid="builders-older-bar">
+                                <span className="dock-window-meta">
+                                  Showing latest {builderMilestoneWindow.visible.length} of{" "}
+                                  {builderMilestoneWindow.totalCount} milestones
+                                </span>
+                                <div className="dock-window-actions">
+                                  {builderMilestoneWindow.hiddenOlderCount > 0 && (
+                                    <button
+                                      type="button"
+                                      className="mini-btn"
+                                      onClick={() =>
+                                        setBuilderMilestoneLimit(
+                                          (prev) => prev + BUILDER_MILESTONE_PAGE_STEP
+                                        )
+                                      }
+                                    >
+                                      Show {builderMilestoneWindow.nextPageIncrement} older (
+                                      {builderMilestoneWindow.hiddenOlderCount} hidden)
+                                    </button>
+                                  )}
+                                  {builderMilestoneLimit > DEFAULT_BUILDER_MILESTONE_WINDOW && (
+                                    <button
+                                      type="button"
+                                      className="mini-btn"
+                                      onClick={() =>
+                                        setBuilderMilestoneLimit(DEFAULT_BUILDER_MILESTONE_WINDOW)
+                                      }
+                                    >
+                                      Latest {DEFAULT_BUILDER_MILESTONE_WINDOW}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                            </>
                           )
                         ) : piHarnessEvents.length === 0 ? (
                           <div style={{ fontSize: 11.5, color: "#64748b", lineHeight: 1.45 }}>
@@ -10406,7 +10737,8 @@ export default function App() {
                             replies, queue changes, settled events) is persisted here automatically.
                           </div>
                         ) : (
-                          [...piHarnessEvents].reverse().map((rec) => {
+                          <>
+                          {builderVerbatimWindow.visible.map((rec) => {
                             const verbatimKey = `${rec.project_id}:${rec.seq}`;
                             const isOpen = Boolean(expandedVerbatimSeqs[verbatimKey]);
                             const evColor =
@@ -10460,7 +10792,44 @@ export default function App() {
                                 )}
                               </div>
                             );
-                          })
+                          })}
+                          {(builderVerbatimWindow.hiddenOlderCount > 0 ||
+                            builderVerbatimLimit > DEFAULT_BUILDER_VERBATIM_WINDOW) && (
+                            <div className="dock-window-bar" data-testid="builders-verbatim-older-bar">
+                              <span className="dock-window-meta">
+                                Showing latest {builderVerbatimWindow.visible.length} of{" "}
+                                {builderVerbatimWindow.totalCount} verbatim records
+                              </span>
+                              <div className="dock-window-actions">
+                                {builderVerbatimWindow.hiddenOlderCount > 0 && (
+                                  <button
+                                    type="button"
+                                    className="mini-btn"
+                                    onClick={() =>
+                                      setBuilderVerbatimLimit(
+                                        (prev) => prev + BUILDER_VERBATIM_PAGE_STEP
+                                      )
+                                    }
+                                  >
+                                    Show {builderVerbatimWindow.nextPageIncrement} older (
+                                    {builderVerbatimWindow.hiddenOlderCount} hidden)
+                                  </button>
+                                )}
+                                {builderVerbatimLimit > DEFAULT_BUILDER_VERBATIM_WINDOW && (
+                                  <button
+                                    type="button"
+                                    className="mini-btn"
+                                    onClick={() =>
+                                      setBuilderVerbatimLimit(DEFAULT_BUILDER_VERBATIM_WINDOW)
+                                    }
+                                  >
+                                    Latest {DEFAULT_BUILDER_VERBATIM_WINDOW}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                          </>
                         )}
                       </div>
                     </>
@@ -11590,7 +11959,32 @@ export default function App() {
                 onScroll={handleDetachedChatScroll}
               >
                 <div ref={detachedChatMessagesContentRef} className="chat-messages-inner">
-                {visibleChatMessages.map((m) => {
+                {detachedPanels.chat.open && chatWindow.hiddenOlderCount > 0 && (
+                  <div className="dock-window-bar chat-older-bar">
+                    <span className="dock-window-meta">
+                      Showing latest {chatWindow.visible.length} of {chatWindow.totalCount} messages
+                    </span>
+                    <div className="dock-window-actions">
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => handleLoadOlderChatMessages("detached")}
+                      >
+                        Load {chatWindow.nextPageIncrement} older ({chatWindow.hiddenOlderCount} hidden)
+                      </button>
+                      {chatMessageLimit > DEFAULT_CHAT_MESSAGE_WINDOW && (
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={() => handleResetChatWindow("detached")}
+                        >
+                          Latest {DEFAULT_CHAT_MESSAGE_WINDOW}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+                {detachedPanels.chat.open && chatWindow.visible.map((m) => {
                   const isAssistant = m.sender === "assistant";
                   return (
                     <div
@@ -11998,7 +12392,8 @@ export default function App() {
           >
             <div className="studio-body" style={{ height: "100%" }}>
               <div className="wb-list-compact">
-                {[...filteredEventTimeline].reverse().slice(0, 80).map((item) => (
+                {detachedPanels.events.open &&
+                  sliceLatestDescending(filteredEventTimeline, 80, 80).visible.map((item) => (
                   <button
                     key={`det-ev-${item.key}`}
                     type="button"
