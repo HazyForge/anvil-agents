@@ -2113,66 +2113,74 @@ impl Model for AgyCliModel {
 
         let mut cmd = Command::new(&self.agy_bin);
         cmd.arg("--output-format")
-            .arg("json")
+            .arg("stream-json")
+            .arg("--input-format")
+            .arg("stream-json")
             .arg("--disable-slash-commands")
             .arg("--model")
             .arg(&self.agy_model);
         if let Some(ref schema_json) = schema_opt {
             cmd.arg("--json-schema").arg(schema_json);
         }
-        // Pass prompt via `-p=<prompt>` (as required by agy CLI flag parser).
-        // When prompt is large (>60KB), pass via stdin with `-p` omitted? Check length safely:
-        // Linux MAX_ARG_STRLEN is 128KB per arg, so keep argv under 96KB or pipe via stdin if huge.
+        // Always pass the prompt via NDJSON stdin (`--input-format stream-json`) so arbitrarily
+        // large multi-turn control-plane prompts (>96KB, e.g. Project Manager / Quota Strategist)
+        // never hit Linux MAX_ARG_STRLEN or `agy --print` flag-argument errors!
         let expect_json_schema = request.metadata.contains_key(META_JSON_SCHEMA);
-        if prompt.len() < 96 * 1024 {
-            cmd.arg(format!("-p={prompt}"))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            let output = tokio::time::timeout(self.timeout, cmd.output())
-                .await
-                .map_err(|_| {
-                    HarnessError::Model(format!("agy CLI timed out after {:?}", self.timeout))
-                })?
-                .map_err(|e| HarnessError::Model(format!("failed spawning agy CLI: {e}")))?;
-            parse_agy_cli_output(
-                &output,
-                self.pool,
-                &self.agy_model,
-                &self.display_name,
-                &request.tools,
-                expect_json_schema,
-            )
-        } else {
-            cmd.arg("--print")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| HarnessError::Model(format!("failed spawning agy CLI: {e}")))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(prompt.as_bytes()).await;
-                let _ = stdin.shutdown().await;
-            }
-            let output = tokio::time::timeout(self.timeout, child.wait_with_output())
-                .await
-                .map_err(|_| {
-                    HarnessError::Model(format!("agy CLI timed out after {:?}", self.timeout))
-                })?
-                .map_err(|e| HarnessError::Model(format!("agy CLI wait failed: {e}")))?;
-            parse_agy_cli_output(
-                &output,
-                self.pool,
-                &self.agy_model,
-                &self.display_name,
-                &request.tools,
-                expect_json_schema,
-            )
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| HarnessError::Model(format!("failed spawning agy CLI: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let mut turn_line = serde_json::to_string(&json!({
+                "event": "user",
+                "message": { "content": prompt }
+            }))
+            .map_err(|e| HarnessError::Model(format!("failed encoding agy stream-json turn: {e}")))?;
+            turn_line.push('\n');
+            let _ = stdin.write_all(turn_line.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        let output = tokio::time::timeout(self.timeout, child.wait_with_output())
+            .await
+            .map_err(|_| {
+                HarnessError::Model(format!("agy CLI timed out after {:?}", self.timeout))
+            })?
+            .map_err(|e| HarnessError::Model(format!("agy CLI wait failed: {e}")))?;
+        parse_agy_cli_output(
+            &output,
+            self.pool,
+            &self.agy_model,
+            &self.display_name,
+            &request.tools,
+            expect_json_schema,
+        )
+    }
+}
+
+fn extract_agy_result_payload(stdout: &str) -> Option<Value> {
+    // 1. Prefer the final NDJSON `{"event":"result","result":{...}}` frame from `--output-format stream-json`.
+    let mut stream_result: Option<Value> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+            && v.get("event").and_then(Value::as_str) == Some("result")
+            && let Some(inner) = v.get("result")
+            && inner.is_object()
+        {
+            stream_result = Some(inner.clone());
         }
     }
+    if stream_result.is_some() {
+        return stream_result;
+    }
+    // 2. Fallback to single JSON object (`--output-format json`).
+    extract_json_object_from_text(stdout)
 }
 
 fn parse_agy_cli_output(
@@ -2185,7 +2193,7 @@ fn parse_agy_cli_output(
 ) -> HarnessResult<ModelResponse> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let parsed = match extract_json_object_from_text(&stdout) {
+    let parsed = match extract_agy_result_payload(&stdout) {
         Some(v) => v,
         None => {
             let detail = if !stderr.trim().is_empty() {
@@ -2221,10 +2229,16 @@ fn parse_agy_cli_output(
     }
     clear_provider_quota_exhausted(pool);
     let response_text = parsed
-        .get("response")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .get("structured_output")
+        .filter(|v| v.is_object())
+        .and_then(|v| serde_json::to_string(v).ok())
+        .or_else(|| {
+            parsed
+                .get("response")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
     let (usage, cached) = match parsed.get("usage") {
         Some(u) => {
             let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -3265,5 +3279,21 @@ mod tests {
             .await
             .expect("FallbackModel MUST fail over immediately from normalized 429 error");
         assert_eq!(out.final_message.content, "rescued by agy");
+    }
+
+    #[test]
+    fn extract_agy_result_payload_parses_stream_json_and_structured_output() {
+        let ndjson = concat!(
+            r#"{"event":"init","conversation_id":"c1","init":{"model":"gemini-4-neon-xhigh"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","text_delta":"{\"type\":\"final\",\"content\":\"OK\"}\n"}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"{\"type\":\"final\",\"content\":\"OK\"}\n","structured_output":{"type":"final","content":"OK"},"usage":{"input_tokens":18365,"output_tokens":198,"cache_read_tokens":12000}}}"#,
+            "\n",
+        );
+        let payload = extract_agy_result_payload(ndjson).expect("must extract result frame");
+        assert_eq!(payload["status"], "SUCCESS");
+        assert_eq!(payload["structured_output"]["content"], "OK");
+        assert_eq!(payload["usage"]["cache_read_tokens"], 12000);
     }
 }
