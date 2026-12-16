@@ -419,6 +419,8 @@ pub async fn run_artifact_producer_once(
         context_preview: truncate_chars(&dual_context, 2400),
     });
     let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
+        call_id: None,
+        requested_model: None,
         project_id: client_pid.to_string(),
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),
@@ -543,6 +545,8 @@ pub async fn run_artifact_producer_once(
                 message_ids: Vec::new(),
             });
             let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
+                call_id: None,
+                requested_model: None,
                 project_id: client_pid.to_string(),
                 profile_id: profile.id.clone(),
                 profile_name: profile.name.clone(),
@@ -603,6 +607,8 @@ pub async fn run_artifact_producer_once(
                     message_ids: Vec::new(),
                 });
                 let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
+                    call_id: None,
+                    requested_model: None,
                     project_id: client_pid.to_string(),
                     profile_id: profile.id.clone(),
                     profile_name: profile.name.clone(),
@@ -739,6 +745,8 @@ pub async fn run_artifact_producer_once(
         _ => "error",
     };
     let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
+        call_id: None,
+        requested_model: None,
         project_id: client_pid.to_string(),
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),

@@ -11347,6 +11347,7 @@ pub(crate) fn map_categorizer_event(ev: CategorizerEvent) -> Option<VizEvent> {
             model,
             input_tokens,
             output_tokens,
+            ..
         } => VizEvent::SpecialistAgentUpdated {
             project_id,
             profile_id,

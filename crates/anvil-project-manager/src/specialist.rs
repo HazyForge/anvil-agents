@@ -1328,17 +1328,20 @@ async fn run_specialist_via_worker_harness(
     skills_md: &str,
     events_tx: &broadcast::Sender<CategorizerEvent>,
 ) -> SpecialistAgentReport {
+    let span_call_id = uuid::Uuid::new_v4().to_string();
     let effective_access = LeaseAccess::ReadOnly;
     let requested_model = profile.effective_model_for_harness(exec_harness);
     let model_badge = format!("{exec_harness}:{requested_model}");
     let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+        call_id: Some(span_call_id.clone()),
+        requested_model: Some(requested_model.clone()),
         project_id: target_project_id.to_string(),
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),
         trigger: trigger.to_string(),
         access: effective_access.as_str().to_string(),
         status: "running".to_string(),
-        target_harness: target_harness.clone(),
+        target_harness: Some(exec_harness.as_str().to_string()),
         skills: loaded_skill_names.to_vec(),
         summary: format!(
             "Running {} on {} via `{exec_harness}` ({requested_model}) ({trigger})…",
@@ -1377,13 +1380,15 @@ async fn run_specialist_via_worker_harness(
             cached_input_tokens: 0,
         };
         let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+            call_id: Some(span_call_id.clone()),
+            requested_model: Some(requested_model.clone()),
             project_id: target_project_id.to_string(),
             profile_id: report.profile_id.clone(),
             profile_name: report.profile_name.clone(),
             trigger: report.trigger.clone(),
             access: effective_access.as_str().to_string(),
             status: report.outcome.clone(),
-            target_harness: report.target_harness.clone(),
+            target_harness: Some(exec_harness.as_str().to_string()),
             skills: report.skills_loaded.clone(),
             summary: report.summary.clone(),
             findings: report.findings.clone(),
@@ -1473,13 +1478,15 @@ async fn run_specialist_via_worker_harness(
             cached_input_tokens: 0,
         };
         let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+            call_id: Some(span_call_id.clone()),
+            requested_model: Some(requested_model.clone()),
             project_id: target_project_id.to_string(),
             profile_id: report.profile_id.clone(),
             profile_name: report.profile_name.clone(),
             trigger: report.trigger.clone(),
             access: effective_access.as_str().to_string(),
             status: report.outcome.clone(),
-            target_harness: report.target_harness.clone(),
+            target_harness: Some(exec_harness.as_str().to_string()),
             skills: report.skills_loaded.clone(),
             summary: report.summary.clone(),
             findings: report.findings.clone(),
@@ -1707,13 +1714,15 @@ async fn run_specialist_via_worker_harness(
     };
 
     let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+        call_id: Some(span_call_id.clone()),
+        requested_model: Some(requested_model.clone()),
         project_id: target_project_id.to_string(),
         profile_id: report.profile_id.clone(),
         profile_name: report.profile_name.clone(),
         trigger: report.trigger.clone(),
         access: effective_access.as_str().to_string(),
         status: report.outcome.clone(),
-        target_harness: report.target_harness.clone(),
+        target_harness: Some(exec_harness.as_str().to_string()),
         skills: report.skills_loaded.clone(),
         summary: report.summary.clone(),
         findings: report.findings.clone(),
@@ -1836,6 +1845,8 @@ where
     // project and send a message/proposal back to its Project Manager (never editing code directly).
     let effective_access = LeaseAccess::ReadOnly;
     let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+        call_id: None,
+        requested_model: None,
         project_id: target_project_id.to_string(),
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),
@@ -2832,6 +2843,8 @@ where
     };
 
     let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+        call_id: None,
+        requested_model: None,
         project_id: target_project_id.to_string(),
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),

@@ -3107,7 +3107,9 @@ impl DaemonStore {
     // -----------------------------------------------------------------------
 
     pub fn upsert_execution_span(&self, span: &ExecutionSpanDto) -> Result<()> {
-        let json = serde_json::to_string(span)?;
+        let mut span = span.clone();
+        span.normalize_prompt_cache();
+        let json = serde_json::to_string(&span)?;
         let started = format_ts(&span.started_at);
         self.with_conn(|conn| {
             conn.execute(
@@ -3159,7 +3161,8 @@ impl DaemonStore {
             let mut out = Vec::new();
             for row in rows {
                 let raw = row.map_err(sqlite_err)?;
-                if let Ok(parsed) = serde_json::from_str::<ExecutionSpanDto>(&raw) {
+                if let Ok(mut parsed) = serde_json::from_str::<ExecutionSpanDto>(&raw) {
+                    parsed.normalize_prompt_cache();
                     out.push(parsed);
                 }
             }
@@ -3188,7 +3191,8 @@ impl DaemonStore {
             let mut out = Vec::new();
             for row in rows {
                 let raw = row.map_err(sqlite_err)?;
-                if let Ok(parsed) = serde_json::from_str::<ExecutionSpanDto>(&raw) {
+                if let Ok(mut parsed) = serde_json::from_str::<ExecutionSpanDto>(&raw) {
+                    parsed.normalize_prompt_cache();
                     out.push(parsed);
                 }
             }
@@ -3224,11 +3228,12 @@ impl DaemonStore {
                     break;
                 }
                 let raw = row.map_err(sqlite_err)?;
-                if let Ok(parsed) = serde_json::from_str::<ExecutionSpanDto>(&raw) {
+                if let Ok(mut parsed) = serde_json::from_str::<ExecutionSpanDto>(&raw) {
                     if parsed.work_item_id.as_deref() == Some(work_item_id)
                         || contains_exact_token(&parsed.input_text, work_item_id)
                         || contains_exact_token(&parsed.actual_prompt, work_item_id)
                     {
+                        parsed.normalize_prompt_cache();
                         out.push(parsed);
                     }
                 }
@@ -3247,8 +3252,10 @@ impl DaemonStore {
                 .map_err(sqlite_err)?;
             let mut out = Vec::new();
             for row in rows {
-                if let Ok(parsed) = serde_json::from_str::<ExecutionSpanDto>(&row.map_err(sqlite_err)?)
+                if let Ok(mut parsed) =
+                    serde_json::from_str::<ExecutionSpanDto>(&row.map_err(sqlite_err)?)
                 {
+                    parsed.normalize_prompt_cache();
                     out.push(parsed);
                 }
             }
@@ -3276,9 +3283,10 @@ impl DaemonStore {
                 .map_err(sqlite_err)?;
             let mut out = Vec::new();
             for row in rows {
-                if let Ok(parsed) =
+                if let Ok(mut parsed) =
                     serde_json::from_str::<ExecutionSpanDto>(&row.map_err(sqlite_err)?)
                 {
+                    parsed.normalize_prompt_cache();
                     out.push(parsed);
                 }
             }

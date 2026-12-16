@@ -655,7 +655,8 @@ pub fn compact_viz_events_baseline(
                     });
             }
             // Drop transient / high-frequency micro-events:
-            VizEvent::BurstWindowTick { .. }
+            VizEvent::ProjectInventory { .. }
+            | VizEvent::BurstWindowTick { .. }
             | VizEvent::CategorizationStarted { .. }
             | VizEvent::BurstCategorized { .. }
             | VizEvent::CategorizationFailed { .. }

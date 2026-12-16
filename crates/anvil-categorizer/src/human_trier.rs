@@ -23,6 +23,8 @@ use crate::types::CategorizerEvent;
 pub struct HumanTrierRequest {
     pub call_id: String,
     pub burst_id: BurstId,
+    /// Chat destination and source message IDs when dispatched from the burst pipeline.
+    pub reply_context: Option<(String, Vec<String>)>,
     /// Target tracked project ID if known (used to deploy the feedback packet to its PM Docking Pad).
     pub project_id: Option<String>,
     /// Short normalized topic/focus label (e.g. `"exploratory_qa"`, `"ui_flow"`, `"cli_test"`).

@@ -820,6 +820,7 @@ impl AnvilRuntime {
                     .signed_duration_since(span.started_at)
                     .num_milliseconds()
                     .max(0) as u64;
+                span.normalize_prompt_cache();
                 completed_cached_tokens = span.cached_input_tokens;
                 self.persist_span(span);
             }
@@ -829,6 +830,7 @@ impl AnvilRuntime {
                 lane,
                 project_id,
                 error,
+                model,
                 ..
             } => {
                 let span_key = format!("resp-{call_id}");
@@ -867,6 +869,9 @@ impl AnvilRuntime {
                         db_changes: Vec::new(),
                     }
                 });
+                if let Some(model) = model.as_ref().filter(|model| !model.trim().is_empty()) {
+                    span.model = model.clone();
+                }
                 span.status = "failed".to_string();
                 span.failure_detail = Some(error.clone());
                 span.finished_at = Some(now);
@@ -950,6 +955,8 @@ impl AnvilRuntime {
                 });
             }
             CategorizerEvent::SpecialistAgentUpdated {
+                call_id,
+                requested_model,
                 project_id,
                 profile_id,
                 profile_name,
@@ -964,7 +971,17 @@ impl AnvilRuntime {
                 input_tokens,
                 output_tokens,
             } => {
-                let key = format!("specialist-{project_id}-{profile_id}");
+                if let Some(call_id) = call_id {
+                    self.mutate_in_flight_span(&format!("resp-{call_id}"), |span| {
+                        span.harness.clone_from(target_harness);
+                        span.requested_model.clone_from(requested_model);
+                    });
+                }
+                let mut key = format!("specialist-{project_id}-{profile_id}");
+                if let Some(call_id) = call_id {
+                    key.push('-');
+                    key.push_str(call_id);
+                }
                 if status == "running" {
                     let span = ExecutionSpanDto {
                         span_id: format!("{key}-{}", &Uuid::new_v4().simple().to_string()[..6]),
@@ -989,7 +1006,7 @@ impl AnvilRuntime {
                         model: model
                             .clone()
                             .unwrap_or_else(|| self.llm_status.model.clone()),
-                        requested_model: None,
+                        requested_model: requested_model.clone(),
                         harness: target_harness.clone(),
                         input_tokens: *input_tokens,
                         output_tokens: *output_tokens,
@@ -1024,7 +1041,7 @@ impl AnvilRuntime {
                         model: model
                             .clone()
                             .unwrap_or_else(|| self.llm_status.model.clone()),
-                        requested_model: None,
+                        requested_model: requested_model.clone(),
                         harness: target_harness.clone(),
                         input_tokens: 0,
                         output_tokens: 0,
@@ -1046,6 +1063,9 @@ impl AnvilRuntime {
                     };
                     if let Some(m) = model {
                         span.model = m.clone();
+                    }
+                    if target_harness.is_some() {
+                        span.harness.clone_from(target_harness);
                     }
                     span.input_tokens = *input_tokens;
                     span.output_tokens = *output_tokens;
@@ -1249,7 +1269,8 @@ impl AnvilRuntime {
             span.output_tokens = span.output_tokens.saturating_add(output_tokens);
             span.cached_input_tokens = span
                 .cached_input_tokens
-                .saturating_add(cached_input_tokens);
+                .saturating_add(cached_input_tokens.min(input_tokens))
+                .min(span.input_tokens);
             span.uncached_input_tokens = span
                 .input_tokens
                 .saturating_sub(span.cached_input_tokens);
@@ -1468,7 +1489,8 @@ impl AnvilRuntime {
         }
     }
 
-    fn persist_span(&self, span: ExecutionSpanDto) {
+    fn persist_span(&self, mut span: ExecutionSpanDto) {
+        span.normalize_prompt_cache();
         let _ = self.store().upsert_execution_span(&span);
         if self.leadership().is_writable_leader() {
             let _ = self.emit_event(DaemonEvent::ExecutionSpanRecorded { span });
@@ -1505,7 +1527,12 @@ impl AnvilRuntime {
                 .collect();
         }
 
-        let active_span = self.find_in_flight_span_for_building(&normalized_id);
+        let active_span = self
+            .find_in_flight_span_for_building(&normalized_id)
+            .map(|mut span| {
+                span.normalize_prompt_cache();
+                span
+            });
         let live_context = self
             .inspect_context_composition(project_id.as_deref(), &target_role, harness.as_deref())
             .await
@@ -1528,7 +1555,22 @@ impl AnvilRuntime {
             total_cached += s.cached_input_tokens;
         }
 
-        let current_model = self.resolve_building_current_model(&normalized_id, project_id.as_deref(), harness.as_deref()).await;
+        let current_model = match active_span.as_ref().or_else(|| spans.first()) {
+            Some(span)
+                if matches!(normalized_id.as_str(), "agent_hall" | "human_trier")
+                    && !span.model.is_empty() =>
+            {
+                Some(span.model.clone())
+            }
+            _ => {
+                self.resolve_building_current_model(
+                    &normalized_id,
+                    project_id.as_deref(),
+                    harness.as_deref(),
+                )
+                .await
+            }
+        };
         let building_label = active_span
             .as_ref()
             .map(|s| s.building_label.clone())
@@ -9416,4 +9458,50 @@ mod prompt_transparency_tests {
             crate::efficiency_architect::EFFICIENCY_ARCHITECT_SYSTEM_PROMPT
         );
     }
+}
+
+#[tokio::test]
+async fn agent_hall_debug_keeps_external_model_on_running_and_failed_spans() {
+    let dir = std::env::temp_dir().join(format!("hall-span-{}", uuid::Uuid::new_v4()));
+    let rt = AnvilRuntime::start(crate::AnvilRuntimeConfig {
+        data_dir: Some(dir.clone()),
+        enable_live_llm: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for status in ["running", "failed"] {
+        rt.record_categorizer_span(&CategorizerEvent::SpecialistAgentUpdated {
+            call_id: Some("run-1".into()),
+            requested_model: Some("gemini-4-neon-xhigh".into()),
+            project_id: "sample".into(),
+            profile_id: "tester".into(),
+            profile_name: "Tester".into(),
+            trigger: "test".into(),
+            access: "read_only".into(),
+            status: status.into(),
+            target_harness: Some("agy".into()),
+            skills: vec![],
+            summary: status.into(),
+            findings: vec![],
+            model: (status == "running").then(|| "agy:gemini-4-neon-xhigh".into()),
+            input_tokens: 0,
+            output_tokens: 0,
+        });
+        let snapshot = rt
+            .inspect_building_execution("agent_hall", 10)
+            .await
+            .unwrap();
+        let span = snapshot
+            .active_span
+            .as_ref()
+            .or(snapshot.recent_spans.first())
+            .unwrap();
+        assert_eq!(span.status, status);
+        assert_eq!(span.harness.as_deref(), Some("agy"));
+        assert_eq!(span.model, "agy:gemini-4-neon-xhigh");
+        assert_eq!(snapshot.current_model.as_deref(), Some(span.model.as_str()));
+    }
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
 }

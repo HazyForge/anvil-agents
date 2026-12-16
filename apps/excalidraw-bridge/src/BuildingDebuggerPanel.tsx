@@ -669,8 +669,8 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
         <div className="wb-summary-strip">
           <div>
             <strong>{snapshot.building_label}</strong>
-            {snapshot.current_model && (
-              <span className="wb-pill-blue">{snapshot.current_model}</span>
+            {(activeSpan?.model || snapshot.current_model) && (
+              <span className="wb-pill-blue">{activeSpan?.model || snapshot.current_model}</span>
             )}
             {snapshot.harness && (
               <span className="wb-pill-muted">{snapshot.harness}</span>

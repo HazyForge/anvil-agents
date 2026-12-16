@@ -99,7 +99,7 @@ pub struct BurstTimerViz {
     pub max_window_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItemViz {
     pub id: String,
     pub title: String,
@@ -3840,6 +3840,55 @@ impl IsoSceneEngine {
                     error: Some(error),
                 });
             }
+            VizEvent::ProjectInventory { projects } => {
+                let ids: std::collections::HashSet<_> = projects
+                    .iter()
+                    .map(|project| project.project_id.as_str())
+                    .collect();
+                // Preserve the identity and user-dragged anchor of surviving mat slots.
+                let old_slots: Vec<_> = self
+                    .projects
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, project)| ids.contains(project.id.as_str()))
+                    .map(|(slot, _)| {
+                        let key = format!("project:{slot}");
+                        (
+                            self.node_anchors.remove(&key),
+                            self.manually_dragged_nodes.remove(&key),
+                        )
+                    })
+                    .collect();
+                self.projects
+                    .retain(|project| ids.contains(project.id.as_str()));
+                self.pending_project_slots
+                    .retain(|id| ids.contains(id.as_str()));
+                self.node_anchors
+                    .retain(|id, _| !id.starts_with("project:"));
+                self.manually_dragged_nodes
+                    .retain(|id| !id.starts_with("project:"));
+                for (slot, (anchor, dragged)) in old_slots.into_iter().enumerate() {
+                    let key = format!("project:{slot}");
+                    if let Some(anchor) = anchor {
+                        self.node_anchors.insert(key.clone(), anchor);
+                    }
+                    if dragged {
+                        self.manually_dragged_nodes.insert(key);
+                    }
+                }
+                self.last_layout_signature.clear();
+                for snapshot in projects {
+                    let project = self.ensure_project(&snapshot.project_id, tick);
+                    project.name = snapshot.name;
+                    project.summary = snapshot.summary;
+                    project.default_agent = snapshot.default_agent;
+                    project.stack_revision = snapshot.stack_revision;
+                    project.active = snapshot.active.first().cloned();
+                    project.active_items = snapshot.active;
+                    project.queued = snapshot.queued;
+                    project.recent_terminal = snapshot.recent_terminal;
+                }
+            }
             VizEvent::ProjectUpserted {
                 project_id,
                 name,
@@ -6268,6 +6317,18 @@ pub(crate) fn effective_builder_slots(proj: &ProjectVizState) -> Vec<BuilderSlot
         }];
     }
     let mut slots: Vec<BuilderSlotViz> = proj.builder_slots.values().cloned().collect();
+    for slot in &mut slots {
+        if slot.status == "busy"
+            && slot.lease_state.as_deref() == Some("active")
+            && !slot.claimed_work_ids.is_empty()
+            && slot
+                .claimed_work_ids
+                .iter()
+                .all(|id| proj.queued.iter().any(|item| &item.id == id))
+        {
+            slot.status = "reserved".to_string();
+        }
+    }
     slots.sort_by(|a, b| {
         harness_sort_rank(&a.harness)
             .cmp(&harness_sort_rank(&b.harness))
@@ -6752,4 +6813,44 @@ fn apply_node_fs_file_edits(
     node_ws.fs_last_edit_seq = tick;
     node_ws.fs_last_edit_tool = Some(tool_name.to_string());
     node_ws.fs_last_edit_harness = Some(harness.to_string());
+}
+
+#[test]
+fn inventory_reconciles_idle_projects_and_queued_lease_claims() {
+    let mut engine = IsoSceneEngine::new();
+    engine.ensure_project("stale", 0);
+    engine.apply(VizEvent::ProjectInventory {
+        projects: vec![crate::ProjectInventoryEntry {
+            project_id: "idle".into(),
+            name: "Idle".into(),
+            summary: String::new(),
+            default_agent: "default".into(),
+            stack_revision: 1,
+            active: vec![],
+            queued: vec![],
+            recent_terminal: vec![],
+        }],
+    });
+    assert_eq!(engine.projects.len(), 1);
+    let project = &mut engine.projects[0];
+    assert_eq!(project.id, "idle");
+    project.builder_slots.insert(
+        "agy".into(),
+        serde_json::from_value(serde_json::json!({
+            "harness":"agy", "status":"busy", "lease_state":"active", "claimed_work_ids":["wi-1"]
+        }))
+        .unwrap(),
+    );
+    assert_eq!(effective_builder_slots(project)[0].status, "busy");
+    project.queued.push(WorkItemViz {
+        id: "wi-1".into(),
+        title: "Pending".into(),
+        priority: 1,
+        agent_name: "agy".into(),
+        progress_note: None,
+        steering_notes: vec![],
+        result_summary: None,
+        status: "queued".into(),
+    });
+    assert_eq!(effective_builder_slots(project)[0].status, "reserved");
 }

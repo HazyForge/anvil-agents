@@ -1345,23 +1345,12 @@ impl BurstPipeline {
                     topic,
                     directive,
                 } => {
-                    let ctx_dump = global_context.render_for_prompt();
                     let pid_str = project_id.as_ref().map(ToString::to_string);
                     let answer = if let Some(trier_agent) = &self.human_trier_agent {
-                        let configured_model = trier_agent.resolved_model_name();
-                        let _ = self.events.send(CategorizerEvent::ResponderStarted {
-                            call_id: call_id.clone(),
-                            burst_id: burst_id.clone(),
-                            lane: "human_trier".to_string(),
-                            project_id: pid_str.clone(),
-                            model: configured_model.clone(),
-                            uses_global_context: true,
-                            input_preview: format!("[{topic}] {directive}"),
-                            context_preview: ctx_dump,
-                        });
                         let req = HumanTrierRequest {
                             call_id: call_id.clone(),
                             burst_id: burst_id.clone(),
+                            reply_context: Some((destination.key(), message_ids.to_vec())),
                             project_id: pid_str.clone(),
                             topic: topic.clone(),
                             directive: directive.clone(),
@@ -1382,43 +1371,8 @@ impl BurstPipeline {
                             global_context: global_context.clone(),
                         };
                         match trier_agent.handle(req, Some(&self.events)).await {
-                            Ok(out) => {
-                                let target_pid = out.target_project_id.clone().or(pid_str.clone());
-                                let cached = out.cached_input_tokens.min(out.input_tokens);
-                                let _ = self.events.send(CategorizerEvent::ContextMeasured {
-                                    call_id: call_id.clone(),
-                                    lane: "human_trier".to_string(),
-                                    project_id: target_pid.clone(),
-                                    cached_input_tokens: cached,
-                                    uncached_input_tokens: out.input_tokens.saturating_sub(cached),
-                                    context_report_json: None,
-                                    latency_json: None,
-                                });
-                                let _ = self.events.send(CategorizerEvent::ResponderCompleted {
-                                    call_id: call_id.clone(),
-                                    burst_id: burst_id.clone(),
-                                    lane: "human_trier".to_string(),
-                                    project_id: target_pid,
-                                    model: out.model.or(configured_model),
-                                    input_tokens: out.input_tokens,
-                                    output_tokens: out.output_tokens,
-                                    output_preview: out.content.clone(),
-                                });
-                                out.content
-                            }
-                            Err(e) => {
-                                let _ = self.events.send(CategorizerEvent::ResponderFailed {
-                                    call_id: call_id.clone(),
-                                    burst_id: burst_id.clone(),
-                                    lane: "human_trier".to_string(),
-                                    project_id: pid_str.clone(),
-                                    model: configured_model,
-                                    error: e.to_string(),
-                                    destination: Some(destination.key()),
-                                    message_ids: message_ids.to_vec(),
-                                });
-                                format!("Human Trier failed while testing `{topic}`: {e}")
-                            }
+                            Ok(out) => out.content,
+                            Err(e) => format!("Human Trier failed while testing `{topic}`: {e}"),
                         }
                     } else {
                         format!(

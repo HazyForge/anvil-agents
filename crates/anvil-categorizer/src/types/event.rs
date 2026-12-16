@@ -157,6 +157,10 @@ pub enum CategorizerEvent {
     /// A configured Floor / Specialist Agent profile ran (triggered on `agent_settled` or via PM `invoke_agent`)
     /// and returned structured findings to the Project Manager.
     SpecialistAgentUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_model: Option<String>,
         project_id: String,
         profile_id: String,
         profile_name: String,

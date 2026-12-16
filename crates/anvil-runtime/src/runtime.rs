@@ -1095,7 +1095,9 @@ impl AnvilRuntime {
             agg.total_latency_ms = agg.total_latency_ms.saturating_add(span.duration_ms);
             agg.total_in = agg.total_in.saturating_add(span.input_tokens);
             agg.total_out = agg.total_out.saturating_add(span.output_tokens);
-            agg.total_cached = agg.total_cached.saturating_add(span.cached_input_tokens);
+            agg.total_cached = agg
+                .total_cached
+                .saturating_add(span.cached_input_tokens.min(span.input_tokens));
         }
 
         let mut kb = self.model_expertise_kb();
@@ -1112,7 +1114,7 @@ impl AnvilRuntime {
             let avg_out = agg.total_out / (total as u64).max(1);
             let avg_cached = agg.total_cached / (total as u64).max(1);
             let cache_pct = if agg.total_in > 0 {
-                (agg.total_cached as f64 / agg.total_in as f64) * 100.0
+                (100.0 * agg.total_cached as f64 / agg.total_in as f64).clamp(0.0, 100.0)
             } else {
                 0.0
             };
@@ -12733,27 +12735,10 @@ impl AnvilRuntime {
                         scoped_context.nodes = rt.cluster_node_summaries().await;
                         scoped_context.quota_summary = None;
                         let burst_id = anvil_messages::BurstId::generate();
-                        let configured_model = eff_m_bg
-                            .clone()
-                            .or_else(|| trier_agent.resolved_model_name());
-                        let _ = ev_tx.send(CategorizerEvent::ResponderStarted {
-                            call_id: rid.clone(),
-                            burst_id: burst_id.clone(),
-                            lane: "human_trier".to_string(),
-                            project_id: Some(pid_bg.to_string()),
-                            model: configured_model.clone(),
-                            uses_global_context: false,
-                            input_preview: format!(
-                                "[Agent Hall Trier: {} ({})] {}",
-                                prof_clone.name,
-                                prof_clone.origin.as_str(),
-                                effective_directive
-                            ),
-                            context_preview: scoped_context.render_for_prompt(),
-                        });
                         let req = anvil_categorizer::HumanTrierRequest {
                             call_id: rid.clone(),
-                            burst_id: burst_id.clone(),
+                            burst_id,
+                            reply_context: None,
                             project_id: Some(pid_bg.to_string()),
                             topic: prof_clone.name.clone(),
                             directive: effective_directive,
@@ -12773,32 +12758,7 @@ impl AnvilRuntime {
                             history_tail: Vec::new(),
                             global_context: scoped_context,
                         };
-                        match trier_agent.handle(req, Some(&ev_tx)).await {
-                            Ok(out) => {
-                                let _ = ev_tx.send(CategorizerEvent::ResponderCompleted {
-                                    call_id: rid,
-                                    burst_id,
-                                    lane: "human_trier".to_string(),
-                                    project_id: Some(pid_bg.to_string()),
-                                    model: out.model.or(configured_model),
-                                    input_tokens: out.input_tokens,
-                                    output_tokens: out.output_tokens,
-                                    output_preview: out.content,
-                                });
-                            }
-                            Err(err) => {
-                                let _ = ev_tx.send(CategorizerEvent::ResponderFailed {
-                                    call_id: rid,
-                                    burst_id,
-                                    lane: "human_trier".to_string(),
-                                    project_id: Some(pid_bg.to_string()),
-                                    model: configured_model,
-                                    error: err.to_string(),
-                                    destination: None,
-                                    message_ids: Vec::new(),
-                                });
-                            }
-                        }
+                        let _ = trier_agent.handle(req, Some(&ev_tx)).await;
                         drop(ev_tx);
                         let _ = fwd_task.await;
                     });
@@ -16145,9 +16105,6 @@ impl AnvilRuntime {
                                 scoped_context.nodes = rt.cluster_node_summaries().await;
                                 scoped_context.quota_summary = None;
                                 let burst_id = anvil_messages::BurstId::generate();
-                                let configured_model = eff_m
-                                    .clone()
-                                    .or_else(|| trier_agent.resolved_model_name());
                                 let _ = ev_tx.send(CategorizerEvent::SchedulerPingedAgent {
                                     wake_id: wake_req.wake_id.clone(),
                                     source_kind: wake_req.source_kind.clone(),
@@ -16162,7 +16119,8 @@ impl AnvilRuntime {
                                 });
                                 let req = HumanTrierRequest {
                                     call_id: wake_req.wake_id.clone(),
-                                    burst_id: burst_id.clone(),
+                                    burst_id,
+                                    reply_context: None,
                                     project_id: Some(pid.to_string()),
                                     topic: wake_req.source_label.clone(),
                                     directive: wake_req.context_prompt.clone(),
@@ -16185,16 +16143,6 @@ impl AnvilRuntime {
                                 match trier_agent.handle(req, Some(&ev_tx)).await {
                                     Ok(out) => {
                                         let summary_for_quota = out.content.clone();
-                                        let _ = ev_tx.send(CategorizerEvent::ResponderCompleted {
-                                            call_id: wake_req.wake_id.clone(),
-                                            burst_id,
-                                            lane: "human_trier".to_string(),
-                                            project_id: Some(pid.to_string()),
-                                            model: out.model.or(configured_model),
-                                            input_tokens: out.input_tokens,
-                                            output_tokens: out.output_tokens,
-                                            output_preview: out.content,
-                                        });
                                         if let Some(ref did) = quota_dispatch_id {
                                             rt.reconcile_goal_dispatch_from_agent_wake(
                                                 did,
@@ -16207,16 +16155,6 @@ impl AnvilRuntime {
                                     }
                                     Err(err) => {
                                         let err_str = err.to_string();
-                                        let _ = ev_tx.send(CategorizerEvent::ResponderFailed {
-                                            call_id: wake_req.wake_id.clone(),
-                                            burst_id,
-                                            lane: "human_trier".to_string(),
-                                            project_id: Some(pid.to_string()),
-                                            model: configured_model,
-                                            error: err_str.clone(),
-                                            destination: None,
-                                            message_ids: Vec::new(),
-                                        });
                                         if let Some(ref did) = quota_dispatch_id {
                                             rt.reconcile_goal_dispatch_from_agent_wake(
                                                 did,
@@ -19132,6 +19070,7 @@ impl AnvilRuntime {
                 model,
                 input_tokens,
                 output_tokens,
+                ..
             } => {
                 if status == "running" {
                     let _ = self.emit_event(DaemonEvent::ChatActivityChanged {

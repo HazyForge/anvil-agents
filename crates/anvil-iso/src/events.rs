@@ -99,6 +99,7 @@ pub enum VizEventKind {
     OutboundDelivered,
     CategorizationFailed,
     ProjectUpserted,
+    ProjectInventory,
     ProjectSummaryUpdated,
     WorkQueued,
     WorkActivated,
@@ -159,6 +160,7 @@ impl VizEventKind {
             Self::OutboundComposeFailed => "outbound_compose_failed",
             Self::OutboundDelivered => "outbound_delivered",
             Self::CategorizationFailed => "categorization_failed",
+            Self::ProjectInventory => "project_inventory",
             Self::ProjectUpserted => "project_upserted",
             Self::ProjectSummaryUpdated => "project_summary_updated",
             Self::WorkQueued => "work_queued",
@@ -351,6 +353,19 @@ pub struct ProjectQueueReceiptViz {
     pub verification_evidence: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_paths: Vec<String>,
+}
+
+/// Current registry entry, including projects without activity in the event history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInventoryEntry {
+    pub project_id: String,
+    pub name: String,
+    pub summary: String,
+    pub default_agent: String,
+    pub stack_revision: u64,
+    pub active: Vec<crate::scene::WorkItemViz>,
+    pub queued: Vec<crate::scene::WorkItemViz>,
+    pub recent_terminal: Vec<crate::scene::WorkItemViz>,
 }
 
 /// Inline interactive Goal Director pre-flight notice card carried on `VizEvent::OutboundDelivered`.
@@ -778,6 +793,10 @@ pub enum VizEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         error: String,
+    },
+    /// Registry membership checkpoint at the live end of a historical replay.
+    ProjectInventory {
+        projects: Vec<ProjectInventoryEntry>,
     },
     /// Project registered or updated in `ProjectRegistry`.
     ProjectUpserted {
@@ -1277,6 +1296,7 @@ impl VizEvent {
             Self::OutboundComposeFailed { .. } => VizEventKind::OutboundComposeFailed,
             Self::OutboundDelivered { .. } => VizEventKind::OutboundDelivered,
             Self::CategorizationFailed { .. } => VizEventKind::CategorizationFailed,
+            Self::ProjectInventory { .. } => VizEventKind::ProjectInventory,
             Self::ProjectUpserted { .. } => VizEventKind::ProjectUpserted,
             Self::ProjectSummaryUpdated { .. } => VizEventKind::ProjectSummaryUpdated,
             Self::WorkQueued { .. } => VizEventKind::WorkQueued,

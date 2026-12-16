@@ -252,7 +252,7 @@ impl InboxStewardCoordinator {
         st.running = false;
         st.active_model = Some(model);
         st.last_run_at = Some(now);
-        st.last_summary = Some(summary);
+        st.last_summary = Some(steward_summary(&summary));
         st.last_error = None;
         st.total_passes += 1;
         st.last_input_tokens = input_tokens;
@@ -288,11 +288,34 @@ fn severity_rank(sev: InboxSeverity) -> u8 {
     }
 }
 
+fn steward_summary(raw: &str) -> String {
+    let mut summary = raw.trim().to_owned();
+    while let Ok(value) = serde_json::from_str::<Value>(&summary) {
+        if value.get("type").and_then(Value::as_str) != Some("final") {
+            break;
+        }
+        let Some(content) = value.get("content").and_then(Value::as_str) else {
+            break;
+        };
+        summary = content.trim().to_owned();
+    }
+    summary
+}
+
+#[test]
+fn unwraps_steward_final_envelope() {
+    assert_eq!(
+        steward_summary(r#"{"type":"final","content":" Bundled two items. "}"#),
+        "Bundled two items."
+    );
+    assert_eq!(steward_summary("Inbox is clear."), "Inbox is clear.");
+}
+
 /// Pure, deterministic read-side projection applying active [`InboxCurationRecordDto`] rows onto
 /// raw canonical entries (`0` LLM calls, `<1ms`).
 ///
 /// Returns `(visible_entries, audit_curated_entries)` where `audit_curated_entries` contains all
-/// entries hidden by `Supersede`, `AutoResolve`, or `Snooze` so Studio & Desktop can render a
+/// entries hidden by `Bundle`, `Supersede`, `AutoResolve`, or `Snooze` so Studio & Desktop can render a
 /// transparent **"Curated by Steward (N)"** drawer with 1-click **Restore**.
 pub fn apply_inbox_curations(
     raw_entries: Vec<InboxEntryDto>,
@@ -494,6 +517,16 @@ pub fn apply_inbox_curations(
                 && e.work_item_id.is_some()
         });
 
+        if !all_reviewable
+            && members
+                .iter()
+                .any(|(entry, _)| entry.category == InboxCategory::CompletedAwaitingInspection)
+        {
+            visible.extend(members.into_iter().map(|(entry, _)| entry));
+            continue;
+        }
+
+        audit_curated.extend(members.iter().map(|(_, record)| (*record).clone()));
         let member_ids: Vec<String> = members.iter().map(|(e, _)| e.id.clone()).collect();
         let member_summaries: Vec<Value> = members
             .iter()
@@ -1617,7 +1650,9 @@ async fn run_steward_harness(
                             created_at: now,
                             updated_at: now,
                         };
-                        let _ = rt.store().upsert_inbox_curation(&rec);
+                        if let Err(error) = rt.store().upsert_inbox_curation(&rec) {
+                            return Ok(ToolOutput::error(format!("Could not bundle {}: {error}", entry.id)));
+                        }
                         muts.fetch_add(1, Ordering::SeqCst);
                     }
                     Ok(ToolOutput::text(format!(
@@ -1885,7 +1920,7 @@ async fn run_steward_harness(
         .map(|g| g.clone())
         .unwrap_or_default();
     let pass_out = InboxStewardPassOutput {
-        summary: out.final_message.content.trim().to_string(),
+        summary: steward_summary(&out.final_message.content),
         model: model_name,
         input_tokens: out.usage.input_tokens,
         output_tokens: out.usage.output_tokens,

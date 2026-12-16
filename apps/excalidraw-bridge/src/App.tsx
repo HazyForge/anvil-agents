@@ -113,6 +113,7 @@ import type {
   FileDiffPreviewViz,
   FileVisualDiff,
   GlobalProjectContextSnapshot,
+  WorkItemSnapshot,
   GoalDirectorOverviewDto,
   GoalDispatchStatus,
   HarnessCapabilitiesSnapshot,
@@ -3225,6 +3226,36 @@ export default function App() {
     capacityReport,
     applyBundleJson,
   ]);
+
+  // The timeline can retain removed projects and lack idle ones. Reconcile live mats
+  // without appending synthetic events to history or changing archive offsets.
+  const atLiveEnd = timelineCursor === timelineEvents.length;
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!wasmReady || !bridge || !atLiveEnd || activeRecording || !globalContext.projects.length) return;
+    const workItem = (item: WorkItemSnapshot) => ({
+      id: item.id,
+      title: item.title,
+      priority: item.priority,
+      agent_name: item.agent_name,
+      status: item.status,
+      progress_note: item.progress_note,
+      result_summary: item.result_summary,
+      steering_notes: (item.steering_notes ?? []).map((note) => note.directive),
+    });
+    const projects = globalContext.projects.map(({ project, stack }) => ({
+      project_id: project.id,
+      name: project.name,
+      summary: project.summary ?? "",
+      default_agent: project.default_agent ?? "default",
+      stack_revision: project.stack_revision ?? 0,
+      active: (stack.active_items?.length ? stack.active_items : stack.active ? [stack.active] : []).map(workItem),
+      queued: (stack.queued ?? []).map(workItem),
+      recent_terminal: (stack.recent_terminal ?? []).map(workItem),
+    }));
+    bridge.apply_transient_event_json(JSON.stringify({ type: "project_inventory", projects }));
+    applyBundleJson(bridge.render_bundle_json());
+  }, [wasmReady, atLiveEnd, activeRecording, globalContext.projects, applyBundleJson]);
 
   // Sync live application-level Composable Contexts + per-project overrides into the Rust WASM
   // engine so the 3D Laws & Contexts Deck (`contexts_hub`) and its overhead target wires reflect
@@ -10101,7 +10132,7 @@ export default function App() {
                             No projects yet. Create a project in Chat to inspect its `pi`, `codex`, or `claude` builder.
                           </div>
                         ) : (
-                          globalContext.projects.map(({ project }) => {
+                          globalContext.projects.map(({ project, stack }) => {
                             const ts = timeStateByProject.get(project.id);
                             const liveProps = project.properties;
                             const gitState = ts?.gitState ?? liveProps?.git_repo?.state ?? "missing";
@@ -10117,6 +10148,10 @@ export default function App() {
                               ts?.leaseClaimed ??
                               (isSelected ? piLeaseData?.active_lease?.claimed_work_ids : undefined) ??
                               [];
+                            const claimsQueued = (state?: string, ids?: string[]) =>
+                              timelineCursor === timelineEvents.length &&
+                              state === "active" && !!ids?.length &&
+                              ids.every((id) => stack.queued.some((item) => item.id === id));
                             const leaseRev =
                               ts?.leaseRev ??
                               (isSelected
@@ -10178,7 +10213,9 @@ export default function App() {
                                             : "#b45309",
                                     }}
                                   >
-                                    {ts?.activeTool
+                                    {claimsQueued(leaseState, leaseClaimed)
+                                      ? "LEASE ACTIVE · WORK QUEUED"
+                                      : ts?.activeTool
                                       ? `BUSY · ${ts.activeTool}`
                                       : paused
                                         ? "PAUSED"
@@ -10275,7 +10312,7 @@ export default function App() {
                                                 </span>
                                               )}
                                               <span style={{ color: "#334155", fontWeight: 600 }}>
-                                                {bay.activeTool ? `BUSY · ${bay.activeTool}` : bay.status}
+                                                {claimsQueued(bay.leaseState, bay.claimed) ? "LEASE ACTIVE · WORK QUEUED" : bay.activeTool ? `BUSY · ${bay.activeTool}` : bay.status}
                                               </span>
                                               {bay.leaseState && (
                                                 <span style={{ color: "#0e7490", fontFamily: "monospace" }}>

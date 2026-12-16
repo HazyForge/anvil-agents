@@ -32,9 +32,10 @@ pub use compact::{BaselineCompactOptions, compact_viz_events_baseline};
 pub use events::{
     ArtifactGalleryItemViz, ArtifactGalleryViz, BurstFlushReason, ChatWidgetViz,
     FileDiffPreviewViz, FsTreeEntryViz, GoalDispatchNoticeViz, OutboundDeliveryTelemetryViz,
-    OutboundItemViz, PairedHarnessViz, PmInboxItemViz, ProjectQueueReceiptViz, QuestionAnswerViz,
-    QuestionOptionViz, QuestionPromptViz, QueueReceiptItemViz, ReplyContextViz,
-    StructuredQuestionViz, VizEvent, VizEventKind, WorktreeViz,
+    OutboundItemViz, PairedHarnessViz, PmInboxItemViz, ProjectInventoryEntry,
+    ProjectQueueReceiptViz, QuestionAnswerViz, QuestionOptionViz, QuestionPromptViz,
+    QueueReceiptItemViz, ReplyContextViz, StructuredQuestionViz, VizEvent, VizEventKind,
+    WorktreeViz,
 };
 pub use excalidraw_export::render_scene_to_excalidraw;
 pub use floor_layout::{
@@ -65,3 +66,5 @@ pub use scene::{
 pub use sop::{IsoPalette, PaletteColors};
 #[cfg(feature = "wasm")]
 pub use wasm::WasmIsoBridge;
+
+pub use scene::WorkItemViz;

@@ -640,6 +640,14 @@ async fn steward_bundles_review_work_and_enforces_critical_and_auto_approve_guar
         .find(|e| e.id == "bundle:review_batch:hazy-trade")
         .expect("bundle card must be emitted");
     assert_eq!(bundle.bundled_entry_ids.len(), 3);
+    assert_eq!(
+        inbox
+            .curated_entries
+            .iter()
+            .filter(|c| c.decision_kind == InboxCurationDecisionKind::Bundle)
+            .count(),
+        3
+    );
     assert!(
         bundle.actions.iter().any(|a| a.kind == "approve_bundle"),
         "review bundle must expose approve_bundle action"

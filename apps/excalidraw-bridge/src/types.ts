@@ -658,6 +658,7 @@ export interface WorkItemSnapshot {
 }
 
 export interface ProjectStackSnapshot {
+  active_items?: WorkItemSnapshot[];
   active: WorkItemSnapshot | null;
   queued: WorkItemSnapshot[];
   recent_terminal: WorkItemSnapshot[];

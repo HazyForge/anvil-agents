@@ -118,7 +118,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
     async fn run_via_worker_harness(
         &self,
         exec_harness: HarnessKind,
-        model_override: Option<&str>,
+        requested_model: &str,
         req: &HumanTrierRequest,
         target_project: Option<&ProjectId>,
         project_summary: Option<&str>,
@@ -130,7 +130,6 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         events: Option<&broadcast::Sender<CategorizerEvent>>,
     ) -> CategorizerResult<HumanTrierOutput> {
         let workers = self.runtime.workers();
-        let requested_model = resolve_harness_model_slug(exec_harness, model_override);
         let model_badge = format!("{exec_harness}:{requested_model}");
 
         // Resolve worker host with `exec_harness`, honoring explicit `default_node` (including
@@ -141,7 +140,10 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                 let matches = host.worker_id.as_str().eq_ignore_ascii_case(node_sel)
                     || host.label.eq_ignore_ascii_case(node_sel)
                     || (node_sel.eq_ignore_ascii_case("local") && host.is_local);
-                if matches && host.online && workers.has_adapter(&host.worker_id, exec_harness).await {
+                if matches
+                    && host.online
+                    && workers.has_adapter(&host.worker_id, exec_harness).await
+                {
                     let path = project_binding
                         .filter(|b| b.worker_id == host.worker_id)
                         .map(|b| b.path.clone())
@@ -200,7 +202,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             workspace_root,
         )
         .await;
-        let effective_url_ref = effective_target_url.as_deref().or(req.target_url.as_deref());
+        let effective_url_ref = effective_target_url
+            .as_deref()
+            .or(req.target_url.as_deref());
 
         let mut prompt = String::new();
         prompt.push_str(system_prompt);
@@ -242,7 +246,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             }
             prompt.push('\n');
         }
-        prompt.push_str(&format!("- Active Tester Identity: {persona_badge} (`{model_badge}`)\n"));
+        prompt.push_str(&format!(
+            "- Active Tester Identity: {persona_badge} (`{model_badge}`)\n"
+        ));
         if let Some(url) = effective_url_ref {
             prompt.push_str(&format!("- Starting URL: `{url}`\n"));
         }
@@ -261,7 +267,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         ));
 
         let spec = EphemeralHarnessRunSpec {
-            model: requested_model.clone(),
+            model: requested_model.to_owned(),
             prompt,
             allow_web_research: false,
             allow_browseros: true,
@@ -285,7 +291,10 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             .unwrap_or_else(|| model_badge.clone());
 
         let parsed = parse_external_trier_feedback(&run_out.final_text);
-        let summary_with_badge = format!("[{persona_badge} · `{resolved_model_str}`] {}", parsed.summary);
+        let summary_with_badge = format!(
+            "[{persona_badge} · `{resolved_model_str}`] {}",
+            parsed.summary
+        );
 
         let mut packet_id: Option<String> = None;
         let mut packet_deployed = false;
@@ -327,10 +336,13 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     body,
                 );
                 signal.completed_work_ids = completed_ids;
-                let _ = self.runtime.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                    project_id: pid_owned,
-                    signal: Box::new(signal),
-                });
+                let _ = self
+                    .runtime
+                    .floor_tx()
+                    .send(ProjectFloorTrigger::InternalSignal {
+                        project_id: pid_owned,
+                        signal: Box::new(signal),
+                    });
                 packet_id = Some(auto_id);
                 packet_deployed = true;
             }
@@ -356,10 +368,12 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                 "pass"
             };
             let _ = ev_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+                call_id: Some(req.call_id.clone()),
+                requested_model: Some(requested_model.to_owned()),
                 project_id: target_project
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "*".to_string()),
-                profile_id: active_profile_id,
+                profile_id: active_profile_id.clone(),
                 profile_name: req
                     .persona_name
                     .clone()
@@ -456,7 +470,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     async move {
                         let url = args["url"].as_str().unwrap_or("").trim().to_string();
                         if url.is_empty() {
-                            return Ok(ToolOutput::error("open_target_app requires a non-empty `url`"));
+                            return Ok(ToolOutput::error(
+                                "open_target_app requires a non-empty `url`",
+                            ));
                         }
                         let node_sel = args["target_node"]
                             .as_str()
@@ -497,13 +513,17 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                             )
                             .await;
                         let (node_id, node_label, ready_meta) = match ensure {
-                            Ok((nid, nlbl, PeerBrowserRpcResponse::ManagedBrowserReady {
-                                cdp_port,
-                                current_url,
-                                page_title,
-                                reused_existing,
-                                ..
-                            })) => (
+                            Ok((
+                                nid,
+                                nlbl,
+                                PeerBrowserRpcResponse::ManagedBrowserReady {
+                                    cdp_port,
+                                    current_url,
+                                    page_title,
+                                    reused_existing,
+                                    ..
+                                },
+                            )) => (
                                 nid,
                                 nlbl,
                                 json!({
@@ -558,7 +578,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                     "browser": ready_meta,
                                 });
                                 let mut out = ToolOutput::text(
-                                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+                                    serde_json::to_string_pretty(&payload)
+                                        .unwrap_or_else(|_| "{}".into()),
                                 );
                                 if !frame.image_base64.is_empty() {
                                     persist_trier_screenshot(
@@ -673,15 +694,19 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                         }
 
                         match page_res {
-                            Ok((_, _, PeerBrowserRpcResponse::PageSummary {
-                                url,
-                                title,
-                                text_excerpt,
-                                elements,
-                                console_errors,
-                                failed_resources,
-                                broken_images,
-                            })) => {
+                            Ok((
+                                _,
+                                _,
+                                PeerBrowserRpcResponse::PageSummary {
+                                    url,
+                                    title,
+                                    text_excerpt,
+                                    elements,
+                                    console_errors,
+                                    failed_resources,
+                                    broken_images,
+                                },
+                            )) => {
                                 let payload = json!({
                                     "url": url,
                                     "title": title,
@@ -693,10 +718,12 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                     "interactive_elements": elements,
                                 });
                                 let mut out = ToolOutput::text(
-                                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+                                    serde_json::to_string_pretty(&payload)
+                                        .unwrap_or_else(|_| "{}".into()),
                                 );
                                 if let Some(img) = img_url {
-                                    out = out.with_metadata(META_IMAGE_DATA_URL, Value::String(img));
+                                    out =
+                                        out.with_metadata(META_IMAGE_DATA_URL, Value::String(img));
                                 }
                                 Ok(out)
                             }
@@ -813,7 +840,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                     return Ok(ToolOutput::error(message));
                                 }
                                 Err(err) => return Ok(ToolOutput::error(err)),
-                                Ok((_, _, other)) => return Ok(ToolOutput::error(format!("{other:?}"))),
+                                Ok((_, _, other)) => {
+                                    return Ok(ToolOutput::error(format!("{other:?}")));
+                                }
                             }
                         }
 
@@ -951,7 +980,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     async move {
                         let goal = args["goal"].as_str().unwrap_or("").trim().to_string();
                         if goal.is_empty() {
-                            return Ok(ToolOutput::error("run_desktop_cua requires a non-empty `goal`"));
+                            return Ok(ToolOutput::error(
+                                "run_desktop_cua requires a non-empty `goal`",
+                            ));
                         }
                         let node_sel = args["target_node"]
                             .as_str()
@@ -968,7 +999,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(ToString::to_string);
-                        let max_turns = args["max_turns"].as_u64().unwrap_or(10).clamp(1, 18) as usize;
+                        let max_turns =
+                            args["max_turns"].as_u64().unwrap_or(10).clamp(1, 18) as usize;
 
                         match run_hybrid_browser_cua(
                             model,
@@ -1030,9 +1062,13 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                             .filter(|s| !s.is_empty())
                             .map(ToString::to_string)
                             .or(default_node);
-                        let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(45).clamp(5, 120);
+                        let timeout_secs =
+                            args["timeout_secs"].as_u64().unwrap_or(45).clamp(5, 120);
                         let req = OpsCodeExecRequest {
-                            exec_id: format!("trier-run-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                            exec_id: format!(
+                                "trier-run-{}",
+                                &Uuid::new_v4().simple().to_string()[..8]
+                            ),
                             language: OpsCodeLanguage::Bash,
                             code: cmd,
                             args: Vec::new(),
@@ -1322,8 +1358,10 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     let obs_ref = Arc::clone(&obs_ref);
                     async move {
                         let title = args["title"].as_str().unwrap_or("").trim().to_string();
-                        let what_i_did = args["what_i_did"].as_str().unwrap_or("").trim().to_string();
-                        let what_i_saw = args["what_i_saw"].as_str().unwrap_or("").trim().to_string();
+                        let what_i_did =
+                            args["what_i_did"].as_str().unwrap_or("").trim().to_string();
+                        let what_i_saw =
+                            args["what_i_saw"].as_str().unwrap_or("").trim().to_string();
                         if title.is_empty() || what_i_did.is_empty() || what_i_saw.is_empty() {
                             return Ok(ToolOutput::error(
                                 "log_observation requires non-empty `title`, `what_i_did`, and `what_i_saw`",
@@ -1449,14 +1487,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                             .map(ProjectId::new)
                             .or(pid_opt);
 
-                        let obs_snap = obs_ref
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
-                        let steps_snap = steps_ref
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
+                        let obs_snap = obs_ref.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let steps_snap =
+                            steps_ref.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         let packet_id =
                             format!("trier-pkt-{}", &Uuid::new_v4().simple().to_string()[..10]);
                         let body = render_feedback_packet_markdown(
@@ -1479,10 +1512,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                         }
 
                         if let Some(pid) = target_pid {
-                            let shots_snap = shots_ref
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone();
+                            let shots_snap =
+                                shots_ref.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             let session_artifacts = finalize_trier_session_artifacts(
                                 &rt,
                                 &pid,
@@ -1496,18 +1527,19 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                             if !session_artifacts.is_empty() {
                                 body.push_str(&format_trier_artifacts_markdown(&session_artifacts));
                             }
-                            let completed_ids = record_trier_outcome_on_linked_work_items_with_artifacts(
-                                &rt,
-                                &pid,
-                                &linked_work_ids,
-                                &packet_id,
-                                &verdict,
-                                &summary,
-                                &obs_snap,
-                                &steps_snap,
-                                &shots_snap,
-                            )
-                            .await;
+                            let completed_ids =
+                                record_trier_outcome_on_linked_work_items_with_artifacts(
+                                    &rt,
+                                    &pid,
+                                    &linked_work_ids,
+                                    &packet_id,
+                                    &verdict,
+                                    &summary,
+                                    &obs_snap,
+                                    &steps_snap,
+                                    &shots_snap,
+                                )
+                                .await;
                             let mut signal = ProjectSignalPacket::new(
                                 packet_id.clone(),
                                 pid.clone(),
@@ -1607,24 +1639,25 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                             .map(str::trim)
                             .map(str::to_ascii_lowercase)
                             .unwrap_or_else(|| "ping_project".to_string());
-                        let target = if target_kind == "run_agent" || target_kind == "run_human_trier" {
-                            ScheduleTarget::RunAgent {
-                                profile_id: active_profile_id_sched,
-                                target_url: args["target_url"]
-                                    .as_str()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToString::to_string),
-                                launch_hint: args["launch_hint"]
-                                    .as_str()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToString::to_string),
-                                target_node: default_node,
-                            }
-                        } else {
-                            ScheduleTarget::PingProject
-                        };
+                        let target =
+                            if target_kind == "run_agent" || target_kind == "run_human_trier" {
+                                ScheduleTarget::RunAgent {
+                                    profile_id: active_profile_id_sched,
+                                    target_url: args["target_url"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string),
+                                    launch_hint: args["launch_hint"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string),
+                                    target_node: default_node,
+                                }
+                            } else {
+                                ScheduleTarget::PingProject
+                            };
                         let task = if let Some(secs) = interval_secs {
                             ScheduledTask::new_interval(pid.clone(), title, prompt, secs, target)
                         } else {
@@ -1643,9 +1676,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                 saved.title,
                                 saved.next_run_at().to_rfc3339()
                             ))),
-                            Err(e) => Ok(ToolOutput::error(format!(
-                                "schedule_with_pm failed: {e}"
-                            ))),
+                            Err(e) => {
+                                Ok(ToolOutput::error(format!("schedule_with_pm failed: {e}")))
+                            }
                         }
                     }
                 },
@@ -1653,17 +1686,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         };
 
         vec![
-            t_open_app,
-            t_look,
-            t_interact,
-            t_cua,
-            t_run_app,
-            t_docs,
-            t_handoff,
-            t_ask_pm,
-            t_log_obs,
-            t_deploy,
-            t_schedule,
+            t_open_app, t_look, t_interact, t_cua, t_run_app, t_docs, t_handoff, t_ask_pm,
+            t_log_obs, t_deploy, t_schedule,
         ]
     }
 }
@@ -1699,7 +1723,13 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
         req.profile_id = Some(active_profile_id.clone());
 
         let project_record = match target_project.as_ref() {
-            Some(pid) => self.runtime.registry().get_project(pid).await.ok().flatten(),
+            Some(pid) => self
+                .runtime
+                .registry()
+                .get_project(pid)
+                .await
+                .ok()
+                .flatten(),
             None => None,
         };
         if let Some(ref proj) = project_record
@@ -1756,7 +1786,8 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 if req.persona_name.is_none() {
                     req.persona_name = Some(profile.name.clone());
                 }
-                if req.persona_instructions.is_none() && !profile.job_instructions.trim().is_empty() {
+                if req.persona_instructions.is_none() && !profile.job_instructions.trim().is_empty()
+                {
                     req.persona_instructions = Some(profile.job_instructions.clone());
                 }
                 if req.origin.is_none() {
@@ -1812,7 +1843,12 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("builtin");
-        let persona_badge = match req.persona_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let persona_badge = match req
+            .persona_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(name) => format!("Human Trier · {name} [{origin_tag}]"),
             None => "Human Trier".to_string(),
         };
@@ -1859,6 +1895,20 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
         )
         .map_err(CategorizerError::Other)?;
 
+        let worker_model = external_harness.map(|harness| {
+            resolve_harness_model_slug(harness, effective_model_override.as_deref())
+        });
+        let native_model = external_harness.is_none().then(|| {
+            self.models
+                .resolve_with_override(effective_model_override.as_deref(), SLOT_HUMAN_TRIER)
+        });
+        let requested_model = worker_model
+            .clone()
+            .or_else(|| effective_model_override.clone());
+        let execution_model = external_harness
+            .zip(worker_model.as_deref())
+            .map(|(harness, model)| format!("{harness}:{model}"))
+            .or_else(|| native_model.as_ref().map(|model| model.name().to_owned()));
         let active_persona_name = req
             .persona_name
             .clone()
@@ -1867,393 +1917,466 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| "*".to_string());
-        if let Some(ev_tx) = events {
-            let _ = ev_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+        let trigger = format!("human_trier:{}", req.topic);
+        let hall_call_id = req.call_id.clone();
+        let hall_update =
+            |status: &str, summary: String| CategorizerEvent::SpecialistAgentUpdated {
+                call_id: Some(hall_call_id.clone()),
+                requested_model: requested_model.clone(),
                 project_id: bay_project_id.clone(),
                 profile_id: active_profile_id.clone(),
                 profile_name: active_persona_name.clone(),
-                trigger: format!("human_trier:{}", req.topic),
+                trigger: trigger.clone(),
                 access: "read_only".to_string(),
-                status: "running".to_string(),
+                status: status.to_string(),
                 target_harness: external_harness.map(|h| h.as_str().to_string()),
                 skills: Vec::new(),
-                summary: format!("Testing {} ({})", bay_project_id, req.topic),
+                summary,
                 findings: Vec::new(),
-                model: effective_model_override
-                    .clone()
-                    .or_else(|| self.resolved_model_name()),
+                model: execution_model.clone(),
                 input_tokens: 0,
                 output_tokens: 0,
+            };
+        let reply_context = req.reply_context.clone();
+        let project_id = req.project_id.clone();
+        let call_id = req.call_id.clone();
+        let burst_id = req.burst_id.clone();
+        if let Some(events) = events {
+            let _ = events.send(CategorizerEvent::ResponderStarted {
+                call_id: call_id.clone(),
+                burst_id: burst_id.clone(),
+                lane: "human_trier".to_string(),
+                project_id: project_id.clone(),
+                model: execution_model.clone(),
+                uses_global_context: reply_context.is_some(),
+                input_preview: req.directive.clone(),
+                context_preview: req.global_context.render_for_prompt(),
             });
         }
-
-        if let Some(exec_harness) = external_harness {
-            return self
-                .run_via_worker_harness(
-                    exec_harness,
-                    effective_model_override.as_deref(),
-                    &req,
-                    target_project.as_ref(),
-                    project_record.as_ref().map(|p| p.summary.as_str()),
-                    binding,
-                    workspace_root.as_deref(),
-                    default_node.as_deref(),
-                    &system_prompt,
-                    &persona_badge,
-                    events,
-                )
-                .await;
-        }
-
-        let tool_calls_executed = Arc::new(AtomicUsize::new(0));
-        let observations: Arc<StdMutex<Vec<HumanTrierObservation>>> =
-            Arc::new(StdMutex::new(Vec::new()));
-        let steps_taken: Arc<StdMutex<Vec<HumanTrierStepRecord>>> =
-            Arc::new(StdMutex::new(Vec::new()));
-        let captured_screenshots: Arc<StdMutex<Vec<String>>> =
-            Arc::new(StdMutex::new(Vec::new()));
-        let session_slug = format!("trier-{}", &Uuid::new_v4().simple().to_string()[..10]);
-        let deployed_slot: Arc<StdMutex<Option<DeployedFeedbackState>>> =
-            Arc::new(StdMutex::new(None));
-        let packet_sent = Arc::new(AtomicBool::new(false));
-
-        let steps_taken_hook = Arc::clone(&steps_taken);
-        let hook = FactoryToolCapabilityHook::new(
-            "anvil-human-trier-capability-hook",
-            format!("agent_hall:{active_profile_id}"),
-            req.call_id.clone(),
-            events.cloned(),
-        )
-        .with_counter(Arc::clone(&tool_calls_executed))
-        .with_clips(180, 220)
-        .with_after_tool(move |obs: ToolExecutionObservation<'_>| {
-            if obs.tool_name != HumanTrierTool::DeployFeedbackPacket.name()
-                && let Ok(mut trace) = steps_taken_hook.lock()
-            {
-                trace.push(HumanTrierStepRecord {
-                    step: obs.step_num,
-                    tool_name: obs.tool_name.to_string(),
-                    action_summary: obs.args_summary.to_string(),
-                    outcome_summary: obs.output_summary.to_string(),
-                    success: !obs.is_error,
-                });
-            }
-        });
-
-        let active_model = self
-            .models
-            .resolve_with_override(effective_model_override.as_deref(), SLOT_HUMAN_TRIER);
-        let fallback_name = effective_model_override
-            .clone()
-            .unwrap_or_else(|| active_model.name().trim().to_string());
-
-        // Auto-start a local loopback preview server when `target_url` isn't serving a healthy app
-        // yet (including falling back to a free loopback port when the default port is occupied by
-        // an unrelated host service).
-        let (native_effective_url, _native_preview_guard) = maybe_start_loopback_preview(
-            req.target_url.as_deref(),
-            req.launch_hint.as_deref(),
-            workspace_root.as_deref(),
-        )
-        .await;
-        if let Some(resolved_url) = native_effective_url {
-            req.target_url = Some(resolved_url);
-        }
-
-        let cached_hook = anvil_categorizer::CachedTokensHook::new("anvil:building:human_trier");
-        let cached_counter = cached_hook.counter();
-        let mut builder = Harness::builder(active_model)
-            .system_prompt(system_prompt)
-            .hook(cached_hook)
-            .hook(hook)
-            .max_turns(HUMAN_TRIER_MAX_TURNS)
-            .parallel_tool_calls(false)
-            .tool_timeout(Some(Duration::from_secs(180)));
-
-        for tool in self.build_tools(
-            active_profile_id.clone(),
-            active_persona_name.clone(),
-            target_project.clone(),
-            workspace_root.clone(),
-            default_node.clone(),
-            browser_profile,
-            req.work_ids.clone(),
-            req.directive.clone(),
-            Arc::clone(&observations),
-            Arc::clone(&steps_taken),
-            Arc::clone(&captured_screenshots),
-            session_slug,
-            Arc::clone(&deployed_slot),
-            Arc::clone(&packet_sent),
-            events.cloned(),
-        ) {
-            builder = builder.tool_arc(tool);
-        }
-
-        let harness = builder.build().map_err(CategorizerError::Harness)?;
-
-        let mut prompt = String::new();
-        prompt.push_str("## Human Trier Testing Assignment\n");
-        if let Some(ref pid) = target_project {
-            prompt.push_str(&format!("- Target Project: `{pid}`"));
-            if let Some(ref p) = project_record
-                && !p.summary.trim().is_empty()
-            {
-                prompt.push_str(&format!(" — {}", p.summary.trim()));
-            }
-            prompt.push('\n');
-        }
-        if let Some(ref node) = default_node {
-            prompt.push_str(&format!("- Target Host Node: `{node}`\n"));
-        }
-        if let Some(ref url) = req.target_url {
-            prompt.push_str(&format!("- Starting URL: `{url}`\n"));
-        }
-        if let Some(ref hint) = req.launch_hint {
-            prompt.push_str(&format!("- Launch Hint: `{hint}`\n"));
-        }
-        if !req.focus_areas.is_empty() {
-            prompt.push_str(&format!("- Focus Areas: {}\n", req.focus_areas.join("; ")));
-        }
-        if let Some(ref q) = req.question {
-            prompt.push_str(&format!("- Specific Question To Test & Answer: {q}\n"));
-        }
-        if !req.work_ids.is_empty() {
-            prompt.push_str(&format!(
-                "- Linked Stack Review Checkpoint Work ID(s): [{}]\n",
-                req.work_ids.join(", ")
+        if let Some(events) = events {
+            let _ = events.send(hall_update(
+                "running",
+                format!("Testing {} ({})", bay_project_id, req.topic),
             ));
         }
-        prompt.push_str(&format!(
-            "\n### Testing Directive (topic=`{}`)\n{}\n",
-            req.topic, req.directive
-        ));
-
-        if !req.history_tail.is_empty() {
-            prompt.push_str("\n### Recent Conversation Context\n");
-            for m in req.history_tail.iter().rev().take(4).rev() {
-                prompt.push_str(&format!("- [{}] {}\n", m.sender, m.content));
+        let result = async {
+            if let (Some(exec_harness), Some(worker_model)) =
+                (external_harness, worker_model.as_deref())
+            {
+                return self
+                    .run_via_worker_harness(
+                        exec_harness,
+                        worker_model,
+                        &req,
+                        target_project.as_ref(),
+                        project_record.as_ref().map(|p| p.summary.as_str()),
+                        binding,
+                        workspace_root.as_deref(),
+                        default_node.as_deref(),
+                        &system_prompt,
+                        &persona_badge,
+                        events,
+                    )
+                    .await;
             }
-        }
 
-        let out = harness
-            .run(prompt)
-            .await
-            .map_err(CategorizerError::Harness)?;
+            let tool_calls_executed = Arc::new(AtomicUsize::new(0));
+            let observations: Arc<StdMutex<Vec<HumanTrierObservation>>> =
+                Arc::new(StdMutex::new(Vec::new()));
+            let steps_taken: Arc<StdMutex<Vec<HumanTrierStepRecord>>> =
+                Arc::new(StdMutex::new(Vec::new()));
+            let captured_screenshots: Arc<StdMutex<Vec<String>>> =
+                Arc::new(StdMutex::new(Vec::new()));
+            let session_slug = format!("trier-{}", &Uuid::new_v4().simple().to_string()[..10]);
+            let deployed_slot: Arc<StdMutex<Option<DeployedFeedbackState>>> =
+                Arc::new(StdMutex::new(None));
+            let packet_sent = Arc::new(AtomicBool::new(false));
 
-        let obs_snap = observations
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let steps_snap = steps_taken
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let deployed = deployed_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-
-        let (mut verdict, mut packet_id, mut packet_deployed, deployed_summary) = match deployed {
-            Some(d) => (
-                d.verdict,
-                Some(d.packet_id),
-                packet_sent.load(Ordering::SeqCst),
-                Some(d.summary),
-            ),
-            None => {
-                let inferred_verdict = if obs_snap
-                    .iter()
-                    .any(|o| matches!(o.severity.as_str(), "blocker"))
+            let steps_taken_hook = Arc::clone(&steps_taken);
+            let hook = FactoryToolCapabilityHook::new(
+                "anvil-human-trier-capability-hook",
+                format!("agent_hall:{active_profile_id}"),
+                req.call_id.clone(),
+                events.cloned(),
+            )
+            .with_counter(Arc::clone(&tool_calls_executed))
+            .with_clips(180, 220)
+            .with_after_tool(move |obs: ToolExecutionObservation<'_>| {
+                if obs.tool_name != HumanTrierTool::DeployFeedbackPacket.name()
+                    && let Ok(mut trace) = steps_taken_hook.lock()
                 {
-                    "blocked".to_string()
-                } else if obs_snap.iter().any(|o| {
-                    matches!(
-                        o.category.as_str(),
-                        "bug" | "visual" | "ux_friction" | "error" | "performance"
-                    )
-                }) {
-                    "issues_found".to_string()
-                } else if obs_snap.iter().any(|o| o.category == "question") {
-                    "needs_clarification".to_string()
-                } else {
-                    "looks_good".to_string()
-                };
-                (inferred_verdict, None, false, None)
-            }
-        };
+                    trace.push(HumanTrierStepRecord {
+                        step: obs.step_num,
+                        tool_name: obs.tool_name.to_string(),
+                        action_summary: obs.args_summary.to_string(),
+                        outcome_summary: obs.output_summary.to_string(),
+                        success: !obs.is_error,
+                    });
+                }
+            });
 
-        // Guaranteed auto-deploy if the Trier finished turns without explicitly calling
-        // `deploy_feedback_packet`, so the target Project Manager ALWAYS receives full context!
-        if req.auto_deploy_feedback_packet
-            && !packet_deployed
-            && let Some(ref pid) = target_project
-        {
-            let auto_id = format!("trier-pkt-{}", &Uuid::new_v4().simple().to_string()[..10]);
-            let fallback_summary = {
-                let trimmed = out.final_message.content.trim();
-                if trimmed.is_empty() {
-                    format!(
-                        "Human Trier completed {} step(s) with {} observation(s).",
-                        steps_snap.len(),
-                        obs_snap.len()
-                    )
-                } else {
-                    truncate_chars(trimmed, 800)
+            let active_model = native_model.expect("native Trier execution target");
+            let fallback_name = active_model.name().trim().to_owned();
+
+            // Auto-start a local loopback preview server when `target_url` isn't serving a healthy app
+            // yet (including falling back to a free loopback port when the default port is occupied by
+            // an unrelated host service).
+            let (native_effective_url, _native_preview_guard) = maybe_start_loopback_preview(
+                req.target_url.as_deref(),
+                req.launch_hint.as_deref(),
+                workspace_root.as_deref(),
+            )
+            .await;
+            if let Some(resolved_url) = native_effective_url {
+                req.target_url = Some(resolved_url);
+            }
+
+            let cache_hook = anvil_categorizer::CachedTokensHook::new("anvil:building:human_trier");
+            let cached_tokens = cache_hook.counter();
+            let mut builder = Harness::builder(active_model)
+                .system_prompt(system_prompt)
+                .hook(cache_hook)
+                .hook(hook)
+                .max_turns(HUMAN_TRIER_MAX_TURNS)
+                .parallel_tool_calls(false)
+                .tool_timeout(Some(Duration::from_secs(180)));
+
+            for tool in self.build_tools(
+                active_profile_id.clone(),
+                active_persona_name.clone(),
+                target_project.clone(),
+                workspace_root.clone(),
+                default_node.clone(),
+                browser_profile,
+                req.work_ids.clone(),
+                req.directive.clone(),
+                Arc::clone(&observations),
+                Arc::clone(&steps_taken),
+                Arc::clone(&captured_screenshots),
+                session_slug,
+                Arc::clone(&deployed_slot),
+                Arc::clone(&packet_sent),
+                events.cloned(),
+            ) {
+                builder = builder.tool_arc(tool);
+            }
+
+            let harness = builder.build().map_err(CategorizerError::Harness)?;
+
+            let mut prompt = String::new();
+            prompt.push_str("## Human Trier Testing Assignment\n");
+            if let Some(ref pid) = target_project {
+                prompt.push_str(&format!("- Target Project: `{pid}`"));
+                if let Some(ref p) = project_record
+                    && !p.summary.trim().is_empty()
+                {
+                    prompt.push_str(&format!(" — {}", p.summary.trim()));
+                }
+                prompt.push('\n');
+            }
+            if let Some(ref node) = default_node {
+                prompt.push_str(&format!("- Target Host Node: `{node}`\n"));
+            }
+            if let Some(ref url) = req.target_url {
+                prompt.push_str(&format!("- Starting URL: `{url}`\n"));
+            }
+            if let Some(ref hint) = req.launch_hint {
+                prompt.push_str(&format!("- Launch Hint: `{hint}`\n"));
+            }
+            if !req.focus_areas.is_empty() {
+                prompt.push_str(&format!("- Focus Areas: {}\n", req.focus_areas.join("; ")));
+            }
+            if let Some(ref q) = req.question {
+                prompt.push_str(&format!("- Specific Question To Test & Answer: {q}\n"));
+            }
+            if !req.work_ids.is_empty() {
+                prompt.push_str(&format!(
+                    "- Linked Stack Review Checkpoint Work ID(s): [{}]\n",
+                    req.work_ids.join(", ")
+                ));
+            }
+            prompt.push_str(&format!(
+                "\n### Testing Directive (topic=`{}`)\n{}\n",
+                req.topic, req.directive
+            ));
+
+            if !req.history_tail.is_empty() {
+                prompt.push_str("\n### Recent Conversation Context\n");
+                for m in req.history_tail.iter().rev().take(4).rev() {
+                    prompt.push_str(&format!("- [{}] {}\n", m.sender, m.content));
+                }
+            }
+
+            let out = harness
+                .run(prompt)
+                .await
+                .map_err(CategorizerError::Harness)?;
+
+            let obs_snap = observations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let steps_snap = steps_taken
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let deployed = deployed_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+
+            let (mut verdict, mut packet_id, mut packet_deployed, deployed_summary) = match deployed
+            {
+                Some(d) => (
+                    d.verdict,
+                    Some(d.packet_id),
+                    packet_sent.load(Ordering::SeqCst),
+                    Some(d.summary),
+                ),
+                None => {
+                    let inferred_verdict = if obs_snap
+                        .iter()
+                        .any(|o| matches!(o.severity.as_str(), "blocker"))
+                    {
+                        "blocked".to_string()
+                    } else if obs_snap.iter().any(|o| {
+                        matches!(
+                            o.category.as_str(),
+                            "bug" | "visual" | "ux_friction" | "error" | "performance"
+                        )
+                    }) {
+                        "issues_found".to_string()
+                    } else if obs_snap.iter().any(|o| o.category == "question") {
+                        "needs_clarification".to_string()
+                    } else {
+                        "looks_good".to_string()
+                    };
+                    (inferred_verdict, None, false, None)
                 }
             };
-            let mut body = render_feedback_packet_markdown(
-                &auto_id,
-                &verdict,
-                &fallback_summary,
-                &obs_snap,
-                &steps_snap,
-                &[],
-                None,
-                Some(&req.directive),
-            );
-            let shots_snap = captured_screenshots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let session_artifacts = finalize_trier_session_artifacts(
-                &self.runtime,
-                pid,
-                &auto_id,
-                &verdict,
-                &shots_snap,
-                &req.work_ids,
-            )
-            .await;
-            if !session_artifacts.is_empty() {
-                body.push_str(&format_trier_artifacts_markdown(&session_artifacts));
-            }
-            let completed_ids = record_trier_outcome_on_linked_work_items_with_artifacts(
-                &self.runtime,
-                pid,
-                &req.work_ids,
-                &auto_id,
-                &verdict,
-                &fallback_summary,
-                &obs_snap,
-                &steps_snap,
-                &shots_snap,
-            )
-            .await;
-            let mut signal = ProjectSignalPacket::new(
-                auto_id.clone(),
-                pid.clone(),
-                ProjectSignalSourceKind::HumanTrier,
-                req.profile_id.clone().unwrap_or_else(|| auto_id.clone()),
-                format!("{persona_badge} ({verdict})"),
-                format!("human_trier:{verdict}"),
-                body,
-            );
-            signal.completed_work_ids = completed_ids;
-            let _ = self.runtime.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                project_id: pid.clone(),
-                signal: Box::new(signal),
-            });
-            packet_id = Some(auto_id);
-            packet_deployed = true;
-        } else if !packet_deployed
-            && let Some(ref pid) = target_project
-        {
-            // Sync mode (`auto_deploy_feedback_packet = false`): persist session media artifacts
-            // and (if work_ids linked) record ANV-23 QA observation evidence (`ANV-31`).
-            let sync_pkt_id = format!("trier-sync-{}", &Uuid::new_v4().simple().to_string()[..8]);
-            let shots_snap = captured_screenshots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let _ = finalize_trier_session_artifacts(
-                &self.runtime,
-                pid,
-                &sync_pkt_id,
-                &verdict,
-                &shots_snap,
-                &req.work_ids,
-            )
-            .await;
-            if !req.work_ids.is_empty() {
-                let _ = record_trier_outcome_on_linked_work_items_with_artifacts(
+
+            // Guaranteed auto-deploy if the Trier finished turns without explicitly calling
+            // `deploy_feedback_packet`, so the target Project Manager ALWAYS receives full context!
+            if req.auto_deploy_feedback_packet
+                && !packet_deployed
+                && let Some(ref pid) = target_project
+            {
+                let auto_id = format!("trier-pkt-{}", &Uuid::new_v4().simple().to_string()[..10]);
+                let fallback_summary = {
+                    let trimmed = out.final_message.content.trim();
+                    if trimmed.is_empty() {
+                        format!(
+                            "Human Trier completed {} step(s) with {} observation(s).",
+                            steps_snap.len(),
+                            obs_snap.len()
+                        )
+                    } else {
+                        truncate_chars(trimmed, 800)
+                    }
+                };
+                let mut body = render_feedback_packet_markdown(
+                    &auto_id,
+                    &verdict,
+                    &fallback_summary,
+                    &obs_snap,
+                    &steps_snap,
+                    &[],
+                    None,
+                    Some(&req.directive),
+                );
+                let shots_snap = captured_screenshots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let session_artifacts = finalize_trier_session_artifacts(
+                    &self.runtime,
+                    pid,
+                    &auto_id,
+                    &verdict,
+                    &shots_snap,
+                    &req.work_ids,
+                )
+                .await;
+                if !session_artifacts.is_empty() {
+                    body.push_str(&format_trier_artifacts_markdown(&session_artifacts));
+                }
+                let completed_ids = record_trier_outcome_on_linked_work_items_with_artifacts(
                     &self.runtime,
                     pid,
                     &req.work_ids,
-                    &sync_pkt_id,
+                    &auto_id,
                     &verdict,
-                    out.final_message.content.trim(),
+                    &fallback_summary,
                     &obs_snap,
                     &steps_snap,
                     &shots_snap,
                 )
                 .await;
+                let mut signal = ProjectSignalPacket::new(
+                    auto_id.clone(),
+                    pid.clone(),
+                    ProjectSignalSourceKind::HumanTrier,
+                    req.profile_id.clone().unwrap_or_else(|| auto_id.clone()),
+                    format!("{persona_badge} ({verdict})"),
+                    format!("human_trier:{verdict}"),
+                    body,
+                );
+                signal.completed_work_ids = completed_ids;
+                let _ = self
+                    .runtime
+                    .floor_tx()
+                    .send(ProjectFloorTrigger::InternalSignal {
+                        project_id: pid.clone(),
+                        signal: Box::new(signal),
+                    });
+                packet_id = Some(auto_id);
+                packet_deployed = true;
+            } else if !packet_deployed && let Some(ref pid) = target_project {
+                // Sync mode (`auto_deploy_feedback_packet = false`): persist session media artifacts
+                // and (if work_ids linked) record ANV-23 QA observation evidence (`ANV-31`).
+                let sync_pkt_id =
+                    format!("trier-sync-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let shots_snap = captured_screenshots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let _ = finalize_trier_session_artifacts(
+                    &self.runtime,
+                    pid,
+                    &sync_pkt_id,
+                    &verdict,
+                    &shots_snap,
+                    &req.work_ids,
+                )
+                .await;
+                if !req.work_ids.is_empty() {
+                    let _ = record_trier_outcome_on_linked_work_items_with_artifacts(
+                        &self.runtime,
+                        pid,
+                        &req.work_ids,
+                        &sync_pkt_id,
+                        &verdict,
+                        out.final_message.content.trim(),
+                        &obs_snap,
+                        &steps_snap,
+                        &shots_snap,
+                    )
+                    .await;
+                }
             }
-        }
 
-        if verdict.trim().is_empty() {
-            verdict = "looks_good".to_string();
-        }
-
-        let model = response_model(&out.final_message)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name));
-
-        let final_content = {
-            let trimmed = out.final_message.content.trim();
-            if trimmed.is_empty() {
-                deployed_summary.unwrap_or_default()
-            } else {
-                trimmed.to_string()
+            if verdict.trim().is_empty() {
+                verdict = "looks_good".to_string();
             }
-        };
 
-        if let Some(ev_tx) = events {
-            let bay_status = if verdict == "issues_found" || verdict == "blocked" {
-                "findings"
-            } else {
-                "pass"
+            let model = response_model(&out.final_message)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name));
+
+            let final_content = {
+                let trimmed = out.final_message.content.trim();
+                if trimmed.is_empty() {
+                    deployed_summary.unwrap_or_default()
+                } else {
+                    trimmed.to_string()
+                }
             };
-            let _ = ev_tx.send(CategorizerEvent::SpecialistAgentUpdated {
-                project_id: bay_project_id,
-                profile_id: active_profile_id,
-                profile_name: active_persona_name,
-                trigger: format!("human_trier:{}", req.topic),
-                access: "read_only".to_string(),
-                status: bay_status.to_string(),
-                target_harness: None,
-                skills: Vec::new(),
-                summary: final_content.clone(),
-                findings: obs_snap
-                    .iter()
-                    .filter(|o| o.category != "pass")
-                    .take(5)
-                    .map(|o| format!("[{}/{}] {}", o.category, o.severity, o.title))
-                    .collect(),
-                model: model.clone(),
+
+            if let Some(ev_tx) = events {
+                let bay_status = if verdict == "issues_found" || verdict == "blocked" {
+                    "findings"
+                } else {
+                    "pass"
+                };
+                let _ = ev_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+                    call_id: Some(req.call_id.clone()),
+                    requested_model: requested_model.clone(),
+                    project_id: bay_project_id.clone(),
+                    profile_id: active_profile_id.clone(),
+                    profile_name: active_persona_name.clone(),
+                    trigger: format!("human_trier:{}", req.topic),
+                    access: "read_only".to_string(),
+                    status: bay_status.to_string(),
+                    target_harness: None,
+                    skills: Vec::new(),
+                    summary: final_content.clone(),
+                    findings: obs_snap
+                        .iter()
+                        .filter(|o| o.category != "pass")
+                        .take(5)
+                        .map(|o| format!("[{}/{}] {}", o.category, o.severity, o.title))
+                        .collect(),
+                    model: model.clone(),
+                    input_tokens: out.usage.input_tokens,
+                    output_tokens: out.usage.output_tokens,
+                });
+            }
+
+            Ok(HumanTrierOutput {
+                content: final_content,
+                verdict,
+                target_project_id: target_project.map(|p| p.to_string()),
+                packet_deployed,
+                packet_id,
+                observations: obs_snap,
+                steps_taken: steps_snap,
+                model,
                 input_tokens: out.usage.input_tokens,
                 output_tokens: out.usage.output_tokens,
-            });
+                cached_input_tokens: cached_tokens
+                    .load(Ordering::SeqCst)
+                    .min(out.usage.input_tokens),
+                tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
+            })
         }
-
-        Ok(HumanTrierOutput {
-            content: final_content,
-            verdict,
-            target_project_id: target_project.map(|p| p.to_string()),
-            packet_deployed,
-            packet_id,
-            observations: obs_snap,
-            steps_taken: steps_snap,
-            model,
-            input_tokens: out.usage.input_tokens,
-            output_tokens: out.usage.output_tokens,
-            cached_input_tokens: cached_counter
-                .load(Ordering::SeqCst)
-                .min(out.usage.input_tokens),
-            tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
-        })
+        .await;
+        if let Err(error) = &result
+            && let Some(events) = events
+        {
+            let _ = events.send(hall_update("failed", error.to_string()));
+        }
+        if let Some(events) = events {
+            if let Ok(out) = &result {
+                let cached = out.cached_input_tokens.min(out.input_tokens);
+                let _ = events.send(CategorizerEvent::ContextMeasured {
+                    call_id: call_id.clone(),
+                    lane: "human_trier".to_string(),
+                    project_id: project_id.clone(),
+                    cached_input_tokens: cached,
+                    uncached_input_tokens: out.input_tokens - cached,
+                    context_report_json: None,
+                    latency_json: None,
+                });
+            }
+            let event = match &result {
+                Ok(out) => CategorizerEvent::ResponderCompleted {
+                    call_id,
+                    burst_id,
+                    lane: "human_trier".to_string(),
+                    project_id,
+                    model: out.model.clone().or(execution_model),
+                    input_tokens: out.input_tokens,
+                    output_tokens: out.output_tokens,
+                    output_preview: out.content.clone(),
+                },
+                Err(error) => CategorizerEvent::ResponderFailed {
+                    call_id,
+                    burst_id,
+                    lane: "human_trier".to_string(),
+                    project_id,
+                    model: execution_model,
+                    error: error.to_string(),
+                    destination: reply_context
+                        .as_ref()
+                        .map(|(destination, _)| destination.clone()),
+                    message_ids: reply_context.map(|(_, ids)| ids).unwrap_or_default(),
+                },
+            };
+            let _ = events.send(event);
+        }
+        result
     }
 }
 
@@ -2280,7 +2403,8 @@ impl RuntimeProjectHumanTrierBridge {
     }
 
     fn check_async_budget(&self, project_id: &ProjectId) -> std::result::Result<(), String> {
-        self.recent_async_packets.check_and_record(project_id.as_str())
+        self.recent_async_packets
+            .check_and_record(project_id.as_str())
     }
 
     async fn run_trier_once(
@@ -2296,9 +2420,12 @@ impl RuntimeProjectHumanTrierBridge {
             .global_context()
             .await
             .unwrap_or_default();
-        scoped_context
-            .projects
-            .retain(|p| p.project.id.as_str().eq_ignore_ascii_case(req.project_id.as_str()));
+        scoped_context.projects.retain(|p| {
+            p.project
+                .id
+                .as_str()
+                .eq_ignore_ascii_case(req.project_id.as_str())
+        });
         scoped_context.nodes = runtime.cluster_node_summaries().await;
         scoped_context.quota_summary = None;
         let burst_id = anvil_messages::BurstId::generate();
@@ -2307,22 +2434,8 @@ impl RuntimeProjectHumanTrierBridge {
             req.project_id,
             &packet_id[..packet_id.len().min(12)]
         );
-        let configured_model = req
-            .model_override
-            .clone()
-            .or_else(|| trier_agent.resolved_model_name());
-        let _ = events.send(CategorizerEvent::ResponderStarted {
-            call_id: call_id.clone(),
-            burst_id: burst_id.clone(),
-            lane: "human_trier".to_string(),
-            project_id: Some(req.project_id.to_string()),
-            model: configured_model.clone(),
-            uses_global_context: false,
-            input_preview: format!("[PM:{} -> TRIER] {}", req.project_id, req.goal),
-            context_preview: scoped_context.render_for_prompt(),
-        });
-
         let trier_req = HumanTrierRequest {
+            reply_context: None,
             call_id: call_id.clone(),
             burst_id: burst_id.clone(),
             project_id: Some(req.project_id.to_string()),
@@ -2345,35 +2458,10 @@ impl RuntimeProjectHumanTrierBridge {
             global_context: scoped_context,
         };
 
-        match trier_agent.handle(trier_req, Some(&events)).await {
-            Ok(out) => {
-                let model = out.model.clone().or(configured_model);
-                let _ = events.send(CategorizerEvent::ResponderCompleted {
-                    call_id,
-                    burst_id,
-                    lane: "human_trier".to_string(),
-                    project_id: Some(req.project_id.to_string()),
-                    model,
-                    input_tokens: out.input_tokens,
-                    output_tokens: out.output_tokens,
-                    output_preview: out.content.clone(),
-                });
-                Ok(out)
-            }
-            Err(err) => {
-                let _ = events.send(CategorizerEvent::ResponderFailed {
-                    call_id,
-                    burst_id,
-                    lane: "human_trier".to_string(),
-                    project_id: Some(req.project_id.to_string()),
-                    model: configured_model,
-                    error: err.to_string(),
-                    destination: None,
-                    message_ids: Vec::new(),
-                });
-                Err(err.to_string())
-            }
-        }
+        trier_agent
+            .handle(trier_req, Some(&events))
+            .await
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -2429,10 +2517,12 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
                         format!("Human Trier failed during testing session: {err}"),
                     );
                     signal.completed_work_ids = Vec::new();
-                    let _ = runtime.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                        project_id: pid,
-                        signal: Box::new(signal),
-                    });
+                    let _ = runtime
+                        .floor_tx()
+                        .send(ProjectFloorTrigger::InternalSignal {
+                            project_id: pid,
+                            signal: Box::new(signal),
+                        });
                 }
             });
 
@@ -2547,11 +2637,7 @@ fn persist_trier_screenshot(
     } else {
         "png"
     };
-    let proj_seg = sanitize_profile_slug(
-        project_id
-            .map(|p| p.as_str())
-            .unwrap_or("general"),
-    );
+    let proj_seg = sanitize_profile_slug(project_id.map(|p| p.as_str()).unwrap_or("general"));
     let base_dir = runtime
         .data_dir()
         .cloned()
@@ -2562,10 +2648,7 @@ fn persist_trier_screenshot(
     if std::fs::create_dir_all(&base_dir).is_err() {
         return;
     }
-    let next_idx = screenshots
-        .lock()
-        .map(|g| g.len() + 1)
-        .unwrap_or(1);
+    let next_idx = screenshots.lock().map(|g| g.len() + 1).unwrap_or(1);
     let file_path = base_dir.join(format!("shot-{next_idx:02}.{ext}"));
     if std::fs::write(&file_path, &bytes).is_ok()
         && let Ok(mut guard) = screenshots.lock()
@@ -2660,9 +2743,18 @@ pub async fn record_trier_outcome_on_linked_work_items_with_artifacts(
         ev.observed_behavior = Some(obs_detail.clone());
         ev.recorded_by = Some("human_trier".to_string());
 
-        let mut updated_item = match reg.record_verification_evidence(project_id, &item_id, ev).await {
+        let mut updated_item = match reg
+            .record_verification_evidence(project_id, &item_id, ev)
+            .await
+        {
             Ok(it) => it,
-            Err(_) => match reg.store().get_work_item(project_id, &item_id).await.ok().flatten() {
+            Err(_) => match reg
+                .store()
+                .get_work_item(project_id, &item_id)
+                .await
+                .ok()
+                .flatten()
+            {
                 Some(it) => it,
                 None => continue,
             },
@@ -2724,8 +2816,10 @@ pub async fn record_trier_outcome_on_linked_work_items_with_artifacts(
                     } else {
                         updated_item.status
                     };
-                    if !matches!(keep_status, WorkItemStatus::Completed | WorkItemStatus::Cancelled)
-                    {
+                    if !matches!(
+                        keep_status,
+                        WorkItemStatus::Completed | WorkItemStatus::Cancelled
+                    ) {
                         let _ = reg
                             .sync_work_status(project_id, &item_id, keep_status, Some(note))
                             .await;
@@ -2744,7 +2838,10 @@ pub async fn record_trier_outcome_on_linked_work_items_with_artifacts(
             } else {
                 updated_item.status
             };
-            if !matches!(keep_status, WorkItemStatus::Completed | WorkItemStatus::Cancelled) {
+            if !matches!(
+                keep_status,
+                WorkItemStatus::Completed | WorkItemStatus::Cancelled
+            ) {
                 let _ = reg
                     .sync_work_status(project_id, &item_id, keep_status, Some(note))
                     .await;
@@ -2986,13 +3083,28 @@ pub fn validate_trier_user_command(raw: &str) -> std::result::Result<(), String>
         ("git apply", "git apply is forbidden for Human Trier"),
         ("git rebase", "git rebase is forbidden for Human Trier"),
         ("git merge", "git merge is forbidden for Human Trier"),
-        ("sed -i", "in-place file editing (sed -i) is forbidden for Human Trier"),
-        ("perl -i", "in-place file editing (perl -i) is forbidden for Human Trier"),
-        ("perl -pi", "in-place file editing (perl -pi) is forbidden for Human Trier"),
+        (
+            "sed -i",
+            "in-place file editing (sed -i) is forbidden for Human Trier",
+        ),
+        (
+            "perl -i",
+            "in-place file editing (perl -i) is forbidden for Human Trier",
+        ),
+        (
+            "perl -pi",
+            "in-place file editing (perl -pi) is forbidden for Human Trier",
+        ),
         ("rm -rf /", "destructive rm -rf is forbidden"),
         ("rm -rf .", "destructive rm -rf is forbidden"),
-        ("cargo fmt", "source formatting/editing is forbidden for Human Trier"),
-        ("cargo fix", "source auto-fixing is forbidden for Human Trier"),
+        (
+            "cargo fmt",
+            "source formatting/editing is forbidden for Human Trier",
+        ),
+        (
+            "cargo fix",
+            "source auto-fixing is forbidden for Human Trier",
+        ),
     ];
     for (needle, reason) in FORBIDDEN_PATTERNS {
         if lower.contains(needle) {
@@ -3027,12 +3139,7 @@ pub fn is_allowed_user_doc_path(raw: &str) -> bool {
     }
     matches!(
         file_name,
-        "package.json"
-            | "cargo.toml"
-            | "pyproject.toml"
-            | "makefile"
-            | "justfile"
-            | "dockerfile"
+        "package.json" | "cargo.toml" | "pyproject.toml" | "makefile" | "justfile" | "dockerfile"
     )
 }
 
@@ -3212,16 +3319,8 @@ pub fn parse_external_trier_feedback(raw: &str) -> ParsedExternalTrierFeedback {
                                 .unwrap_or("medium")
                                 .to_string(),
                             title: title.to_string(),
-                            what_i_did: v["what_i_did"]
-                                .as_str()
-                                .unwrap_or("")
-                                .trim()
-                                .to_string(),
-                            what_i_saw: v["what_i_saw"]
-                                .as_str()
-                                .unwrap_or("")
-                                .trim()
-                                .to_string(),
+                            what_i_did: v["what_i_did"].as_str().unwrap_or("").trim().to_string(),
+                            what_i_saw: v["what_i_saw"].as_str().unwrap_or("").trim().to_string(),
                             expected: v["expected"]
                                 .as_str()
                                 .map(str::trim)
@@ -3435,11 +3534,7 @@ async fn maybe_start_loopback_preview(
             return (None, None);
         };
         effective_hint = rewritten;
-        effective_url = Some(raw_url.replacen(
-            &format!(":{port}"),
-            &format!(":{free_port}"),
-            1,
-        ));
+        effective_url = Some(raw_url.replacen(&format!(":{port}"), &format!(":{free_port}"), 1));
         port = free_port;
     }
 
@@ -3487,7 +3582,9 @@ mod tests {
         assert!(is_allowed_user_doc_path("package.json"));
         assert!(is_allowed_user_doc_path("Cargo.toml"));
         assert!(!is_allowed_user_doc_path("src/main.rs"));
-        assert!(!is_allowed_user_doc_path("crates/anvil-runtime/src/runtime.rs"));
+        assert!(!is_allowed_user_doc_path(
+            "crates/anvil-runtime/src/runtime.rs"
+        ));
         assert!(!is_allowed_user_doc_path("../secrets.env"));
     }
 
@@ -3528,7 +3625,10 @@ mod tests {
     #[test]
     fn resolves_any_model_and_harness_and_parses_external_trier_feedback() {
         // 1. Native models (default, OpenAI small/big, local/Ollama) stay on native HazyForge/harness.
-        assert_eq!(resolve_trier_execution_target(None, None).unwrap(), (None, None));
+        assert_eq!(
+            resolve_trier_execution_target(None, None).unwrap(),
+            (None, None)
+        );
         assert_eq!(
             resolve_trier_execution_target(None, Some("gpt-6-luna")).unwrap(),
             (None, Some("gpt-6-luna".into()))
@@ -3548,7 +3648,8 @@ mod tests {
             (Some(HarnessKind::Claude), Some("claude-haiku-5-5".into()))
         );
         assert_eq!(
-            resolve_trier_execution_target(None, Some("google-ai-ultra/gemini-3.5-flash-lite")).unwrap(),
+            resolve_trier_execution_target(None, Some("google-ai-ultra/gemini-3.5-flash-lite"))
+                .unwrap(),
             (
                 Some(HarnessKind::Pi),
                 Some("google-ai-ultra/gemini-3.5-flash-lite".into())

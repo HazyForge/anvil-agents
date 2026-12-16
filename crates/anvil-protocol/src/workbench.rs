@@ -271,6 +271,13 @@ pub struct ExecutionSpanDto {
     pub db_changes: Vec<DbChangeRecordDto>,
 }
 
+impl ExecutionSpanDto {
+    pub fn normalize_prompt_cache(&mut self) {
+        self.cached_input_tokens = self.cached_input_tokens.min(self.input_tokens);
+        self.uncached_input_tokens = self.input_tokens - self.cached_input_tokens;
+    }
+}
+
 /// Complete live & recent execution debugger snapshot for a clicked Iso building (`ANV-14`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildingDebugSnapshotDto {

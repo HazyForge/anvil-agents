@@ -1685,10 +1685,42 @@ pub struct ModelProofRecordDto {
     pub cached_input_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compared_against_model: Option<String>,
+    #[serde(deserialize_with = "deserialize_proof_evidence")]
     pub evidence_summary: String,
     pub verified_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+fn deserialize_proof_evidence<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let mut evidence = String::deserialize(deserializer)?;
+    if evidence.starts_with("Observed ")
+        && let Some((prefix, _)) = evidence.split_once("% prompt cache)")
+        && let Some((before, value)) = prefix.rsplit_once(", ")
+        && let Ok(percent) = value.parse::<f64>()
+        && !(0.0..=100.0).contains(&percent)
+    {
+        let normalized = if percent.is_nan() {
+            0.0
+        } else {
+            percent.clamp(0.0, 100.0)
+        };
+        evidence.replace_range(before.len() + 2..prefix.len(), &format!("{normalized:.1}"));
+    }
+    Ok(evidence)
+}
+
+#[test]
+fn reads_legacy_observed_cache_evidence_with_bounded_ratio() {
+    use serde::de::IntoDeserializer;
+    let raw = "Observed 4/4 completed real prod spans (100% success, avg 20ms, 814.6% prompt cache) over last 24h.";
+    let evidence = deserialize_proof_evidence::<
+        serde::de::value::StrDeserializer<'_, serde::de::value::Error>,
+    >(raw.into_deserializer())
+    .unwrap();
+    assert_eq!(evidence, raw.replace("814.6%", "100.0%"));
 }
 
 /// Normalize a slot/target key into its canonical proof role (e.g. `"project_manager:world-economy"`
