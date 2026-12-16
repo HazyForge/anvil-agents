@@ -948,7 +948,11 @@ impl AnvilRuntime {
                 continue;
             }
             let model_raw = span.model.trim();
-            if model_raw.is_empty() || model_raw == "unknown" {
+            if model_raw.is_empty()
+                || model_raw.eq_ignore_ascii_case("unknown")
+                || model_raw.starts_with("deterministic-")
+                || model_raw.eq_ignore_ascii_case("deterministic")
+            {
                 continue;
             }
             let role = if span.building_id.starts_with("builder:") {
@@ -973,19 +977,28 @@ impl AnvilRuntime {
 
             // Normalize builder model display into `<harness>/<model>` when harness is explicit.
             let display_model = if role == "project_builder"
-                && !model_raw.contains('/')
                 && let Some(h) = span.harness.as_deref().filter(|s| !s.trim().is_empty())
+                && !model_raw
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{}/", h.to_ascii_lowercase()))
             {
                 format!("{h}/{model_raw}")
             } else {
                 model_raw.to_string()
             };
             let norm_model = canonical_proof_model_key(&display_model);
-            let agg = groups.entry((norm_model, role)).or_default();
+            let agg = groups.entry((norm_model, role.clone())).or_default();
             if agg.display_model.is_empty() {
                 agg.display_model = display_model;
             }
-            if span.status == "completed" {
+            // Control-plane spans whose output leaked a raw unparsed JSON tool envelope
+            // (`{"type":"tool_calls"...}` or `{"type":"final"...}`) must count as failed protocol
+            // executions rather than earning false passing production proofs.
+            let leaked_envelope = role != "project_builder" && {
+                let t = span.output_text.trim_start();
+                t.starts_with("{\"type\":\"tool_calls\"") || t.starts_with("{\"type\":\"final\"")
+            };
+            if span.status == "completed" && !leaked_envelope {
                 agg.completed = agg.completed.saturating_add(1);
             } else {
                 agg.failed = agg.failed.saturating_add(1);
@@ -1081,12 +1094,18 @@ impl AnvilRuntime {
             },
             None => kind.default_model().to_string(),
         };
+        let already_same = prev_harness.eq_ignore_ascii_case(kind.as_str())
+            && prev_model
+                .as_deref()
+                .is_some_and(|pm| pm.eq_ignore_ascii_case(&resolved_model));
         let saved = self
             .registry()
             .set_preferred_builder(&pid, kind, Some(resolved_model))
             .await
             .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?;
-        self.workers().shutdown_all_for_project(&pid).await;
+        if !already_same {
+            self.workers().shutdown_all_for_project(&pid).await;
+        }
         Ok((self.project_overview(&saved).await, prev_harness, prev_model))
     }
 

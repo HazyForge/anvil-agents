@@ -1126,62 +1126,151 @@ pub fn parse_tool_envelope_response(
     usage: Option<Usage>,
     cached_tokens: u64,
 ) -> ModelResponse {
+    parse_cli_model_response(
+        raw_text,
+        tools_available,
+        false,
+        model_label,
+        usage,
+        cached_tokens,
+    )
+}
+
+fn parse_cli_model_response(
+    raw_text: &str,
+    tools_available: &[ToolSpec],
+    expect_json_schema: bool,
+    model_label: &str,
+    usage: Option<Usage>,
+    cached_tokens: u64,
+) -> ModelResponse {
     let trimmed = raw_text.trim();
-    if !tools_available.is_empty()
-        && let Some(val) = extract_json_object_from_text(trimmed)
-        && let Some(obj) = val.as_object()
-    {
-        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind == "tool_calls" || obj.get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
-            let valid_names: std::collections::HashSet<&str> =
-                tools_available.iter().map(|t| t.name.as_str()).collect();
-            let mut calls = Vec::new();
-            if let Some(arr) = obj.get("tool_calls").and_then(Value::as_array) {
-                for (i, item) in arr.iter().enumerate() {
-                    let Some(name) = item.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if !valid_names.contains(name) {
-                        continue;
+    let json_objects = extract_json_objects_from_text(trimmed);
+
+    if !tools_available.is_empty() && !json_objects.is_empty() {
+        let valid_names: std::collections::HashSet<&str> =
+            tools_available.iter().map(|t| t.name.as_str()).collect();
+
+        // Prefer the LAST valid envelope object: `agy --json-schema` appends its canonical
+        // schema-validated JSON object on line 2 after the raw assistant text object.
+        for val in json_objects.iter().rev() {
+            let Some(obj) = val.as_object() else {
+                continue;
+            };
+            let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            let has_calls = obj
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if kind == "tool_calls" || has_calls {
+                let mut calls = Vec::new();
+                if let Some(arr) = obj.get("tool_calls").and_then(Value::as_array) {
+                    for (i, item) in arr.iter().enumerate() {
+                        let Some(name) = item.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if !valid_names.contains(name) {
+                            continue;
+                        }
+                        let id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("call_{}", i + 1));
+                        let arguments = match item.get("arguments") {
+                            Some(Value::String(s)) => {
+                                serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                            }
+                            Some(v) => v.clone(),
+                            None => json!({}),
+                        };
+                        calls.push(ToolCall::new(id, name, arguments));
                     }
-                    let id = item
-                        .get("id")
+                }
+                if !calls.is_empty() {
+                    let note = obj
+                        .get("content")
                         .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("call_{}", i + 1));
-                    let arguments = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                    calls.push(ToolCall::new(id, name, arguments));
+                        .unwrap_or("")
+                        .to_string();
+                    let message = Message::assistant_with_tool_calls(note, calls)
+                        .with_metadata(
+                            META_RESPONSE_MODEL,
+                            Value::String(model_label.to_string()),
+                        )
+                        .with_metadata(META_CACHED_INPUT_TOKENS, Value::from(cached_tokens));
+                    return ModelResponse {
+                        message,
+                        stop_reason: StopReason::ToolUse,
+                        usage,
+                    };
                 }
             }
-            if !calls.is_empty() {
-                let note = obj
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let message = Message::assistant_with_tool_calls(note, calls)
-                    .with_metadata(META_RESPONSE_MODEL, Value::String(model_label.to_string()))
+        }
+
+        // Next, check for a cleanly structured `"type": "final"` envelope (preferring the last
+        // canonical object if duplicated by `--json-schema`).
+        for val in json_objects.iter().rev() {
+            if let Some(obj) = val.as_object()
+                && obj.get("type").and_then(Value::as_str) == Some("final")
+                && let Some(final_content) = obj.get("content").and_then(Value::as_str)
+            {
+                let message = Message::assistant(final_content.to_string())
+                    .with_metadata(
+                        META_RESPONSE_MODEL,
+                        Value::String(model_label.to_string()),
+                    )
                     .with_metadata(META_CACHED_INPUT_TOKENS, Value::from(cached_tokens));
                 return ModelResponse {
                     message,
-                    stop_reason: StopReason::ToolUse,
+                    stop_reason: StopReason::EndTurn,
                     usage,
                 };
             }
         }
-        if kind == "final"
-            && let Some(final_content) = obj.get("content").and_then(Value::as_str)
-        {
-            let message = Message::assistant(final_content.to_string())
-                .with_metadata(META_RESPONSE_MODEL, Value::String(model_label.to_string()))
-                .with_metadata(META_CACHED_INPUT_TOKENS, Value::from(cached_tokens));
-            return ModelResponse {
-                message,
-                stop_reason: StopReason::EndTurn,
-                usage,
-            };
+
+        // Defensive fallback: if the model emitted a `"type": "tool_calls"` envelope with empty or
+        // unrecognized tool calls, surface its `"content"` note cleanly instead of leaking raw JSON.
+        for val in json_objects.iter().rev() {
+            if let Some(obj) = val.as_object()
+                && obj.get("type").and_then(Value::as_str) == Some("tool_calls")
+                && let Some(note) = obj
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let message = Message::assistant(note.to_string())
+                    .with_metadata(
+                        META_RESPONSE_MODEL,
+                        Value::String(model_label.to_string()),
+                    )
+                    .with_metadata(META_CACHED_INPUT_TOKENS, Value::from(cached_tokens));
+                return ModelResponse {
+                    message,
+                    stop_reason: StopReason::EndTurn,
+                    usage,
+                };
+            }
         }
+    }
+
+    // For strict JSON-Schema non-tool calls (e.g. Categorizer `StrictCutBurst`), normalize
+    // duplicated or markdown-fenced JSON into one clean canonical JSON object string.
+    if tools_available.is_empty()
+        && expect_json_schema
+        && let Some(last_obj) = json_objects.last()
+        && let Ok(serialized) = serde_json::to_string(last_obj)
+    {
+        let message = Message::assistant(serialized)
+            .with_metadata(META_RESPONSE_MODEL, Value::String(model_label.to_string()))
+            .with_metadata(META_CACHED_INPUT_TOKENS, Value::from(cached_tokens));
+        return ModelResponse {
+            message,
+            stop_reason: StopReason::EndTurn,
+            usage,
+        };
     }
 
     let message = Message::assistant(trimmed.to_string())
@@ -1194,39 +1283,86 @@ pub fn parse_tool_envelope_response(
     }
 }
 
-fn extract_json_object_from_text(raw: &str) -> Option<Value> {
-    let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
-        && v.is_object()
-    {
-        return Some(v);
-    }
-    // Strip markdown code fence if wrapped.
-    if let Some(start) = trimmed.find("```") {
-        let after = &trimmed[start + 3..];
-        let after = after
-            .strip_prefix("json")
-            .or_else(|| after.strip_prefix("JSON"))
-            .unwrap_or(after);
-        if let Some(end) = after.rfind("```") {
-            let inner = after[..end].trim();
-            if let Ok(v) = serde_json::from_str::<Value>(inner)
-                && v.is_object()
-            {
-                return Some(v);
-            }
+fn collect_json_objects_streaming(slice: &str, out: &mut Vec<Value>) {
+    let mut de = serde_json::Deserializer::from_str(slice).into_iter::<Value>();
+    while let Some(Ok(v)) = de.next() {
+        if v.is_object() {
+            out.push(v);
         }
     }
-    // Fall back to first `{` .. last `}`.
-    let first = trimmed.find('{')?;
-    let last = trimmed.rfind('}')?;
-    if last > first
-        && let Ok(v) = serde_json::from_str::<Value>(&trimmed[first..=last])
-        && v.is_object()
-    {
-        return Some(v);
+}
+
+fn extract_json_objects_from_text(raw: &str) -> Vec<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
     }
-    None
+    let mut out = Vec::new();
+    // 1. Fast path: one or more concatenated/newline-separated JSON objects (exact shape emitted
+    //    by `agy --output-format json --json-schema <schema>` when raw text + canonical schema JSON
+    //    are joined with `\n`).
+    if trimmed.starts_with('{') {
+        collect_json_objects_streaming(trimmed, &mut out);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    // 2. Markdown code fences (```json ... ``` or ``` ... ```), possibly multiple blocks.
+    let mut rest = trimmed;
+    while let Some(start) = rest.find("```") {
+        let after_ticks = &rest[start + 3..];
+        let after_lang = if let Some(nl) = after_ticks.find('\n') {
+            let header = after_ticks[..nl].trim();
+            if header.is_empty()
+                || header
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                &after_ticks[nl + 1..]
+            } else {
+                after_ticks
+            }
+        } else {
+            after_ticks
+        };
+        if let Some(end) = after_lang.find("```") {
+            let inner = after_lang[..end].trim();
+            collect_json_objects_streaming(inner, &mut out);
+            rest = &after_lang[end + 3..];
+        } else {
+            break;
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    // 3. Prose with embedded JSON object(s): scan `{` byte positions (ASCII `0x7B`, always a valid
+    //    UTF-8 char boundary) using serde_json's streaming deserializer so adjacent objects or
+    //    trailing prose never break parsing.
+    let bytes = trimmed.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'{' {
+            let mut stream =
+                serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
+            if let Some(Ok(v)) = stream.next() {
+                let consumed = stream.byte_offset();
+                if v.is_object() {
+                    out.push(v);
+                }
+                if consumed > 0 {
+                    idx += consumed;
+                    continue;
+                }
+            }
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn extract_json_object_from_text(raw: &str) -> Option<Value> {
+    extract_json_objects_from_text(raw).into_iter().last()
 }
 
 // ============================================================================
@@ -1332,9 +1468,10 @@ impl Model for PiCliModel {
                 self.pi_model_arg
             )));
         }
-        Ok(parse_tool_envelope_response(
+        Ok(parse_cli_model_response(
             &text,
             &request.tools,
+            request.metadata.contains_key(META_JSON_SCHEMA),
             &self.display_name,
             usage,
             cached,
@@ -1508,6 +1645,7 @@ impl Model for AgyCliModel {
         // Pass prompt via `-p=<prompt>` (as required by agy CLI flag parser).
         // When prompt is large (>60KB), pass via stdin with `-p` omitted? Check length safely:
         // Linux MAX_ARG_STRLEN is 128KB per arg, so keep argv under 96KB or pipe via stdin if huge.
+        let expect_json_schema = request.metadata.contains_key(META_JSON_SCHEMA);
         if prompt.len() < 96 * 1024 {
             cmd.arg(format!("-p={prompt}"))
                 .stdin(Stdio::null())
@@ -1520,7 +1658,13 @@ impl Model for AgyCliModel {
                     HarnessError::Model(format!("agy CLI timed out after {:?}", self.timeout))
                 })?
                 .map_err(|e| HarnessError::Model(format!("failed spawning agy CLI: {e}")))?;
-            parse_agy_cli_output(&output, &self.agy_model, &self.display_name, &request.tools)
+            parse_agy_cli_output(
+                &output,
+                &self.agy_model,
+                &self.display_name,
+                &request.tools,
+                expect_json_schema,
+            )
         } else {
             cmd.arg("--print")
                 .stdin(Stdio::piped())
@@ -1540,7 +1684,13 @@ impl Model for AgyCliModel {
                     HarnessError::Model(format!("agy CLI timed out after {:?}", self.timeout))
                 })?
                 .map_err(|e| HarnessError::Model(format!("agy CLI wait failed: {e}")))?;
-            parse_agy_cli_output(&output, &self.agy_model, &self.display_name, &request.tools)
+            parse_agy_cli_output(
+                &output,
+                &self.agy_model,
+                &self.display_name,
+                &request.tools,
+                expect_json_schema,
+            )
         }
     }
 }
@@ -1550,6 +1700,7 @@ fn parse_agy_cli_output(
     agy_model: &str,
     display_name: &str,
     tools: &[ToolSpec],
+    expect_json_schema: bool,
 ) -> HarnessResult<ModelResponse> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1602,9 +1753,10 @@ fn parse_agy_cli_output(
         }
         None => (None, 0),
     };
-    Ok(parse_tool_envelope_response(
+    Ok(parse_cli_model_response(
         &response_text,
         tools,
+        expect_json_schema,
         display_name,
         usage,
         cached,
@@ -1746,9 +1898,10 @@ impl Model for ClaudeCliModel {
             }
             None => (None, 0),
         };
-        Ok(parse_tool_envelope_response(
+        Ok(parse_cli_model_response(
             &result_text,
             &request.tools,
+            request.metadata.contains_key(META_JSON_SCHEMA),
             &self.display_name,
             usage,
             cached,
@@ -2304,6 +2457,95 @@ mod tests {
         );
         assert_eq!(fin.stop_reason, StopReason::EndTurn);
         assert_eq!(fin.message.content, "All clear.");
+    }
+
+    #[test]
+    fn parse_cli_response_handles_agy_duplicated_json_schema_tool_calls_final_and_strict_json() {
+        let tools = vec![
+            ToolSpec::new(
+                "prove_model_for_role",
+                "Prove model",
+                json!({"type":"object"}),
+            ),
+            ToolSpec::new(
+                "stage_quota_dispatch",
+                "Stage dispatch",
+                json!({"type":"object"}),
+            ),
+        ];
+
+        // Exact real shape produced by `agy --output-format json --json-schema <schema>`:
+        // line 1 = raw assistant JSON text, line 2 = canonicalized sorted-key JSON output.
+        let agy_dup_tool_calls = concat!(
+            r#"{"type":"tool_calls","content":"Proving candidate first.","tool_calls":[{"id":"call_1","name":"prove_model_for_role","arguments":{"model_id":"pi/google-ai-ultra/gemini-4-neon","target_role":"project_manager"}}]}"#,
+            "\n",
+            r#"{"content":"Proving candidate first.","tool_calls":[{"arguments":{"model_id":"pi/google-ai-ultra/gemini-4-neon","target_role":"project_manager"},"id":"call_1","name":"prove_model_for_role"}],"type":"tool_calls"}"#,
+        );
+        let parsed = parse_tool_envelope_response(
+            agy_dup_tool_calls,
+            &tools,
+            "agy/claude-sonnet-5-5-high",
+            None,
+            0,
+        );
+        assert_eq!(parsed.stop_reason, StopReason::ToolUse);
+        assert_eq!(parsed.message.tool_calls.len(), 1);
+        assert_eq!(parsed.message.tool_calls[0].name, "prove_model_for_role");
+        assert_eq!(
+            parsed.message.tool_calls[0].arguments["model_id"],
+            "pi/google-ai-ultra/gemini-4-neon"
+        );
+
+        // Duplicated `"type": "final"` response must unwrap cleanly to plain text.
+        let agy_dup_final = concat!(
+            r#"{"type":"final","content":"Dispatched wi-39 cleanly."}"#,
+            "\n",
+            r#"{"content":"Dispatched wi-39 cleanly.","type":"final"}"#,
+        );
+        let fin = parse_tool_envelope_response(
+            agy_dup_final,
+            &tools,
+            "agy/claude-sonnet-5-5-high",
+            None,
+            0,
+        );
+        assert_eq!(fin.stop_reason, StopReason::EndTurn);
+        assert_eq!(fin.message.content, "Dispatched wi-39 cleanly.");
+
+        // Stringified tool arguments must be parsed into a JSON object.
+        let stringified_args = r#"{"type":"tool_calls","content":"testing","tool_calls":[{"id":"c1","name":"prove_model_for_role","arguments":"{\"model_id\":\"pi/google-ai-ultra/gemini-4-hydrogen\",\"target_role\":\"categorizer\"}"}]}"#;
+        let parsed_str = parse_tool_envelope_response(
+            stringified_args,
+            &tools,
+            "pi/google-ai-ultra/gemini-4-neon",
+            None,
+            0,
+        );
+        assert_eq!(parsed_str.stop_reason, StopReason::ToolUse);
+        assert_eq!(
+            parsed_str.message.tool_calls[0].arguments["target_role"],
+            "categorizer"
+        );
+
+        // Non-tool strict JSON schema responses (e.g. Categorizer `StrictCutBurst`) must deduplicate
+        // `obj1\nobj2` into a single valid JSON object string.
+        let dup_schema = concat!(
+            r#"{"clauses":[{"lane":"project","project_id":"world-economy"}]}"#,
+            "\n",
+            r#"{"clauses":[{"lane":"project","project_id":"world-economy"}]}"#,
+        );
+        let schema_resp = parse_cli_model_response(
+            dup_schema,
+            &[],
+            true,
+            "agy/claude-sonnet-5-5-low",
+            None,
+            0,
+        );
+        assert_eq!(schema_resp.stop_reason, StopReason::EndTurn);
+        let v: Value = serde_json::from_str(&schema_resp.message.content)
+            .expect("normalized strict JSON must parse cleanly");
+        assert_eq!(v["clauses"][0]["project_id"], "world-economy");
     }
 
     #[test]

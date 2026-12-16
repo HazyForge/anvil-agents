@@ -1936,24 +1936,23 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         let compare_against = str_arg("compare_against_model");
                         let custom_prompt = str_arg("custom_test_prompt");
 
-                        let cand = run_single_model_role_probe(
-                            &rt,
-                            &model_id,
-                            &target_role,
-                            custom_prompt.as_deref(),
-                        )
-                        .await;
-
                         let now = Utc::now();
-                        let (proof_kind, final_passed, evidence_summary) =
+                        let (cand, (proof_kind, final_passed, evidence_summary)) =
                             if let Some(ref incumbent_id) = compare_against {
-                                let inc = run_single_model_role_probe(
-                                    &rt,
-                                    incumbent_id,
-                                    &target_role,
-                                    custom_prompt.as_deref(),
-                                )
-                                .await;
+                                let (cand, inc) = tokio::join!(
+                                    run_single_model_role_probe(
+                                        &rt,
+                                        &model_id,
+                                        &target_role,
+                                        custom_prompt.as_deref(),
+                                    ),
+                                    run_single_model_role_probe(
+                                        &rt,
+                                        incumbent_id,
+                                        &target_role,
+                                        custom_prompt.as_deref(),
+                                    ),
+                                );
                                 let beat_or_matched =
                                     cand.passed && cand.score_percent >= inc.score_percent;
                                 let summary = format!(
@@ -1968,9 +1967,18 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                     inc.latency_ms,
                                     cand.detail
                                 );
-                                (ModelProofKind::ShadowComparison, beat_or_matched, summary)
+                                (cand, (ModelProofKind::ShadowComparison, beat_or_matched, summary))
                             } else {
-                                (ModelProofKind::LiveProbe, cand.passed, cand.detail.clone())
+                                let cand = run_single_model_role_probe(
+                                    &rt,
+                                    &model_id,
+                                    &target_role,
+                                    custom_prompt.as_deref(),
+                                )
+                                .await;
+                                let detail = cand.detail.clone();
+                                let passed = cand.passed;
+                                (cand, (ModelProofKind::LiveProbe, passed, detail))
                             };
 
                         let proof = ModelProofRecordDto {
@@ -2126,6 +2134,25 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         }
 
                         let previous = rt.effective_building_model_name(&slot);
+                        if let Some(m) = model
+                            && previous
+                                .as_deref()
+                                .is_some_and(|p| p.eq_ignore_ascii_case(m))
+                            && rt
+                                .building_models_snapshot()
+                                .get(&slot)
+                                .is_some_and(|o| o.eq_ignore_ascii_case(m))
+                        {
+                            return Ok(ToolOutput::text(
+                                serde_json::to_string(&json!({
+                                    "ok": true,
+                                    "unchanged": true,
+                                    "slot": slot,
+                                    "model": m,
+                                }))
+                                .unwrap_or_else(|_| "{}".into()),
+                            ));
+                        }
                         match rt.set_building_model(&slot, model) {
                             Ok(_) => {
                                 let new_label = model.unwrap_or("default").to_string();
@@ -2243,35 +2270,44 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             .await
                         {
                             Ok((overview, prev_harness, prev_model)) => {
+                                let new_model_resolved = if overview.preferred_model.trim().is_empty() {
+                                    model.clone()
+                                } else {
+                                    overview.preferred_model.clone()
+                                };
+                                let unchanged = prev_harness
+                                    .eq_ignore_ascii_case(&overview.preferred_harness)
+                                    && prev_model
+                                        .as_deref()
+                                        .is_some_and(|pm| pm.eq_ignore_ascii_case(&new_model_resolved));
                                 let (proof_id, proof_summary) = match authorized_proof {
                                     Some((pid, ps)) => (Some(pid), Some(ps)),
                                     None => (None, None),
                                 };
-                                rt.record_model_expertise_change(ModelExpertiseChangeRecordDto {
-                                    id: format!(
-                                        "mc-{}",
-                                        &uuid::Uuid::new_v4().simple().to_string()[..8]
-                                    ),
-                                    target_kind: "project_builder".to_string(),
-                                    target_id: project_id.clone(),
-                                    previous_model: prev_model,
-                                    new_model: if overview.preferred_model.trim().is_empty() {
-                                        model.clone()
-                                    } else {
-                                        overview.preferred_model.clone()
-                                    },
-                                    previous_harness: (!prev_harness.is_empty())
-                                        .then_some(prev_harness),
-                                    new_harness: Some(overview.preferred_harness.clone()),
-                                    rationale,
-                                    operator_approved,
-                                    proof_id: proof_id.clone(),
-                                    proof_summary,
-                                    changed_at: Utc::now(),
-                                });
+                                if !unchanged {
+                                    rt.record_model_expertise_change(ModelExpertiseChangeRecordDto {
+                                        id: format!(
+                                            "mc-{}",
+                                            &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                        ),
+                                        target_kind: "project_builder".to_string(),
+                                        target_id: project_id.clone(),
+                                        previous_model: prev_model,
+                                        new_model: new_model_resolved,
+                                        previous_harness: (!prev_harness.is_empty())
+                                            .then_some(prev_harness),
+                                        new_harness: Some(overview.preferred_harness.clone()),
+                                        rationale,
+                                        operator_approved,
+                                        proof_id: proof_id.clone(),
+                                        proof_summary,
+                                        changed_at: Utc::now(),
+                                    });
+                                }
                                 Ok(ToolOutput::text(
                                     serde_json::to_string(&json!({
                                         "ok": true,
+                                        "unchanged": unchanged,
                                         "project_id": overview.project_id,
                                         "preferred_harness": overview.preferred_harness,
                                         "preferred_model": overview.preferred_model,
@@ -2404,6 +2440,22 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 Ok(p) => authorized_proof = p,
                                 Err(proof_err) => return Ok(ToolOutput::error(proof_err)),
                             }
+                        }
+
+                        let unchanged = profile.harness.map(|h| h.as_str().to_string())
+                            == prev_harness
+                            && profile.model == prev_model;
+                        if unchanged {
+                            return Ok(ToolOutput::text(
+                                serde_json::to_string(&json!({
+                                    "ok": true,
+                                    "unchanged": true,
+                                    "profile_id": profile.id,
+                                    "harness": prev_harness,
+                                    "model": prev_model,
+                                }))
+                                .unwrap_or_else(|_| "{}".into()),
+                            ));
                         }
 
                         profile.updated_at = Utc::now();
@@ -2602,7 +2654,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             .hook(cached_hook)
             .hook(hook)
             .max_turns(QUOTA_STRATEGIST_MAX_TURNS)
-            .tool_timeout(Some(Duration::from_secs(90)));
+            .tool_timeout(Some(Duration::from_secs(180)));
         for tool in self.build_tools() {
             builder = builder.tool_arc(tool);
         }
@@ -2618,8 +2670,10 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             .load(Ordering::SeqCst)
             .min(out.usage.input_tokens);
 
+        let clean_content = sanitize_strategist_summary(&out.final_message.content);
+
         Ok(QuotaStrategistOutput {
-            content: out.final_message.content.trim().to_string(),
+            content: clean_content,
             model,
             input_tokens: out.usage.input_tokens,
             output_tokens: out.usage.output_tokens,
@@ -2753,6 +2807,35 @@ impl<M: Model + Clone + 'static> QuotaStrategistAgent for HarnessQuotaStrategist
         ));
         self.run_prompt(req.call_id, prompt, events).await
     }
+}
+
+/// Ensure raw JSON tool-protocol envelopes (e.g. if a sweep hit `max_turns` on a `ToolUse`
+/// message) never leak verbatim into `last_decision_summary` or chat messages.
+fn sanitize_strategist_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let mut de = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
+        let mut last_content: Option<String> = None;
+        while let Some(Ok(v)) = de.next() {
+            if let Some(obj) = v.as_object()
+                && matches!(
+                    obj.get("type").and_then(Value::as_str),
+                    Some("final" | "tool_calls")
+                )
+                && let Some(c) = obj
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                last_content = Some(c.to_string());
+            }
+        }
+        if let Some(clean) = last_content {
+            return clean;
+        }
+    }
+    trimmed.to_string()
 }
 
 #[cfg(test)]
