@@ -7,13 +7,13 @@ license.workspace = true
 
 [features]
 default = ["sqlite"]
-sqlite = ["dep:rusqlite"]
+sqlite = []
 
 [dependencies]
 anvil-tools = { path = "../anvil-tools" }
 async-trait.workspace = true
 chrono.workspace = true
-rusqlite = { workspace = true, optional = true }
+rusqlite = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

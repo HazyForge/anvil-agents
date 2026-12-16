@@ -25,6 +25,28 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use uuid::Uuid;
 
+/// Canonical per-RPC HTTP timeout override shared by [`DaemonClient::call`] and
+/// follower-to-leader RPC forwarding (`PeerMeshManager::forward_to_leader`).
+pub fn request_http_timeout(req: &ClientRequest) -> Option<Duration> {
+    match req {
+        ClientRequest::RunOpsCode { request } => {
+            let secs = request
+                .timeout_secs
+                .unwrap_or(30)
+                .saturating_add(20)
+                .clamp(20, 620);
+            Some(Duration::from_secs(secs))
+        }
+        ClientRequest::GetClusterDoctor => Some(Duration::from_secs(35)),
+        ClientRequest::TriggerGoalDirectorSweep { .. }
+        | ClientRequest::SyncProjectWorkspace { .. } => Some(Duration::from_secs(90)),
+        ClientRequest::CaptureBrowserHandoffFrame { .. }
+        | ClientRequest::DispatchBrowserHandoffInput { .. }
+        | ClientRequest::RelayBrowserOAuthCallback { .. } => Some(Duration::from_secs(60)),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DaemonClientTarget {
     UnixSocket(PathBuf),
@@ -122,28 +144,8 @@ impl DaemonClient {
             } => {
                 let url = format!("{base_url}/v1/rpc");
                 let mut req = self.http.post(&url).json(&frame);
-                match &frame.request {
-                    ClientRequest::RunOpsCode { request } => {
-                        let secs = request
-                            .timeout_secs
-                            .unwrap_or(30)
-                            .saturating_add(20)
-                            .clamp(20, 620);
-                        req = req.timeout(Duration::from_secs(secs));
-                    }
-                    ClientRequest::GetClusterDoctor => {
-                        req = req.timeout(Duration::from_secs(35));
-                    }
-                    ClientRequest::TriggerGoalDirectorSweep { .. }
-                    | ClientRequest::SyncProjectWorkspace { .. } => {
-                        req = req.timeout(Duration::from_secs(90));
-                    }
-                    ClientRequest::CaptureBrowserHandoffFrame { .. }
-                    | ClientRequest::DispatchBrowserHandoffInput { .. }
-                    | ClientRequest::RelayBrowserOAuthCallback { .. } => {
-                        req = req.timeout(Duration::from_secs(60));
-                    }
-                    _ => {}
+                if let Some(timeout) = request_http_timeout(&frame.request) {
+                    req = req.timeout(timeout);
                 }
                 if let Some(tok) = bearer_token {
                     req = req.bearer_auth(tok);
@@ -160,6 +162,78 @@ impl DaemonClient {
                     .map_err(|e| format!("parse RPC response: {e}"))
             }
         }
+    }
+
+    /// Execute one RPC and extract the expected response payload with consistent error handling.
+    async fn call_expect<T>(
+        &self,
+        request: ClientRequest,
+        idempotency_key: Option<String>,
+        label: &str,
+        include_err_code: bool,
+        extract: impl FnOnce(ClientResponsePayload) -> Result<T, ClientResponsePayload>,
+    ) -> Result<T, String> {
+        match self.call(request, idempotency_key).await? {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(payload),
+                ..
+            } => match extract(payload) {
+                Ok(val) => Ok(val),
+                Err(other) => Err(format!("unexpected {label} response: {other:?}")),
+            },
+            DaemonWireFrame::Response {
+                error: Some(err), ..
+            } => {
+                if include_err_code {
+                    Err(format!("{:?}: {}", err.code, err.message))
+                } else {
+                    Err(err.message)
+                }
+            }
+            other => Err(format!("unexpected {label} response: {other:?}")),
+        }
+    }
+
+    async fn call_json(
+        &self,
+        request: ClientRequest,
+        label: &str,
+        include_err_code: bool,
+    ) -> Result<serde_json::Value, String> {
+        self.call_expect(request, None, label, include_err_code, |p| match p {
+            ClientResponsePayload::Json(v) => Ok(v),
+            other => Err(other),
+        })
+        .await
+    }
+
+    async fn call_json_or_ack(
+        &self,
+        request: ClientRequest,
+        label: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.call_expect(request, None, label, true, |p| match p {
+            ClientResponsePayload::Ack { message } => {
+                Ok(serde_json::json!({ "ok": true, "message": message }))
+            }
+            ClientResponsePayload::Json(v) => Ok(v),
+            other => Err(other),
+        })
+        .await
+    }
+
+    async fn call_ack(
+        &self,
+        request: ClientRequest,
+        label: &str,
+        include_err_code: bool,
+    ) -> Result<String, String> {
+        self.call_expect(request, None, label, include_err_code, |p| match p {
+            ClientResponsePayload::Ack { message } => Ok(message),
+            other => Err(other),
+        })
+        .await
     }
 
     /// Open a persistent topic-filtered subscription stream with `(term, seq)` replay cursor.
@@ -303,42 +377,27 @@ impl DaemonClient {
     // --- Typed Ergonomic Helpers ---
 
     pub async fn health(&self) -> Result<DaemonHealthDto, String> {
-        match self.call(ClientRequest::GetHealth, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Health(h)),
-                ..
-            } => Ok(h),
-            other => Err(format!("unexpected health response: {other:?}")),
-        }
+        self.call_expect(ClientRequest::GetHealth, None, "health", false, |p| match p {
+            ClientResponsePayload::Health(h) => Ok(h),
+            other => Err(other),
+        })
+        .await
     }
 
     pub async fn list_chats(&self, limit: usize) -> Result<Vec<ChatStackSummaryDto>, String> {
-        match self.call(ClientRequest::ListChats { limit }, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Chats { chats }),
-                ..
-            } => Ok(chats),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected list_chats response: {other:?}")),
-        }
+        self.call_expect(ClientRequest::ListChats { limit }, None, "list_chats", false, |p| match p {
+            ClientResponsePayload::Chats { chats } => Ok(chats),
+            other => Err(other),
+        })
+        .await
     }
 
     pub async fn create_chat(&self, title: Option<String>) -> Result<ChatStackSummaryDto, String> {
-        match self.call(ClientRequest::CreateChat { title }, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ChatCreated(chat)),
-                ..
-            } => Ok(chat),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected create_chat response: {other:?}")),
-        }
+        self.call_expect(ClientRequest::CreateChat { title }, None, "create_chat", false, |p| match p {
+            ClientResponsePayload::ChatCreated(chat) => Ok(chat),
+            other => Err(other),
+        })
+        .await
     }
 
     pub async fn search_chat_archive(
@@ -348,39 +407,25 @@ impl DaemonClient {
         exclude_destination: Option<String>,
         limit: usize,
     ) -> Result<(String, Vec<ChatArchiveSearchHitDto>), String> {
-        match self
-            .call(
-                ClientRequest::SearchChatArchive {
-                    query,
-                    destination,
-                    exclude_destination,
-                    limit,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ChatArchiveSearch { query, hits }),
-                ..
-            } => Ok((query, hits)),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected search_chat_archive response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::SearchChatArchive { query, destination, exclude_destination, limit },
+            None,
+            "search_chat_archive",
+            false,
+            |p| match p {
+                ClientResponsePayload::ChatArchiveSearch { query, hits } => Ok((query, hits)),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn cluster_status(&self) -> Result<ClusterStatus, String> {
-        match self.call(ClientRequest::GetClusterStatus, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ClusterStatus(c)),
-                ..
-            } => Ok(c),
-            other => Err(format!("unexpected cluster response: {other:?}")),
-        }
+        self.call_expect(ClientRequest::GetClusterStatus, None, "cluster", false, |p| match p {
+            ClientResponsePayload::ClusterStatus(c) => Ok(c),
+            other => Err(other),
+        })
+        .await
     }
 
     pub async fn send_message(
@@ -402,15 +447,8 @@ impl DaemonClient {
         idempotency_key: Option<String>,
         target_worker: Option<String>,
     ) -> Result<(String, u64, EventCursor, bool), String> {
-        self.send_message_with_reply(
-            content,
-            destination,
-            surface,
-            idempotency_key,
-            target_worker,
-            None,
-        )
-        .await
+        self.send_message_with_reply(content, destination, surface, idempotency_key, target_worker, None)
+            .await
     }
 
     pub async fn send_message_with_reply(
@@ -422,38 +460,29 @@ impl DaemonClient {
         target_worker: Option<String>,
         reply_context: Option<anvil_protocol::ReplyContextDto>,
     ) -> Result<(String, u64, EventCursor, bool), String> {
-        match self
-            .call(
-                ClientRequest::SendMessage {
-                    content: content.into(),
-                    sender: None,
-                    destination,
-                    source_surface: Some(surface),
-                    target_worker,
-                    reply_context,
-                },
-                idempotency_key,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload:
-                    Some(ClientResponsePayload::MessageAccepted {
-                        message_id,
-                        history_seq,
-                        cursor,
-                        deduplicated,
-                    }),
-                ..
-            } => Ok((message_id, history_seq, cursor, deduplicated)),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected send_message response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::SendMessage {
+                content: content.into(),
+                sender: None,
+                destination,
+                source_surface: Some(surface),
+                target_worker,
+                reply_context,
+            },
+            idempotency_key,
+            "send_message",
+            true,
+            |p| match p {
+                ClientResponsePayload::MessageAccepted {
+                    message_id,
+                    history_seq,
+                    cursor,
+                    deduplicated,
+                } => Ok((message_id, history_seq, cursor, deduplicated)),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn chat_timeline(
@@ -463,42 +492,34 @@ impl DaemonClient {
         after_seq: Option<u64>,
         limit: usize,
     ) -> Result<ChatTimelinePage, String> {
-        match self
-            .call(
-                ClientRequest::GetChatTimeline {
-                    destination,
-                    before_seq,
-                    after_seq,
-                    limit,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ChatTimeline(page)),
-                ..
-            } => Ok(page),
-            other => Err(format!("unexpected chat_timeline response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::GetChatTimeline { destination, before_seq, after_seq, limit },
+            None,
+            "chat_timeline",
+            false,
+            |p| match p {
+                ClientResponsePayload::ChatTimeline(page) => Ok(page),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn pending_replies(
         &self,
         destination: Option<String>,
     ) -> Result<Vec<PendingReplyItem>, String> {
-        match self
-            .call(ClientRequest::GetPendingReplies { destination }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::PendingReplies { items }),
-                ..
-            } => Ok(items),
-            other => Err(format!("unexpected pending_replies response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::GetPendingReplies { destination },
+            None,
+            "pending_replies",
+            false,
+            |p| match p {
+                ClientResponsePayload::PendingReplies { items } => Ok(items),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn list_question_prompts(
@@ -506,23 +527,17 @@ impl DaemonClient {
         destination: Option<String>,
         include_resolved: bool,
     ) -> Result<Vec<QuestionPromptDto>, String> {
-        match self
-            .call(
-                ClientRequest::ListQuestionPrompts {
-                    destination,
-                    include_resolved,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::QuestionPrompts { prompts }),
-                ..
-            } => Ok(prompts),
-            other => Err(format!("unexpected list_question_prompts response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::ListQuestionPrompts { destination, include_resolved },
+            None,
+            "list_question_prompts",
+            false,
+            |p| match p {
+                ClientResponsePayload::QuestionPrompts { prompts } => Ok(prompts),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn answer_question(
@@ -531,27 +546,17 @@ impl DaemonClient {
         answers: Vec<QuestionAnswerDto>,
         destination: Option<String>,
     ) -> Result<QuestionPromptDto, String> {
-        match self
-            .call(
-                ClientRequest::AnswerQuestion {
-                    prompt_id: prompt_id.into(),
-                    answers,
-                    destination,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::QuestionPrompt(prompt)),
-                ..
-            } => Ok(prompt),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected answer_question response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::AnswerQuestion { prompt_id: prompt_id.into(), answers, destination },
+            None,
+            "answer_question",
+            false,
+            |p| match p {
+                ClientResponsePayload::QuestionPrompt(prompt) => Ok(prompt),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn dismiss_question(
@@ -559,37 +564,25 @@ impl DaemonClient {
         prompt_id: impl Into<String>,
         reason: Option<String>,
     ) -> Result<QuestionPromptDto, String> {
-        match self
-            .call(
-                ClientRequest::DismissQuestion {
-                    prompt_id: prompt_id.into(),
-                    reason,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::QuestionPrompt(prompt)),
-                ..
-            } => Ok(prompt),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected dismiss_question response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::DismissQuestion { prompt_id: prompt_id.into(), reason },
+            None,
+            "dismiss_question",
+            false,
+            |p| match p {
+                ClientResponsePayload::QuestionPrompt(prompt) => Ok(prompt),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn list_projects(&self) -> Result<Vec<ProjectOverviewDto>, String> {
-        match self.call(ClientRequest::ListProjects, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Projects { projects }),
-                ..
-            } => Ok(projects),
-            other => Err(format!("unexpected projects response: {other:?}")),
-        }
+        self.call_expect(ClientRequest::ListProjects, None, "projects", false, |p| match p {
+            ClientResponsePayload::Projects { projects } => Ok(projects),
+            other => Err(other),
+        })
+        .await
     }
 
     pub async fn create_pairing_code(
@@ -609,30 +602,22 @@ impl DaemonClient {
         ttl_secs: u64,
         scopes: Vec<AuthScope>,
     ) -> Result<PairingCodeDto, String> {
-        match self
-            .call(
-                ClientRequest::CreatePairingCode {
-                    label: label.into(),
-                    surface,
-                    ttl_secs,
-                    scopes,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::PairingCode(code)),
-                ..
-            } => Ok(code),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected pairing response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::CreatePairingCode {
+                label: label.into(),
+                surface,
+                ttl_secs,
+                scopes,
+            },
+            None,
+            "pairing",
+            true,
+            |p| match p {
+                ClientResponsePayload::PairingCode(code) => Ok(code),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn update_device_scopes(
@@ -640,81 +625,53 @@ impl DaemonClient {
         device_id: &str,
         scopes: Vec<AuthScope>,
     ) -> Result<PairedDeviceDto, String> {
-        match self
-            .call(
+        let res = self
+            .call_expect(
                 ClientRequest::UpdateDeviceScopes {
                     device_id: device_id.to_string(),
                     scopes,
                 },
                 None,
+                "update_device_scopes",
+                true,
+                |p| match p {
+                    ClientResponsePayload::Device(dev) => Ok(Ok(dev)),
+                    ClientResponsePayload::Json(v) => Ok(serde_json::from_value(v)
+                        .map_err(|e| format!("decode updated device: {e}"))),
+                    other => Err(other),
+                },
             )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Device(dev)),
-                ..
-            } => Ok(dev),
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => serde_json::from_value(v).map_err(|e| format!("decode updated device: {e}")),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected update_device_scopes response: {other:?}")),
-        }
+            .await?;
+        res
     }
 
     pub async fn list_active_sessions(&self) -> Result<Vec<ActiveSessionDto>, String> {
-        match self.call(ClientRequest::ListActiveSessions, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ActiveSessions { sessions }),
-                ..
-            } => Ok(sessions),
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => {
-                let arr = v.get("sessions").cloned().unwrap_or(v);
-                serde_json::from_value(arr).map_err(|e| format!("decode sessions: {e}"))
-            }
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected list_active_sessions response: {other:?}")),
-        }
+        let res = self
+            .call_expect(
+                ClientRequest::ListActiveSessions,
+                None,
+                "list_active_sessions",
+                true,
+                |p| match p {
+                    ClientResponsePayload::ActiveSessions { sessions } => Ok(Ok(sessions)),
+                    ClientResponsePayload::Json(v) => {
+                        let arr = v.get("sessions").cloned().unwrap_or(v);
+                        Ok(serde_json::from_value(arr).map_err(|e| format!("decode sessions: {e}")))
+                    }
+                    other => Err(other),
+                },
+            )
+            .await?;
+        res
     }
 
     pub async fn disconnect_session(&self, session_id: &str) -> Result<String, String> {
-        match self
-            .call(
-                ClientRequest::DisconnectSession {
-                    session_id: session_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Ack { message }),
-                ..
-            } => Ok(message),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected disconnect_session response: {other:?}")),
-        }
+        self.call_ack(
+            ClientRequest::DisconnectSession { session_id: session_id.to_string() },
+            "disconnect_session",
+            true,
+        )
+        .await
     }
 
     pub async fn claim_pairing_code_http(
@@ -743,38 +700,20 @@ impl DaemonClient {
     }
 
     pub async fn list_devices(&self) -> Result<Vec<PairedDeviceDto>, String> {
-        match self.call(ClientRequest::ListDevices, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Devices { devices }),
-                ..
-            } => Ok(devices),
-            other => Err(format!("unexpected devices response: {other:?}")),
-        }
+        self.call_expect(ClientRequest::ListDevices, None, "devices", false, |p| match p {
+            ClientResponsePayload::Devices { devices } => Ok(devices),
+            other => Err(other),
+        })
+        .await
     }
 
     pub async fn revoke_device(&self, device_id: &str) -> Result<String, String> {
-        match self
-            .call(
-                ClientRequest::RevokeDevice {
-                    device_id: device_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Ack { message }),
-                ..
-            } => Ok(message),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected revoke response: {other:?}")),
-        }
+        self.call_ack(
+            ClientRequest::RevokeDevice { device_id: device_id.to_string() },
+            "revoke",
+            true,
+        )
+        .await
     }
 
     pub async fn sync_project_workspace(
@@ -808,63 +747,44 @@ impl DaemonClient {
         force_overwrite: bool,
         create_backup_ref: bool,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::SyncProjectWorkspace {
-                    project_id: project_id.to_string(),
-                    target_worker: target_worker.to_string(),
-                    source_worker,
-                    target_path,
-                    promote_primary,
-                    force_overwrite,
-                    create_backup_ref,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected sync response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::SyncProjectWorkspace {
+                project_id: project_id.to_string(),
+                target_worker: target_worker.to_string(),
+                source_worker,
+                target_path,
+                promote_primary,
+                force_overwrite,
+                create_backup_ref,
+            },
+            "sync",
+            true,
+        )
+        .await
     }
 
     pub async fn list_workspace_sync_conflicts(
         &self,
         project_id: Option<String>,
     ) -> Result<Vec<WorkspaceSyncConflictDto>, String> {
-        match self
-            .call(ClientRequest::ListWorkspaceSyncConflicts { project_id }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::WorkspaceSyncConflicts { conflicts }),
-                ..
-            } => Ok(conflicts),
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => {
-                let arr = v.get("conflicts").cloned().unwrap_or(v);
-                serde_json::from_value(arr).map_err(|e| format!("decode sync conflicts: {e}"))
-            }
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected list_workspace_sync_conflicts response: {other:?}")),
-        }
+        let res = self
+            .call_expect(
+                ClientRequest::ListWorkspaceSyncConflicts { project_id },
+                None,
+                "list_workspace_sync_conflicts",
+                true,
+                |p| match p {
+                    ClientResponsePayload::WorkspaceSyncConflicts { conflicts } => Ok(Ok(conflicts)),
+                    ClientResponsePayload::Json(v) => {
+                        let arr = v.get("conflicts").cloned().unwrap_or(v);
+                        Ok(serde_json::from_value(arr)
+                            .map_err(|e| format!("decode sync conflicts: {e}")))
+                    }
+                    other => Err(other),
+                },
+            )
+            .await?;
+        res
     }
 
     pub async fn resolve_workspace_sync_conflict(
@@ -872,61 +792,29 @@ impl DaemonClient {
         conflict_id: &str,
         resolution: WorkspaceSyncResolution,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::ResolveWorkspaceSyncConflict {
-                    conflict_id: conflict_id.to_string(),
-                    resolution,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Ack { message }),
-                ..
-            } => Ok(serde_json::json!({ "ok": true, "message": message })),
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected resolve_workspace_sync_conflict response: {other:?}")),
-        }
+        self.call_json_or_ack(
+            ClientRequest::ResolveWorkspaceSyncConflict {
+                conflict_id: conflict_id.to_string(),
+                resolution,
+            },
+            "resolve_workspace_sync_conflict",
+        )
+        .await
     }
 
     pub async fn inspect_replica_recovery(
         &self,
         project_id: &str,
     ) -> Result<anvil_protocol::ReplicaRecoveryAssessmentDto, String> {
-        match self
-            .call(
-                ClientRequest::InspectReplicaRecovery {
-                    project_id: project_id.to_string(),
-                },
-                None,
+        let v = self
+            .call_json(
+                ClientRequest::InspectReplicaRecovery { project_id: project_id.to_string() },
+                "inspect_replica_recovery",
+                true,
             )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => serde_json::from_value(v)
-                .map_err(|e| format!("decode replica recovery assessment: {e}")),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected inspect_replica_recovery response: {other:?}")),
-        }
+            .await?;
+        serde_json::from_value(v)
+            .map_err(|e| format!("decode replica recovery assessment: {e}"))
     }
 
     pub async fn promote_replica_for_recovery(
@@ -935,56 +823,27 @@ impl DaemonClient {
         target_worker: Option<String>,
         force: bool,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::PromoteReplicaForRecovery {
-                    project_id: project_id.to_string(),
-                    target_worker,
-                    force,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected promote_replica_for_recovery response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::PromoteReplicaForRecovery {
+                project_id: project_id.to_string(),
+                target_worker,
+                force,
+            },
+            "promote_replica_for_recovery",
+            true,
+        )
+        .await
     }
 
     pub async fn reconcile_cluster(
         &self,
         strategy: ReconciliationStrategy,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(ClientRequest::ReconcileCluster { strategy }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Ack { message }),
-                ..
-            } => Ok(serde_json::json!({ "ok": true, "message": message })),
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected reconcile_cluster response: {other:?}")),
-        }
+        self.call_json_or_ack(
+            ClientRequest::ReconcileCluster { strategy },
+            "reconcile_cluster",
+        )
+        .await
     }
 
     pub async fn retry_message_processing(
@@ -992,33 +851,14 @@ impl DaemonClient {
         message_id: &str,
         destination: Option<String>,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::RetryMessageProcessing {
-                    message_id: message_id.to_string(),
-                    destination,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Ack { message }),
-                ..
-            } => Ok(serde_json::json!({ "ok": true, "message": message })),
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected retry_message_processing response: {other:?}")),
-        }
+        self.call_json_or_ack(
+            ClientRequest::RetryMessageProcessing {
+                message_id: message_id.to_string(),
+                destination,
+            },
+            "retry_message_processing",
+        )
+        .await
     }
 
     pub async fn fetch_events_page(
@@ -1028,72 +868,39 @@ impl DaemonClient {
         topics: Vec<SubscriptionTopic>,
         destination: Option<String>,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::FetchEventsPage {
-                    after_seq,
-                    limit,
-                    topics,
-                    destination,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload:
-                    Some(ClientResponsePayload::EventsPage {
-                        events,
-                        next_after_seq,
-                        has_more,
-                        head_cursor,
-                        state_epoch,
-                    }),
-                ..
-            } => Ok(serde_json::json!({
-                "events": events,
-                "next_after_seq": next_after_seq,
-                "has_more": has_more,
-                "head_cursor": head_cursor,
-                "state_epoch": state_epoch,
-            })),
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected fetch_events_page response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::FetchEventsPage { after_seq, limit, topics, destination },
+            None,
+            "fetch_events_page",
+            true,
+            |p| match p {
+                ClientResponsePayload::EventsPage {
+                    events,
+                    next_after_seq,
+                    has_more,
+                    head_cursor,
+                    state_epoch,
+                } => Ok(serde_json::json!({
+                    "events": events,
+                    "next_after_seq": next_after_seq,
+                    "has_more": has_more,
+                    "head_cursor": head_cursor,
+                    "state_epoch": state_epoch,
+                })),
+                ClientResponsePayload::Json(v) => Ok(v),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn claim_next_work(&self, project_id: &str) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::ClaimNextWork {
-                    project_id: project_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected claim_next_work response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::ClaimNextWork { project_id: project_id.to_string() },
+            "claim_next_work",
+            true,
+        )
+        .await
     }
 
     pub async fn update_work_progress(
@@ -1102,29 +909,16 @@ impl DaemonClient {
         work_item_id: Option<String>,
         summary: String,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::UpdateWorkProgress {
-                    project_id: project_id.to_string(),
-                    work_item_id,
-                    summary,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected update_work_progress response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::UpdateWorkProgress {
+                project_id: project_id.to_string(),
+                work_item_id,
+                summary,
+            },
+            "update_work_progress",
+            true,
+        )
+        .await
     }
 
     pub async fn steer_work(
@@ -1133,29 +927,16 @@ impl DaemonClient {
         work_item_id: Option<String>,
         note: String,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::SteerWork {
-                    project_id: project_id.to_string(),
-                    work_item_id,
-                    note,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected steer_work response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::SteerWork {
+                project_id: project_id.to_string(),
+                work_item_id,
+                note,
+            },
+            "steer_work",
+            true,
+        )
+        .await
     }
 
     pub async fn complete_work(
@@ -1164,29 +945,16 @@ impl DaemonClient {
         work_item_id: Option<String>,
         summary: String,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::CompleteWork {
-                    project_id: project_id.to_string(),
-                    work_item_id,
-                    summary,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected complete_work response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::CompleteWork {
+                project_id: project_id.to_string(),
+                work_item_id,
+                summary,
+            },
+            "complete_work",
+            true,
+        )
+        .await
     }
 
     pub async fn fail_work(
@@ -1195,29 +963,16 @@ impl DaemonClient {
         work_item_id: Option<String>,
         reason: String,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::FailWork {
-                    project_id: project_id.to_string(),
-                    work_item_id,
-                    reason,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected fail_work response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::FailWork {
+                project_id: project_id.to_string(),
+                work_item_id,
+                reason,
+            },
+            "fail_work",
+            true,
+        )
+        .await
     }
 
     pub async fn cancel_work(
@@ -1226,29 +981,16 @@ impl DaemonClient {
         work_item_id: Option<String>,
         reason: String,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::CancelWork {
-                    project_id: project_id.to_string(),
-                    work_item_id,
-                    reason,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected cancel_work response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::CancelWork {
+                project_id: project_id.to_string(),
+                work_item_id,
+                reason,
+            },
+            "cancel_work",
+            true,
+        )
+        .await
     }
 
     pub async fn reroute_work(
@@ -1258,83 +1000,44 @@ impl DaemonClient {
         to_project_id: &str,
         reason: Option<String>,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::RerouteWork {
-                    from_project_id: from_project_id.to_string(),
-                    work_item_id,
-                    to_project_id: to_project_id.to_string(),
-                    reason,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected reroute_work response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::RerouteWork {
+                from_project_id: from_project_id.to_string(),
+                work_item_id,
+                to_project_id: to_project_id.to_string(),
+                reason,
+            },
+            "reroute_work",
+            true,
+        )
+        .await
     }
 
     pub async fn dismiss_git_repo(&self, project_id: &str) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::DismissGitRepo {
-                    project_id: project_id.to_string(),
-                },
+        let res = self
+            .call_expect(
+                ClientRequest::DismissGitRepo { project_id: project_id.to_string() },
                 None,
+                "dismiss_git_repo",
+                true,
+                |p| match p {
+                    ClientResponsePayload::Project(project) => Ok(serde_json::to_value(project)
+                        .map_err(|e| format!("encode project: {e}"))),
+                    ClientResponsePayload::Json(v) => Ok(Ok(v)),
+                    other => Err(other),
+                },
             )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Project(project)),
-                ..
-            } => serde_json::to_value(project).map_err(|e| format!("encode project: {e}")),
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected dismiss_git_repo response: {other:?}")),
-        }
+            .await?;
+        res
     }
 
     pub async fn get_project_threads(&self, project_id: &str) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::GetProjectThreads {
-                    project_id: project_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected get_project_threads response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::GetProjectThreads { project_id: project_id.to_string() },
+            "get_project_threads",
+            true,
+        )
+        .await
     }
 
     pub async fn get_project_harness_events(
@@ -1342,52 +1045,21 @@ impl DaemonClient {
         project_id: &str,
         limit: usize,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::GetProjectHarnessEvents {
-                    project_id: project_id.to_string(),
-                    limit,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected get_project_harness_events response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::GetProjectHarnessEvents { project_id: project_id.to_string(), limit },
+            "get_project_harness_events",
+            true,
+        )
+        .await
     }
 
     pub async fn get_project_evidence(&self, project_id: &str) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::GetProjectEvidence {
-                    project_id: project_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected get_project_evidence response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::GetProjectEvidence { project_id: project_id.to_string() },
+            "get_project_evidence",
+            true,
+        )
+        .await
     }
 
     pub async fn get_project_leases(
@@ -1395,28 +1067,12 @@ impl DaemonClient {
         project_id: &str,
         limit: usize,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(
-                ClientRequest::GetProjectLeases {
-                    project_id: project_id.to_string(),
-                    limit,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(v)),
-                ..
-            } => Ok(v),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected get_project_leases response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::GetProjectLeases { project_id: project_id.to_string(), limit },
+            "get_project_leases",
+            true,
+        )
+        .await
     }
 
     pub async fn inspect_workspace_fs_tree(
@@ -1427,31 +1083,23 @@ impl DaemonClient {
         worktree_path: Option<String>,
         include_worktrees: bool,
     ) -> Result<PeerFsTreeResponse, String> {
-        match self
-            .call(
-                ClientRequest::InspectWorkspaceFsTree {
-                    project_id: project_id.to_string(),
-                    worker_id,
-                    workspace_path,
-                    worktree_path,
-                    include_worktrees,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::WorkspaceFsTree(resp)),
-                ..
-            } => Ok(resp),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected fs tree response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::InspectWorkspaceFsTree {
+                project_id: project_id.to_string(),
+                worker_id,
+                workspace_path,
+                worktree_path,
+                include_worktrees,
+            },
+            None,
+            "fs tree",
+            true,
+            |p| match p {
+                ClientResponsePayload::WorkspaceFsTree(resp) => Ok(resp),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn inspect_workspace_file_diff(
@@ -1462,212 +1110,158 @@ impl DaemonClient {
         worktree_path: Option<String>,
         path: &str,
     ) -> Result<PeerFsDiffResponse, String> {
-        match self
-            .call(
-                ClientRequest::InspectWorkspaceFileDiff {
-                    project_id: project_id.to_string(),
-                    worker_id,
-                    workspace_path,
-                    worktree_path,
-                    path: path.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::WorkspaceFileDiff(resp)),
-                ..
-            } => Ok(resp),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected fs diff response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::InspectWorkspaceFileDiff {
+                project_id: project_id.to_string(),
+                worker_id,
+                workspace_path,
+                worktree_path,
+                path: path.to_string(),
+            },
+            None,
+            "fs diff",
+            true,
+            |p| match p {
+                ClientResponsePayload::WorkspaceFileDiff(resp) => Ok(resp),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn inspect_subscription_quotas(
         &self,
         refresh: bool,
     ) -> Result<SubscriptionQuotasSnapshot, String> {
-        match self
-            .call(ClientRequest::InspectSubscriptionQuotas { refresh }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::SubscriptionQuotas(snap)),
-                ..
-            } => Ok(snap),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected quotas response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::InspectSubscriptionQuotas { refresh },
+            None,
+            "quotas",
+            true,
+            |p| match p {
+                ClientResponsePayload::SubscriptionQuotas(snap) => Ok(snap),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn get_cluster_doctor(&self) -> Result<anvil_protocol::ClusterDoctorReport, String> {
-        match self.call(ClientRequest::GetClusterDoctor, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ClusterDoctor(report)),
-                ..
-            } => Ok(report),
-            DaemonWireFrame::Response { error: Some(err), .. } => {
-                Err(format!("{:?}: {}", err.code, err.message))
-            }
-            other => Err(format!("unexpected cluster doctor response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::GetClusterDoctor,
+            None,
+            "cluster doctor",
+            true,
+            |p| match p {
+                ClientResponsePayload::ClusterDoctor(report) => Ok(report),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn inspect_node_resources(
         &self,
         target_node: Option<String>,
     ) -> Result<ClusterResourcesSnapshot, String> {
-        match self
-            .call(ClientRequest::InspectNodeResources { target_node }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::NodeResources(snap)),
-                ..
-            } => Ok(snap),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected node resources response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::InspectNodeResources { target_node },
+            None,
+            "node resources",
+            true,
+            |p| match p {
+                ClientResponsePayload::NodeResources(snap) => Ok(snap),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn goal_director_overview(
         &self,
         days: u32,
     ) -> Result<anvil_protocol::GoalDirectorOverviewDto, String> {
-        match self
-            .call(ClientRequest::GetGoalDirectorOverview { days }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::GoalDirectorOverview(ov)),
-                ..
-            } => Ok(ov),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected goal overview response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::GetGoalDirectorOverview { days },
+            None,
+            "goal overview",
+            true,
+            |p| match p {
+                ClientResponsePayload::GoalDirectorOverview(ov) => Ok(ov),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn upsert_global_goal(
         &self,
         goal: anvil_protocol::GlobalGoalDto,
     ) -> Result<anvil_protocol::GlobalGoalDto, String> {
-        match self
-            .call(ClientRequest::UpsertGlobalGoal { goal }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::GlobalGoal { goal: saved }),
-                ..
-            } => Ok(saved),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected upsert goal response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::UpsertGlobalGoal { goal },
+            None,
+            "upsert goal",
+            true,
+            |p| match p {
+                ClientResponsePayload::GlobalGoal { goal: saved } => Ok(saved),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn delete_global_goal(&self, goal_id: String) -> Result<String, String> {
-        match self
-            .call(ClientRequest::DeleteGlobalGoal { goal_id }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Ack { message }),
-                ..
-            } => Ok(message),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected delete goal response: {other:?}")),
-        }
+        self.call_ack(ClientRequest::DeleteGlobalGoal { goal_id }, "delete goal", true)
+            .await
     }
 
     pub async fn update_goal_director_config(
         &self,
         config: anvil_protocol::GoalDirectorConfigDto,
     ) -> Result<anvil_protocol::GoalDirectorConfigDto, String> {
-        match self
-            .call(ClientRequest::UpdateGoalDirectorConfig { config }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::GoalDirectorConfig(saved)),
-                ..
-            } => Ok(saved),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected goal config response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::UpdateGoalDirectorConfig { config },
+            None,
+            "goal config",
+            true,
+            |p| match p {
+                ClientResponsePayload::GoalDirectorConfig(saved) => Ok(saved),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn get_model_expertise_kb(&self) -> Result<anvil_protocol::ModelExpertiseKbDto, String> {
-        match self.call(ClientRequest::GetModelExpertiseKb, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ModelExpertiseKb(kb)),
-                ..
-            } => Ok(kb),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected model expertise KB response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::GetModelExpertiseKb,
+            None,
+            "model expertise KB",
+            true,
+            |p| match p {
+                ClientResponsePayload::ModelExpertiseKb(kb) => Ok(kb),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn update_model_expertise_kb(
         &self,
         kb: anvil_protocol::ModelExpertiseKbDto,
     ) -> Result<anvil_protocol::ModelExpertiseKbDto, String> {
-        match self
-            .call(ClientRequest::UpdateModelExpertiseKb { kb }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ModelExpertiseKb(saved)),
-                ..
-            } => Ok(saved),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected update model expertise KB response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::UpdateModelExpertiseKb { kb },
+            None,
+            "update model expertise KB",
+            true,
+            |p| match p {
+                ClientResponsePayload::ModelExpertiseKb(saved) => Ok(saved),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn trigger_goal_director_sweep(
@@ -1675,22 +1269,12 @@ impl DaemonClient {
         reason: Option<String>,
         force: bool,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(ClientRequest::TriggerGoalDirectorSweep { reason, force }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(val)),
-                ..
-            } => Ok(val),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected goal sweep response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::TriggerGoalDirectorSweep { reason, force },
+            "goal sweep",
+            true,
+        )
+        .await
     }
 
     pub async fn veto_goal_dispatch(
@@ -1698,174 +1282,116 @@ impl DaemonClient {
         dispatch_id: String,
         reason: Option<String>,
     ) -> Result<anvil_protocol::GoalDispatchDto, String> {
-        match self
-            .call(
-                ClientRequest::VetoGoalDispatch {
-                    dispatch_id,
-                    reason,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::GoalDispatch(d)),
-                ..
-            } => Ok(d),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected veto dispatch response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::VetoGoalDispatch { dispatch_id, reason },
+            None,
+            "veto dispatch",
+            true,
+            |p| match p {
+                ClientResponsePayload::GoalDispatch(d) => Ok(d),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn execute_goal_dispatch_now(
         &self,
         dispatch_id: String,
     ) -> Result<anvil_protocol::GoalDispatchDto, String> {
-        match self
-            .call(ClientRequest::ExecuteGoalDispatchNow { dispatch_id }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::GoalDispatch(d)),
-                ..
-            } => Ok(d),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected execute dispatch response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::ExecuteGoalDispatchNow { dispatch_id },
+            None,
+            "execute dispatch",
+            true,
+            |p| match p {
+                ClientResponsePayload::GoalDispatch(d) => Ok(d),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn daily_usage_analytics(
         &self,
         days: u32,
     ) -> Result<anvil_protocol::DailyUsageAnalyticsDto, String> {
-        match self
-            .call(ClientRequest::GetDailyUsageAnalytics { days }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::DailyUsageAnalytics(a)),
-                ..
-            } => Ok(a),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected usage analytics response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::GetDailyUsageAnalytics { days },
+            None,
+            "usage analytics",
+            true,
+            |p| match p {
+                ClientResponsePayload::DailyUsageAnalytics(a) => Ok(a),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn run_ops_code(
         &self,
         request: OpsCodeExecRequest,
     ) -> Result<OpsCodeBatchResult, String> {
-        match self.call(ClientRequest::RunOpsCode { request }, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::OpsCodeResult(batch)),
-                ..
-            } => Ok(batch),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected ops code response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::RunOpsCode { request },
+            None,
+            "ops code",
+            true,
+            |p| match p {
+                ClientResponsePayload::OpsCodeResult(batch) => Ok(batch),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn cancel_ops_code(&self, exec_id: &str) -> Result<String, String> {
-        match self
-            .call(
-                ClientRequest::CancelOpsCode {
-                    exec_id: exec_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Ack { message }),
-                ..
-            } => Ok(message),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected ops cancel response: {other:?}")),
-        }
+        self.call_ack(
+            ClientRequest::CancelOpsCode { exec_id: exec_id.to_string() },
+            "ops cancel",
+            true,
+        )
+        .await
     }
 
     pub async fn ops_policy(&self) -> Result<OpsPolicySummary, String> {
-        match self.call(ClientRequest::GetOpsPolicy, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::OpsPolicy(policy)),
-                ..
-            } => Ok(policy),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected ops policy response: {other:?}")),
-        }
+        self.call_expect(ClientRequest::GetOpsPolicy, None, "ops policy", true, |p| match p {
+            ClientResponsePayload::OpsPolicy(policy) => Ok(policy),
+            other => Err(other),
+        })
+        .await
     }
 
     pub async fn list_browser_handoffs(&self) -> Result<Vec<BrowserHandoffSessionDto>, String> {
-        match self.call(ClientRequest::ListBrowserHandoffs, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::BrowserHandoffs { sessions }),
-                ..
-            } => Ok(sessions),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected browser handoffs response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::ListBrowserHandoffs,
+            None,
+            "browser handoffs",
+            true,
+            |p| match p {
+                ClientResponsePayload::BrowserHandoffs { sessions } => Ok(sessions),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn capture_browser_handoff_frame(
         &self,
         session_id: &str,
     ) -> Result<BrowserHandoffFrameDto, String> {
-        match self
-            .call(
-                ClientRequest::CaptureBrowserHandoffFrame {
-                    session_id: session_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::BrowserHandoffFrame(frame)),
-                ..
-            } => Ok(frame),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected browser frame response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::CaptureBrowserHandoffFrame { session_id: session_id.to_string() },
+            None,
+            "browser frame",
+            true,
+            |p| match p {
+                ClientResponsePayload::BrowserHandoffFrame(frame) => Ok(frame),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn dispatch_browser_handoff_input(
@@ -1873,28 +1399,20 @@ impl DaemonClient {
         session_id: &str,
         input: BrowserHandoffInput,
     ) -> Result<BrowserHandoffFrameDto, String> {
-        match self
-            .call(
-                ClientRequest::DispatchBrowserHandoffInput {
-                    session_id: session_id.to_string(),
-                    input,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::BrowserHandoffFrame(frame)),
-                ..
-            } => Ok(frame),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected browser input response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::DispatchBrowserHandoffInput {
+                session_id: session_id.to_string(),
+                input,
+            },
+            None,
+            "browser input",
+            true,
+            |p| match p {
+                ClientResponsePayload::BrowserHandoffFrame(frame) => Ok(frame),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn relay_browser_oauth_callback(
@@ -1902,28 +1420,15 @@ impl DaemonClient {
         session_id: &str,
         callback_url: &str,
     ) -> Result<String, String> {
-        match self
-            .call(
-                ClientRequest::RelayBrowserOAuthCallback {
-                    session_id: session_id.to_string(),
-                    callback_url: callback_url.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Ack { message }),
-                ..
-            } => Ok(message),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected oauth relay response: {other:?}")),
-        }
+        self.call_ack(
+            ClientRequest::RelayBrowserOAuthCallback {
+                session_id: session_id.to_string(),
+                callback_url: callback_url.to_string(),
+            },
+            "oauth relay",
+            true,
+        )
+        .await
     }
 
     pub async fn complete_browser_handoff(
@@ -1931,71 +1436,47 @@ impl DaemonClient {
         session_id: &str,
         note: Option<String>,
     ) -> Result<BrowserHandoffSessionDto, String> {
-        match self
-            .call(
-                ClientRequest::CompleteBrowserHandoff {
-                    session_id: session_id.to_string(),
-                    note,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::BrowserHandoff(session)),
-                ..
-            } => Ok(session),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected complete handoff response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::CompleteBrowserHandoff {
+                session_id: session_id.to_string(),
+                note,
+            },
+            None,
+            "complete handoff",
+            true,
+            |p| match p {
+                ClientResponsePayload::BrowserHandoff(session) => Ok(session),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn close_browser_handoff(
         &self,
         session_id: &str,
     ) -> Result<BrowserHandoffSessionDto, String> {
-        match self
-            .call(
-                ClientRequest::CloseBrowserHandoff {
-                    session_id: session_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::BrowserHandoff(session)),
-                ..
-            } => Ok(session),
-            DaemonWireFrame::Response {
-                ok: false,
-                error: Some(err),
-                ..
-            } => Err(format!("{:?}: {}", err.code, err.message)),
-            other => Err(format!("unexpected close handoff response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::CloseBrowserHandoff { session_id: session_id.to_string() },
+            None,
+            "close handoff",
+            true,
+            |p| match p {
+                ClientResponsePayload::BrowserHandoff(session) => Ok(session),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     // --- Runtime Profiles & Immutable Snapshots ---
 
     pub async fn list_profiles(&self) -> Result<ProfileCatalogDto, String> {
-        match self.call(ClientRequest::ListProfiles, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
-                ..
-            } => Ok(catalog),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected list_profiles response: {other:?}")),
-        }
+        self.call_expect(ClientRequest::ListProfiles, None, "list_profiles", false, |p| match p {
+            ClientResponsePayload::ProfileCatalog(catalog) => Ok(catalog),
+            other => Err(other),
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2009,53 +1490,39 @@ impl DaemonClient {
         source_snapshot_id: Option<String>,
         switch_immediately: bool,
     ) -> Result<ProfileCatalogDto, String> {
-        match self
-            .call(
-                ClientRequest::CreateProfile {
-                    name,
-                    description,
-                    tags,
-                    seed_mode,
-                    source_profile_id,
-                    source_snapshot_id,
-                    switch_immediately,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
-                ..
-            } => Ok(catalog),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected create_profile response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::CreateProfile {
+                name,
+                description,
+                tags,
+                seed_mode,
+                source_profile_id,
+                source_snapshot_id,
+                switch_immediately,
+            },
+            None,
+            "create_profile",
+            false,
+            |p| match p {
+                ClientResponsePayload::ProfileCatalog(catalog) => Ok(catalog),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn switch_profile(&self, profile_id: &str) -> Result<ProfileCatalogDto, String> {
-        match self
-            .call(
-                ClientRequest::SwitchProfile {
-                    profile_id: profile_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
-                ..
-            } => Ok(catalog),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected switch_profile response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::SwitchProfile { profile_id: profile_id.to_string() },
+            None,
+            "switch_profile",
+            false,
+            |p| match p {
+                ClientResponsePayload::ProfileCatalog(catalog) => Ok(catalog),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn update_profile(
@@ -2065,50 +1532,36 @@ impl DaemonClient {
         description: Option<String>,
         tags: Option<Vec<String>>,
     ) -> Result<RuntimeProfileDto, String> {
-        match self
-            .call(
-                ClientRequest::UpdateProfile {
-                    profile_id: profile_id.to_string(),
-                    name,
-                    description,
-                    tags,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::RuntimeProfile(profile)),
-                ..
-            } => Ok(profile),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected update_profile response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::UpdateProfile {
+                profile_id: profile_id.to_string(),
+                name,
+                description,
+                tags,
+            },
+            None,
+            "update_profile",
+            false,
+            |p| match p {
+                ClientResponsePayload::RuntimeProfile(profile) => Ok(profile),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn delete_profile(&self, profile_id: &str) -> Result<ProfileCatalogDto, String> {
-        match self
-            .call(
-                ClientRequest::DeleteProfile {
-                    profile_id: profile_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
-                ..
-            } => Ok(catalog),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected delete_profile response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::DeleteProfile { profile_id: profile_id.to_string() },
+            None,
+            "delete_profile",
+            false,
+            |p| match p {
+                ClientResponsePayload::ProfileCatalog(catalog) => Ok(catalog),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn capture_snapshot(
@@ -2129,29 +1582,23 @@ impl DaemonClient {
         incremental: bool,
         base_snapshot_id: Option<String>,
     ) -> Result<RuntimeSnapshotDto, String> {
-        match self
-            .call(
-                ClientRequest::CaptureSnapshot {
-                    name,
-                    description,
-                    tags,
-                    incremental,
-                    base_snapshot_id,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::RuntimeSnapshot(snap)),
-                ..
-            } => Ok(snap),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected capture_snapshot response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::CaptureSnapshot {
+                name,
+                description,
+                tags,
+                incremental,
+                base_snapshot_id,
+            },
+            None,
+            "capture_snapshot",
+            false,
+            |p| match p {
+                ClientResponsePayload::RuntimeSnapshot(snap) => Ok(snap),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn restore_snapshot(
@@ -2159,26 +1606,20 @@ impl DaemonClient {
         snapshot_id: &str,
         backup_current: bool,
     ) -> Result<ProfileCatalogDto, String> {
-        match self
-            .call(
-                ClientRequest::RestoreSnapshot {
-                    snapshot_id: snapshot_id.to_string(),
-                    backup_current,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
-                ..
-            } => Ok(catalog),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected restore_snapshot response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::RestoreSnapshot {
+                snapshot_id: snapshot_id.to_string(),
+                backup_current,
+            },
+            None,
+            "restore_snapshot",
+            false,
+            |p| match p {
+                ClientResponsePayload::ProfileCatalog(catalog) => Ok(catalog),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn update_snapshot(
@@ -2188,50 +1629,36 @@ impl DaemonClient {
         description: Option<String>,
         tags: Option<Vec<String>>,
     ) -> Result<RuntimeSnapshotDto, String> {
-        match self
-            .call(
-                ClientRequest::UpdateSnapshot {
-                    snapshot_id: snapshot_id.to_string(),
-                    name,
-                    description,
-                    tags,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::RuntimeSnapshot(snap)),
-                ..
-            } => Ok(snap),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected update_snapshot response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::UpdateSnapshot {
+                snapshot_id: snapshot_id.to_string(),
+                name,
+                description,
+                tags,
+            },
+            None,
+            "update_snapshot",
+            false,
+            |p| match p {
+                ClientResponsePayload::RuntimeSnapshot(snap) => Ok(snap),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn delete_snapshot(&self, snapshot_id: &str) -> Result<ProfileCatalogDto, String> {
-        match self
-            .call(
-                ClientRequest::DeleteSnapshot {
-                    snapshot_id: snapshot_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
-                ..
-            } => Ok(catalog),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected delete_snapshot response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::DeleteSnapshot { snapshot_id: snapshot_id.to_string() },
+            None,
+            "delete_snapshot",
+            false,
+            |p| match p {
+                ClientResponsePayload::ProfileCatalog(catalog) => Ok(catalog),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     // --- ANV-14..ANV-24 Workbench Typed Helpers ---
@@ -2241,26 +1668,20 @@ impl DaemonClient {
         building_id: &str,
         limit: usize,
     ) -> Result<anvil_protocol::BuildingDebugSnapshotDto, String> {
-        match self
-            .call(
-                ClientRequest::InspectBuildingExecution {
-                    building_id: building_id.to_string(),
-                    limit,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::BuildingDebugSnapshot(snap)),
-                ..
-            } => Ok(snap),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected inspect_building_execution response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::InspectBuildingExecution {
+                building_id: building_id.to_string(),
+                limit,
+            },
+            None,
+            "inspect_building_execution",
+            false,
+            |p| match p {
+                ClientResponsePayload::BuildingDebugSnapshot(snap) => Ok(snap),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn inspect_context_composition(
@@ -2269,102 +1690,85 @@ impl DaemonClient {
         target_role: &str,
         harness: Option<String>,
     ) -> Result<anvil_protocol::ContextCompositionReportDto, String> {
-        match self
-            .call(
-                ClientRequest::InspectContextComposition {
-                    project_id,
-                    target_role: target_role.to_string(),
-                    harness,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ContextComposition(report)),
-                ..
-            } => Ok(report),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected inspect_context_composition response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::InspectContextComposition {
+                project_id,
+                target_role: target_role.to_string(),
+                harness,
+            },
+            None,
+            "inspect_context_composition",
+            false,
+            |p| match p {
+                ClientResponsePayload::ContextComposition(report) => Ok(report),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn list_system_prompts(
         &self,
     ) -> Result<anvil_protocol::SystemPromptCatalogDto, String> {
-        match self.call(ClientRequest::ListSystemPrompts, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::SystemPromptCatalog(catalog)),
-                ..
-            } => Ok(catalog),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected list_system_prompts response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::ListSystemPrompts,
+            None,
+            "list_system_prompts",
+            false,
+            |p| match p {
+                ClientResponsePayload::SystemPromptCatalog(catalog) => Ok(catalog),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn get_message_trace(
         &self,
         message_id: &str,
     ) -> Result<anvil_protocol::MessageTraceDto, String> {
-        match self
-            .call(
-                ClientRequest::GetMessageTrace {
-                    message_id: message_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::MessageTrace(trace)),
-                ..
-            } => Ok(trace),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected get_message_trace response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::GetMessageTrace { message_id: message_id.to_string() },
+            None,
+            "get_message_trace",
+            false,
+            |p| match p {
+                ClientResponsePayload::MessageTrace(trace) => Ok(trace),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn list_recent_message_traces(
         &self,
         limit: usize,
     ) -> Result<Vec<anvil_protocol::MessageTraceSummaryDto>, String> {
-        match self
-            .call(ClientRequest::ListRecentMessageTraces { limit }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::MessageTraces { traces }),
-                ..
-            } => Ok(traces),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected list_recent_message_traces response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::ListRecentMessageTraces { limit },
+            None,
+            "list_recent_message_traces",
+            false,
+            |p| match p {
+                ClientResponsePayload::MessageTraces { traces } => Ok(traces),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn get_execution_inbox(&self) -> Result<anvil_protocol::ExecutionInboxDto, String> {
-        match self.call(ClientRequest::GetExecutionInbox, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ExecutionInbox(inbox)),
-                ..
-            } => Ok(inbox),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected get_execution_inbox response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::GetExecutionInbox,
+            None,
+            "get_execution_inbox",
+            false,
+            |p| match p {
+                ClientResponsePayload::ExecutionInbox(inbox) => Ok(inbox),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn dismiss_inbox_entry(
@@ -2373,112 +1777,83 @@ impl DaemonClient {
         fingerprint: Option<String>,
         snooze_secs: Option<u64>,
     ) -> Result<String, String> {
-        match self
-            .call(
-                ClientRequest::DismissInboxEntry {
-                    entry_id: entry_id.to_string(),
-                    fingerprint,
-                    snooze_secs,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Ack { message }),
-                ..
-            } => Ok(message),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected dismiss_inbox_entry response: {other:?}")),
-        }
+        self.call_ack(
+            ClientRequest::DismissInboxEntry {
+                entry_id: entry_id.to_string(),
+                fingerprint,
+                snooze_secs,
+            },
+            "dismiss_inbox_entry",
+            false,
+        )
+        .await
     }
 
     pub async fn trigger_inbox_curation(
         &self,
         force: bool,
     ) -> Result<anvil_protocol::ExecutionInboxDto, String> {
-        match self
-            .call(ClientRequest::TriggerInboxCuration { force }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ExecutionInbox(inbox)),
-                ..
-            } => Ok(inbox),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected trigger_inbox_curation response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::TriggerInboxCuration { force },
+            None,
+            "trigger_inbox_curation",
+            false,
+            |p| match p {
+                ClientResponsePayload::ExecutionInbox(inbox) => Ok(inbox),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn restore_inbox_curation(
         &self,
         entry_id: &str,
     ) -> Result<anvil_protocol::ExecutionInboxDto, String> {
-        match self
-            .call(
-                ClientRequest::RestoreInboxCuration {
-                    entry_id: entry_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ExecutionInbox(inbox)),
-                ..
-            } => Ok(inbox),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected restore_inbox_curation response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::RestoreInboxCuration { entry_id: entry_id.to_string() },
+            None,
+            "restore_inbox_curation",
+            false,
+            |p| match p {
+                ClientResponsePayload::ExecutionInbox(inbox) => Ok(inbox),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn get_inbox_steward_config(
         &self,
     ) -> Result<anvil_protocol::InboxStewardConfigDto, String> {
-        match self.call(ClientRequest::GetInboxStewardConfig, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::InboxStewardConfig(cfg)),
-                ..
-            } => Ok(cfg),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!(
-                "unexpected get_inbox_steward_config response: {other:?}"
-            )),
-        }
+        self.call_expect(
+            ClientRequest::GetInboxStewardConfig,
+            None,
+            "get_inbox_steward_config",
+            false,
+            |p| match p {
+                ClientResponsePayload::InboxStewardConfig(cfg) => Ok(cfg),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn update_inbox_steward_config(
         &self,
         config: anvil_protocol::InboxStewardConfigDto,
     ) -> Result<anvil_protocol::InboxStewardConfigDto, String> {
-        match self
-            .call(ClientRequest::UpdateInboxStewardConfig { config }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::InboxStewardConfig(cfg)),
-                ..
-            } => Ok(cfg),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!(
-                "unexpected update_inbox_steward_config response: {other:?}"
-            )),
-        }
+        self.call_expect(
+            ClientRequest::UpdateInboxStewardConfig { config },
+            None,
+            "update_inbox_steward_config",
+            false,
+            |p| match p {
+                ClientResponsePayload::InboxStewardConfig(cfg) => Ok(cfg),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn get_work_item_detail(
@@ -2486,46 +1861,32 @@ impl DaemonClient {
         project_id: &str,
         work_item_id: &str,
     ) -> Result<anvil_protocol::WorkItemDetailDto, String> {
-        match self
-            .call(
-                ClientRequest::GetWorkItemDetail {
-                    project_id: project_id.to_string(),
-                    work_item_id: work_item_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::WorkItemDetail(detail)),
-                ..
-            } => Ok(detail),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected get_work_item_detail response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::GetWorkItemDetail {
+                project_id: project_id.to_string(),
+                work_item_id: work_item_id.to_string(),
+            },
+            None,
+            "get_work_item_detail",
+            false,
+            |p| match p {
+                ClientResponsePayload::WorkItemDetail(detail) => Ok(detail),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn list_all_work_items(
         &self,
         project_id: Option<String>,
     ) -> Result<serde_json::Value, String> {
-        match self
-            .call(ClientRequest::ListAllWorkItems { project_id }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Json(val)),
-                ..
-            } => Ok(val),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected list_all_work_items response: {other:?}")),
-        }
+        self.call_json(
+            ClientRequest::ListAllWorkItems { project_id },
+            "list_all_work_items",
+            false,
+        )
+        .await
     }
 
     pub async fn record_work_evidence(
@@ -2534,27 +1895,21 @@ impl DaemonClient {
         work_item_id: &str,
         evidence: anvil_protocol::WorkVerificationEvidenceDto,
     ) -> Result<anvil_protocol::WorkItemDetailDto, String> {
-        match self
-            .call(
-                ClientRequest::RecordWorkEvidence {
-                    project_id: project_id.to_string(),
-                    work_item_id: work_item_id.to_string(),
-                    evidence,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::WorkItemDetail(detail)),
-                ..
-            } => Ok(detail),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected record_work_evidence response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::RecordWorkEvidence {
+                project_id: project_id.to_string(),
+                work_item_id: work_item_id.to_string(),
+                evidence,
+            },
+            None,
+            "record_work_evidence",
+            false,
+            |p| match p {
+                ClientResponsePayload::WorkItemDetail(detail) => Ok(detail),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn reopen_work(
@@ -2563,27 +1918,21 @@ impl DaemonClient {
         work_item_id: &str,
         reason: String,
     ) -> Result<anvil_protocol::WorkItemDetailDto, String> {
-        match self
-            .call(
-                ClientRequest::ReopenWork {
-                    project_id: project_id.to_string(),
-                    work_item_id: work_item_id.to_string(),
-                    reason,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::WorkItemDetail(detail)),
-                ..
-            } => Ok(detail),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected reopen_work response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::ReopenWork {
+                project_id: project_id.to_string(),
+                work_item_id: work_item_id.to_string(),
+                reason,
+            },
+            None,
+            "reopen_work",
+            false,
+            |p| match p {
+                ClientResponsePayload::WorkItemDetail(detail) => Ok(detail),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn acknowledge_work_review(
@@ -2593,28 +1942,22 @@ impl DaemonClient {
         accepted: bool,
         note: Option<String>,
     ) -> Result<anvil_protocol::WorkItemDetailDto, String> {
-        match self
-            .call(
-                ClientRequest::AcknowledgeWorkReview {
-                    project_id: project_id.to_string(),
-                    work_item_id: work_item_id.to_string(),
-                    accepted,
-                    note,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::WorkItemDetail(detail)),
-                ..
-            } => Ok(detail),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected acknowledge_work_review response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::AcknowledgeWorkReview {
+                project_id: project_id.to_string(),
+                work_item_id: work_item_id.to_string(),
+                accepted,
+                note,
+            },
+            None,
+            "acknowledge_work_review",
+            false,
+            |p| match p {
+                ClientResponsePayload::WorkItemDetail(detail) => Ok(detail),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn update_work_scope(
@@ -2626,50 +1969,41 @@ impl DaemonClient {
         priority: Option<i32>,
         depends_on: Option<Vec<String>>,
     ) -> Result<anvil_protocol::WorkItemDetailDto, String> {
-        match self
-            .call(
-                ClientRequest::UpdateWorkScope {
-                    project_id: project_id.to_string(),
-                    work_item_id: work_item_id.to_string(),
-                    title,
-                    prompt,
-                    priority,
-                    depends_on,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::WorkItemDetail(detail)),
-                ..
-            } => Ok(detail),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected update_work_scope response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::UpdateWorkScope {
+                project_id: project_id.to_string(),
+                work_item_id: work_item_id.to_string(),
+                title,
+                prompt,
+                priority,
+                depends_on,
+            },
+            None,
+            "update_work_scope",
+            false,
+            |p| match p {
+                ClientResponsePayload::WorkItemDetail(detail) => Ok(detail),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn list_execution_checkpoints(
         &self,
         project_id: Option<String>,
     ) -> Result<Vec<anvil_protocol::ExecutionCheckpointDto>, String> {
-        match self
-            .call(ClientRequest::ListExecutionCheckpoints { project_id }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ExecutionCheckpoints { checkpoints }),
-                ..
-            } => Ok(checkpoints),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected list_execution_checkpoints response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::ListExecutionCheckpoints { project_id },
+            None,
+            "list_execution_checkpoints",
+            false,
+            |p| match p {
+                ClientResponsePayload::ExecutionCheckpoints { checkpoints } => Ok(checkpoints),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn capture_execution_checkpoint(
@@ -2678,52 +2012,38 @@ impl DaemonClient {
         thread_id: Option<String>,
         reason: Option<String>,
     ) -> Result<anvil_protocol::ExecutionCheckpointDto, String> {
-        match self
-            .call(
-                ClientRequest::CaptureExecutionCheckpoint {
-                    project_id: project_id.to_string(),
-                    thread_id,
-                    reason,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ExecutionCheckpoint(cp)),
-                ..
-            } => Ok(cp),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected capture_execution_checkpoint response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::CaptureExecutionCheckpoint {
+                project_id: project_id.to_string(),
+                thread_id,
+                reason,
+            },
+            None,
+            "capture_execution_checkpoint",
+            false,
+            |p| match p {
+                ClientResponsePayload::ExecutionCheckpoint(cp) => Ok(cp),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn assess_checkpoint_recovery(
         &self,
         checkpoint_id: &str,
     ) -> Result<anvil_protocol::CheckpointRecoveryAssessmentDto, String> {
-        match self
-            .call(
-                ClientRequest::AssessCheckpointRecovery {
-                    checkpoint_id: checkpoint_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::CheckpointRecoveryAssessment(a)),
-                ..
-            } => Ok(a),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected assess_checkpoint_recovery response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::AssessCheckpointRecovery { checkpoint_id: checkpoint_id.to_string() },
+            None,
+            "assess_checkpoint_recovery",
+            false,
+            |p| match p {
+                ClientResponsePayload::CheckpointRecoveryAssessment(a) => Ok(a),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn resume_from_checkpoint(
@@ -2734,49 +2054,40 @@ impl DaemonClient {
         target_model: Option<String>,
         extra_instructions: Option<String>,
     ) -> Result<anvil_protocol::CheckpointResumeResultDto, String> {
-        match self
-            .call(
-                ClientRequest::ResumeFromCheckpoint {
-                    checkpoint_id: checkpoint_id.to_string(),
-                    target_worker_id,
-                    target_harness,
-                    target_model,
-                    extra_instructions,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::CheckpointResumeResult(res)),
-                ..
-            } => Ok(res),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected resume_from_checkpoint response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::ResumeFromCheckpoint {
+                checkpoint_id: checkpoint_id.to_string(),
+                target_worker_id,
+                target_harness,
+                target_model,
+                extra_instructions,
+            },
+            None,
+            "resume_from_checkpoint",
+            false,
+            |p| match p {
+                ClientResponsePayload::CheckpointResumeResult(res) => Ok(res),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn execute_intervention(
         &self,
         action: anvil_protocol::InterventionActionDto,
     ) -> Result<anvil_protocol::InterventionRecordDto, String> {
-        match self
-            .call(ClientRequest::ExecuteIntervention { action }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Intervention(rec)),
-                ..
-            } => Ok(rec),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected execute_intervention response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::ExecuteIntervention { action },
+            None,
+            "execute_intervention",
+            false,
+            |p| match p {
+                ClientResponsePayload::Intervention(rec) => Ok(rec),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn list_interventions(
@@ -2784,40 +2095,34 @@ impl DaemonClient {
         project_id: Option<String>,
         limit: usize,
     ) -> Result<Vec<anvil_protocol::InterventionRecordDto>, String> {
-        match self
-            .call(ClientRequest::ListInterventions { project_id, limit }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Interventions { interventions }),
-                ..
-            } => Ok(interventions),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected list_interventions response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::ListInterventions { project_id, limit },
+            None,
+            "list_interventions",
+            false,
+            |p| match p {
+                ClientResponsePayload::Interventions { interventions } => Ok(interventions),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn get_cluster_capacity_report(
         &self,
         refresh_quotas: bool,
     ) -> Result<anvil_protocol::ClusterCapacityReportDto, String> {
-        match self
-            .call(ClientRequest::GetClusterCapacityReport { refresh_quotas }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ClusterCapacityReport(rep)),
-                ..
-            } => Ok(rep),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected get_cluster_capacity_report response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::GetClusterCapacityReport { refresh_quotas },
+            None,
+            "get_cluster_capacity_report",
+            false,
+            |p| match p {
+                ClientResponsePayload::ClusterCapacityReport(rep) => Ok(rep),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn branch_from_history(
@@ -2828,131 +2133,99 @@ impl DaemonClient {
         description: Option<String>,
         switch_immediately: bool,
     ) -> Result<anvil_protocol::HistoricalBranchResultDto, String> {
-        match self
-            .call(
-                ClientRequest::BranchFromHistory {
-                    name,
-                    source_snapshot_id,
-                    up_to_seq,
-                    description,
-                    switch_immediately,
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::HistoricalBranch(res)),
-                ..
-            } => Ok(res),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected branch_from_history response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::BranchFromHistory {
+                name,
+                source_snapshot_id,
+                up_to_seq,
+                description,
+                switch_immediately,
+            },
+            None,
+            "branch_from_history",
+            false,
+            |p| match p {
+                ClientResponsePayload::HistoricalBranch(res) => Ok(res),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn resolve_pending_reply(&self, message_id: &str) -> Result<String, String> {
-        match self
-            .call(
-                ClientRequest::ResolvePendingReply {
-                    message_id: message_id.to_string(),
-                },
-                None,
-            )
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::Ack { message }),
-                ..
-            } => Ok(message),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected resolve_pending_reply response: {other:?}")),
-        }
+        self.call_ack(
+            ClientRequest::ResolvePendingReply { message_id: message_id.to_string() },
+            "resolve_pending_reply",
+            false,
+        )
+        .await
     }
 
     pub async fn cluster_update_status(
         &self,
     ) -> Result<anvil_protocol::ClusterUpdateStatusDto, String> {
-        match self.call(ClientRequest::GetClusterUpdateStatus, None).await? {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ClusterUpdateStatus(status)),
-                ..
-            } => Ok(status),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected cluster_update_status response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::GetClusterUpdateStatus,
+            None,
+            "cluster_update_status",
+            false,
+            |p| match p {
+                ClientResponsePayload::ClusterUpdateStatus(status) => Ok(status),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn update_cluster_update_policy(
         &self,
         patch: anvil_protocol::ClusterUpdatePolicyPatch,
     ) -> Result<anvil_protocol::ClusterUpdatePolicy, String> {
-        match self
-            .call(ClientRequest::UpdateClusterUpdatePolicy { patch }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ClusterUpdatePolicy(policy)),
-                ..
-            } => Ok(policy),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!(
-                "unexpected update_cluster_update_policy response: {other:?}"
-            )),
-        }
+        self.call_expect(
+            ClientRequest::UpdateClusterUpdatePolicy { patch },
+            None,
+            "update_cluster_update_policy",
+            false,
+            |p| match p {
+                ClientResponsePayload::ClusterUpdatePolicy(policy) => Ok(policy),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn trigger_cluster_update_rollout(
         &self,
         request: anvil_protocol::ClusterUpdateRolloutRequest,
     ) -> Result<anvil_protocol::ClusterUpdateRolloutResponse, String> {
-        match self
-            .call(ClientRequest::TriggerClusterUpdateRollout { request }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ClusterUpdateRollout(res)),
-                ..
-            } => Ok(res),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!(
-                "unexpected trigger_cluster_update_rollout response: {other:?}"
-            )),
-        }
+        self.call_expect(
+            ClientRequest::TriggerClusterUpdateRollout { request },
+            None,
+            "trigger_cluster_update_rollout",
+            false,
+            |p| match p {
+                ClientResponsePayload::ClusterUpdateRollout(res) => Ok(res),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn rollback_peer_update(
         &self,
         request: anvil_protocol::ClusterUpdateRollbackRequest,
     ) -> Result<anvil_protocol::ClusterUpdateRollbackResponse, String> {
-        match self
-            .call(ClientRequest::RollbackPeerUpdate { request }, None)
-            .await?
-        {
-            DaemonWireFrame::Response {
-                ok: true,
-                payload: Some(ClientResponsePayload::ClusterUpdateRollback(res)),
-                ..
-            } => Ok(res),
-            DaemonWireFrame::Response {
-                error: Some(err), ..
-            } => Err(err.message),
-            other => Err(format!("unexpected rollback_peer_update response: {other:?}")),
-        }
+        self.call_expect(
+            ClientRequest::RollbackPeerUpdate { request },
+            None,
+            "rollback_peer_update",
+            false,
+            |p| match p {
+                ClientResponsePayload::ClusterUpdateRollback(res) => Ok(res),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn collect_next_event(

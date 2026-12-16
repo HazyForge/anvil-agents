@@ -7,7 +7,7 @@
 //!   itself when its peer goes down and keeps running with what it has left), and
 //! - `Quorum` failover (default for 3+ node clusters).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,6 @@ struct LeadershipState {
     reconciling_takeover: bool,
     peers_by_id: HashMap<NodeId, PeerInfo>,
     peers_by_addr: HashMap<String, NodeId>,
-    online_nodes: HashSet<NodeId>,
     configured_peer_addrs: Vec<String>,
     self_harnesses: Vec<String>,
     self_platform: NodePlatform,
@@ -88,9 +87,6 @@ impl LeadershipController {
             }
         };
 
-        let mut online_nodes = HashSet::new();
-        online_nodes.insert(self_node.node_id.clone());
-
         let initial_voted_for = if single_node {
             Some(self_node.node_id.clone())
         } else {
@@ -116,7 +112,6 @@ impl LeadershipController {
                 reconciling_takeover: false,
                 peers_by_id: HashMap::new(),
                 peers_by_addr: HashMap::new(),
-                online_nodes,
                 configured_peer_addrs,
                 self_harnesses,
                 self_platform,
@@ -487,7 +482,6 @@ impl LeadershipController {
 
         if let Some(peer) = matched_node {
             guard.peers_by_id.remove(&peer.node_id);
-            guard.online_nodes.remove(&peer.node_id);
             let norm = normalize_addr(&peer.advertise_addr);
             guard.peers_by_addr.remove(&norm);
             return Some(format!("{} ({})", peer.label, peer.advertise_addr));
@@ -826,7 +820,6 @@ impl LeadershipController {
             guard
                 .peers_by_addr
                 .insert(addr.clone(), req.candidate_id.clone());
-            guard.online_nodes.insert(req.candidate_id.clone());
             guard
                 .peers_by_id
                 .entry(req.candidate_id.clone())
@@ -934,7 +927,6 @@ impl LeadershipController {
             }
             role_changed = prev_leader.as_ref() != Some(&req.leader_id) || prev_term != req.term;
 
-            guard.online_nodes.insert(req.leader_id.clone());
             if let Some(addr) = leader_addr.clone() {
                 guard
                     .peers_by_addr
@@ -976,11 +968,6 @@ impl LeadershipController {
             for p in req.known_peers {
                 if p.node_id == self.self_node.node_id || p.node_id == req.leader_id {
                     continue;
-                }
-                if p.online {
-                    guard.online_nodes.insert(p.node_id.clone());
-                } else {
-                    guard.online_nodes.remove(&p.node_id);
                 }
                 if !p.advertise_addr.is_empty() {
                     let norm = normalize_addr(&p.advertise_addr);
@@ -1121,7 +1108,6 @@ impl LeadershipController {
             .peers_by_id
             .get(&ack.follower_id)
             .is_some_and(|p| p.online);
-        guard.online_nodes.insert(ack.follower_id.clone());
         guard
             .peers_by_addr
             .insert(addr.clone(), ack.follower_id.clone());
@@ -1176,7 +1162,6 @@ impl LeadershipController {
             }
             guard.peers_by_addr.insert(addr.clone(), req.node_id.clone());
         }
-        guard.online_nodes.insert(req.node_id.clone());
         let role_str = if req.platform.is_sandbox() {
             "sandbox".to_string()
         } else {
@@ -1234,7 +1219,6 @@ impl LeadershipController {
         let mut guard = self.state.write().expect("leadership lock");
         let norm = normalize_addr(peer_addr);
         let node_id = guard.peers_by_addr.get(&norm).cloned()?;
-        guard.online_nodes.remove(&node_id);
         let entry = guard.peers_by_id.get_mut(&node_id)?;
         if entry.online {
             entry.online = false;
@@ -1249,7 +1233,6 @@ impl LeadershipController {
             return None;
         }
         let mut guard = self.state.write().expect("leadership lock");
-        guard.online_nodes.remove(node_id);
         let entry = guard.peers_by_id.get_mut(node_id)?;
         if entry.online {
             entry.online = false;
@@ -1295,15 +1278,22 @@ impl LeadershipController {
             };
         }
         let guard = self.state.read().expect("leadership lock");
-        let resolved_node = guard
+        let matched = guard
             .peers_by_id
             .values()
             .find(|p| {
                 p.node_id.as_str() == wid.as_str() || p.label.eq_ignore_ascii_case(wid.as_str())
-            })
+            });
+        let resolved_node = matched
             .map(|p| p.node_id.clone())
             .unwrap_or_else(|| NodeId::new(wid.as_str()));
-        if guard.online_nodes.contains(&resolved_node) {
+        let is_online = resolved_node == self.self_node.node_id
+            || matched.is_some_and(|p| p.online)
+            || guard
+                .peers_by_id
+                .get(&resolved_node)
+                .is_some_and(|p| p.online);
+        if is_online {
             WorkspaceHostStatus::Online {
                 host_id: resolved_node,
             }

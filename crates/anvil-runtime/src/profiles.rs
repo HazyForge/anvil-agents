@@ -122,6 +122,13 @@ struct DiskRuntimeSnapshot {
     pub delta: Option<IncrementalSnapshotDelta>,
 }
 
+/// Lightweight header-only view used at startup so disk-backed snapshots never hold full
+/// `PeerRuntimeSnapshot` / `IncrementalSnapshotDelta` JSON payloads resident in RAM.
+#[derive(Debug, Clone, Deserialize)]
+struct DiskRuntimeSnapshotHeader {
+    pub meta: RuntimeSnapshotDto,
+}
+
 /// Verified materialized immutable snapshot returned by [`ProfileCatalogStore::load_snapshot`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredRuntimeSnapshot {
@@ -135,8 +142,11 @@ struct CatalogInner {
     profiles: Vec<RuntimeProfileDto>,
     /// In-memory cache/backing for profile checkpoints (authoritative when `data_dir` is `None`).
     profile_states: HashMap<String, PeerRuntimeSnapshot>,
-    /// In-memory cache/backing for immutable snapshots (full or incremental delta).
-    snapshots: HashMap<String, DiskRuntimeSnapshot>,
+    /// Lightweight snapshot metadata index kept resident in RAM.
+    snapshot_metas: HashMap<String, RuntimeSnapshotDto>,
+    /// Full snapshot payloads kept in RAM ONLY when `snapshots_dir` is `None` (in-memory tests);
+    /// disk-backed stores lazy-load snapshot payloads on demand from `<data_dir>/snapshots/<id>.json`.
+    in_memory_snapshots: HashMap<String, DiskRuntimeSnapshot>,
 }
 
 /// Thread-safe persistent (or in-memory) catalog for Anvil runtime Profiles and Snapshots.
@@ -156,7 +166,7 @@ impl ProfileCatalogStore {
 
         let mut active_profile_id = DEFAULT_PROFILE_ID.to_string();
         let mut profiles: Vec<RuntimeProfileDto> = Vec::new();
-        let mut snapshots: HashMap<String, DiskRuntimeSnapshot> = HashMap::new();
+        let mut snapshot_metas: HashMap<String, RuntimeSnapshotDto> = HashMap::new();
 
         if let Some(ref pdir) = profiles_dir {
             fs::create_dir_all(pdir)?;
@@ -180,16 +190,19 @@ impl ProfileCatalogStore {
                         continue;
                     }
                     let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    let Ok(raw) = fs::read_to_string(&path) else {
+                    let Ok(file) = fs::File::open(&path) else {
                         continue;
                     };
-                    let Ok(mut stored) = serde_json::from_str::<DiskRuntimeSnapshot>(&raw) else {
+                    let reader = std::io::BufReader::new(file);
+                    let Ok(mut header) =
+                        serde_json::from_reader::<_, DiskRuntimeSnapshotHeader>(reader)
+                    else {
                         continue;
                     };
-                    if stored.meta.size_bytes == 0 {
-                        stored.meta.size_bytes = size_bytes;
+                    if header.meta.size_bytes == 0 {
+                        header.meta.size_bytes = size_bytes;
                     }
-                    snapshots.insert(stored.meta.id.clone(), stored);
+                    snapshot_metas.insert(header.meta.id.clone(), header.meta);
                 }
             }
         }
@@ -231,7 +244,8 @@ impl ProfileCatalogStore {
                 active_profile_id,
                 profiles,
                 profile_states: HashMap::new(),
-                snapshots,
+                snapshot_metas,
+                in_memory_snapshots: HashMap::new(),
             }),
         };
         store.persist_index_locked_outer()?;
@@ -294,7 +308,7 @@ impl ProfileCatalogStore {
             .unwrap_or_else(|| DEFAULT_PROFILE_NAME.to_string());
 
         let mut snapshots: Vec<RuntimeSnapshotDto> =
-            g.snapshots.values().map(|s| s.meta.clone()).collect();
+            g.snapshot_metas.values().cloned().collect();
         snapshots.sort_by(|a, b| {
             b.captured_at
                 .cmp(&a.captured_at)
@@ -592,11 +606,11 @@ impl ProfileCatalogStore {
                 Some(ref raw_id) if !raw_id.trim().is_empty() => Some(validate_slug(raw_id)?),
                 _ => {
                     let g = self.inner.lock().expect("profile catalog lock");
-                    g.snapshots
+                    g.snapshot_metas
                         .values()
-                        .filter(|s| s.meta.source_profile_id == source_profile_id)
-                        .max_by_key(|s| s.meta.captured_at)
-                        .map(|s| s.meta.id.clone())
+                        .filter(|m| m.source_profile_id == source_profile_id)
+                        .max_by_key(|m| m.captured_at)
+                        .map(|m| m.id.clone())
                 }
             };
             if let Some(base_id) = candidate_base_id
@@ -608,7 +622,7 @@ impl ProfileCatalogStore {
         }
 
         let mut g = self.inner.lock().expect("profile catalog lock");
-        let existing_ids: HashSet<&str> = g.snapshots.keys().map(String::as_str).collect();
+        let existing_ids: HashSet<&str> = g.snapshot_metas.keys().map(String::as_str).collect();
         let base_slug = sanitize_slug(&display_name, "snap");
         let id = deduplicate_slug(&base_slug, &existing_ids);
 
@@ -644,7 +658,10 @@ impl ProfileCatalogStore {
         };
         stored.meta.size_bytes = size_bytes;
         let meta = stored.meta.clone();
-        g.snapshots.insert(id, stored);
+        g.snapshot_metas.insert(id.clone(), meta.clone());
+        if self.snapshots_dir.is_none() {
+            g.in_memory_snapshots.insert(id, stored);
+        }
         Ok(meta)
     }
 
@@ -670,7 +687,7 @@ impl ProfileCatalogStore {
             }
         }
         let g = self.inner.lock().expect("profile catalog lock");
-        g.snapshots
+        g.in_memory_snapshots
             .get(&valid_id)
             .cloned()
             .ok_or_else(|| RuntimeError::NotFound(format!("snapshot '{valid_id}' not found")))
@@ -723,19 +740,20 @@ impl ProfileCatalogStore {
         tags: Option<Vec<String>>,
     ) -> Result<RuntimeSnapshotDto> {
         let valid_id = validate_slug(snapshot_id)?;
-        let mut g = self.inner.lock().expect("profile catalog lock");
-        let Some(stored) = g.snapshots.get_mut(&valid_id) else {
-            return Err(RuntimeError::NotFound(format!(
-                "snapshot '{valid_id}' not found"
-            )));
-        };
-        if let Some(raw_name) = name {
-            let trimmed = raw_name.trim().to_string();
-            if trimmed.is_empty() {
-                return Err(RuntimeError::InvalidArgument(
-                    "snapshot name must not be empty".to_string(),
-                ));
+        let validated_name = match name {
+            Some(raw_name) => {
+                let trimmed = raw_name.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(RuntimeError::InvalidArgument(
+                        "snapshot name must not be empty".to_string(),
+                    ));
+                }
+                Some(trimmed)
             }
+            None => None,
+        };
+        let mut stored = self.load_disk_snapshot(&valid_id)?;
+        if let Some(trimmed) = validated_name {
             stored.meta.name = trimmed;
         }
         if let Some(desc) = description {
@@ -745,10 +763,16 @@ impl ProfileCatalogStore {
             stored.meta.tags = normalize_tags(t);
         }
         if let Some(ref dir) = self.snapshots_dir {
-            let size = write_json_atomic(&dir.join(format!("{valid_id}.json")), stored)?;
+            let size = write_json_atomic(&dir.join(format!("{valid_id}.json")), &stored)?;
             stored.meta.size_bytes = size;
         }
-        Ok(stored.meta.clone())
+        let updated_meta = stored.meta.clone();
+        let mut g = self.inner.lock().expect("profile catalog lock");
+        g.snapshot_metas.insert(valid_id.clone(), updated_meta.clone());
+        if self.snapshots_dir.is_none() {
+            g.in_memory_snapshots.insert(valid_id, stored);
+        }
+        Ok(updated_meta)
     }
 
     /// Permanently delete a saved snapshot, first promoting any direct incremental child snapshots
@@ -757,10 +781,10 @@ impl ProfileCatalogStore {
         let valid_id = validate_slug(snapshot_id)?;
         let dependent_children: Vec<String> = {
             let g = self.inner.lock().expect("profile catalog lock");
-            g.snapshots
+            g.snapshot_metas
                 .values()
-                .filter(|s| s.meta.parent_snapshot_id.as_deref() == Some(valid_id.as_str()))
-                .map(|s| s.meta.id.clone())
+                .filter(|m| m.parent_snapshot_id.as_deref() == Some(valid_id.as_str()))
+                .map(|m| m.id.clone())
                 .collect()
         };
         for child_id in dependent_children {
@@ -777,11 +801,16 @@ impl ProfileCatalogStore {
                 promoted.meta.size_bytes = size;
             }
             let mut g = self.inner.lock().expect("profile catalog lock");
-            g.snapshots.insert(child_id, promoted);
+            g.snapshot_metas
+                .insert(child_id.clone(), promoted.meta.clone());
+            if self.snapshots_dir.is_none() {
+                g.in_memory_snapshots.insert(child_id, promoted);
+            }
         }
 
         let mut g = self.inner.lock().expect("profile catalog lock");
-        let removed = g.snapshots.remove(&valid_id).is_some();
+        let removed = g.snapshot_metas.remove(&valid_id).is_some();
+        g.in_memory_snapshots.remove(&valid_id);
         if let Some(ref dir) = self.snapshots_dir {
             let path = dir.join(format!("{valid_id}.json"));
             if path.exists() {

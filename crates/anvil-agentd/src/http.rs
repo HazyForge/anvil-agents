@@ -446,45 +446,82 @@ struct UpdateScopesHttpBody {
     scopes: Vec<AuthScope>,
 }
 
+fn wire_error_to_http_status(code: &WireErrorCode) -> StatusCode {
+    match code {
+        WireErrorCode::Unauthorized => StatusCode::FORBIDDEN,
+        WireErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+        WireErrorCode::NotFound => StatusCode::NOT_FOUND,
+        WireErrorCode::Conflict => StatusCode::CONFLICT,
+        WireErrorCode::NotLeader | WireErrorCode::HostOffline => StatusCode::SERVICE_UNAVAILABLE,
+        WireErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn dispatch_http_rpc(
+    state: &Arc<HttpState>,
+    remote: SocketAddr,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+    req_id: &str,
+    request: ClientRequest,
+    map_payload: impl FnOnce(ClientResponsePayload) -> Option<Value>,
+) -> (StatusCode, Json<Value>) {
+    let auth = match authorize_client(state, remote, headers, query_token) {
+        Ok(c) => c,
+        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+    };
+    let frame = ClientRequestFrame {
+        request_id: req_id.to_string(),
+        idempotency_key: None,
+        request,
+    };
+    match state
+        .mesh
+        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .await
+    {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(payload),
+            ..
+        } => match map_payload(payload) {
+            Some(val) => (StatusCode::OK, Json(val)),
+            None => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("unexpected {req_id} response") })),
+            ),
+        },
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => (
+            wire_error_to_http_status(&err.code),
+            Json(json!({ "error": err.message })),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("unexpected {req_id} response") })),
+        ),
+    }
+}
+
 async fn list_devices_http(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(c) => c,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-list-devices".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::ListDevices,
-    };
-    let resp = state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await;
-    match resp {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::Devices { devices }),
-            ..
-        } => (StatusCode::OK, Json(json!({ "devices": devices }))),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (
-            if err.code == WireErrorCode::Unauthorized {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            },
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected list_devices response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-list-devices",
+        ClientRequest::ListDevices,
+        |p| match p {
+            ClientResponsePayload::Devices { devices } => Some(json!({ "devices": devices })),
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn create_pairing_code_http(
@@ -493,48 +530,26 @@ async fn create_pairing_code_http(
     headers: HeaderMap,
     Json(body): Json<CreatePairingCodeHttpBody>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(c) => c,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-create-pair-code".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::CreatePairingCode {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-create-pair-code",
+        ClientRequest::CreatePairingCode {
             label: body.label,
             surface: body.surface,
             ttl_secs: body.ttl_secs,
             scopes: body.scopes,
         },
-    };
-    let resp = state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await;
-    match resp {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::PairingCode(code)),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(code).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (
-            if err.code == WireErrorCode::Unauthorized {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::BAD_REQUEST
-            },
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected create_pairing_code response" })),
-        ),
-    }
+        |p| match p {
+            ClientResponsePayload::PairingCode(code) => {
+                Some(serde_json::to_value(code).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn update_device_scopes_http(
@@ -544,43 +559,22 @@ async fn update_device_scopes_http(
     Path(device_id): Path<String>,
     Json(body): Json<UpdateScopesHttpBody>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(c) => c,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-update-device-scopes".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::UpdateDeviceScopes {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-update-device-scopes",
+        ClientRequest::UpdateDeviceScopes {
             device_id,
             scopes: body.scopes,
         },
-    };
-    let resp = state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await;
-    match resp {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::Device(device)),
-            ..
-        } => (StatusCode::OK, Json(json!({ "device": device }))),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (
-            match err.code {
-                WireErrorCode::Unauthorized => StatusCode::FORBIDDEN,
-                WireErrorCode::NotFound => StatusCode::NOT_FOUND,
-                _ => StatusCode::BAD_REQUEST,
-            },
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected update_device_scopes response" })),
-        ),
-    }
+        |p| match p {
+            ClientResponsePayload::Device(device) => Some(json!({ "device": device })),
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn revoke_device_http(
@@ -589,40 +583,19 @@ async fn revoke_device_http(
     headers: HeaderMap,
     Path(device_id): Path<String>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(c) => c,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-revoke-device".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::RevokeDevice { device_id },
-    };
-    let resp = state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await;
-    match resp {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::Ack { message }),
-            ..
-        } => (StatusCode::OK, Json(json!({ "ok": true, "message": message }))),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (
-            match err.code {
-                WireErrorCode::Unauthorized => StatusCode::FORBIDDEN,
-                WireErrorCode::NotFound => StatusCode::NOT_FOUND,
-                _ => StatusCode::BAD_REQUEST,
-            },
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected revoke_device response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-revoke-device",
+        ClientRequest::RevokeDevice { device_id },
+        |p| match p {
+            ClientResponsePayload::Ack { message } => Some(json!({ "ok": true, "message": message })),
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn list_active_sessions_http(
@@ -630,40 +603,21 @@ async fn list_active_sessions_http(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(c) => c,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-list-sessions".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::ListActiveSessions,
-    };
-    let resp = state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await;
-    match resp {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::ActiveSessions { sessions }),
-            ..
-        } => (StatusCode::OK, Json(json!({ "sessions": sessions }))),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (
-            if err.code == WireErrorCode::Unauthorized {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            },
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected list_sessions response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-list-sessions",
+        ClientRequest::ListActiveSessions,
+        |p| match p {
+            ClientResponsePayload::ActiveSessions { sessions } => {
+                Some(json!({ "sessions": sessions }))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn disconnect_session_http(
@@ -672,40 +626,19 @@ async fn disconnect_session_http(
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(c) => c,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-disconnect-session".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::DisconnectSession { session_id },
-    };
-    let resp = state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await;
-    match resp {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::Ack { message }),
-            ..
-        } => (StatusCode::OK, Json(json!({ "ok": true, "message": message }))),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (
-            match err.code {
-                WireErrorCode::Unauthorized => StatusCode::FORBIDDEN,
-                WireErrorCode::NotFound => StatusCode::NOT_FOUND,
-                _ => StatusCode::BAD_REQUEST,
-            },
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected disconnect_session response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-disconnect-session",
+        ClientRequest::DisconnectSession { session_id },
+        |p| match p {
+            ClientResponsePayload::Ack { message } => Some(json!({ "ok": true, "message": message })),
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn cluster_status(
@@ -777,25 +710,26 @@ async fn chat_timeline(
     headers: HeaderMap,
     Query(q): Query<TimelineQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, None) {
-        return (code, Json(json!({ "error": "unauthorized" })));
-    }
-    let dest = q.destination.as_deref().unwrap_or("local_chat");
-    match state
-        .mesh
-        .runtime()
-        .store()
-        .chat_timeline(dest, q.before_seq, q.after_seq, q.limit)
-    {
-        Ok(page) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(page).unwrap_or_else(|_| json!({}))),
-        ),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-chat-timeline",
+        ClientRequest::GetChatTimeline {
+            destination: Some(q.destination.unwrap_or_else(|| "local_chat".to_string())),
+            before_seq: q.before_seq,
+            after_seq: q.after_seq,
+            limit: q.limit,
+        },
+        |p| match p {
+            ClientResponsePayload::ChatTimeline(page) => {
+                Some(serde_json::to_value(page).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -810,21 +744,21 @@ async fn chat_pending(
     headers: HeaderMap,
     Query(q): Query<PendingQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, None) {
-        return (code, Json(json!({ "error": "unauthorized" })));
-    }
-    match state
-        .mesh
-        .runtime()
-        .store()
-        .list_pending_replies(q.destination.as_deref())
-    {
-        Ok(items) => (StatusCode::OK, Json(json!({ "items": items }))),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-chat-pending",
+        ClientRequest::GetPendingReplies {
+            destination: q.destination,
+        },
+        |p| match p {
+            ClientResponsePayload::PendingReplies { items } => Some(json!({ "items": items })),
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -841,21 +775,24 @@ async fn list_question_prompts(
     headers: HeaderMap,
     Query(q): Query<QuestionPromptsQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, None) {
-        return (code, Json(json!({ "error": "unauthorized" })));
-    }
-    match state
-        .mesh
-        .runtime()
-        .store()
-        .list_question_prompts(q.destination.as_deref(), q.include_resolved)
-    {
-        Ok(prompts) => (StatusCode::OK, Json(json!({ "prompts": prompts }))),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-list-question-prompts",
+        ClientRequest::ListQuestionPrompts {
+            destination: q.destination,
+            include_resolved: q.include_resolved,
+        },
+        |p| match p {
+            ClientResponsePayload::QuestionPrompts { prompts } => {
+                Some(json!({ "prompts": prompts }))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -872,45 +809,23 @@ async fn answer_question_http(
     Path(prompt_id): Path<String>,
     Json(body): Json<AnswerQuestionBody>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-answer-question".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::AnswerQuestion {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-answer-question",
+        ClientRequest::AnswerQuestion {
             prompt_id,
             answers: body.answers,
             destination: body.destination,
         },
-    };
-    let resp = state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await;
-    match resp {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::QuestionPrompt(prompt)),
-            ..
-        } => (StatusCode::OK, Json(json!({ "prompt": prompt }))),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => {
-            let status = match err.code {
-                WireErrorCode::NotFound => StatusCode::NOT_FOUND,
-                WireErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
-                WireErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, Json(json!({ "error": err.message })))
-        }
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected answer_question response" })),
-        ),
-    }
+        |p| match p {
+            ClientResponsePayload::QuestionPrompt(prompt) => Some(json!({ "prompt": prompt })),
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -926,44 +841,22 @@ async fn dismiss_question_http(
     Path(prompt_id): Path<String>,
     body: Option<Json<DismissQuestionBody>>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-dismiss-question".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::DismissQuestion {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-dismiss-question",
+        ClientRequest::DismissQuestion {
             prompt_id,
             reason: body.and_then(|b| b.0.reason),
         },
-    };
-    let resp = state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await;
-    match resp {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::QuestionPrompt(prompt)),
-            ..
-        } => (StatusCode::OK, Json(json!({ "prompt": prompt }))),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => {
-            let status = match err.code {
-                WireErrorCode::NotFound => StatusCode::NOT_FOUND,
-                WireErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
-                WireErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, Json(json!({ "error": err.message })))
-        }
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected dismiss_question response" })),
-        ),
-    }
+        |p| match p {
+            ClientResponsePayload::QuestionPrompt(prompt) => Some(json!({ "prompt": prompt })),
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -978,38 +871,21 @@ async fn list_chats(
     headers: HeaderMap,
     Query(q): Query<ListChatsQuery>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-list-chats".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::ListChats {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-list-chats",
+        ClientRequest::ListChats {
             limit: q.limit.unwrap_or(40).clamp(1, 200),
         },
-    };
-    let resp = state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await;
-    match resp {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::Chats { chats }),
-            ..
-        } => (StatusCode::OK, Json(json!({ "chats": chats }))),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected list_chats response" })),
-        ),
-    }
+        |p| match p {
+            ClientResponsePayload::Chats { chats } => Some(json!({ "chats": chats })),
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1024,36 +900,19 @@ async fn create_chat(
     headers: HeaderMap,
     Json(body): Json<CreateChatBody>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-create-chat".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::CreateChat { title: body.title },
-    };
-    let resp = state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await;
-    match resp {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::ChatCreated(chat)),
-            ..
-        } => (StatusCode::OK, Json(json!({ "chat": chat }))),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected create_chat response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-create-chat",
+        ClientRequest::CreateChat { title: body.title },
+        |p| match p {
+            ClientResponsePayload::ChatCreated(chat) => Some(json!({ "chat": chat })),
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1074,41 +933,26 @@ async fn search_chat_archive(
     headers: HeaderMap,
     Query(q): Query<SearchChatsQuery>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-search-chats".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::SearchChatArchive {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-search-chats",
+        ClientRequest::SearchChatArchive {
             query: q.q,
             destination: q.destination,
             exclude_destination: q.exclude_destination,
             limit: q.limit.unwrap_or(12).clamp(1, 50),
         },
-    };
-    let resp = state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await;
-    match resp {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::ChatArchiveSearch { query, hits }),
-            ..
-        } => (StatusCode::OK, Json(json!({ "query": query, "hits": hits }))),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected search_chat_archive response" })),
-        ),
-    }
+        |p| match p {
+            ClientResponsePayload::ChatArchiveSearch { query, hits } => {
+                Some(json!({ "query": query, "hits": hits }))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn list_profiles(
@@ -1116,39 +960,21 @@ async fn list_profiles(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-list-profiles".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::ListProfiles,
-    };
-    let resp = state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await;
-    match resp {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::ProfileCatalog(catalog)),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(catalog).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected list_profiles response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-list-profiles",
+        ClientRequest::ListProfiles,
+        |p| match p {
+            ClientResponsePayload::ProfileCatalog(catalog) => {
+                Some(serde_json::to_value(catalog).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn list_projects(
@@ -1156,16 +982,19 @@ async fn list_projects(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, None) {
-        return (code, Json(json!({ "error": "unauthorized" })));
-    }
-    match state.mesh.runtime().list_project_overviews().await {
-        Ok(projects) => (StatusCode::OK, Json(json!({ "projects": projects }))),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-list-projects",
+        ClientRequest::ListProjects,
+        |p| match p {
+            ClientResponsePayload::Projects { projects } => Some(json!({ "projects": projects })),
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1881,46 +1710,11 @@ async fn call_browser_rpc_for_client(
     token: Option<&str>,
     request: ClientRequest,
 ) -> (StatusCode, Json<Value>) {
-    let auth = match authorize_client(state, remote, headers, token) {
-        Ok(c) => c,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: format!("http-brw-{}", uuid::Uuid::new_v4().simple()),
-        idempotency_key: None,
-        request,
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(payload),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(payload).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            ok: false,
-            error: Some(err),
-            ..
-        } => {
-            let status = match err.code {
-                WireErrorCode::NotFound => StatusCode::NOT_FOUND,
-                WireErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
-                WireErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, Json(json!({ "error": err.message })))
-        }
-        other => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("unexpected response: {other:?}") })),
-        ),
-    }
+    let req_id = format!("http-brw-{}", uuid::Uuid::new_v4().simple());
+    dispatch_http_rpc(state, remote, headers, token, &req_id, request, |payload| {
+        Some(serde_json::to_value(payload).unwrap_or_else(|_| json!({})))
+    })
+    .await
 }
 
 async fn list_browser_handoffs(
@@ -2675,37 +2469,22 @@ async fn get_cluster_doctor(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<TokenOnlyQuery>,
-) -> Result<Json<anvil_protocol::ClusterDoctorReport>, (StatusCode, Json<serde_json::Value>)> {
-    let auth = authorize_client(&state, remote, &headers, q.token.as_deref())
-        .map_err(|code| (code, Json(json!({ "error": "unauthorized" }))))?;
-    let frame = ClientRequestFrame {
-        request_id: "http-cluster-doctor".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::GetClusterDoctor,
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::ClusterDoctor(report)),
-            ..
-        } => Ok(Json(report)),
-        DaemonWireFrame::Response { error: Some(err), .. } => {
-            let status = if err.code == WireErrorCode::NotLeader {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            Err((status, Json(json!({ "error": err.message }))))
-        }
-        _ => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected cluster doctor response" })),
-        )),
-    }
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-cluster-doctor",
+        ClientRequest::GetClusterDoctor,
+        |p| match p {
+            ClientResponsePayload::ClusterDoctor(report) => {
+                Some(serde_json::to_value(report).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2722,18 +2501,21 @@ async fn inspect_quotas(
     headers: HeaderMap,
     Query(q): Query<QuotasQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        return (code, Json(json!({ "error": "unauthorized" })));
-    }
-    let snap = state
-        .mesh
-        .runtime()
-        .inspect_subscription_quotas(q.refresh)
-        .await;
-    (
-        StatusCode::OK,
-        Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))),
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-inspect-quotas",
+        ClientRequest::InspectSubscriptionQuotas { refresh: q.refresh },
+        |p| match p {
+            ClientResponsePayload::SubscriptionQuotas(snap) => {
+                Some(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
     )
+    .await
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2750,18 +2532,23 @@ async fn inspect_resources(
     headers: HeaderMap,
     Query(q): Query<ResourcesQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        return (code, Json(json!({ "error": "unauthorized" })));
-    }
-    let snap = state
-        .mesh
-        .runtime()
-        .inspect_node_resources(q.node.as_deref())
-        .await;
-    (
-        StatusCode::OK,
-        Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))),
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-inspect-resources",
+        ClientRequest::InspectNodeResources {
+            target_node: q.node,
+        },
+        |p| match p {
+            ClientResponsePayload::NodeResources(snap) => {
+                Some(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
     )
+    .await
 }
 
 async fn peer_telemetry(
@@ -2793,41 +2580,23 @@ async fn get_goals_overview(
     headers: HeaderMap,
     Query(q): Query<DaysQuery>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-goals-overview".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::GetGoalDirectorOverview {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-goals-overview",
+        ClientRequest::GetGoalDirectorOverview {
             days: q.days.unwrap_or(7),
         },
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::GoalDirectorOverview(ov)),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(ov).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected goals overview response" })),
-        ),
-    }
+        |p| match p {
+            ClientResponsePayload::GoalDirectorOverview(ov) => {
+                Some(serde_json::to_value(ov).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn upsert_goal_http(
@@ -2837,36 +2606,21 @@ async fn upsert_goal_http(
     Query(q): Query<DaysQuery>,
     Json(goal): Json<anvil_protocol::GlobalGoalDto>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-upsert-goal".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::UpsertGlobalGoal { goal },
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::GlobalGoal { goal }),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(goal).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected upsert_goal response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-upsert-goal",
+        ClientRequest::UpsertGlobalGoal { goal },
+        |p| match p {
+            ClientResponsePayload::GlobalGoal { goal } => {
+                Some(serde_json::to_value(goal).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn update_goal_config_http(
@@ -2876,36 +2630,21 @@ async fn update_goal_config_http(
     Query(q): Query<DaysQuery>,
     Json(cfg): Json<anvil_protocol::GoalDirectorConfigDto>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-update-goal-config".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::UpdateGoalDirectorConfig { config: cfg },
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::GoalDirectorConfig(saved)),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(saved).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected goal config response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-update-goal-config",
+        ClientRequest::UpdateGoalDirectorConfig { config: cfg },
+        |p| match p {
+            ClientResponsePayload::GoalDirectorConfig(saved) => {
+                Some(serde_json::to_value(saved).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn get_model_expertise_kb_http(
@@ -2914,36 +2653,21 @@ async fn get_model_expertise_kb_http(
     headers: HeaderMap,
     Query(q): Query<DaysQuery>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-get-model-kb".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::GetModelExpertiseKb,
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::ModelExpertiseKb(kb)),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(kb).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected model expertise KB response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-get-model-kb",
+        ClientRequest::GetModelExpertiseKb,
+        |p| match p {
+            ClientResponsePayload::ModelExpertiseKb(kb) => {
+                Some(serde_json::to_value(kb).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn update_model_expertise_kb_http(
@@ -2953,36 +2677,21 @@ async fn update_model_expertise_kb_http(
     Query(q): Query<DaysQuery>,
     Json(kb): Json<anvil_protocol::ModelExpertiseKbDto>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-update-model-kb".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::UpdateModelExpertiseKb { kb },
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::ModelExpertiseKb(saved)),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(saved).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected update model expertise KB response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-update-model-kb",
+        ClientRequest::UpdateModelExpertiseKb { kb },
+        |p| match p {
+            ClientResponsePayload::ModelExpertiseKb(saved) => {
+                Some(serde_json::to_value(saved).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -3000,39 +2709,22 @@ async fn trigger_goal_sweep_http(
     Query(q): Query<DaysQuery>,
     Json(body): Json<SweepBody>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-goal-sweep".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::TriggerGoalDirectorSweep {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-goal-sweep",
+        ClientRequest::TriggerGoalDirectorSweep {
             reason: body.reason,
             force: body.force,
         },
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::Json(v)),
-            ..
-        } => (StatusCode::OK, Json(v)),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected goal sweep response" })),
-        ),
-    }
+        |p| match p {
+            ClientResponsePayload::Json(v) => Some(v),
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -3049,39 +2741,24 @@ async fn veto_goal_dispatch_http(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(body): Json<VetoBody>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-veto-goal-dispatch".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::VetoGoalDispatch {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-veto-goal-dispatch",
+        ClientRequest::VetoGoalDispatch {
             dispatch_id: id,
             reason: body.reason,
         },
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::GoalDispatch(d)),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(d).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected veto response" })),
-        ),
-    }
+        |p| match p {
+            ClientResponsePayload::GoalDispatch(d) => {
+                Some(serde_json::to_value(d).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn execute_goal_dispatch_http(
@@ -3091,36 +2768,21 @@ async fn execute_goal_dispatch_http(
     Query(q): Query<DaysQuery>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-run-goal-dispatch".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::ExecuteGoalDispatchNow { dispatch_id: id },
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::GoalDispatch(d)),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(d).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected run-now response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-run-goal-dispatch",
+        ClientRequest::ExecuteGoalDispatchNow { dispatch_id: id },
+        |p| match p {
+            ClientResponsePayload::GoalDispatch(d) => {
+                Some(serde_json::to_value(d).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn get_daily_usage_http(
@@ -3129,18 +2791,23 @@ async fn get_daily_usage_http(
     headers: HeaderMap,
     Query(q): Query<DaysQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        return (code, Json(json!({ "error": "unauthorized" })));
-    }
-    let analytics = state
-        .mesh
-        .runtime()
-        .daily_usage_analytics(q.days.unwrap_or(7), None)
-        .await;
-    (
-        StatusCode::OK,
-        Json(serde_json::to_value(analytics).unwrap_or_else(|_| json!({}))),
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-daily-usage",
+        ClientRequest::GetDailyUsageAnalytics {
+            days: q.days.unwrap_or(7),
+        },
+        |p| match p {
+            ClientResponsePayload::DailyUsageAnalytics(analytics) => {
+                Some(serde_json::to_value(analytics).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
     )
+    .await
 }
 
 async fn get_cluster_update_status_http(
@@ -3149,36 +2816,21 @@ async fn get_cluster_update_status_http(
     headers: HeaderMap,
     Query(q): Query<TokenOnlyQuery>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-cluster-update-status".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::GetClusterUpdateStatus,
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::ClusterUpdateStatus(status)),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(status).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected cluster update status response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-cluster-update-status",
+        ClientRequest::GetClusterUpdateStatus,
+        |p| match p {
+            ClientResponsePayload::ClusterUpdateStatus(status) => {
+                Some(serde_json::to_value(status).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn update_cluster_update_policy_http(
@@ -3188,36 +2840,21 @@ async fn update_cluster_update_policy_http(
     Query(q): Query<TokenOnlyQuery>,
     Json(patch): Json<ClusterUpdatePolicyPatch>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-cluster-update-policy".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::UpdateClusterUpdatePolicy { patch },
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::ClusterUpdatePolicy(policy)),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(policy).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected cluster update policy response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-cluster-update-policy",
+        ClientRequest::UpdateClusterUpdatePolicy { patch },
+        |p| match p {
+            ClientResponsePayload::ClusterUpdatePolicy(policy) => {
+                Some(serde_json::to_value(policy).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn trigger_cluster_update_rollout_http(
@@ -3227,36 +2864,21 @@ async fn trigger_cluster_update_rollout_http(
     Query(q): Query<TokenOnlyQuery>,
     Json(request): Json<ClusterUpdateRolloutRequest>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-cluster-update-rollout".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::TriggerClusterUpdateRollout { request },
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::ClusterUpdateRollout(res)),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected cluster update rollout response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-cluster-update-rollout",
+        ClientRequest::TriggerClusterUpdateRollout { request },
+        |p| match p {
+            ClientResponsePayload::ClusterUpdateRollout(res) => {
+                Some(serde_json::to_value(res).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn rollback_peer_update_http(
@@ -3266,36 +2888,21 @@ async fn rollback_peer_update_http(
     Query(q): Query<TokenOnlyQuery>,
     Json(request): Json<ClusterUpdateRollbackRequest>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, q.token.as_deref()) {
-        Ok(level) => level,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
-    };
-    let frame = ClientRequestFrame {
-        request_id: "http-cluster-update-rollback".to_string(),
-        idempotency_key: None,
-        request: ClientRequest::RollbackPeerUpdate { request },
-    };
-    match state
-        .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
-        .await
-    {
-        DaemonWireFrame::Response {
-            ok: true,
-            payload: Some(ClientResponsePayload::ClusterUpdateRollback(res)),
-            ..
-        } => (
-            StatusCode::OK,
-            Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
-        ),
-        DaemonWireFrame::Response {
-            error: Some(err), ..
-        } => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "unexpected cluster update rollback response" })),
-        ),
-    }
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        q.token.as_deref(),
+        "http-cluster-update-rollback",
+        ClientRequest::RollbackPeerUpdate { request },
+        |p| match p {
+            ClientResponsePayload::ClusterUpdateRollback(res) => {
+                Some(serde_json::to_value(res).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn peer_update_manifest(

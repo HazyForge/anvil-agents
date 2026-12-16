@@ -275,6 +275,8 @@ pub struct AnvilRuntime {
     host_status_cache: Arc<Mutex<HashMap<ProjectId, WorkspaceHostStatus>>>,
     stack_drained_watermarks: Arc<Mutex<HashMap<(ProjectId, String), String>>>,
     timer_last_fired: Arc<Mutex<HashMap<(ProjectId, String), std::time::Instant>>>,
+    /// Fast-path flag avoiding 1s SQLite scans across all projects when 0 Agent Hall profiles use legacy `AgentTrigger::Timer`.
+    has_timer_profiles: Arc<std::sync::atomic::AtomicBool>,
     in_flight_schedules: Arc<Mutex<HashSet<String>>>,
     chat_activity_cache: Arc<std::sync::RwLock<HashMap<String, PeerChatActivity>>>,
     quota_cache: Arc<tokio::sync::RwLock<Option<(std::time::Instant, SubscriptionQuotasSnapshot)>>>,
@@ -615,6 +617,7 @@ impl AnvilRuntime {
             host_status_cache: Arc::new(Mutex::new(HashMap::new())),
             stack_drained_watermarks: Arc::new(Mutex::new(HashMap::new())),
             timer_last_fired: Arc::new(Mutex::new(HashMap::new())),
+            has_timer_profiles: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             in_flight_schedules: Arc::new(Mutex::new(HashSet::new())),
             chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
@@ -1510,6 +1513,8 @@ impl AnvilRuntime {
         {
             self.stack_drained_watermarks.lock().await.clear();
             self.timer_last_fired.lock().await.clear();
+            self.has_timer_profiles
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             self.in_flight_schedules.lock().await.clear();
             self.pending_builder_questions.lock().await.clear();
         }
@@ -2214,6 +2219,8 @@ impl AnvilRuntime {
 
         self.stack_drained_watermarks.lock().await.clear();
         self.timer_last_fired.lock().await.clear();
+        self.has_timer_profiles
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.in_flight_schedules.lock().await.clear();
         self.pending_builder_questions.lock().await.clear();
         self.set_state_epoch(target_epoch);
@@ -4043,6 +4050,12 @@ impl AnvilRuntime {
             .await
             .as_ref()
             .map(|(_, s)| s.clone())
+    }
+
+    /// Invalidate the cached cluster node resource snapshot whenever a builder starts, settles,
+    /// or transitions provider backoff so `GetClusterCapacityReport` reflects live transitions immediately.
+    pub(crate) async fn invalidate_resource_cache(&self) {
+        *self.resource_cache.write().await = None;
     }
 
     /// Return the current deterministic resource/quota threshold watcher config.
@@ -12004,6 +12017,10 @@ impl AnvilRuntime {
                 parsed.updated_at = Utc::now();
                 match self.registry().upsert_agent_profile(parsed).await {
                     Ok(saved) => {
+                        if saved.timer_trigger().is_some() {
+                            self.has_timer_profiles
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         if saved.backing_project_id.is_some() {
                             let _ = self
                                 .registry()
@@ -15868,6 +15885,16 @@ impl AnvilRuntime {
             tasks.push(tokio::spawn(async move {
                 let mut error_deduper = BuilderErrorDeduper::default();
                 while let Ok(ev) = worker_rx.recv().await {
+                    if matches!(
+                        ev,
+                        CanonicalThreadEvent::ThreadStarted { .. }
+                            | CanonicalThreadEvent::TurnStarted { .. }
+                            | CanonicalThreadEvent::ProviderBackoff { .. }
+                            | CanonicalThreadEvent::ProviderBackoffCleared { .. }
+                            | CanonicalThreadEvent::AgentSettled { .. }
+                    ) {
+                        rt.invalidate_resource_cache().await;
+                    }
                     match ev {
                         CanonicalThreadEvent::ThreadStarted {
                             project_id,
@@ -17325,9 +17352,17 @@ impl AnvilRuntime {
                     }
 
                     // Also support legacy `AgentTrigger::Timer { interval_secs }` profiles on Agent Hall.
+                    // Skip the per-second project/profile scan completely when no profile uses a Timer trigger.
+                    if !rt
+                        .has_timer_profiles
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        continue;
+                    }
                     let Ok(projects) = rt.registry().list_projects().await else {
                         continue;
                     };
+                    let mut saw_any_timer = false;
                     let now = std::time::Instant::now();
                     for proj in projects {
                         if proj.properties.builder_paused {
@@ -17340,6 +17375,7 @@ impl AnvilRuntime {
                             let Some((interval_secs, timer_prompt)) = profile.timer_trigger() else {
                                 continue;
                             };
+                            saw_any_timer = true;
                             let key = (proj.id.clone(), profile.id.clone());
                             let due = {
                                 let mut map = rt.timer_last_fired.lock().await;
@@ -17397,6 +17433,10 @@ impl AnvilRuntime {
                                 target_node: None,
                             });
                         }
+                    }
+                    if !saw_any_timer {
+                        rt.has_timer_profiles
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }));

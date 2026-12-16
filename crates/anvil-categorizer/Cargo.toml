@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 anvil-cli-runtime = { path = "../anvil-cli-runtime" }
 anvil-messages = { path = "../anvil-messages", default-features = false }
-anvil-projects = { path = "../anvil-projects", default-features = false }
+anvil-projects = { path = "../anvil-projects" }
 anvil-protocol = { path = "../anvil-protocol" }
 anvil-tools = { path = "../anvil-tools" }
 async-trait.workspace = true

@@ -50,6 +50,7 @@ pub const LEADER_ID_HEADER: &str = "x-anvil-leader-id";
 pub struct PeerMeshManager {
     runtime: AnvilRuntime,
     http: reqwest::Client,
+    long_http: reqwest::Client,
     cluster_token: Option<String>,
     heartbeat_interval: Duration,
     election_timeout: Duration,
@@ -80,9 +81,15 @@ impl PeerMeshManager {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let long_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| http.clone());
         Self {
             runtime,
             http,
+            long_http,
             cluster_token,
             heartbeat_interval,
             election_timeout,
@@ -444,21 +451,7 @@ impl PeerMeshManager {
         let primary_base = self
             .resolve_reachable_peer_addr(leader_id.as_deref(), leader_addr)
             .await;
-        let req_timeout = match &frame.request {
-            ClientRequest::RunOpsCode { request } => {
-                let secs = request
-                    .timeout_secs
-                    .unwrap_or(30)
-                    .saturating_add(15)
-                    .clamp(15, 620);
-                Some(Duration::from_secs(secs))
-            }
-            ClientRequest::GetClusterDoctor => Some(Duration::from_secs(25)),
-            ClientRequest::CaptureBrowserHandoffFrame { .. }
-            | ClientRequest::DispatchBrowserHandoffInput { .. }
-            | ClientRequest::RelayBrowserOAuthCallback { .. } => Some(Duration::from_secs(60)),
-            _ => None,
-        };
+        let req_timeout = crate::client::request_http_timeout(&frame.request);
         let payload = PeerForwardRequest {
             origin_peer: self.runtime.identity().node_id.clone(),
             frame,
@@ -1763,14 +1756,18 @@ impl PeerOpsPort for PeerMeshManager {
         }
 
         let url = format!("{}/v1/peer/browser/rpc", peer_base.trim_end_matches('/'));
-        let mut req = self
-            .http
-            .post(&url)
-            .timeout(Duration::from_secs(60))
-            .json(&request);
-        if let Some(tok) = &self.cluster_token {
-            req = req.header(CLUSTER_TOKEN_HEADER, tok);
-        }
+        let req = self
+            .with_cluster_token(
+                self.http
+                    .post(&url)
+                    .timeout(Duration::from_secs(60))
+                    .json(&request),
+            )
+            .header(
+                LEADER_TERM_HEADER,
+                self.runtime.leadership().current_term().to_string(),
+            )
+            .header(LEADER_ID_HEADER, self.runtime.identity().node_id.as_str());
         match req.send().await {
             Ok(resp) => {
                 if !resp.status().is_success() {
@@ -2214,12 +2211,37 @@ impl PeerMeshManager {
         }
     }
 
-    fn repo_http_client(&self) -> reqwest::Client {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(90))
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| self.http.clone())
+    async fn post_peer_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+        &self,
+        peer_addr: &str,
+        path: &str,
+        req: &Req,
+        leader_fenced: bool,
+    ) -> std::result::Result<Resp, WorkerError> {
+        let url = format!("{}{path}", peer_addr.trim_end_matches('/'));
+        let mut builder = self.with_cluster_token(self.long_http.post(&url).json(req));
+        if leader_fenced {
+            builder = builder
+                .header(
+                    LEADER_TERM_HEADER,
+                    self.runtime.leadership().current_term().to_string(),
+                )
+                .header(LEADER_ID_HEADER, self.runtime.identity().node_id.as_str());
+        }
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(WorkerError::Process(format!(
+                "POST {url} returned HTTP {status}: {text}"
+            )));
+        }
+        resp.json::<Resp>()
+            .await
+            .map_err(|e| WorkerError::Process(format!("decode {url} response failed: {e}")))
     }
 
     async fn fetch_remote_repo_state(
@@ -2227,23 +2249,8 @@ impl PeerMeshManager {
         peer_addr: &str,
         req: &PeerRepoStateRequest,
     ) -> std::result::Result<PeerRepoStateResponse, WorkerError> {
-        let client = self.repo_http_client();
-        let url = format!("{}/v1/peer/repo/state", peer_addr.trim_end_matches('/'));
-        let resp = self
-            .with_cluster_token(client.post(&url).json(req))
-            .send()
+        self.post_peer_json(peer_addr, "/v1/peer/repo/state", req, false)
             .await
-            .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(WorkerError::Process(format!(
-                "POST {url} returned HTTP {status}: {text}"
-            )));
-        }
-        resp.json::<PeerRepoStateResponse>()
-            .await
-            .map_err(|e| WorkerError::Process(format!("decode {url} response failed: {e}")))
     }
 
     async fn fetch_remote_repo_export(
@@ -2251,24 +2258,9 @@ impl PeerMeshManager {
         peer_addr: &str,
         req: &PeerRepoBundleExportRequest,
     ) -> std::result::Result<PeerRepoBundleExportResponse, WorkerError> {
-        let client = self.repo_http_client();
-        let url = format!("{}/v1/peer/repo/export", peer_addr.trim_end_matches('/'));
-        let resp = self
-            .with_cluster_token(client.post(&url).json(req))
-            .send()
-            .await
-            .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(WorkerError::Process(format!(
-                "POST {url} returned HTTP {status}: {text}"
-            )));
-        }
-        let body = resp
-            .json::<PeerRepoBundleExportResponse>()
-            .await
-            .map_err(|e| WorkerError::Process(format!("decode {url} response failed: {e}")))?;
+        let body: PeerRepoBundleExportResponse = self
+            .post_peer_json(peer_addr, "/v1/peer/repo/export", req, false)
+            .await?;
         if !body.ok {
             return Err(WorkerError::Process(
                 body.error
@@ -2283,29 +2275,9 @@ impl PeerMeshManager {
         peer_addr: &str,
         req: &PeerRepoBundleApplyRequest,
     ) -> std::result::Result<PeerRepoBundleApplyResponse, WorkerError> {
-        let client = self.repo_http_client();
-        let url = format!("{}/v1/peer/repo/apply", peer_addr.trim_end_matches('/'));
-        let resp = self
-            .with_cluster_token(client.post(&url).json(req))
-            .header(
-                LEADER_TERM_HEADER,
-                self.runtime.leadership().current_term().to_string(),
-            )
-            .header(LEADER_ID_HEADER, self.runtime.identity().node_id.as_str())
-            .send()
-            .await
-            .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(WorkerError::Process(format!(
-                "POST {url} returned HTTP {status}: {text}"
-            )));
-        }
-        let body = resp
-            .json::<PeerRepoBundleApplyResponse>()
-            .await
-            .map_err(|e| WorkerError::Process(format!("decode {url} response failed: {e}")))?;
+        let body: PeerRepoBundleApplyResponse = self
+            .post_peer_json(peer_addr, "/v1/peer/repo/apply", req, true)
+            .await?;
         if !body.ok {
             return Err(WorkerError::Process(
                 body.error
@@ -2320,24 +2292,9 @@ impl PeerMeshManager {
         peer_addr: &str,
         req: &PeerFsExportRequest,
     ) -> std::result::Result<PeerFsExportResponse, WorkerError> {
-        let client = self.repo_http_client();
-        let url = format!("{}/v1/peer/fs/export", peer_addr.trim_end_matches('/'));
-        let resp = self
-            .with_cluster_token(client.post(&url).json(req))
-            .send()
-            .await
-            .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(WorkerError::Process(format!(
-                "POST {url} returned HTTP {status}: {text}"
-            )));
-        }
-        let body = resp
-            .json::<PeerFsExportResponse>()
-            .await
-            .map_err(|e| WorkerError::Process(format!("decode {url} response failed: {e}")))?;
+        let body: PeerFsExportResponse = self
+            .post_peer_json(peer_addr, "/v1/peer/fs/export", req, false)
+            .await?;
         if !body.ok {
             return Err(WorkerError::Process(
                 body.error
@@ -2352,29 +2309,9 @@ impl PeerMeshManager {
         peer_addr: &str,
         req: &PeerFsApplyRequest,
     ) -> std::result::Result<PeerFsApplyResponse, WorkerError> {
-        let client = self.repo_http_client();
-        let url = format!("{}/v1/peer/fs/apply", peer_addr.trim_end_matches('/'));
-        let resp = self
-            .with_cluster_token(client.post(&url).json(req))
-            .header(
-                LEADER_TERM_HEADER,
-                self.runtime.leadership().current_term().to_string(),
-            )
-            .header(LEADER_ID_HEADER, self.runtime.identity().node_id.as_str())
-            .send()
-            .await
-            .map_err(|e| WorkerError::Process(format!("POST {url} failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(WorkerError::Process(format!(
-                "POST {url} returned HTTP {status}: {text}"
-            )));
-        }
-        let body = resp
-            .json::<PeerFsApplyResponse>()
-            .await
-            .map_err(|e| WorkerError::Process(format!("decode {url} response failed: {e}")))?;
+        let body: PeerFsApplyResponse = self
+            .post_peer_json(peer_addr, "/v1/peer/fs/apply", req, true)
+            .await?;
         if !body.ok {
             return Err(WorkerError::Process(
                 body.error
