@@ -19,7 +19,7 @@ use anvil_protocol::{
     PairingCodeDto, PendingReplyItem, PlacementDecisionRecordDto, ProviderPaceInsightDto,
     QuestionPromptDto, QuestionPromptStatus, SubscriptionQuotasSnapshot, SubscriptionTopic,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Timelike, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -2189,7 +2189,10 @@ impl DaemonStore {
                 return Ok(GoalDispatchClaimOutcome::ParentGoalInactive(dispatch));
             }
 
-            // Prevent duplicate concurrent in-flight dispatches for the same (goal_id, project_id).
+            // Prevent duplicate concurrent in-flight dispatches for the same execution track:
+            // - `pm_review_brief`: at most 1 per `(goal_id, project_id, dispatch_mode)` so a PM is never double-briefed.
+            // - `qa_pass` / `specialist_run`: deduplicate per `(goal_id, project_id, dispatch_mode, target_agent_profile_id)`
+            //   so `unlimited` projects like `world-economy` can run deep web research AND live globe QA simultaneously!
             let mut dup_stmt = tx
                 .prepare(
                     "SELECT dispatch_json FROM goal_dispatches
@@ -2203,7 +2206,19 @@ impl DaemonStore {
                 .map_err(sqlite_err)?
                 .filter_map(|r| r.ok())
                 .filter_map(|s| serde_json::from_str::<GoalDispatchDto>(&s).ok())
-                .filter(|d| d.project_id == dispatch.project_id)
+                .filter(|d| {
+                    if d.project_id != dispatch.project_id {
+                        return false;
+                    }
+                    if d.dispatch_mode != dispatch.dispatch_mode {
+                        return false;
+                    }
+                    if dispatch.dispatch_mode.is_direct_agent_pass() {
+                        d.target_agent_profile_id == dispatch.target_agent_profile_id
+                    } else {
+                        true
+                    }
+                })
                 .collect();
             drop(dup_stmt);
             if let Some(existing) = existing_in_flight.into_iter().next() {
@@ -2767,6 +2782,92 @@ impl DaemonStore {
 
     /// Build a complete [`DailyUsageAnalyticsDto`] using the active [`GoalDirectorConfigDto`]
     /// pacing mode (`reset_ratio_ramp` vs `steady_daily`), cram window, floor taper, and entropy ceiling.
+    /// Compute actual recent hourly quota burn % strictly from short-horizon `quota_usage_samples`
+    /// over the last `lookback_hours` (typically 3h) so closed-loop pacing reacts within minutes/hours
+    /// instead of waiting 7 days. Handles quota resets cleanly without inflating drops.
+    pub fn query_recent_window_burn_per_hour(
+        &self,
+        provider: &str,
+        window_id: &str,
+        lookback_hours: u64,
+        live_remaining_percent: f64,
+        live_resets_at: Option<&str>,
+    ) -> Result<Option<f64>> {
+        let now = Utc::now();
+        let cutoff = now - Duration::hours(lookback_hours.clamp(1, 24) as i64);
+        let cutoff_str = format_ts(&cutoff);
+        let rows: Vec<(String, f64, Option<String>)> = self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT sampled_at, remaining_percent, resets_at
+                     FROM quota_usage_samples
+                     WHERE provider = ?1 AND window_id = ?2 AND sampled_at >= ?3
+                     ORDER BY sampled_at ASC",
+                )
+                .map_err(sqlite_err)?;
+            let iter = stmt
+                .query_map(params![provider, window_id, cutoff_str], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in iter {
+                out.push(row.map_err(sqlite_err)?);
+            }
+            Ok(out)
+        })?;
+
+        let mut samples: Vec<(DateTime<Utc>, f64, Option<String>)> = rows
+            .into_iter()
+            .filter_map(|(ts_raw, rem, resets)| {
+                DateTime::parse_from_rfc3339(&ts_raw)
+                    .ok()
+                    .map(|dt| (dt.with_timezone(&Utc), rem, resets))
+            })
+            .collect();
+        samples.push((
+            now,
+            live_remaining_percent,
+            live_resets_at.map(str::to_string),
+        ));
+        if samples.len() < 2 {
+            return Ok(None);
+        }
+
+        // Accumulate non-reset drops across segments since the last quota reset inside the lookback.
+        let mut seg_start_ts = samples[0].0;
+        let mut prev_rem = samples[0].1;
+        let mut prev_resets = samples[0].2.clone();
+        let mut burned = 0.0_f64;
+        for (ts, rem, resets) in samples.into_iter().skip(1) {
+            let reset_detected = (rem - prev_rem) > 15.0
+                || match (&prev_resets, &resets) {
+                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() && a != b => {
+                        rem > prev_rem + 5.0
+                    }
+                    _ => false,
+                };
+            if reset_detected {
+                seg_start_ts = ts;
+                burned = 0.0;
+            } else if prev_rem > rem {
+                burned += prev_rem - rem;
+            }
+            prev_rem = rem;
+            prev_resets = resets;
+        }
+        let elapsed_secs = now.signed_duration_since(seg_start_ts).num_seconds();
+        if elapsed_secs < 120 {
+            return Ok(None);
+        }
+        let elapsed_hours = (elapsed_secs as f64 / 3600.0).max(0.25);
+        Ok(Some(((burned / elapsed_hours) * 100.0).round() / 100.0))
+    }
+
     pub fn build_daily_usage_analytics_with_config(
         &self,
         live_quotas: &SubscriptionQuotasSnapshot,
@@ -2787,6 +2888,15 @@ impl DaemonStore {
             if sub.status != "ok" {
                 continue;
             }
+            // Capture the lowest live remaining % across any companion 5-hour burst guardrail on
+            // this subscription so weekly windows immediately know how much 5h headroom exists.
+            let companion_burst_remaining: Option<f64> = sub
+                .windows
+                .iter()
+                .filter(|w| w.metered && w.is_short_burst_window())
+                .map(|w| w.remaining_percent)
+                .min_by(|a, b| a.total_cmp(b));
+
             for w in &sub.windows {
                 // Short-burst (5h) windows are strictly low-headroom switch-away guardrails —
                 // NEVER consumption targets. Omit healthy 5h windows from pace insights entirely,
@@ -2794,6 +2904,15 @@ impl DaemonStore {
                 if w.metered && w.is_short_burst_window() && w.remaining_percent >= reserve_floor_percent {
                     continue;
                 }
+
+                let mut landing_target_percent: Option<f64> = None;
+                let mut landing_runway_hours: Option<f64> = None;
+                let mut required_burn_per_hour_percent: Option<f64> = None;
+                let mut recent_burn_per_hour_percent: Option<f64> = None;
+                let mut burn_velocity_ratio: Option<f64> = None;
+                let mut projected_remaining_at_landing_percent: Option<f64> = None;
+                let mut burst_guard_remaining_percent: Option<f64> = None;
+                let mut recommended_intensity = String::new();
 
                 let (
                     today_burn,
@@ -2808,6 +2927,7 @@ impl DaemonStore {
                     urgency_band,
                     recommended_entropy,
                 ) = if !w.metered {
+                    recommended_intensity = "light".to_string();
                     (
                         0.0,
                         0.0,
@@ -2857,6 +2977,8 @@ impl DaemonStore {
                     let today_burn = (today_burn_raw * 10.0).round() / 10.0;
 
                     if w.is_short_burst_window() {
+                        burst_guard_remaining_percent = Some(w.remaining_percent);
+                        recommended_intensity = "brake".to_string();
                         (
                             today_burn,
                             avg_daily_burn,
@@ -2883,6 +3005,44 @@ impl DaemonStore {
                             today_burn,
                             cfg,
                         );
+                        burst_guard_remaining_percent = companion_burst_remaining;
+                        let hours_today = (Utc::now().hour() as f64
+                            + Utc::now().minute() as f64 / 60.0)
+                            .max(1.0);
+                        let fallback_recent_per_hr = if today_burn > 0.0 {
+                            today_burn / hours_today
+                        } else {
+                            avg_daily_burn / 24.0
+                        };
+                        let recent_per_hr = self
+                            .query_recent_window_burn_per_hour(
+                                &sub.provider,
+                                &w.id,
+                                3,
+                                w.remaining_percent,
+                                w.resets_at.as_deref(),
+                            )
+                            .ok()
+                            .flatten()
+                            .unwrap_or(fallback_recent_per_hr);
+                        if let Some(vel) = anvil_protocol::evaluate_weekly_landing_velocity(
+                            w.remaining_percent,
+                            w.reset_after_secs,
+                            recent_per_hr,
+                            companion_burst_remaining,
+                            &assessment,
+                            cfg,
+                        ) {
+                            landing_target_percent = Some(vel.landing_target_percent);
+                            landing_runway_hours = Some(vel.landing_runway_hours);
+                            required_burn_per_hour_percent =
+                                Some(vel.required_burn_per_hour_percent);
+                            recent_burn_per_hour_percent = Some(vel.recent_burn_per_hour_percent);
+                            burn_velocity_ratio = Some(vel.burn_velocity_ratio);
+                            projected_remaining_at_landing_percent =
+                                Some(vel.projected_remaining_at_landing_percent);
+                            recommended_intensity = vel.recommended_intensity;
+                        }
                         (
                             today_burn,
                             avg_daily_burn,
@@ -2897,6 +3057,7 @@ impl DaemonStore {
                             assessment.recommended_entropy,
                         )
                     } else {
+                        recommended_intensity = "light".to_string();
                         (
                             today_burn,
                             avg_daily_burn,
@@ -2937,6 +3098,14 @@ impl DaemonStore {
                     urgency_score,
                     urgency_band,
                     recommended_entropy,
+                    landing_target_percent,
+                    landing_runway_hours,
+                    required_burn_per_hour_percent,
+                    recent_burn_per_hour_percent,
+                    burn_velocity_ratio,
+                    projected_remaining_at_landing_percent,
+                    burst_guard_remaining_percent,
+                    recommended_intensity,
                 });
             }
         }

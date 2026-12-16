@@ -43,9 +43,10 @@ pub use goals::{
     GoalDirectorOverviewDto, GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchStatus,
     GoalProgressNoteDto, ProjectQuotaAbsorption, ProjectQuotaAllocationInput,
     ProjectQuotaAllocationInsightDto, ProjectQuotaProfileDto, ProviderPaceInsightDto,
-    QuotaDispatchMode, QuotaEntropyPosture, QuotaPacingMode, WeeklyPacingAssessment,
-    compute_project_quota_allocations, compute_project_quota_allocations_with_profiles,
-    effective_weekly_reserve_floor, evaluate_weekly_window_pacing,
+    QuotaDispatchMode, QuotaEntropyPosture, QuotaPacingMode, WeeklyLandingVelocityAssessment,
+    WeeklyPacingAssessment, compute_project_quota_allocations,
+    compute_project_quota_allocations_with_profiles, effective_weekly_reserve_floor,
+    evaluate_weekly_landing_velocity, evaluate_weekly_window_pacing,
     sanitize_project_quota_profiles, sanitize_project_quota_shares,
 };
 pub use node::{

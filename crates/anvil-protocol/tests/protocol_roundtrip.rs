@@ -423,6 +423,14 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
             urgency_score: 0.92,
             urgency_band: "final_sprint".into(),
             recommended_entropy: QuotaEntropyPosture::Liberal,
+            landing_target_percent: Some(5.0),
+            landing_runway_hours: Some(25.0),
+            required_burn_per_hour_percent: Some(3.01),
+            recent_burn_per_hour_percent: Some(0.55),
+            burn_velocity_ratio: Some(0.18),
+            projected_remaining_at_landing_percent: Some(66.4),
+            burst_guard_remaining_percent: Some(92.0),
+            recommended_intensity: "maximum".into(),
         }],
     };
     let overview = GoalDirectorOverviewDto {

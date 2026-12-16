@@ -3330,12 +3330,13 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
         "list" | "ls" | "status" => {
             let ov = client.goal_director_overview(7).await?;
             println!(
-                "Quota Strategist: enabled={} | pacing={} (cram={}h, floor={:.0}%->{:.0}%, entropy<={}) | idle={} ({}s, {} active builders) | veto={}s | eval={}s | max_runs={}",
+                "Quota Strategist: enabled={} | pacing={} (cram={}h, floor={:.0}%->{:.0}%@{}h, entropy<={}) | idle={} ({}s, {} active builders) | veto={}s | eval={}s | max_runs={}",
                 ov.config.enabled,
                 ov.config.pacing_mode.as_str(),
                 ov.config.cram_window_hours,
                 ov.config.reserve_floor_percent,
                 ov.config.final_reserve_floor_percent,
+                ov.config.target_landing_buffer_hours,
                 ov.config.entropy_ceiling.as_str(),
                 ov.cluster_idle,
                 ov.idle_secs,
@@ -3662,6 +3663,39 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
                         p.avg_daily_burn_percent_7d,
                         proj
                     );
+                    if let Some(req_rate) = p.required_burn_per_hour_percent {
+                        let recent_str = p
+                            .recent_burn_per_hour_percent
+                            .map(|r| format!("{r:.2}%/h"))
+                            .unwrap_or_else(|| "n/a".to_string());
+                        let vel_str = p
+                            .burn_velocity_ratio
+                            .map(|v| format!("{v:.2}x"))
+                            .unwrap_or_else(|| "n/a".to_string());
+                        let land_str = p
+                            .projected_remaining_at_landing_percent
+                            .map(|v| format!("{v:.1}%"))
+                            .unwrap_or_else(|| "n/a".to_string());
+                        let runway_str = p
+                            .landing_runway_hours
+                            .map(|h| format!("{h:.1}h"))
+                            .unwrap_or_else(|| "n/a".to_string());
+                        let burst_str = p
+                            .burst_guard_remaining_percent
+                            .map(|b| format!(" | 5h_guard={b:.0}%"))
+                            .unwrap_or_default();
+                        println!(
+                            "    velocity: recent={} vs need={:.2}%/h ({}) -> intensity={} | target={:.0}% runway={} proj_at_landing={}{}",
+                            recent_str,
+                            req_rate,
+                            vel_str,
+                            p.recommended_intensity,
+                            p.landing_target_percent.unwrap_or(p.effective_reserve_floor_percent),
+                            runway_str,
+                            land_str,
+                            burst_str
+                        );
+                    }
                 }
             }
             if !analytics.model_daily.is_empty() {
@@ -3844,6 +3878,14 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
                             .get(i)
                             .and_then(|s| s.parse().ok())
                             .ok_or("invalid --final-reserve")?;
+                        changed = true;
+                    }
+                    "--landing-hours" => {
+                        i += 1;
+                        cfg.target_landing_buffer_hours = sub_args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .ok_or("invalid --landing-hours")?;
                         changed = true;
                     }
                     "--daily-target" => {

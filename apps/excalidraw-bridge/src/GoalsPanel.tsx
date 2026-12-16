@@ -533,7 +533,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
               {(overview.config.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp"
                 ? `${Math.round(overview.config.reserve_floor_percent)}%→${Math.round(
                     overview.config.final_reserve_floor_percent ?? 5
-                  )}%`
+                  )}%@${overview.config.target_landing_buffer_hours ?? 2}h`
                 : `${Math.round(overview.config.reserve_floor_percent)}%`}
             </span>
           </div>
@@ -1314,7 +1314,58 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                           </strong>
                         </>
                       )}
+                      {typeof p.required_burn_per_hour_percent === "number" && (
+                        <div style={{ fontSize: 10.5, color: "#334155", marginTop: 3 }}>
+                          3h burn:{" "}
+                          <strong>
+                            {typeof p.recent_burn_per_hour_percent === "number"
+                              ? `${p.recent_burn_per_hour_percent.toFixed(2)}%/h`
+                              : "sampling…"}
+                          </strong>{" "}
+                          vs need{" "}
+                          <strong>{p.required_burn_per_hour_percent.toFixed(2)}%/h</strong>
+                          {typeof p.burn_velocity_ratio === "number" && (
+                            <> ({p.burn_velocity_ratio.toFixed(2)}×)</>
+                          )}
+                          {typeof p.projected_remaining_at_landing_percent === "number" && (
+                            <>
+                              {" "}
+                              · proj at landing:{" "}
+                              <strong>
+                                {p.projected_remaining_at_landing_percent.toFixed(1)}%
+                              </strong>{" "}
+                              (target {Math.round(p.landing_target_percent ?? 5)}%)
+                            </>
+                          )}
+                        </div>
+                      )}
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4, alignItems: "center" }}>
+                        {p.recommended_intensity && (
+                          <span
+                            className="badge"
+                            style={{
+                              fontSize: 9.5,
+                              background:
+                                p.recommended_intensity === "maximum" ||
+                                p.recommended_intensity === "heavy"
+                                  ? "#fee2e2"
+                                  : p.recommended_intensity === "brake" ||
+                                    p.recommended_intensity === "throttle"
+                                  ? "#fef3c7"
+                                  : "#e0f2fe",
+                              color:
+                                p.recommended_intensity === "maximum" ||
+                                p.recommended_intensity === "heavy"
+                                  ? "#991b1b"
+                                  : p.recommended_intensity === "brake" ||
+                                    p.recommended_intensity === "throttle"
+                                  ? "#92400e"
+                                  : "#075985",
+                            }}
+                          >
+                            intensity: {p.recommended_intensity}
+                          </span>
+                        )}
                         {p.urgency_band && (
                           <span
                             className="badge"
@@ -1351,6 +1402,11 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                         {typeof p.effective_reserve_floor_percent === "number" && (
                           <span className="badge" style={{ fontSize: 9.5 }}>
                             floor {p.effective_reserve_floor_percent.toFixed(0)}%
+                          </span>
+                        )}
+                        {typeof p.burst_guard_remaining_percent === "number" && (
+                          <span className="badge" style={{ fontSize: 9.5 }}>
+                            5h guard {Math.round(p.burst_guard_remaining_percent)}%
                           </span>
                         )}
                         {p.pacing_mode === "steady_daily" &&
@@ -1481,6 +1537,25 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                         setPolicyDraft({
                           ...policyDraft,
                           final_reserve_floor_percent: Number(e.target.value) || 5,
+                        })
+                      }
+                      style={{ width: "100%", marginTop: 2 }}
+                    />
+                  </label>
+                  <label>
+                    Landing Buffer (h before reset)
+                    <input
+                      type="number"
+                      min={0}
+                      max={24}
+                      value={policyDraft.target_landing_buffer_hours ?? 2}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          target_landing_buffer_hours: Math.max(
+                            0,
+                            Math.min(24, Number(e.target.value) || 0)
+                          ),
                         })
                       }
                       style={{ width: "100%", marginTop: 2 }}

@@ -4051,12 +4051,14 @@ impl AnvilRuntime {
 
     /// Compute the effective concurrency ceiling for Quota Strategist dispatches.
     ///
-    /// Baseline is `cfg.max_concurrent_goal_runs`. During `ResetRatioRamp`:
-    /// - `final_sprint` (`urgency_score >= 0.85`): allow up to 3 parallel quota runs across
-    ///   distinct projects (even on the same expiring weekly pool, while still respecting the
-    ///   5-hour burst guardrail!) so a large expiring balance actually burns cleanly.
-    /// - `cram` (`urgency_score >= 0.60`): allow at least 2 (up to 3) parallel quota runs across
-    ///   distinct projects / cramming weekly pools.
+    /// Baseline is `cfg.max_concurrent_goal_runs`. During `ResetRatioRamp`, scales dynamically
+    /// from closed-loop landing velocity (`recommended_intensity`) while still honoring 5h burst
+    /// guardrails:
+    /// - `"maximum"` (final sprint & lagging behind hourly landing rate with ample 5h burst): up to 5
+    /// - `"heavy"` (cram/final sprint & lagging behind hourly landing rate): up to 4
+    /// - `final_sprint` on-glidepath (`urgency >= 0.85`): up to 3
+    /// - `cram` (`urgency >= 0.60`): 2..=3
+    /// - `ramp` lagging (`burn_velocity_ratio < 0.75`): up to 2
     pub fn effective_max_concurrent_goal_runs(
         &self,
         analytics: &DailyUsageAnalyticsDto,
@@ -4066,26 +4068,106 @@ impl AnvilRuntime {
         if cfg.pacing_mode != QuotaPacingMode::ResetRatioRamp {
             return base;
         }
+        let mut has_maximum = false;
+        let mut has_heavy = false;
         let mut has_final_sprint = false;
+        let mut has_lagging_ramp = false;
         let mut cramming_providers: HashSet<String> = HashSet::new();
         for p in &analytics.pace_insights {
-            if p.metered
-                && p.is_weekly_reset_window()
-                && p.above_reserve_floor
-                && p.urgency_score >= 0.60
-            {
-                if p.urgency_score >= 0.85 {
-                    has_final_sprint = true;
-                }
+            if !p.metered || !p.is_weekly_reset_window() || !p.above_reserve_floor {
+                continue;
+            }
+            if matches!(p.recommended_intensity.as_str(), "brake" | "throttle") {
+                continue;
+            }
+            match p.recommended_intensity.as_str() {
+                "maximum" => has_maximum = true,
+                "heavy" => has_heavy = true,
+                _ => {}
+            }
+            if p.urgency_score >= 0.85 {
+                has_final_sprint = true;
+            }
+            if p.urgency_score >= 0.60 {
                 cramming_providers.insert(p.provider.to_ascii_lowercase());
+            } else if p.urgency_score >= 0.30
+                && p.burn_velocity_ratio.is_some_and(|r| r < 0.75)
+            {
+                has_lagging_ramp = true;
             }
         }
-        if has_final_sprint {
+        if has_maximum {
+            base.max(5).min(6)
+        } else if has_heavy {
+            base.max(4).min(6)
+        } else if has_final_sprint {
             base.max(3).min(6)
         } else if !cramming_providers.is_empty() {
             base.max(cramming_providers.len().max(2).min(3))
+        } else if has_lagging_ramp {
+            base.max(2).min(6)
         } else {
             base
+        }
+    }
+
+    /// Adaptive sweep interval driven by live short-horizon landing velocity so `final_sprint`
+    /// pools never sit idle for 15 minutes between 3-minute runs.
+    pub fn adaptive_next_evaluation_delay_secs(
+        &self,
+        analytics: &DailyUsageAnalyticsDto,
+        cfg: &GoalDirectorConfigDto,
+    ) -> u64 {
+        let base = cfg.evaluation_interval_secs.clamp(60, 14_400);
+        if cfg.pacing_mode != QuotaPacingMode::ResetRatioRamp {
+            return base;
+        }
+        let mut best = base;
+        for p in &analytics.pace_insights {
+            if !p.metered || !p.is_weekly_reset_window() || !p.above_reserve_floor {
+                continue;
+            }
+            let target_secs = match p.recommended_intensity.as_str() {
+                "maximum" => 180,
+                "heavy" => 240,
+                "moderate" if p.urgency_score >= 0.60 => 300,
+                _ if p.urgency_score >= 0.85
+                    && !matches!(p.recommended_intensity.as_str(), "brake" | "throttle") =>
+                {
+                    300
+                }
+                _ => base,
+            };
+            best = best.min(target_secs);
+        }
+        best.clamp(60, base)
+    }
+
+    /// Event-driven fast slot refill: when a Quota Strategist run finishes while any weekly pool
+    /// is under-burning at `"maximum"` or `"heavy"` intensity (and 5h burst guard is healthy),
+    /// pull `next_evaluation_at` forward to `now + 45s` so empty slots refill promptly!
+    async fn schedule_fast_quota_refill_if_cramming(&self) {
+        if !self.leadership.is_writable_leader() {
+            return;
+        }
+        let mut cfg = self.goal_director_config();
+        if !cfg.enabled || cfg.pacing_mode != QuotaPacingMode::ResetRatioRamp {
+            return;
+        }
+        let analytics = self.daily_usage_analytics(7, None).await;
+        let needs_fast_refill = analytics.pace_insights.iter().any(|p| {
+            p.metered
+                && p.is_weekly_reset_window()
+                && p.above_reserve_floor
+                && matches!(p.recommended_intensity.as_str(), "maximum" | "heavy")
+        });
+        if !needs_fast_refill {
+            return;
+        }
+        let refill_at = Utc::now() + chrono::Duration::seconds(45);
+        if cfg.next_evaluation_at.is_none_or(|t| t > refill_at) {
+            cfg.next_evaluation_at = Some(refill_at);
+            let _ = self.update_goal_director_config(cfg);
         }
     }
 
@@ -4401,16 +4483,22 @@ impl AnvilRuntime {
         let analytics = self.daily_usage_analytics(7, Some(&quotas)).await;
         let effective_max_concurrent = self.effective_max_concurrent_goal_runs(&analytics, &cfg);
 
-        // ANV-06: Deduplicate pending/active dispatches for the same (goal, project) and honor concurrency cap.
+        // ANV-06: Deduplicate pending/active dispatches per execution track and honor concurrency cap.
+        // Direct QA/specialist passes deduplicate per `(goal, project, mode, agent_profile)` so
+        // `unlimited` projects like `world-economy` can run web research + live QA simultaneously!
         let active_or_pending = self.daemon_store.active_or_pending_goal_dispatches()?;
-        if let Some(existing) = active_or_pending
-            .iter()
-            .find(|d| d.goal_id == goal.id && d.project_id == proj.id.as_str())
-        {
+        if let Some(existing) = active_or_pending.iter().find(|d| {
+            d.goal_id == goal.id
+                && d.project_id == proj.id.as_str()
+                && d.dispatch_mode == dispatch_mode
+                && (!dispatch_mode.is_direct_agent_pass()
+                    || d.target_agent_profile_id == resolved_profile_id)
+        }) {
             return Err(RuntimeError::Conflict(format!(
-                "Goal `{}` already has a `{}` dispatch (`{}`) for project `{}`",
+                "Goal `{}` already has a `{}` `{}` dispatch (`{}`) for project `{}`",
                 goal.title,
                 existing.status.as_str(),
+                existing.dispatch_mode.as_str(),
                 existing.id,
                 proj.id
             )));
@@ -5236,6 +5324,7 @@ impl AnvilRuntime {
                 let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
             }
         }
+        self.schedule_fast_quota_refill_if_cramming().await;
     }
 
     /// Reconcile a `Dispatched` Quota Strategist `qa_pass` or `specialist_run` directly when the
@@ -5305,6 +5394,7 @@ impl AnvilRuntime {
                 let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
             }
         }
+        self.schedule_fast_quota_refill_if_cramming().await;
     }
 
     /// Reconcile a `pm_review_brief` Quota Strategist dispatch immediately after the target PM turn
@@ -5696,9 +5786,11 @@ impl AnvilRuntime {
                 let mut updated_cfg = self.goal_director_config();
                 updated_cfg.last_evaluation_at = Some(now);
                 if updated_cfg.next_evaluation_at.is_none_or(|t| t <= now) {
-                    updated_cfg.next_evaluation_at = Some(
-                        now + chrono::Duration::seconds(updated_cfg.evaluation_interval_secs as i64),
-                    );
+                    let post_analytics = self.daily_usage_analytics(7, Some(&quotas)).await;
+                    let delay_secs =
+                        self.adaptive_next_evaluation_delay_secs(&post_analytics, &updated_cfg);
+                    updated_cfg.next_evaluation_at =
+                        Some(now + chrono::Duration::seconds(delay_secs as i64));
                 }
                 if !out.content.trim().is_empty() {
                     updated_cfg.last_decision_summary =
@@ -22950,9 +23042,10 @@ mod builder_error_tests {
             "busy project with allow_specialist_when_queued=true must remain eligible for parallel specialist_run"
         );
 
-        // Single weekly pool in final_sprint (urgency >= 0.85) scales concurrency to 3 in ramp mode,
-        // while staying at 1 in steady_daily or calm!
-        let mk_analytics = |urgency: f64| DailyUsageAnalyticsDto {
+        // Single weekly pool in final_sprint scales concurrency cleanly from closed-loop
+        // landing velocity (`maximum` -> 5, `heavy` -> 4, on-glidepath `moderate` -> 3),
+        // while staying at 1 in `steady_daily`, `calm`, or `throttle`/`brake`!
+        let mk_analytics = |urgency: f64, intensity: &str| DailyUsageAnalyticsDto {
             generated_at: Utc::now(),
             days: 7,
             model_daily: Vec::new(),
@@ -22985,23 +23078,46 @@ mod builder_error_tests {
                 daily_target_percent: Some(45.0),
                 today_burn_percent: 9.8,
                 recommended_entropy: QuotaEntropyPosture::Liberal,
+                landing_target_percent: Some(5.0),
+                landing_runway_hours: Some(22.0),
+                required_burn_per_hour_percent: Some(2.54),
+                recent_burn_per_hour_percent: Some(0.55),
+                burn_velocity_ratio: Some(0.22),
+                projected_remaining_at_landing_percent: Some(48.7),
+                burst_guard_remaining_percent: Some(92.0),
+                recommended_intensity: intensity.to_string(),
             }],
         };
 
         assert_eq!(
-            rt.effective_max_concurrent_goal_runs(&mk_analytics(0.99), &cfg),
-            3,
-            "single final_sprint weekly pool must unlock 3 parallel quota slots across distinct projects"
+            rt.effective_max_concurrent_goal_runs(&mk_analytics(0.99, "maximum"), &cfg),
+            5,
+            "under-burning final_sprint pool at maximum intensity must unlock 5 parallel slots"
         );
         assert_eq!(
-            rt.effective_max_concurrent_goal_runs(&mk_analytics(0.10), &cfg),
+            rt.effective_max_concurrent_goal_runs(&mk_analytics(0.99, "heavy"), &cfg),
+            4,
+            "heavy intensity cram/final_sprint pool must unlock 4 parallel slots"
+        );
+        assert_eq!(
+            rt.effective_max_concurrent_goal_runs(&mk_analytics(0.99, "moderate"), &cfg),
+            3,
+            "on-glidepath final_sprint weekly pool must unlock 3 parallel quota slots"
+        );
+        assert_eq!(
+            rt.effective_max_concurrent_goal_runs(&mk_analytics(0.99, "throttle"), &cfg),
+            1,
+            "tight 5h burst throttle must immediately step concurrency back to baseline 1"
+        );
+        assert_eq!(
+            rt.effective_max_concurrent_goal_runs(&mk_analytics(0.10, "idle"), &cfg),
             1,
             "calm weekly pool must stay at baseline concurrency 1"
         );
         let mut steady_cfg = cfg.clone();
         steady_cfg.pacing_mode = QuotaPacingMode::SteadyDaily;
         assert_eq!(
-            rt.effective_max_concurrent_goal_runs(&mk_analytics(0.99), &steady_cfg),
+            rt.effective_max_concurrent_goal_runs(&mk_analytics(0.99, "maximum"), &steady_cfg),
             1,
             "steady_daily mode must stay at baseline concurrency"
         );

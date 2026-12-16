@@ -534,6 +534,10 @@ pub struct GoalDirectorConfigDto {
     /// Short-burst 5-hour windows ALWAYS keep the full untapered `reserve_floor_percent`.
     #[serde(default = "default_final_reserve_floor_percent")]
     pub final_reserve_floor_percent: f64,
+    /// Hours before weekly reset by which `reset_ratio_ramp` aims to land at `final_reserve_floor_percent`
+    /// (default: 2h, configurable 0..=24h).
+    #[serde(default = "default_target_landing_buffer_hours")]
+    pub target_landing_buffer_hours: u64,
     /// Optional explicit daily % burn target used in `steady_daily` mode (if `None`, computes `usable_remaining / days_left`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_target_percent: Option<f64>,
@@ -572,6 +576,9 @@ fn default_cram_window_hours() -> u64 {
 fn default_final_reserve_floor_percent() -> f64 {
     5.0
 }
+fn default_target_landing_buffer_hours() -> u64 {
+    2
+}
 fn default_entropy_ceiling() -> QuotaEntropyPosture {
     QuotaEntropyPosture::Liberal
 }
@@ -594,6 +601,7 @@ impl Default for GoalDirectorConfigDto {
             pacing_mode: QuotaPacingMode::default(),
             cram_window_hours: default_cram_window_hours(),
             final_reserve_floor_percent: default_final_reserve_floor_percent(),
+            target_landing_buffer_hours: default_target_landing_buffer_hours(),
             daily_target_percent: None,
             entropy_ceiling: default_entropy_ceiling(),
             project_quota_profiles: BTreeMap::new(),
@@ -614,6 +622,10 @@ impl GoalDirectorConfigDto {
         self.final_reserve_floor_percent = self
             .final_reserve_floor_percent
             .clamp(2.0, self.reserve_floor_percent);
+        self.target_landing_buffer_hours = self
+            .target_landing_buffer_hours
+            .min(24)
+            .min(self.cram_window_hours.saturating_sub(1));
         self.daily_target_percent = self.daily_target_percent.and_then(|v| {
             if v.is_finite() {
                 Some(((v.clamp(1.0, 50.0)) * 10.0).round() / 10.0)
@@ -688,7 +700,8 @@ pub struct WeeklyPacingAssessment {
 /// Compute the effective weekly reserve floor % for a metered weekly window.
 ///
 /// In `ResetRatioRamp`, smoothly tapers from `reserve_floor_percent` down to
-/// `final_reserve_floor_percent` inside `cram_window_hours` before reset.
+/// `final_reserve_floor_percent` between `cram_window_hours` and `target_landing_buffer_hours`
+/// before reset (holding `final_reserve_floor_percent` through the final buffer hours).
 /// In `SteadyDaily`, holds `reserve_floor_percent` constant.
 /// Short-burst 5-hour windows NEVER call this — they always keep the untapered `reserve_floor_percent`.
 pub fn effective_weekly_reserve_floor(
@@ -700,7 +713,13 @@ pub fn effective_weekly_reserve_floor(
         return (base * 10.0).round() / 10.0;
     }
     let final_floor = cfg.final_reserve_floor_percent.clamp(2.0, base);
-    let cram_secs = (cfg.cram_window_hours.clamp(6, 96) as f64) * 3600.0;
+    let cram_hours = cfg.cram_window_hours.clamp(6, 96);
+    let buffer_hours = cfg
+        .target_landing_buffer_hours
+        .min(24)
+        .min(cram_hours.saturating_sub(1));
+    let cram_secs = (cram_hours as f64) * 3600.0;
+    let buffer_secs = (buffer_hours as f64) * 3600.0;
     let Some(secs) = reset_after_secs else {
         return (base * 10.0).round() / 10.0;
     };
@@ -708,9 +727,112 @@ pub fn effective_weekly_reserve_floor(
     if secs_f >= cram_secs {
         return (base * 10.0).round() / 10.0;
     }
-    let progress = (1.0 - (secs_f / cram_secs)).clamp(0.0, 1.0);
+    if secs_f <= buffer_secs {
+        return (final_floor * 10.0).round() / 10.0;
+    }
+    let span = (cram_secs - buffer_secs).max(1.0);
+    let progress = ((cram_secs - secs_f) / span).clamp(0.0, 1.0);
     let tapered = base - progress * (base - final_floor);
     (tapered * 10.0).round() / 10.0
+}
+
+/// Closed-loop short-horizon landing velocity assessment for one metered weekly window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeeklyLandingVelocityAssessment {
+    pub landing_target_percent: f64,
+    pub landing_runway_hours: f64,
+    pub required_burn_per_hour_percent: f64,
+    pub recent_burn_per_hour_percent: f64,
+    pub burn_velocity_ratio: f64,
+    pub projected_remaining_at_landing_percent: f64,
+    pub recommended_intensity: String,
+}
+
+/// Compute closed-loop target-landing velocity (`recent_burn_per_hour` vs `required_burn_per_hour`
+/// to reach `final_reserve_floor_percent` by `target_landing_buffer_hours` before reset) and the
+/// canonical throttle band (`"brake"`, `"throttle"`, `"idle"`, `"light"`, `"moderate"`, `"heavy"`,
+/// `"maximum"`) factoring in any companion 5-hour burst window's live headroom.
+pub fn evaluate_weekly_landing_velocity(
+    remaining_percent: f64,
+    reset_after_secs: Option<u64>,
+    recent_burn_per_hour_percent: f64,
+    burst_guard_remaining_percent: Option<f64>,
+    assessment: &WeeklyPacingAssessment,
+    cfg: &GoalDirectorConfigDto,
+) -> Option<WeeklyLandingVelocityAssessment> {
+    let reset_secs = reset_after_secs?;
+    let base_floor = cfg.reserve_floor_percent.clamp(5.0, 80.0);
+    let landing_target = if cfg.pacing_mode == QuotaPacingMode::ResetRatioRamp {
+        cfg.final_reserve_floor_percent.clamp(2.0, base_floor)
+    } else {
+        base_floor
+    };
+    let reset_hours = reset_secs as f64 / 3600.0;
+    let buffer_hours = cfg.target_landing_buffer_hours.min(24) as f64;
+    let runway_hours = (reset_hours - buffer_hours).max(0.0);
+    let surplus = (remaining_percent - landing_target).max(0.0);
+    let required_per_hr = if surplus <= 0.05 {
+        0.0
+    } else {
+        surplus / runway_hours.max(0.5)
+    };
+    let recent_per_hr = recent_burn_per_hour_percent.max(0.0);
+    let velocity_ratio = if required_per_hr <= 0.01 {
+        1.5
+    } else {
+        recent_per_hr / required_per_hr
+    };
+    let projected_at_landing = (remaining_percent - recent_per_hr * runway_hours).clamp(0.0, 100.0);
+
+    let burst_below_floor =
+        burst_guard_remaining_percent.is_some_and(|b| b < base_floor);
+    let burst_tight =
+        burst_guard_remaining_percent.is_some_and(|b| b < (base_floor + 20.0));
+    let burst_ample =
+        burst_guard_remaining_percent.is_none_or(|b| b >= (base_floor + 30.0));
+
+    let intensity = if burst_below_floor || !assessment.above_effective_reserve || surplus <= 0.05 {
+        "brake"
+    } else if burst_tight {
+        "throttle"
+    } else if matches!(
+        assessment.urgency_band.as_str(),
+        "calm" | "daily_met" | "at_floor"
+    ) {
+        "idle"
+    } else if cfg.pacing_mode == QuotaPacingMode::SteadyDaily {
+        if assessment.urgency_band == "daily_catchup" && velocity_ratio < 0.75 {
+            "moderate"
+        } else {
+            "light"
+        }
+    } else if assessment.urgency_band == "final_sprint"
+        && required_per_hr >= 1.0
+        && velocity_ratio < 0.65
+        && burst_ample
+    {
+        "maximum"
+    } else if matches!(assessment.urgency_band.as_str(), "cram" | "final_sprint")
+        && velocity_ratio < 0.85
+    {
+        "heavy"
+    } else if matches!(assessment.urgency_band.as_str(), "ramp" | "cram" | "final_sprint")
+        && velocity_ratio <= 1.25
+    {
+        "moderate"
+    } else {
+        "light"
+    };
+
+    Some(WeeklyLandingVelocityAssessment {
+        landing_target_percent: (landing_target * 10.0).round() / 10.0,
+        landing_runway_hours: (runway_hours * 10.0).round() / 10.0,
+        required_burn_per_hour_percent: (required_per_hr * 100.0).round() / 100.0,
+        recent_burn_per_hour_percent: (recent_per_hr * 100.0).round() / 100.0,
+        burn_velocity_ratio: (velocity_ratio * 100.0).round() / 100.0,
+        projected_remaining_at_landing_percent: (projected_at_landing * 10.0).round() / 10.0,
+        recommended_intensity: intensity.to_string(),
+    })
 }
 
 /// Canonical weekly quota pacing evaluator shared by `event_log`, `runtime`, `goal_director`, CLI, and UI.
@@ -957,6 +1079,30 @@ pub struct ProviderPaceInsightDto {
     /// Recommended exploration/entropy posture for Project Managers receiving this pool's quota.
     #[serde(default)]
     pub recommended_entropy: QuotaEntropyPosture,
+    /// Target remaining % to land at by `target_landing_buffer_hours` before weekly reset (e.g. 5%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_target_percent: Option<f64>,
+    /// Hours left until the target landing point (`reset_after_hours - target_landing_buffer_hours`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_runway_hours: Option<f64>,
+    /// Required hourly burn % from now to reach `landing_target_percent` at landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_burn_per_hour_percent: Option<f64>,
+    /// Actual live hourly burn % measured over the last ~3 hours (short-horizon closed-loop feedback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_burn_per_hour_percent: Option<f64>,
+    /// `recent_burn_per_hour_percent / required_burn_per_hour_percent` (<0.7 = under-burning; ~1.0 = on glidepath).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_velocity_ratio: Option<f64>,
+    /// Projected remaining % at `target_landing_buffer_hours` before reset at current recent hourly pace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_remaining_at_landing_percent: Option<f64>,
+    /// Live remaining % of this provider's companion 5-hour burst window (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_guard_remaining_percent: Option<f64>,
+    /// Closed-loop throttle recommendation (`"brake"`, `"throttle"`, `"idle"`, `"light"`, `"moderate"`, `"heavy"`, `"maximum"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recommended_intensity: String,
 }
 
 impl ProviderPaceInsightDto {
@@ -1483,5 +1629,98 @@ mod tests {
             now,
         );
         assert_eq!(cram_starved[0].project_id, "scout");
+    }
+
+    #[test]
+    fn landing_buffer_tapers_floor_to_final_reserve_before_reset_and_drives_closed_loop_intensity() {
+        let cfg = GoalDirectorConfigDto::default();
+        assert_eq!(cfg.target_landing_buffer_hours, 2);
+        assert!((cfg.final_reserve_floor_percent - 5.0).abs() < 0.01);
+
+        // At or inside the 2h landing buffer, the effective floor reaches exact 5%.
+        let at_buffer = effective_weekly_reserve_floor(Some(2 * 3600), &cfg);
+        assert!((at_buffer - 5.0).abs() < 0.01, "floor at 2h buffer: {at_buffer}");
+        let inside_buffer = effective_weekly_reserve_floor(Some(3600), &cfg);
+        assert!((inside_buffer - 5.0).abs() < 0.01, "floor at 1h buffer: {inside_buffer}");
+
+        // Real-world scenario: 59.7% left, 22h to reset -> 20h runway to land at 5% -> need ~2.74%/h.
+        // Observed 3h burn = 0.55%/h (0.20x required), 5h burst guard healthy at 92.8% -> MAXIMUM!
+        let pacing = evaluate_weekly_window_pacing(59.7, Some(22 * 3600), 1.5, &cfg);
+        let max_vel = evaluate_weekly_landing_velocity(
+            59.7,
+            Some(22 * 3600),
+            0.55,
+            Some(92.8),
+            &pacing,
+            &cfg,
+        )
+        .expect("velocity assessment");
+        assert!((max_vel.landing_target_percent - 5.0).abs() < 0.01);
+        assert!((max_vel.landing_runway_hours - 20.0).abs() < 0.05);
+        assert!((max_vel.required_burn_per_hour_percent - 2.74).abs() < 0.02);
+        assert_eq!(max_vel.recommended_intensity, "maximum");
+        assert!(max_vel.projected_remaining_at_landing_percent > 45.0);
+
+        // Same weekly state, but 5h burst headroom drops to 35% -> THROTTLE so 5h stays safe.
+        let throttled = evaluate_weekly_landing_velocity(
+            59.7,
+            Some(22 * 3600),
+            0.55,
+            Some(35.0),
+            &pacing,
+            &cfg,
+        )
+        .expect("throttled velocity");
+        assert_eq!(throttled.recommended_intensity, "throttle");
+
+        // 5h burst drops to 18% -> BRAKE immediately.
+        let braked = evaluate_weekly_landing_velocity(
+            59.7,
+            Some(22 * 3600),
+            0.55,
+            Some(18.0),
+            &pacing,
+            &cfg,
+        )
+        .expect("braked velocity");
+        assert_eq!(braked.recommended_intensity, "brake");
+
+        // Running well ahead of glidepath (3.6%/h vs 2.74%/h required = 1.31x) -> LIGHT coasting.
+        let ahead = evaluate_weekly_landing_velocity(
+            59.7,
+            Some(22 * 3600),
+            3.6,
+            Some(85.0),
+            &pacing,
+            &cfg,
+        )
+        .expect("ahead velocity");
+        assert_eq!(ahead.recommended_intensity, "light");
+
+        // Already at or below the 5% target -> BRAKE (stop burning past reserve floor).
+        let landed_pacing = evaluate_weekly_window_pacing(4.8, Some(3 * 3600), 1.0, &cfg);
+        let landed = evaluate_weekly_landing_velocity(
+            4.8,
+            Some(3 * 3600),
+            1.0,
+            Some(90.0),
+            &landed_pacing,
+            &cfg,
+        )
+        .expect("landed velocity");
+        assert_eq!(landed.recommended_intensity, "brake");
+
+        // Calm early-week window -> IDLE.
+        let calm_pacing = evaluate_weekly_window_pacing(95.0, Some(6 * 86_400), 1.0, &cfg);
+        let calm_vel = evaluate_weekly_landing_velocity(
+            95.0,
+            Some(6 * 86_400),
+            0.2,
+            Some(100.0),
+            &calm_pacing,
+            &cfg,
+        )
+        .expect("calm velocity");
+        assert_eq!(calm_vel.recommended_intensity, "idle");
     }
 }

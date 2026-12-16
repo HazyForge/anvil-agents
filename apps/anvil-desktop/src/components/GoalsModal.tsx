@@ -245,7 +245,7 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                   {(overview.config.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp"
                     ? `${Math.round(overview.config.reserve_floor_percent)}%→${Math.round(
                         overview.config.final_reserve_floor_percent ?? 5
-                      )}%`
+                      )}%@${overview.config.target_landing_buffer_hours ?? 2}h`
                     : `${Math.round(overview.config.reserve_floor_percent)}%`}
                 </span>
                 <button
@@ -502,7 +502,37 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                               <strong>{p.projected_unspent_at_reset_percent.toFixed(1)}%</strong>
                             </>
                           )}
+                          {typeof p.required_burn_per_hour_percent === "number" && (
+                            <div style={{ fontSize: 11.5, marginTop: 4, opacity: 0.92 }}>
+                              3h burn:{" "}
+                              <strong>
+                                {typeof p.recent_burn_per_hour_percent === "number"
+                                  ? `${p.recent_burn_per_hour_percent.toFixed(2)}%/h`
+                                  : "sampling…"}
+                              </strong>{" "}
+                              vs need{" "}
+                              <strong>{p.required_burn_per_hour_percent.toFixed(2)}%/h</strong>
+                              {typeof p.burn_velocity_ratio === "number" && (
+                                <> ({p.burn_velocity_ratio.toFixed(2)}×)</>
+                              )}
+                              {typeof p.projected_remaining_at_landing_percent === "number" && (
+                                <>
+                                  {" "}
+                                  · proj at landing:{" "}
+                                  <strong>
+                                    {p.projected_remaining_at_landing_percent.toFixed(1)}%
+                                  </strong>{" "}
+                                  (target {Math.round(p.landing_target_percent ?? 5)}%)
+                                </>
+                              )}
+                            </div>
+                          )}
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                            {p.recommended_intensity && (
+                              <span className="mono-chip">
+                                intensity: {p.recommended_intensity}
+                              </span>
+                            )}
                             {p.urgency_band && (
                               <span className="mono-chip">
                                 {p.urgency_band.replace(/_/g, " ")} (
@@ -520,6 +550,11 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                             {typeof p.effective_reserve_floor_percent === "number" && (
                               <span className="mono-chip">
                                 floor {p.effective_reserve_floor_percent.toFixed(0)}%
+                              </span>
+                            )}
+                            {typeof p.burst_guard_remaining_percent === "number" && (
+                              <span className="mono-chip">
+                                5h guard {Math.round(p.burst_guard_remaining_percent)}%
                               </span>
                             )}
                           </div>
@@ -612,6 +647,25 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                               setPolicyDraft({
                                 ...policyDraft,
                                 final_reserve_floor_percent: Number(e.target.value) || 5,
+                              })
+                            }
+                          />
+                        </label>
+                        <label style={{ fontSize: 11.5 }}>
+                          Landing Buffer (h)
+                          <input
+                            className="field-input"
+                            type="number"
+                            min={0}
+                            max={24}
+                            value={policyDraft.target_landing_buffer_hours ?? 2}
+                            onChange={(e) =>
+                              setPolicyDraft({
+                                ...policyDraft,
+                                target_landing_buffer_hours: Math.max(
+                                  0,
+                                  Math.min(24, Number(e.target.value) || 0)
+                                ),
                               })
                             }
                           />

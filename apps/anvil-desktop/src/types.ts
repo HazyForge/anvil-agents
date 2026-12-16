@@ -625,6 +625,7 @@ export interface GoalDirectorConfigDto {
   pacing_mode?: QuotaPacingMode;
   cram_window_hours?: number;
   final_reserve_floor_percent?: number;
+  target_landing_buffer_hours?: number;
   daily_target_percent?: number | null;
   entropy_ceiling?: QuotaEntropyPosture;
   project_quota_profiles?: Record<string, ProjectQuotaProfileDto>;
@@ -680,6 +681,14 @@ export interface ProviderPaceInsightDto {
   urgency_score?: number;
   urgency_band?: string;
   recommended_entropy?: QuotaEntropyPosture;
+  landing_target_percent?: number;
+  landing_runway_hours?: number | null;
+  required_burn_per_hour_percent?: number | null;
+  recent_burn_per_hour_percent?: number | null;
+  burn_velocity_ratio?: number | null;
+  projected_remaining_at_landing_percent?: number | null;
+  burst_guard_remaining_percent?: number | null;
+  recommended_intensity?: string;
 }
 
 export interface DailyUsageAnalyticsDto {
