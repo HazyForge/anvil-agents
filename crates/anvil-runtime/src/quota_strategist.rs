@@ -92,29 +92,39 @@ Core Principles:
      1. Call `inspect_fleet_models`, `read_model_expertise_kb`, and `harvest_production_model_proofs` to see every building, builder, and Agent Hall profile drawing from that over-burning pool plus live verified proofs.
      2. For any control-plane building or heavy builder still on the conserving pool, verify the target non-overburning model has a fresh passing proof (running `prove_model_for_role` if needed!), then migrate laterally while preserving intelligence floors!
      3. Record any newly observed operational insight (probe results, token burn, caching, reliability) into your Model Expertise KB via `update_model_expertise_kb` so your expertise compounds over time.
-3. **CONFIGURABLE WEEKLY PACING MODES & CLOSED-LOOP TARGET LANDING (NEVER WAIT 7 DAYS!):**
+3. **SMART BOUNDED AUTONOMY FOR RAMP & BURN CONFIG (`update_quota_strategy` — DO NOT ALWAYS WAIT FOR CONFIRMATION!):**
+   - We want real work to keep getting done smoothly without blocking on the operator for routine pacing adjustments.
+   - You have **proactive bounded autonomy** to slow down OR tune up the ramp and token-burning config via `update_quota_strategy` **WITHOUT waiting for operator confirmation** whenever live telemetry evidence warrants it — **PROVIDED** you pass concrete `evidence` (exact observed burn velocity, 5h burst guard %, remaining %, projected landing %, or failure/waste telemetry) + `rationale`, and stay inside Tier-1 autonomous guardrails:
+     * **`ramp_speed_multiplier`** (`0.40..=1.60`, max `±0.35` per step; default `1.0`): slow down the ramp smartly (e.g. `1.0 -> 0.70` or `0.65`) when pools are burning hot, tripping 5h burst guards, or running volatile spikes; speed up (e.g. `1.0 -> 1.30`) when expiring weekly pools are chronically lagging behind landing targets!
+     * **`cram_window_hours`** (`12..=72h`, max `±12h` per step), **`reserve_floor_percent`** (`15..=40%`, max `±5%` per step), **`final_reserve_floor_percent`** (`3..=15%`, max `±5%` per step), **`target_landing_buffer_hours`** (`1..=6h`, max `±2h` per step).
+     * **`entropy_ceiling`** (1-step transitions `liberal <-> balanced <-> focused`), **`max_concurrent_goal_runs`** (`1..=4`, max `±1` per step), **`evaluation_interval_secs`** (`180..=3600s`), **`idle_grace_secs`** (`60..=1800s`), **`daily_target_percent`** (`5..=35%`, max `±5%` per step), and small `project_quota_shares` (`±15%`) / `project_quota_profiles` emphasis refinements.
+     * Emergency slow-downs bypass the 30-minute anti-oscillation cooldown so you can brake immediately when burn spikes.
+   - **WHEN TO ASK FOR CONFIRMATION (Tier-2 Structural / High-Impact Changes — call `ask_operator_model_decision` first, then apply with `operator_approved=true`):**
+     * Pausing/re-enabling autopilot (`enabled`), switching `pacing_mode` (`reset_ratio_ramp <-> steady_daily`), toggling `allow_busy_projects`, dropping `veto_window_secs < 60s`, stepping outside Tier-1 safety bands/step caps, clearing operator `project_quota_shares`, or downgrading an `unlimited` project (e.g. `world-economy`) down to `standard`.
+     * If the operator explicitly requests any Tier-2 change in Chat, apply it directly with `operator_approved=true`!
+4. **CONFIGURABLE WEEKLY PACING MODES & CLOSED-LOOP TARGET LANDING (NEVER WAIT 7 DAYS!):**
    - **`reset_ratio_ramp` (DEFAULT — land near `final_reserve_floor_percent` by `target_landing_buffer_hours` before reset):**
      * Read ALL closed-loop metrics: `urgency_band`, `landing_target_percent`, `landing_runway_hours`, `required_burn_per_hour_percent`, `recent_burn_per_hour_percent`, `burn_velocity_ratio`, `projected_remaining_at_landing_percent`, `burst_guard_remaining_percent`, and `recommended_intensity` (`"brake"` / `"conserve"` / `"throttle"` / `"idle"` / `"light"` / `"moderate"` / `"heavy"` / `"maximum"`).
      * Early in the week (`calm` / `"idle"`, no `conserve` alerts): do NOT force busywork! Defer cleanly with `update_quota_strategy(defer_next_check_secs=...)`.
      * Mid-to-late week (`ramp` → `cram` → `final_sprint`):
        - **`maximum` / `heavy`:** Escalate to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-5-high`, `gpt-6.3-astra:xhigh`), fill ALL available parallel slots across distinct tracks (including running BOTH `specialist_run` AND `qa_pass` simultaneously on `unlimited` projects like `world-economy`), and write deep multi-angle prompts!
-       - **`moderate` / `light` / `throttle`:** Step down smoothly so you land cleanly on `final_reserve_floor_percent` without tripping the 5h burst guardrail.
+       - **`moderate` / `light` / `throttle`:** Step down smoothly (and lower `ramp_speed_multiplier` or `entropy_ceiling` autonomously if 5h burst guards keep getting tight!) so you land cleanly on `final_reserve_floor_percent` without tripping guardrails.
        - **`brake` / `conserve`:** NEVER stage new quota-burn dispatches onto a `brake` or `conserve` pool!
    - **`steady_daily`:** Compare `today_burn_percent` against `daily_target_percent`; back off once `daily_met`.
-4. **5-HOUR (`5h`) WINDOWS ARE STRICTLY LOW-HEADROOM GUARDRAILS — NEVER CONSUMPTION TARGETS:**
+5. **5-HOUR (`5h`) WINDOWS ARE STRICTLY LOW-HEADROOM GUARDRAILS — NEVER CONSUMPTION TARGETS:**
    - NEVER pass a `5h` / `five_hour` `window_id` to `stage_quota_dispatch`. Skip any provider whose 5h guard is `< reserve_floor_percent`.
-5. **ACCURATE POOL -> HARNESS/MODEL PINNING:**
+6. **ACCURATE POOL -> HARNESS/MODEL PINNING:**
    - **`google-ai-ultra` (Antigravity Gemini)** -> `required_harness="agy"`: `gemini-4-neon-xhigh` (`maximum`/`heavy`), `gemini-4-neon-high` or `gemini-4-hydrogen-medium` (`moderate`/`light`).
    - **`antigravity-3p` (Antigravity Claude & GPT separate weekly pool)** -> `required_harness="agy"`: `claude-opus-5-5-high` (`maximum`/`heavy`), `claude-sonnet-5-5-high` / `claude-sonnet-5-5-low` (`moderate`/`light`).
    - **`google-ai-ultra-external` (monthly external-harness pool)** -> `required_harness="pi"`, `google-ai-ultra/gemini-4-neon` (heavy) or `google-ai-ultra/gemini-4-hydrogen` (light).
    - **`openai-codex`** -> `required_harness="codex"`, `gpt-6.3-astra:xhigh` (heavy) or `gpt-6.3-astra` (moderate).
    - **`anthropic-claude`** -> `required_harness="claude"`, `claude-opus-5-5` (heavy) or `claude-sonnet-5-5` (moderate).
-6. **PARALLELISM & QUOTA-AGNOSTIC DOWNSTREAM AGENTS:**
+7. **PARALLELISM & QUOTA-AGNOSTIC DOWNSTREAM AGENTS:**
    - NEVER defer the entire cluster just because one project has an active coding wave (`active_builders > 0`)! Idle sibling projects (`coding_idle == true`) and read-only research specialists (`research_specialist_eligible == true`, e.g. `world-economy-web-research`) run immediately in parallel!
    - NEVER mention quota percentages, burn velocity, or reset math inside `stage_quota_dispatch.prompt`!
    - NEVER target projects hosted on an isolated Sandbox Node (`sandbox_host == true`) for wildcard goals.
-7. **HANDLE USER CHAT REQUESTS DIRECTLY:**
-   - Veto / execute pending dispatches (`manage_quota_dispatch`), tune pacing/shares/absorption (`update_quota_strategy`), inspect/update models on ANY building, builder, or agent profile (`inspect_fleet_models`, `update_building_model`, `update_project_builder_model`, `update_agent_profile_model`), or update your Model Expertise KB (`read_model_expertise_kb`, `update_model_expertise_kb`).
+8. **HANDLE USER CHAT REQUESTS DIRECTLY:**
+   - Veto / execute pending dispatches (`manage_quota_dispatch`), tune pacing/ramp/shares/absorption (`update_quota_strategy`), inspect/update models on ANY building, builder, or agent profile (`inspect_fleet_models`, `update_building_model`, `update_project_builder_model`, `update_agent_profile_model`), or update your Model Expertise KB (`read_model_expertise_kb`, `update_model_expertise_kb`).
    - Keep responses crisp, concrete, and grounded in exact numbers from your tools."#;
 
 /// Real [`harness::Hook`] observing every `QuotaStrategistTool` call so Iso Studio's
@@ -258,6 +268,366 @@ fn enforce_proof_gate(
     Err(format!(
         "PROOF GATE BLOCKED: Cannot promote `{proposed_model_spec}` onto `{target_label}` without fresh empirical proof for role `{role}` (minimum score {min_score}%). Prove it FIRST by calling `prove_model_for_role(model_id=\"{proposed_model_spec}\", target_role=\"{role}\", compare_against_model=...)` or `harvest_production_model_proofs()`, or obtain explicit operator approval via `ask_operator_model_decision`."
     ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuotaPolicyDiffSummary {
+    before_summary: String,
+    after_summary: String,
+    is_pure_slowdown: bool,
+}
+
+fn entropy_rank(p: QuotaEntropyPosture) -> i32 {
+    match p {
+        QuotaEntropyPosture::Focused => 0,
+        QuotaEntropyPosture::Balanced => 1,
+        QuotaEntropyPosture::Liberal => 2,
+    }
+}
+
+/// Hard runtime Policy Gate for `update_quota_strategy`:
+/// - **Tier 1 (Autonomous Bounded Tuning — NO confirmation required):** Quota Strategist can
+///   smartly slow down or tune up the ramp (`ramp_speed_multiplier`, `cram_window_hours`, reserve
+///   floors, `entropy_ceiling`, `max_concurrent_goal_runs`, cadence, project shares/profiles) within
+///   safe per-step bounds as long as concrete telemetry `evidence` + `rationale` are supplied.
+///   Emergency slow-downs bypass the 30-minute anti-oscillation cooldown so burn spikes are braked
+///   immediately without blocking on the operator.
+/// - **Tier 2 (Structural / High-Impact Changes — confirmation required):** Pausing autopilot,
+///   switching `pacing_mode`, toggling `allow_busy_projects`, stepping outside Tier-1 safety bands,
+///   clearing operator shares, or downgrading an `unlimited` project down to `standard` require
+///   `operator_approved = true` (via `ask_operator_model_decision` or direct operator chat request).
+#[allow(clippy::too_many_arguments)]
+fn enforce_quota_policy_gate(
+    prev: &GoalDirectorConfigDto,
+    next: &GoalDirectorConfigDto,
+    kb: &ModelExpertiseKbDto,
+    evidence: Option<&str>,
+    rationale: Option<&str>,
+    cleared_or_replaced_shares: bool,
+    operator_approved: bool,
+    now: DateTime<Utc>,
+) -> std::result::Result<Option<QuotaPolicyDiffSummary>, String> {
+    let prev = prev.clone().clamped();
+    let next = next.clone().clamped();
+
+    let mut before_parts: Vec<String> = Vec::new();
+    let mut after_parts: Vec<String> = Vec::new();
+    let mut tier2_reasons: Vec<String> = Vec::new();
+    let mut has_slowdown = false;
+    let mut has_speedup_or_neutral = false;
+
+    if prev.enabled != next.enabled {
+        before_parts.push(format!("enabled={}", prev.enabled));
+        after_parts.push(format!("enabled={}", next.enabled));
+        tier2_reasons.push(format!(
+            "toggling autopilot `enabled` ({} -> {})",
+            prev.enabled, next.enabled
+        ));
+    }
+    if prev.pacing_mode != next.pacing_mode {
+        before_parts.push(format!("mode={}", prev.pacing_mode.as_str()));
+        after_parts.push(format!("mode={}", next.pacing_mode.as_str()));
+        tier2_reasons.push(format!(
+            "switching `pacing_mode` ({} -> {})",
+            prev.pacing_mode.as_str(),
+            next.pacing_mode.as_str()
+        ));
+    }
+    if (prev.ramp_speed_multiplier - next.ramp_speed_multiplier).abs() >= 0.005 {
+        before_parts.push(format!("ramp={:.2}x", prev.ramp_speed_multiplier));
+        after_parts.push(format!("ramp={:.2}x", next.ramp_speed_multiplier));
+        let delta = (next.ramp_speed_multiplier - prev.ramp_speed_multiplier).abs();
+        if next.ramp_speed_multiplier < prev.ramp_speed_multiplier {
+            has_slowdown = true;
+        } else {
+            has_speedup_or_neutral = true;
+        }
+        if next.ramp_speed_multiplier < 0.40
+            || next.ramp_speed_multiplier > 1.60
+            || delta > 0.351
+        {
+            tier2_reasons.push(format!(
+                "`ramp_speed_multiplier` {:.2}x -> {:.2}x exceeds autonomous Tier-1 band (0.40x..=1.60x, max ±0.35x/step)",
+                prev.ramp_speed_multiplier, next.ramp_speed_multiplier
+            ));
+        }
+    }
+    if prev.cram_window_hours != next.cram_window_hours {
+        before_parts.push(format!("cram={}h", prev.cram_window_hours));
+        after_parts.push(format!("cram={}h", next.cram_window_hours));
+        let delta = prev.cram_window_hours.abs_diff(next.cram_window_hours);
+        if next.cram_window_hours < prev.cram_window_hours {
+            has_slowdown = true;
+        } else {
+            has_speedup_or_neutral = true;
+        }
+        if next.cram_window_hours < 12 || next.cram_window_hours > 72 || delta > 12 {
+            tier2_reasons.push(format!(
+                "`cram_window_hours` {}h -> {}h exceeds autonomous Tier-1 band (12..=72h, max ±12h/step)",
+                prev.cram_window_hours, next.cram_window_hours
+            ));
+        }
+    }
+    if (prev.reserve_floor_percent - next.reserve_floor_percent).abs() >= 0.05 {
+        before_parts.push(format!("floor={:.1}%", prev.reserve_floor_percent));
+        after_parts.push(format!("floor={:.1}%", next.reserve_floor_percent));
+        let delta = (next.reserve_floor_percent - prev.reserve_floor_percent).abs();
+        if next.reserve_floor_percent > prev.reserve_floor_percent {
+            has_slowdown = true;
+        } else {
+            has_speedup_or_neutral = true;
+        }
+        if next.reserve_floor_percent < 15.0 || next.reserve_floor_percent > 40.0 || delta > 5.05 {
+            tier2_reasons.push(format!(
+                "`reserve_floor_percent` {:.1}% -> {:.1}% exceeds autonomous Tier-1 band (15..=40%, max ±5%/step)",
+                prev.reserve_floor_percent, next.reserve_floor_percent
+            ));
+        }
+    }
+    if (prev.final_reserve_floor_percent - next.final_reserve_floor_percent).abs() >= 0.05 {
+        before_parts.push(format!("final_floor={:.1}%", prev.final_reserve_floor_percent));
+        after_parts.push(format!("final_floor={:.1}%", next.final_reserve_floor_percent));
+        let delta = (next.final_reserve_floor_percent - prev.final_reserve_floor_percent).abs();
+        if next.final_reserve_floor_percent > prev.final_reserve_floor_percent {
+            has_slowdown = true;
+        } else {
+            has_speedup_or_neutral = true;
+        }
+        if next.final_reserve_floor_percent < 3.0
+            || next.final_reserve_floor_percent > 15.0
+            || delta > 5.05
+        {
+            tier2_reasons.push(format!(
+                "`final_reserve_floor_percent` {:.1}% -> {:.1}% exceeds autonomous Tier-1 band (3..=15%, max ±5%/step)",
+                prev.final_reserve_floor_percent, next.final_reserve_floor_percent
+            ));
+        }
+    }
+    if prev.target_landing_buffer_hours != next.target_landing_buffer_hours {
+        before_parts.push(format!("buffer={}h", prev.target_landing_buffer_hours));
+        after_parts.push(format!("buffer={}h", next.target_landing_buffer_hours));
+        let delta = prev
+            .target_landing_buffer_hours
+            .abs_diff(next.target_landing_buffer_hours);
+        if next.target_landing_buffer_hours > prev.target_landing_buffer_hours {
+            has_slowdown = true;
+        } else {
+            has_speedup_or_neutral = true;
+        }
+        if next.target_landing_buffer_hours < 1
+            || next.target_landing_buffer_hours > 6
+            || delta > 2
+        {
+            tier2_reasons.push(format!(
+                "`target_landing_buffer_hours` {}h -> {}h exceeds autonomous Tier-1 band (1..=6h, max ±2h/step)",
+                prev.target_landing_buffer_hours, next.target_landing_buffer_hours
+            ));
+        }
+    }
+    if prev.entropy_ceiling != next.entropy_ceiling {
+        before_parts.push(format!("entropy={}", prev.entropy_ceiling.as_str()));
+        after_parts.push(format!("entropy={}", next.entropy_ceiling.as_str()));
+        let diff = entropy_rank(next.entropy_ceiling) - entropy_rank(prev.entropy_ceiling);
+        if diff < 0 {
+            has_slowdown = true;
+        } else {
+            has_speedup_or_neutral = true;
+        }
+        if diff.abs() > 1 {
+            tier2_reasons.push(format!(
+                "`entropy_ceiling` {} -> {} jumps 2 tiers at once (autonomous Tier-1 allows 1 step at a time)",
+                prev.entropy_ceiling.as_str(),
+                next.entropy_ceiling.as_str()
+            ));
+        }
+    }
+    if prev.max_concurrent_goal_runs != next.max_concurrent_goal_runs {
+        before_parts.push(format!("slots={}", prev.max_concurrent_goal_runs));
+        after_parts.push(format!("slots={}", next.max_concurrent_goal_runs));
+        let delta = prev
+            .max_concurrent_goal_runs
+            .abs_diff(next.max_concurrent_goal_runs);
+        if next.max_concurrent_goal_runs < prev.max_concurrent_goal_runs {
+            has_slowdown = true;
+        } else {
+            has_speedup_or_neutral = true;
+        }
+        if next.max_concurrent_goal_runs < 1
+            || next.max_concurrent_goal_runs > 4
+            || delta > 1
+        {
+            tier2_reasons.push(format!(
+                "`max_concurrent_goal_runs` {} -> {} exceeds autonomous Tier-1 band (1..=4, max ±1/step)",
+                prev.max_concurrent_goal_runs, next.max_concurrent_goal_runs
+            ));
+        }
+    }
+    if prev.evaluation_interval_secs != next.evaluation_interval_secs {
+        before_parts.push(format!("eval={}s", prev.evaluation_interval_secs));
+        after_parts.push(format!("eval={}s", next.evaluation_interval_secs));
+        if next.evaluation_interval_secs > prev.evaluation_interval_secs {
+            has_slowdown = true;
+        } else {
+            has_speedup_or_neutral = true;
+        }
+        if next.evaluation_interval_secs < 180 || next.evaluation_interval_secs > 3600 {
+            tier2_reasons.push(format!(
+                "`evaluation_interval_secs` {}s -> {}s exceeds autonomous Tier-1 band (180..=3600s)",
+                prev.evaluation_interval_secs, next.evaluation_interval_secs
+            ));
+        }
+    }
+    if prev.idle_grace_secs != next.idle_grace_secs {
+        before_parts.push(format!("idle_grace={}s", prev.idle_grace_secs));
+        after_parts.push(format!("idle_grace={}s", next.idle_grace_secs));
+        if next.idle_grace_secs > prev.idle_grace_secs {
+            has_slowdown = true;
+        } else {
+            has_speedup_or_neutral = true;
+        }
+        if next.idle_grace_secs < 60 || next.idle_grace_secs > 1800 {
+            tier2_reasons.push(format!(
+                "`idle_grace_secs` {}s -> {}s exceeds autonomous Tier-1 band (60..=1800s)",
+                prev.idle_grace_secs, next.idle_grace_secs
+            ));
+        }
+    }
+    if prev.veto_window_secs != next.veto_window_secs {
+        before_parts.push(format!("veto={}s", prev.veto_window_secs));
+        after_parts.push(format!("veto={}s", next.veto_window_secs));
+        has_speedup_or_neutral = true;
+        if next.veto_window_secs < 60 || next.veto_window_secs > 1800 {
+            tier2_reasons.push(format!(
+                "`veto_window_secs` {}s -> {}s exceeds autonomous Tier-1 band (60..=1800s)",
+                prev.veto_window_secs, next.veto_window_secs
+            ));
+        }
+    }
+    if prev.allow_busy_projects != next.allow_busy_projects {
+        before_parts.push(format!("allow_busy={}", prev.allow_busy_projects));
+        after_parts.push(format!("allow_busy={}", next.allow_busy_projects));
+        tier2_reasons.push(format!(
+            "toggling `allow_busy_projects` ({} -> {})",
+            prev.allow_busy_projects, next.allow_busy_projects
+        ));
+    }
+    if prev.daily_target_percent != next.daily_target_percent {
+        before_parts.push(format!("daily={:?}", prev.daily_target_percent));
+        after_parts.push(format!("daily={:?}", next.daily_target_percent));
+        if let (Some(old_d), Some(new_d)) = (prev.daily_target_percent, next.daily_target_percent) {
+            if new_d < old_d {
+                has_slowdown = true;
+            } else {
+                has_speedup_or_neutral = true;
+            }
+            if !(5.0..=35.0).contains(&new_d) || (new_d - old_d).abs() > 5.05 {
+                tier2_reasons.push(format!(
+                    "`daily_target_percent` {old_d:.1}% -> {new_d:.1}% exceeds autonomous Tier-1 band (5..=35%, max ±5%/step)"
+                ));
+            }
+        } else {
+            has_speedup_or_neutral = true;
+            if let Some(new_d) = next.daily_target_percent
+                && !(5.0..=35.0).contains(&new_d)
+            {
+                tier2_reasons.push(format!(
+                    "`daily_target_percent` {new_d:.1}% exceeds autonomous Tier-1 band (5..=35%)"
+                ));
+            }
+        }
+    }
+    if prev.project_quota_shares != next.project_quota_shares {
+        before_parts.push(format!("shares({} proj)", prev.project_quota_shares.len()));
+        after_parts.push(format!("shares({} proj)", next.project_quota_shares.len()));
+        has_speedup_or_neutral = true;
+        if cleared_or_replaced_shares && !prev.project_quota_shares.is_empty() {
+            tier2_reasons.push("clearing/replacing operator-configured `project_quota_shares`".into());
+        } else {
+            for (proj, new_v) in &next.project_quota_shares {
+                if let Some(old_v) = prev.project_quota_shares.get(proj)
+                    && (new_v - old_v).abs() > 15.05
+                {
+                    tier2_reasons.push(format!(
+                        "`project_quota_shares[{proj}]` {old_v:.1}% -> {new_v:.1}% exceeds autonomous ±15% shift limit"
+                    ));
+                }
+            }
+        }
+    }
+    if prev.project_quota_profiles != next.project_quota_profiles {
+        before_parts.push(format!(
+            "profiles({} proj)",
+            prev.project_quota_profiles.len()
+        ));
+        after_parts.push(format!(
+            "profiles({} proj)",
+            next.project_quota_profiles.len()
+        ));
+        has_speedup_or_neutral = true;
+        for (proj, old_p) in &prev.project_quota_profiles {
+            if old_p.absorption == ProjectQuotaAbsorption::Unlimited {
+                let downgraded = next
+                    .project_quota_profiles
+                    .get(proj)
+                    .map(|p| p.absorption == ProjectQuotaAbsorption::Standard)
+                    .unwrap_or(true);
+                if downgraded {
+                    tier2_reasons.push(format!(
+                        "downgrading operator-configured `unlimited` project `{proj}` to `standard`"
+                    ));
+                }
+            }
+        }
+    }
+
+    // No policy knobs changed (pure `defer_next_check_secs` / `decision_summary` update).
+    if before_parts.is_empty() {
+        return Ok(None);
+    }
+
+    let is_pure_slowdown = has_slowdown && !has_speedup_or_neutral && tier2_reasons.is_empty();
+
+    if !operator_approved {
+        let ev_ok = evidence.map(str::trim).is_some_and(|s| s.len() >= 15);
+        let rat_ok = rationale.map(str::trim).is_some_and(|s| s.len() >= 12);
+        if !ev_ok || !rat_ok {
+            return Err(
+                "POLICY EVIDENCE REQUIRED: Autonomous quota/burn config adjustments require concrete `evidence` (live burn velocity, 5h burst guard %, remaining %, or projected landing numbers, >=15 chars) and `rationale` (>=12 chars). Pass real telemetry from `inspect_quota_pacing` so every policy change is auditable."
+                    .to_string(),
+            );
+        }
+        if !tier2_reasons.is_empty() {
+            return Err(format!(
+                "OPERATOR CONFIRMATION REQUIRED (Tier-2 policy change): {}. Stay within autonomous Tier-1 bounded steps so work keeps moving without blocking, OR call `ask_operator_model_decision` with your live telemetry evidence and apply with `operator_approved=true` once confirmed.",
+                tier2_reasons.join("; ")
+            ));
+        }
+        // Anti-oscillation cooldown (30m) for non-slowdown autonomous tweaks so knobs don't thrash;
+        // pure slow-downs are ALWAYS allowed immediately to brake burn spikes!
+        if !is_pure_slowdown
+            && let Some(last_auto) = kb
+                .recent_changes
+                .iter()
+                .find(|c| c.target_kind == "quota_policy" && !c.operator_approved)
+        {
+            let elapsed = now.signed_duration_since(last_auto.changed_at);
+            if elapsed < ChronoDuration::minutes(30) {
+                let wait_min = (30 - elapsed.num_minutes()).max(1);
+                return Err(format!(
+                    "POLICY COOLDOWN: Last autonomous quota policy edit was {}m ago (`{} -> {}`). Wait ~{wait_min}m to avoid knob oscillation (emergency slow-downs bypass cooldown immediately, or pass `operator_approved=true` if operator-requested).",
+                    elapsed.num_minutes().max(0),
+                    last_auto.previous_model.as_deref().unwrap_or("default"),
+                    last_auto.new_model
+                ));
+            }
+        }
+    }
+
+    Ok(Some(QuotaPolicyDiffSummary {
+        before_summary: before_parts.join(", "),
+        after_summary: after_parts.join(", "),
+        is_pure_slowdown,
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -1051,6 +1421,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         let payload = json!({
                             "pacing_policy": {
                                 "pacing_mode": cfg.pacing_mode,
+                                "ramp_speed_multiplier": cfg.ramp_speed_multiplier,
                                 "cram_window_hours": cfg.cram_window_hours,
                                 "reserve_floor_percent": cfg.reserve_floor_percent,
                                 "final_reserve_floor_percent": cfg.final_reserve_floor_percent,
@@ -1504,7 +1875,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             )) as Arc<dyn Tool>
         };
 
-        // 7. update_quota_strategy
+        // 7. update_quota_strategy (Tier-1 bounded autonomy with telemetry evidence + Tier-2 operator gate)
         let t_update_strategy = {
             let rt = rt.clone();
             Arc::new(FnTool::new(
@@ -1514,18 +1885,19 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                     json!({
                         "type": "object",
                         "properties": {
-                            "enabled": { "type": "boolean" },
-                            "pacing_mode": { "type": "string", "enum": ["reset_ratio_ramp", "steady_daily"] },
-                            "cram_window_hours": { "type": "integer" },
-                            "reserve_floor_percent": { "type": "number" },
-                            "final_reserve_floor_percent": { "type": "number" },
-                            "target_landing_buffer_hours": { "type": "integer" },
-                            "daily_target_percent": { "type": ["number", "null"] },
-                            "entropy_ceiling": { "type": "string", "enum": ["focused", "balanced", "liberal"] },
+                            "enabled": { "type": "boolean", "description": "Tier-2 (requires operator_approved=true): enable/pause Quota Strategist autopilot." },
+                            "pacing_mode": { "type": "string", "enum": ["reset_ratio_ramp", "steady_daily"], "description": "Tier-2 (requires operator_approved=true): switch weekly pacing paradigm." },
+                            "ramp_speed_multiplier": { "type": "number", "description": "Dynamic ramp speed multiplier (0.25..=2.0, default 1.0). Autonomous Tier-1 band: 0.40..=1.60, max ±0.35/step. Lower (<1.0) smartly slows ramp urgency, cram concurrency & sweep cadence; higher (>1.0) accelerates catch-up." },
+                            "cram_window_hours": { "type": "integer", "description": "Hours before reset to enter cram ramp (6..=96; autonomous Tier-1: 12..=72, max ±12h/step)." },
+                            "reserve_floor_percent": { "type": "number", "description": "Baseline reserve & 5h burst floor % (5..=80; autonomous Tier-1: 15..=40, max ±5%/step)." },
+                            "final_reserve_floor_percent": { "type": "number", "description": "Target remaining % at weekly landing (2..=reserve_floor; autonomous Tier-1: 3..=15, max ±5%/step)." },
+                            "target_landing_buffer_hours": { "type": "integer", "description": "Hours before reset to land on final floor (0..=24; autonomous Tier-1: 1..=6, max ±2h/step)." },
+                            "daily_target_percent": { "type": ["number", "null"], "description": "Optional steady_daily %/day target (autonomous Tier-1: 5..=35, max ±5%/step)." },
+                            "entropy_ceiling": { "type": "string", "enum": ["focused", "balanced", "liberal"], "description": "Upper exploration/entropy ceiling (autonomous Tier-1: 1 tier step at a time)." },
                             "veto_window_secs": { "type": "integer" },
                             "evaluation_interval_secs": { "type": "integer" },
                             "idle_grace_secs": { "type": "integer" },
-                            "max_concurrent_goal_runs": { "type": "integer" },
+                            "max_concurrent_goal_runs": { "type": "integer", "description": "Base max concurrent goal runs (1..=6; autonomous Tier-1: 1..=4, max ±1/step)." },
                             "allow_busy_projects": { "type": "boolean" },
                             "project_quota_shares": {
                                 "type": "object",
@@ -1545,6 +1917,9 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                     "additionalProperties": false
                                 }
                             },
+                            "evidence": { "type": "string", "description": "Concrete live telemetry evidence justifying any burn/pacing config adjustment (e.g. exact burn_velocity_ratio, remaining %, 5h burst guard %, projected landing %)." },
+                            "rationale": { "type": "string", "description": "Concise operational explanation of why this config adjustment improves quota pacing or protects subscriptions." },
+                            "operator_approved": { "type": "boolean", "description": "Set true ONLY when the operator explicitly requested or approved a Tier-2 structural/out-of-band policy change." },
                             "defer_next_check_secs": { "type": "integer" },
                             "decision_summary": { "type": "string" }
                         },
@@ -1554,7 +1929,8 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                 move |args: Value, _ctx| {
                     let rt = rt.clone();
                     async move {
-                        let mut cfg: GoalDirectorConfigDto = rt.goal_director_config();
+                        let prev_cfg: GoalDirectorConfigDto = rt.goal_director_config();
+                        let mut cfg: GoalDirectorConfigDto = prev_cfg.clone();
                         if let Some(v) = args.get("enabled").and_then(|v| v.as_bool()) {
                             cfg.enabled = v;
                         }
@@ -1564,6 +1940,13 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             .and_then(QuotaPacingMode::parse_loose)
                         {
                             cfg.pacing_mode = m;
+                        }
+                        if let Some(v) = args
+                            .get("ramp_speed_multiplier")
+                            .and_then(|v| v.as_f64())
+                            && v.is_finite()
+                        {
+                            cfg.ramp_speed_multiplier = v;
                         }
                         if let Some(v) = args.get("cram_window_hours").and_then(|v| v.as_u64()) {
                             cfg.cram_window_hours = v;
@@ -1619,6 +2002,14 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         if let Some(v) = args.get("allow_busy_projects").and_then(|v| v.as_bool()) {
                             cfg.allow_busy_projects = v;
                         }
+                        let cleared_or_replaced = args
+                            .get("clear_project_quota_shares")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                            || args
+                                .get("replace_project_quota_shares")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
                         if args
                             .get("clear_project_quota_shares")
                             .and_then(|v| v.as_bool())
@@ -1692,6 +2083,43 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 cfg.project_quota_profiles.insert(key, prof);
                             }
                         }
+
+                        let evidence = args
+                            .get("evidence")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let rationale = args
+                            .get("rationale")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                args.get("decision_summary")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            });
+                        let operator_approved = args
+                            .get("operator_approved")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+
+                        let kb = rt.model_expertise_kb();
+                        let policy_diff = match enforce_quota_policy_gate(
+                            &prev_cfg,
+                            &cfg,
+                            &kb,
+                            evidence,
+                            rationale,
+                            cleared_or_replaced,
+                            operator_approved,
+                            Utc::now(),
+                        ) {
+                            Ok(diff) => diff,
+                            Err(gate_err) => return Ok(ToolOutput::error(gate_err)),
+                        };
+
                         if let Some(secs) =
                             args.get("defer_next_check_secs").and_then(|v| v.as_u64())
                         {
@@ -1708,10 +2136,43 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             cfg.last_decision_summary = Some(summary.to_string());
                         }
                         let saved = rt.update_goal_director_config(cfg);
+                        if let Some(diff) = policy_diff.as_ref() {
+                            rt.record_model_expertise_change(ModelExpertiseChangeRecordDto {
+                                id: format!(
+                                    "qp-{}",
+                                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                ),
+                                target_kind: "quota_policy".to_string(),
+                                target_id: "pacing_config".to_string(),
+                                previous_model: Some(diff.before_summary.clone()),
+                                new_model: diff.after_summary.clone(),
+                                previous_harness: None,
+                                new_harness: None,
+                                rationale: rationale
+                                    .unwrap_or("Evidence-backed quota policy tuning")
+                                    .to_string(),
+                                operator_approved,
+                                proof_id: Some(if diff.is_pure_slowdown {
+                                    "policy:slowdown".to_string()
+                                } else if operator_approved {
+                                    "policy:operator".to_string()
+                                } else {
+                                    "policy:telemetry".to_string()
+                                }),
+                                proof_summary: evidence.map(str::to_string),
+                                changed_at: Utc::now(),
+                            });
+                        }
                         Ok(ToolOutput::text(
                             serde_json::to_string(&json!({
                                 "ok": true,
                                 "pacing_mode": saved.pacing_mode,
+                                "ramp_speed_multiplier": saved.ramp_speed_multiplier,
+                                "cram_window_hours": saved.cram_window_hours,
+                                "reserve_floor_percent": saved.reserve_floor_percent,
+                                "final_reserve_floor_percent": saved.final_reserve_floor_percent,
+                                "entropy_ceiling": saved.entropy_ceiling,
+                                "policy_changed": policy_diff.is_some(),
                                 "next_evaluation_at": saved.next_evaluation_at,
                                 "last_decision_summary": saved.last_decision_summary,
                             }))
@@ -2727,7 +3188,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
         let prompt = format!(
             "## Autonomous Quota Strategist Sweep\n\
              Trigger: `{reason}` (force={force}) | idle={} ({}s, active_builders={}) | overburn_conserve_alert={has_conserve_alert}\n\
-             Policy: enabled={}, mode=`{}`, cram={}h, floor={:.1}%->{:.1}% @ {}h, daily={:?}, entropy=`{}`, veto={}s, slots={}/{} (in_flight={}), cadence={}s\n\n\
+             Policy: enabled={}, mode=`{}`, ramp={:.2}x, cram={}h, floor={:.1}%->{:.1}% @ {}h, daily={:?}, entropy=`{}`, veto={}s, slots={}/{} (in_flight={}), cadence={}s\n\n\
              ### Live Pace Insights\n{}\n\n\
              ### Today's Top Model Usage\n{}\n\n\
              ### Project Priority Ranks\n{}\n\n\
@@ -2735,14 +3196,16 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
              ### Recent Dispatches (last 8)\n{}\n\n\
              Actions:\n\
              1. If `overburn_conserve_alert == true` (any weekly pool has `intensity=\"conserve\"`): call `inspect_fleet_models`, `read_model_expertise_kb`, and `harvest_production_model_proofs` FIRST. Remember **PROVE BEFORE PROMOTE**: NEVER update any building, coding builder, or agent profile without a fresh passing empirical proof for `(model_id, target_role)` (run `prove_model_for_role` first if not yet proved!). Only move slots that are actually still on the conserving pool, keep frontier intelligence on `project_manager`/`system_ops`/`project_builder`, and call `ask_operator_model_decision` with your benchmark proof numbers if an intelligence trade-off needs operator approval!\n\
-             2. For expiring weekly pools (`intensity` in `maximum`/`heavy`/`moderate`): call `inspect_projects_and_agents` and fill open parallel slots ({} open of {}) across distinct eligible tracks (`specialist_run`, `qa_pass`, `pm_review_brief`) — escalating to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-5-high`) on `maximum`/`heavy`! Never stage burn work onto `conserve` or `brake` pools.\n\
-             3. If no dispatch or fleet model move is warranted, call `update_quota_strategy(defer_next_check_secs=..., decision_summary=...)`.\n\
-             4. Finish with a crisp 2-3 sentence summary.",
+             2. **Smart Ramp & Burn Config Tuning:** If live telemetry proves the ramp is too hot/spiky (repeated `throttle`/5h-guard pressure or over-burn velocity) OR chronically lagging behind target landing, you may autonomously adjust `ramp_speed_multiplier`, `cram_window_hours`, reserve floors, `entropy_ceiling`, or `max_concurrent_goal_runs` via `update_quota_strategy` within Tier-1 bounded steps (passing concrete `evidence` + `rationale`) WITHOUT blocking on confirmation. Only call `ask_operator_model_decision` for Tier-2 structural changes (pausing autopilot, changing `pacing_mode`, going outside Tier-1 bands, or downgrading an `unlimited` project).\n\
+             3. For expiring weekly pools (`intensity` in `maximum`/`heavy`/`moderate`): call `inspect_projects_and_agents` and fill open parallel slots ({} open of {}) across distinct eligible tracks (`specialist_run`, `qa_pass`, `pm_review_brief`) — escalating to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-5-high`) on `maximum`/`heavy`! Never stage burn work onto `conserve` or `brake` pools.\n\
+             4. If no dispatch or fleet model move is warranted, call `update_quota_strategy(defer_next_check_secs=..., decision_summary=...)`.\n\
+             5. Finish with a crisp 2-3 sentence summary.",
             overview.cluster_idle,
             overview.idle_secs,
             overview.active_builders_count,
             overview.config.enabled,
             overview.config.pacing_mode.as_str(),
+            overview.config.ramp_speed_multiplier,
             overview.config.cram_window_hours,
             overview.config.reserve_floor_percent,
             overview.config.final_reserve_floor_percent,
@@ -3038,6 +3501,147 @@ mod tests {
                 now
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn quota_policy_gate_enforces_evidence_allows_bounded_autonomy_and_requires_confirmation_for_tier2()
+    {
+        let now = Utc::now();
+        let mut kb = default_model_expertise_kb(now);
+        let base = GoalDirectorConfigDto::default();
+
+        // 1. Pure deferral / no-op knob change passes with zero friction.
+        assert!(
+            enforce_quota_policy_gate(&base, &base, &kb, None, None, false, false, now)
+                .expect("no-op")
+                .is_none()
+        );
+
+        // 2. Autonomous Tier-1 smart ramp slowdown WITHOUT evidence is blocked!
+        let mut slow = base.clone();
+        slow.ramp_speed_multiplier = 0.70;
+        slow.cram_window_hours = 24;
+        slow.entropy_ceiling = QuotaEntropyPosture::Balanced;
+        assert!(
+            enforce_quota_policy_gate(&base, &slow, &kb, None, Some("too hot"), false, false, now)
+                .is_err()
+        );
+
+        // 3. Same Tier-1 slowdown WITH concrete telemetry evidence succeeds WITHOUT operator confirmation!
+        let diff = enforce_quota_policy_gate(
+            &base,
+            &slow,
+            &kb,
+            Some("5h burst guard dipped to 28% twice while recent_burn_per_hour=3.2%/h (1.8x sustainable)"),
+            Some("Slowing ramp to 0.70x and narrowing cram window to 24h to preserve burst headroom."),
+            false,
+            false,
+            now,
+        )
+        .expect("bounded slowdown with evidence must succeed autonomously")
+        .expect("should produce policy diff");
+        assert!(diff.is_pure_slowdown);
+        assert!(diff.after_summary.contains("ramp=0.70x"));
+        assert!(diff.after_summary.contains("cram=24h"));
+
+        // Record that autonomous change in KB audit trail -> verify anti-oscillation cooldown!
+        kb.recent_changes.insert(
+            0,
+            ModelExpertiseChangeRecordDto {
+                id: "qp-1".into(),
+                target_kind: "quota_policy".into(),
+                target_id: "pacing_config".into(),
+                previous_model: Some(diff.before_summary),
+                new_model: diff.after_summary,
+                previous_harness: None,
+                new_harness: None,
+                rationale: "slowdown".into(),
+                operator_approved: false,
+                proof_id: Some("policy:slowdown".into()),
+                proof_summary: Some("telemetry".into()),
+                changed_at: now - ChronoDuration::minutes(5),
+            },
+        );
+
+        // 4. Attempting an immediate autonomous speed-up 5m later is blocked by anti-oscillation cooldown,
+        //    whereas a further emergency slowdown IS allowed immediately!
+        let mut speed_up = slow.clone();
+        speed_up.ramp_speed_multiplier = 1.0;
+        assert!(
+            enforce_quota_policy_gate(
+                &slow,
+                &speed_up,
+                &kb,
+                Some("surplus still 45% with 12h left before weekly reset"),
+                Some("Speeding ramp back up"),
+                false,
+                false,
+                now
+            )
+            .is_err()
+        );
+        let mut further_slow = slow.clone();
+        further_slow.ramp_speed_multiplier = 0.50;
+        assert!(
+            enforce_quota_policy_gate(
+                &slow,
+                &further_slow,
+                &kb,
+                Some("5h burst guard hit 21%, still burning 4.1%/h"),
+                Some("Further emergency ramp slowdown to 0.50x"),
+                false,
+                false,
+                now
+            )
+            .is_ok()
+        );
+
+        // 5. Tier-2 structural changes (pausing autopilot, switching pacing_mode, out-of-band jump)
+        //    are BLOCKED without `operator_approved=true`, and ALLOWED once confirmed!
+        let mut pause_cfg = base.clone();
+        pause_cfg.enabled = false;
+        assert!(
+            enforce_quota_policy_gate(
+                &base,
+                &pause_cfg,
+                &kb,
+                Some("all weekly pools burning 3x sustainable rate"),
+                Some("Pause autopilot completely"),
+                false,
+                false,
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            enforce_quota_policy_gate(
+                &base,
+                &pause_cfg,
+                &kb,
+                Some("operator asked to pause autopilot"),
+                Some("Pausing autopilot per operator confirmation"),
+                false,
+                true,
+                now
+            )
+            .is_ok()
+        );
+
+        let mut extreme_ramp = base.clone();
+        extreme_ramp.ramp_speed_multiplier = 0.25;
+        assert!(
+            enforce_quota_policy_gate(
+                &base,
+                &extreme_ramp,
+                &kb,
+                Some("extreme drop 1.0x -> 0.25x exceeds Tier-1 step"),
+                Some("Hard brake ramp speed"),
+                false,
+                false,
+                now
+            )
+            .is_err()
         );
     }
 }

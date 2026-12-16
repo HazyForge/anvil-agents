@@ -4425,7 +4425,12 @@ impl AnvilRuntime {
                 has_lagging_ramp = true;
             }
         }
-        if has_maximum {
+        let ramp_scale = if cfg.ramp_speed_multiplier.is_finite() {
+            cfg.ramp_speed_multiplier.clamp(0.25, 2.0)
+        } else {
+            1.0
+        };
+        let raw_slots = if has_maximum {
             base.max(5).min(6)
         } else if has_heavy {
             base.max(4).min(6)
@@ -4437,11 +4442,18 @@ impl AnvilRuntime {
             base.max(2).min(6)
         } else {
             base
+        };
+        let scaled = ((raw_slots as f64) * ramp_scale).round().clamp(1.0, 6.0) as usize;
+        if ramp_scale >= 1.0 {
+            scaled.max(base).min(6)
+        } else {
+            scaled.min(raw_slots).max(1)
         }
     }
 
     /// Adaptive sweep interval driven by live short-horizon landing velocity so `final_sprint`
-    /// pools never sit idle for 15 minutes between 3-minute runs.
+    /// pools never sit idle for 15 minutes between 3-minute runs, and scales calmly when
+    /// `ramp_speed_multiplier < 1.0` slows down the ramp.
     pub fn adaptive_next_evaluation_delay_secs(
         &self,
         analytics: &DailyUsageAnalyticsDto,
@@ -4451,6 +4463,11 @@ impl AnvilRuntime {
         if cfg.pacing_mode != QuotaPacingMode::ResetRatioRamp {
             return base;
         }
+        let ramp_scale = if cfg.ramp_speed_multiplier.is_finite() {
+            cfg.ramp_speed_multiplier.clamp(0.25, 2.0)
+        } else {
+            1.0
+        };
         let mut best = base;
         for p in &analytics.pace_insights {
             if !p.metered || !p.is_weekly_reset_window() || !p.above_reserve_floor {
@@ -4468,7 +4485,14 @@ impl AnvilRuntime {
                 }
                 _ => base,
             };
-            best = best.min(target_secs);
+            // Always keep `conserve` monitoring responsive; scale burn-ramp cadence inversely with
+            // `ramp_speed_multiplier` so slowing down the ramp calms sweep frequency smoothly.
+            let adjusted = if p.recommended_intensity == "conserve" {
+                target_secs
+            } else {
+                ((target_secs as f64) / ramp_scale).round() as u64
+            };
+            best = best.min(adjusted.clamp(60, base));
         }
         best.clamp(60, base)
     }

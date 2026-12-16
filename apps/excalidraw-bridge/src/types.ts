@@ -2144,6 +2144,7 @@ export interface GoalDirectorConfigDto {
   project_quota_shares?: Record<string, number>;
   pacing_mode?: QuotaPacingMode;
   cram_window_hours?: number;
+  ramp_speed_multiplier?: number;
   final_reserve_floor_percent?: number;
   target_landing_buffer_hours?: number;
   daily_target_percent?: number | null;

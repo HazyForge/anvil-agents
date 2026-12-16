@@ -530,6 +530,11 @@ pub struct GoalDirectorConfigDto {
     /// Hours before weekly reset where `reset_ratio_ramp` enters full cram ramp & weekly floor taper (default: 36h).
     #[serde(default = "default_cram_window_hours")]
     pub cram_window_hours: u64,
+    /// Dynamic ramp speed multiplier (`0.25..=2.0`, default `1.0`). Lower values (`< 1.0`) smartly
+    /// slow down urgency escalation, cram concurrency, and sweep cadence when pools run hot or
+    /// spiky; higher values (`> 1.0`) accelerate catch-up when weekly surplus lags behind landing.
+    #[serde(default = "default_ramp_speed_multiplier")]
+    pub ramp_speed_multiplier: f64,
     /// Weekly reserve floor % tapered down to right before reset in `reset_ratio_ramp` (default: 5%).
     /// Short-burst 5-hour windows ALWAYS keep the full untapered `reserve_floor_percent`.
     #[serde(default = "default_final_reserve_floor_percent")]
@@ -573,6 +578,9 @@ fn default_usage_retention_days() -> u32 {
 fn default_cram_window_hours() -> u64 {
     36
 }
+fn default_ramp_speed_multiplier() -> f64 {
+    1.0
+}
 fn default_final_reserve_floor_percent() -> f64 {
     5.0
 }
@@ -600,6 +608,7 @@ impl Default for GoalDirectorConfigDto {
             project_quota_shares: BTreeMap::new(),
             pacing_mode: QuotaPacingMode::default(),
             cram_window_hours: default_cram_window_hours(),
+            ramp_speed_multiplier: default_ramp_speed_multiplier(),
             final_reserve_floor_percent: default_final_reserve_floor_percent(),
             target_landing_buffer_hours: default_target_landing_buffer_hours(),
             daily_target_percent: None,
@@ -619,6 +628,11 @@ impl GoalDirectorConfigDto {
         self.daily_usage_retention_days = self.daily_usage_retention_days.clamp(7, 90);
         self.project_quota_shares = sanitize_project_quota_shares(&self.project_quota_shares);
         self.cram_window_hours = self.cram_window_hours.clamp(6, 96);
+        self.ramp_speed_multiplier = if self.ramp_speed_multiplier.is_finite() {
+            ((self.ramp_speed_multiplier.clamp(0.25, 2.0)) * 100.0).round() / 100.0
+        } else {
+            1.0
+        };
         self.final_reserve_floor_percent = self
             .final_reserve_floor_percent
             .clamp(2.0, self.reserve_floor_percent);
@@ -801,6 +815,13 @@ pub fn evaluate_weekly_landing_velocity(
         && ((velocity_ratio >= 2.0 && projected_at_landing < landing_target)
             || (remaining_percent < 50.0 && reset_hours > 60.0 && velocity_ratio >= 1.5));
 
+    let ramp_scale = if cfg.ramp_speed_multiplier.is_finite() {
+        cfg.ramp_speed_multiplier.clamp(0.25, 2.0)
+    } else {
+        1.0
+    };
+    let effective_velocity = velocity_ratio / ramp_scale;
+
     let intensity = if burst_below_floor || !assessment.above_effective_reserve || surplus <= 0.05 {
         "brake"
     } else if weekly_overburn_risk {
@@ -813,23 +834,24 @@ pub fn evaluate_weekly_landing_velocity(
     ) {
         "idle"
     } else if cfg.pacing_mode == QuotaPacingMode::SteadyDaily {
-        if assessment.urgency_band == "daily_catchup" && velocity_ratio < 0.75 {
+        if assessment.urgency_band == "daily_catchup" && effective_velocity < 0.75 {
             "moderate"
         } else {
             "light"
         }
     } else if assessment.urgency_band == "final_sprint"
         && required_per_hr >= 1.0
-        && velocity_ratio < 0.65
+        && effective_velocity < 0.65
+        && ramp_scale >= 0.70
         && burst_ample
     {
         "maximum"
     } else if matches!(assessment.urgency_band.as_str(), "cram" | "final_sprint")
-        && velocity_ratio < 0.85
+        && effective_velocity < 0.85
     {
         "heavy"
     } else if matches!(assessment.urgency_band.as_str(), "ramp" | "cram" | "final_sprint")
-        && velocity_ratio <= 1.25
+        && effective_velocity <= 1.25
     {
         "moderate"
     } else {
@@ -913,12 +935,18 @@ pub fn evaluate_weekly_window_pacing(
                 })
                 .unwrap_or(0.0);
 
+            let ramp_scale = if cfg.ramp_speed_multiplier.is_finite() {
+                cfg.ramp_speed_multiplier.clamp(0.25, 2.0)
+            } else {
+                1.0
+            };
             let ratio_pressure = ((ratio - 1.05) / 1.75).clamp(0.0, 1.0);
             let time_pressure = (1.0 - t_rem).clamp(0.0, 1.0).powf(1.5);
             let surplus_scale = (usable_rem / 35.0).clamp(0.15, 1.0);
             let cram_boost = 0.25 * cram_progress;
             let urgency = (((0.55 * ratio_pressure + 0.45 * time_pressure) + cram_boost)
-                * surplus_scale)
+                * surplus_scale
+                * ramp_scale)
                 .clamp(0.0, 1.0);
             let urgency_rounded = (urgency * 100.0).round() / 100.0;
 
@@ -2452,6 +2480,48 @@ mod tests {
         assert!(
             kb.find_valid_proof("google-ai-ultra/gemini-4-neon", "project_builder:world-economy", 85, now)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn ramp_speed_multiplier_smoothly_slows_down_or_accelerates_ramp_urgency_and_intensity() {
+        let normal = GoalDirectorConfigDto::default();
+        let mut slowed = normal.clone();
+        slowed.ramp_speed_multiplier = 0.55;
+
+        // 18h left before weekly reset, 55% remaining, recent burn 1.2%/h, healthy 5h guard (90%).
+        let normal_pacing = evaluate_weekly_window_pacing(55.0, Some(18 * 3600), 10.0, &normal);
+        let slowed_pacing = evaluate_weekly_window_pacing(55.0, Some(18 * 3600), 10.0, &slowed);
+        assert!(
+            slowed_pacing.urgency_score < normal_pacing.urgency_score,
+            "slowed urgency {} should be lower than normal {}",
+            slowed_pacing.urgency_score,
+            normal_pacing.urgency_score
+        );
+
+        let normal_vel = evaluate_weekly_landing_velocity(
+            55.0,
+            Some(18 * 3600),
+            1.2,
+            Some(90.0),
+            &normal_pacing,
+            &normal,
+        )
+        .expect("normal vel");
+        let slowed_vel = evaluate_weekly_landing_velocity(
+            55.0,
+            Some(18 * 3600),
+            1.2,
+            Some(90.0),
+            &slowed_pacing,
+            &slowed,
+        )
+        .expect("slowed vel");
+        assert_eq!(normal_vel.recommended_intensity, "maximum");
+        assert_ne!(
+            slowed_vel.recommended_intensity, "maximum",
+            "slowed ramp (0.55x) must suppress maximum spike intensity (got {})",
+            slowed_vel.recommended_intensity
         );
     }
 }

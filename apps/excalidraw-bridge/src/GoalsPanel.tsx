@@ -507,7 +507,9 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
               }}
             >
               {(overview.config.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp"
-                ? `Reset Ramp (${overview.config.cram_window_hours ?? 36}h cram)`
+                ? `Reset Ramp (${overview.config.cram_window_hours ?? 36}h · ${(
+                    overview.config.ramp_speed_multiplier ?? 1.0
+                  ).toFixed(2)}x)`
                 : `Steady Daily${
                     typeof overview.config.daily_target_percent === "number"
                       ? ` (${overview.config.daily_target_percent}%/d)`
@@ -1511,6 +1513,26 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
               {(policyDraft.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp" ? (
                 <>
                   <label>
+                    Ramp Speed (0.25x–2.0x)
+                    <input
+                      type="number"
+                      min={0.25}
+                      max={2.0}
+                      step={0.05}
+                      value={policyDraft.ramp_speed_multiplier ?? 1.0}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          ramp_speed_multiplier: Math.max(
+                            0.25,
+                            Math.min(2.0, Number(e.target.value) || 1.0)
+                          ),
+                        })
+                      }
+                      style={{ width: "100%", marginTop: 2 }}
+                    />
+                  </label>
+                  <label>
                     Cram Window (hours)
                     <input
                       type="number"
@@ -1826,7 +1848,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
             {overview.model_expertise_kb.recent_changes.length > 0 && (
               <div>
                 <div style={{ fontWeight: 700, fontSize: 10.5, color: "#475569", marginBottom: 4 }}>
-                  Recent Proof-Authorized Fleet Model Swaps
+                  Recent Proof-Authorized Fleet &amp; Policy Changes
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                   {overview.model_expertise_kb.recent_changes.slice(0, 8).map((c) => (

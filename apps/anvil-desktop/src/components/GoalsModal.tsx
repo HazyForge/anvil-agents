@@ -227,7 +227,9 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                 </span>
                 <span className="mono-chip">
                   {(overview.config.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp"
-                    ? `Reset Ramp (${overview.config.cram_window_hours ?? 36}h)`
+                    ? `Reset Ramp (${overview.config.cram_window_hours ?? 36}h · ${(
+                        overview.config.ramp_speed_multiplier ?? 1.0
+                      ).toFixed(2)}x)`
                     : `Steady Daily${
                         typeof overview.config.daily_target_percent === "number"
                           ? ` (${overview.config.daily_target_percent}%/d)`
@@ -616,9 +618,29 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                       </select>
                     </label>
                   </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 8 }}>
                     {(policyDraft.pacing_mode ?? "reset_ratio_ramp") === "reset_ratio_ramp" ? (
                       <>
+                        <label style={{ fontSize: 11.5 }}>
+                          Ramp Speed (x)
+                          <input
+                            className="field-input"
+                            type="number"
+                            min={0.25}
+                            max={2.0}
+                            step={0.05}
+                            value={policyDraft.ramp_speed_multiplier ?? 1.0}
+                            onChange={(e) =>
+                              setPolicyDraft({
+                                ...policyDraft,
+                                ramp_speed_multiplier: Math.max(
+                                  0.25,
+                                  Math.min(2.0, Number(e.target.value) || 1.0)
+                                ),
+                              })
+                            }
+                          />
+                        </label>
                         <label style={{ fontSize: 11.5 }}>
                           Cram Window (h)
                           <input
@@ -908,13 +930,18 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                   </div>
                   {overview.model_expertise_kb.recent_changes.length > 0 && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                      <div className="section-label">Recent Proof-Authorized Fleet Swaps</div>
+                      <div className="section-label">Recent Proof-Authorized Fleet &amp; Policy Changes</div>
                       {overview.model_expertise_kb.recent_changes.slice(0, 8).map((c) => (
                         <div key={c.id} style={{ fontSize: 11.5 }}>
                           <strong>[{c.target_kind}]</strong> <code>{c.target_id}</code>:{" "}
                           <code>{c.previous_model ?? "default"}</code> → <code>{c.new_model}</code>
                           {c.proof_id ? ` [proof:${c.proof_id}]` : ""}{" "}
                           <span style={{ opacity: 0.75 }}>— {c.rationale}</span>
+                          {c.proof_summary && (
+                            <div style={{ fontSize: 10.5, opacity: 0.72, marginLeft: 8 }}>
+                              Evidence: {c.proof_summary}
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>
