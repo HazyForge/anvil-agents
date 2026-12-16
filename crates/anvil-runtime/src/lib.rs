@@ -7,6 +7,7 @@
 
 pub mod artifact_producer;
 pub mod artifacts;
+pub mod autonomy;
 pub mod browser;
 pub mod capabilities;
 pub mod error;
@@ -36,6 +37,7 @@ pub use artifact_producer::{
 pub use artifacts::{
     NewArtifactInput, ProjectArtifactStore, probe_media_duration_ms, stitch_screenshots_to_mp4,
 };
+pub use autonomy::{AutonomyEngine, SlidingWindowBudget};
 pub use browser::{
     BrowserOsSessionHook, BrowserRuntimeManager, ParsedInstallSummary,
     build_browser_stack_install_script, connect_local_browseros_neo, parse_install_summary_json,

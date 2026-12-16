@@ -4,6 +4,7 @@
 //! (via JSON/WebSocket), and peer-to-peer daemon replication & leader election.
 
 pub mod auth;
+pub mod autonomy;
 pub mod browser;
 pub mod chat;
 pub mod cursor;
@@ -21,6 +22,11 @@ pub mod workbench;
 pub use auth::{
     ActiveSessionDto, AuthScope, ClaimedDeviceTokenDto, NotificationHookDto,
     NotificationHookTarget, PairedDeviceDto, PairingCodeDto,
+};
+pub use autonomy::{
+    ApprovalGrantDto, AuthorshipOrigin, AutonomyCooldownDto, AutonomyTier, BoundedNumeric,
+    ChangeEvidence, ProtectiveDirection, SettingActor, SettingAddress, SettingChangeRecordDto,
+    SettingScope, canonical_patch_hash,
 };
 pub use browser::{
     BrowserBackendKind, BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,

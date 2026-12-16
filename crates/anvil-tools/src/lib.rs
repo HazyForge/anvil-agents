@@ -16,7 +16,8 @@ pub use anvil_tool_macros::AnvilToolCatalog;
 pub use process_context::{
     BUILTIN_PROCESS_CONTEXTS, CAPABILITY_SUITE_STEWARD_CONTEXT_ID, CHAT_ARCHIVE_SPEC,
     ComposableContext, ComposedContextBundle, ComposedSkillRef, CompositionRole, ContextKind,
-    ContextResponsibility, ContextScope, ContextTarget, PM_CONFER_SPEC, PROJECT_STACKS_SPEC,
+    ContextOrigin, ContextResponsibility, ContextScope, ContextTarget, PM_CONFER_SPEC,
+    PROJECT_STACKS_SPEC,
     ProcessContextId, ProcessContextSpec, ResolvedComposedContext, SCHEDULE_SELF_TUNE_SPEC,
     SkippedComposedContext, auto_tools_for_process_contexts, builtin_backing_suite_steward_context,
     builtin_model_driving_contexts, builtin_process_contexts, compose_contexts_for_target,

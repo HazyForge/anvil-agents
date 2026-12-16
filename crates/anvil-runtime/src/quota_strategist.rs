@@ -38,11 +38,13 @@ use anvil_projects::{
     GlobalProjectContext, HarnessKind, Project, ProjectId, ProjectSnapshot, ProjectStack,
 };
 use anvil_protocol::{
-    DailyUsageAnalyticsDto, GoalDirectorConfigDto, ModelExpertiseChangeRecordDto,
-    ModelExpertiseEntryDto, ModelExpertiseKbDto, ModelIntelligenceTier, ModelProofKind,
-    ModelProofRecordDto, ProjectQuotaAbsorption, ProjectQuotaProfileDto, QuestionOptionDto,
-    QuotaDispatchMode, QuotaEntropyPosture, QuotaPacingMode, SubscriptionQuotasSnapshot,
-    canonical_proof_model_key, infer_model_intelligence_tier, normalize_proof_role,
+    AutonomyTier, ChangeEvidence, DailyUsageAnalyticsDto, GoalDirectorConfigDto,
+    ModelExpertiseChangeRecordDto, ModelExpertiseEntryDto, ModelExpertiseKbDto,
+    ModelIntelligenceTier, ModelProofKind, ModelProofRecordDto, ProjectQuotaAbsorption,
+    ProjectQuotaProfileDto, QuestionOptionDto, QuotaDispatchMode, QuotaEntropyPosture,
+    QuotaPacingMode, SettingActor, SettingAddress, SettingScope, SubscriptionQuotasSnapshot,
+    canonical_patch_hash, canonical_proof_model_key, infer_model_intelligence_tier,
+    normalize_proof_role,
 };
 use anvil_tools::{CapabilityKind, HarnessFactoryId, QuotaStrategistTool};
 use async_trait::async_trait;
@@ -53,6 +55,7 @@ use harness::prelude::*;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
+use crate::autonomy::AutonomyEngine;
 use crate::runtime::AnvilRuntime;
 
 const QUOTA_STRATEGIST_MAX_TURNS: usize = 14;
@@ -231,12 +234,18 @@ fn enforce_intelligence_floor(
     proposed_model_spec: &str,
     operator_approved: bool,
 ) -> std::result::Result<ModelIntelligenceTier, String> {
-    let proposed_tier = kb
+    let inferred_tier = infer_model_intelligence_tier(proposed_model_spec);
+    let kb_tier = kb
         .models
         .iter()
         .find(|m| m.model_id.eq_ignore_ascii_case(proposed_model_spec.trim()))
-        .map(|m| m.intelligence_tier)
-        .unwrap_or_else(|| infer_model_intelligence_tier(proposed_model_spec));
+        .map(|m| m.intelligence_tier);
+    // Never allow a KB entry to inflate a model above its canonical inferred intelligence tier
+    // (prevents self-promotion bypasses while still honoring conservative KB downgrades).
+    let proposed_tier = match kb_tier {
+        Some(k) if k.rank() < inferred_tier.rank() => k,
+        _ => inferred_tier,
+    };
     let (min_tier, requires_approval) = resolve_slot_policy(kb, policy_slot_key);
     if !proposed_tier.satisfies(min_tier) && requires_approval && !operator_approved {
         return Err(format!(
@@ -908,11 +917,23 @@ fn select_best_agent_profile_candidate(
 
 fn slot_rotated_recently(
     kb: &ModelExpertiseKbDto,
+    autonomy: Option<&AutonomyEngine>,
     target_kind: &str,
     target_id: &str,
     cooldown_mins: i64,
     now: DateTime<Utc>,
 ) -> bool {
+    if let Some(eng) = autonomy
+        && eng
+            .check_cooldown(
+                "model_rotation",
+                &format!("{target_kind}:{target_id}"),
+                now,
+            )
+            .is_some()
+    {
+        return true;
+    }
     kb.recent_changes.iter().any(|c| {
         c.target_kind == target_kind
             && c.target_id.eq_ignore_ascii_case(target_id)
@@ -2737,6 +2758,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             "evidence": { "type": "string", "description": "Concrete live telemetry evidence justifying any burn/pacing config adjustment (e.g. exact burn_velocity_ratio, remaining %, 5h burst guard %, projected landing %)." },
                             "rationale": { "type": "string", "description": "Concise operational explanation of why this config adjustment improves quota pacing or protects subscriptions." },
                             "operator_approved": { "type": "boolean", "description": "Set true ONLY when the operator explicitly requested or approved a Tier-2 structural/out-of-band policy change." },
+                            "approval_grant_id": { "type": ["string", "null"], "description": "Optional server-issued single-use ApprovalGrant ID minted when the operator approved a Tier-2 escalation." },
                             "defer_next_check_secs": { "type": "integer" },
                             "decision_summary": { "type": "string" }
                         },
@@ -2917,10 +2939,38 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
                             });
-                        let operator_approved = args
+                        let operator_approved_flag = args
                             .get("operator_approved")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        let approval_grant_id = args
+                            .get("approval_grant_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+
+                        let now = Utc::now();
+                        let autonomy = AutonomyEngine::new(rt.store().clone());
+                        let addr = SettingAddress::cluster("quota.pacing");
+                        let after_json = serde_json::to_value(&cfg).unwrap_or(Value::Null);
+                        let before_json = serde_json::to_value(&prev_cfg).unwrap_or(Value::Null);
+                        let patch_hash = canonical_patch_hash(&after_json);
+                        let mut verified_grant_id: Option<String> = None;
+                        if let Some(ref gid) = approval_grant_id {
+                            match autonomy.verify_and_consume_approval_grant(
+                                gid,
+                                &addr,
+                                &patch_hash,
+                                "quota-policy",
+                                now,
+                            ) {
+                                Ok(g) => verified_grant_id = Some(g.grant_id),
+                                Err(err) => return Ok(ToolOutput::error(err)),
+                            }
+                        }
+                        let operator_approved =
+                            operator_approved_flag || verified_grant_id.is_some();
 
                         let kb = rt.model_expertise_kb();
                         let policy_diff = match enforce_quota_policy_gate(
@@ -2931,18 +2981,32 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             rationale,
                             cleared_or_replaced,
                             operator_approved,
-                            Utc::now(),
+                            now,
                         ) {
                             Ok(diff) => diff,
                             Err(gate_err) => return Ok(ToolOutput::error(gate_err)),
                         };
+                        // Enforce durable SQLite anti-oscillation cooldown independently of the
+                        // 40-entry `kb.recent_changes` ring buffer so model rotations can never
+                        // evict the quota-policy cooldown marker.
+                        if let Some(ref diff) = policy_diff
+                            && !operator_approved
+                            && !diff.is_pure_slowdown
+                            && let Some(cd) = autonomy.check_cooldown("quota_policy", "cluster", now)
+                        {
+                            let wait_min = (cd.remaining_secs_at(now) / 60).max(1);
+                            return Ok(ToolOutput::error(format!(
+                                "POLICY COOLDOWN: Autonomous quota policy cooldown active ({wait_min}m remaining: {}). Emergency slow-downs bypass cooldown immediately, or obtain operator approval.",
+                                cd.reason
+                            )));
+                        }
 
                         if let Some(secs) =
                             args.get("defer_next_check_secs").and_then(|v| v.as_u64())
                         {
                             let clamped = secs.clamp(60, 21_600);
                             cfg.next_evaluation_at =
-                                Some(Utc::now() + ChronoDuration::seconds(clamped as i64));
+                                Some(now + ChronoDuration::seconds(clamped as i64));
                         }
                         if let Some(summary) = args
                             .get("decision_summary")
@@ -2954,6 +3018,44 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         }
                         let saved = rt.update_goal_director_config(cfg);
                         if let Some(diff) = policy_diff.as_ref() {
+                            let proof_tag = if diff.is_pure_slowdown {
+                                "policy:slowdown".to_string()
+                            } else if operator_approved {
+                                "policy:operator".to_string()
+                            } else {
+                                "policy:telemetry".to_string()
+                            };
+                            let change_ev = ChangeEvidence {
+                                rationale: rationale
+                                    .unwrap_or("Evidence-backed quota policy tuning")
+                                    .to_string(),
+                                telemetry_evidence: evidence.map(str::to_string),
+                                proof_id: Some(proof_tag.clone()),
+                                approval_grant_id: verified_grant_id.clone(),
+                            };
+                            autonomy.record_change(
+                                addr,
+                                SettingActor::agent("quota_strategist", "quota_strategist"),
+                                if operator_approved {
+                                    AutonomyTier::Tier2ApprovalRequired
+                                } else {
+                                    AutonomyTier::Tier1Bounded
+                                },
+                                before_json,
+                                serde_json::to_value(&saved).unwrap_or(Value::Null),
+                                format!("{} -> {}", diff.before_summary, diff.after_summary),
+                                &change_ev,
+                                now,
+                            );
+                            if !operator_approved && !diff.is_pure_slowdown {
+                                autonomy.set_cooldown(
+                                    "quota_policy",
+                                    "cluster",
+                                    30 * 60,
+                                    format!("{} -> {}", diff.before_summary, diff.after_summary),
+                                    now,
+                                );
+                            }
                             rt.record_model_expertise_change(ModelExpertiseChangeRecordDto {
                                 id: format!(
                                     "qp-{}",
@@ -2965,19 +3067,11 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 new_model: diff.after_summary.clone(),
                                 previous_harness: None,
                                 new_harness: None,
-                                rationale: rationale
-                                    .unwrap_or("Evidence-backed quota policy tuning")
-                                    .to_string(),
+                                rationale: change_ev.rationale,
                                 operator_approved,
-                                proof_id: Some(if diff.is_pure_slowdown {
-                                    "policy:slowdown".to_string()
-                                } else if operator_approved {
-                                    "policy:operator".to_string()
-                                } else {
-                                    "policy:telemetry".to_string()
-                                }),
+                                proof_id: Some(proof_tag),
                                 proof_summary: evidence.map(str::to_string),
-                                changed_at: Utc::now(),
+                                changed_at: now,
                             });
                         }
                         Ok(ToolOutput::text(
@@ -3089,11 +3183,20 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                         {
-                            let tier = m
+                            let inferred_tier = infer_model_intelligence_tier(model_id);
+                            let requested_tier = m
                                 .get("intelligence_tier")
                                 .and_then(Value::as_str)
                                 .and_then(ModelIntelligenceTier::parse_loose)
-                                .unwrap_or_else(|| infer_model_intelligence_tier(model_id));
+                                .unwrap_or(inferred_tier);
+                            if requested_tier.rank() > inferred_tier.rank() {
+                                return Ok(ToolOutput::error(format!(
+                                    "INTELLIGENCE GUARDRAIL BLOCKED: cannot inflate `{model_id}` tier in KB from `{}` to `{}` — canonical inferred floor cannot be overridden upward by an agent.",
+                                    inferred_tier.as_str(),
+                                    requested_tier.as_str()
+                                )));
+                            }
+                            let tier = requested_tier;
                             let str_vec = |k: &str| -> Vec<String> {
                                 m.get(k)
                                     .and_then(Value::as_array)
@@ -3387,13 +3490,25 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             .unwrap_or(false);
 
                         let kb = rt.model_expertise_kb();
+                        let now = Utc::now();
+                        let autonomy = AutonomyEngine::new(rt.store().clone());
                         let mut authorized_proof: Option<(String, String)> = None;
-                        if let Some(m) = model {
+                        // Validate BOTH explicit overrides AND `model: null` (which reverts to the
+                        // runtime's underlying default model — never allow clearing an override to
+                        // land silently on an exhausted pool or below intelligence floor!).
+                        let effective_target = model
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                rt.building_models_registry()
+                                    .map(|reg| reg.default_model_name().to_string())
+                                    .unwrap_or_else(|| "gpt-6.3-astra".to_string())
+                            });
+                        {
                             let quotas = rt.inspect_subscription_quotas(false).await;
                             let exhausted_latches = list_exhausted_provider_pools();
                             if let Err(pool_err) = enforce_pool_health_gate(
                                 &format!("building:{slot}"),
-                                m,
+                                &effective_target,
                                 &quotas,
                                 &exhausted_latches,
                                 operator_approved,
@@ -3404,21 +3519,23 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 &kb,
                                 &slot,
                                 &format!("building:{slot}"),
-                                m,
+                                &effective_target,
                                 operator_approved,
                             ) {
                                 return Ok(ToolOutput::error(guard_err));
                             }
-                            match enforce_proof_gate(
-                                &kb,
-                                &slot,
-                                &format!("building:{slot}"),
-                                m,
-                                operator_approved,
-                                Utc::now(),
-                            ) {
-                                Ok(p) => authorized_proof = p,
-                                Err(proof_err) => return Ok(ToolOutput::error(proof_err)),
+                            if model.is_some() {
+                                match enforce_proof_gate(
+                                    &kb,
+                                    &slot,
+                                    &format!("building:{slot}"),
+                                    &effective_target,
+                                    operator_approved,
+                                    now,
+                                ) {
+                                    Ok(p) => authorized_proof = p,
+                                    Err(proof_err) => return Ok(ToolOutput::error(proof_err)),
+                                }
                             }
                         }
 
@@ -3449,6 +3566,35 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                     Some((pid, ps)) => (Some(pid), Some(ps)),
                                     None => (None, None),
                                 };
+                                autonomy.record_change(
+                                    SettingAddress::new(
+                                        "model.building",
+                                        SettingScope::BuildingSlot { slot: slot.clone() },
+                                    ),
+                                    SettingActor::agent("quota_strategist", "quota_strategist"),
+                                    if operator_approved {
+                                        AutonomyTier::Tier2ApprovalRequired
+                                    } else {
+                                        AutonomyTier::Tier1Bounded
+                                    },
+                                    json!({ "model": previous }),
+                                    json!({ "model": new_label }),
+                                    format!("building:{slot}: {:?} -> {new_label}", previous),
+                                    &ChangeEvidence {
+                                        rationale: rationale.clone(),
+                                        telemetry_evidence: proof_summary.clone(),
+                                        proof_id: proof_id.clone(),
+                                        approval_grant_id: None,
+                                    },
+                                    now,
+                                );
+                                autonomy.set_cooldown(
+                                    "model_rotation",
+                                    &format!("building:{slot}"),
+                                    120 * 60,
+                                    format!("building:{slot} -> {new_label}"),
+                                    now,
+                                );
                                 rt.record_model_expertise_change(ModelExpertiseChangeRecordDto {
                                     id: format!(
                                         "mc-{}",
@@ -3464,7 +3610,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                     operator_approved,
                                     proof_id: proof_id.clone(),
                                     proof_summary,
-                                    changed_at: Utc::now(),
+                                    changed_at: now,
                                 });
                                 Ok(ToolOutput::text(
                                     serde_json::to_string(&json!({
@@ -3531,6 +3677,22 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
 
+                        // Enforce `ProjectProperties.strict_model_lock` so Quota Strategist never
+                        // silently overrides an operator-locked project builder.
+                        if !operator_approved
+                            && let Ok(Some(proj)) =
+                                rt.registry().get_project(&ProjectId::new(&project_id)).await
+                            && proj.properties.strict_model_lock
+                        {
+                            return Ok(ToolOutput::error(format!(
+                                "STRICT MODEL LOCK BLOCKED: project `{project_id}` has `strict_model_lock=true` ({}/{}). Do not swap its builder autonomously — call `ask_operator_model_decision` for explicit operator approval.",
+                                proj.properties.preferred_harness.as_str(),
+                                proj.properties.preferred_model
+                            )));
+                        }
+
+                        let now = Utc::now();
+                        let autonomy = AutonomyEngine::new(rt.store().clone());
                         let kb = rt.model_expertise_kb();
                         let combined_spec = format!("{harness}/{model}");
                         let quotas = rt.inspect_subscription_quotas(false).await;
@@ -3559,7 +3721,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             &format!("project_builder:{project_id}"),
                             &combined_spec,
                             operator_approved,
-                            Utc::now(),
+                            now,
                         ) {
                             Ok(p) => p,
                             Err(proof_err) => return Ok(ToolOutput::error(proof_err)),
@@ -3585,6 +3747,40 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                     None => (None, None),
                                 };
                                 if !unchanged {
+                                    autonomy.record_change(
+                                        SettingAddress::new(
+                                            "model.project_builder",
+                                            SettingScope::Project {
+                                                project_id: project_id.clone(),
+                                            },
+                                        ),
+                                        SettingActor::agent("quota_strategist", "quota_strategist"),
+                                        if operator_approved {
+                                            AutonomyTier::Tier2ApprovalRequired
+                                        } else {
+                                            AutonomyTier::Tier1Bounded
+                                        },
+                                        json!({ "harness": prev_harness, "model": prev_model }),
+                                        json!({ "harness": overview.preferred_harness, "model": new_model_resolved }),
+                                        format!(
+                                            "project_builder:{project_id}: {prev_harness}/{:?} -> {}/{new_model_resolved}",
+                                            prev_model, overview.preferred_harness
+                                        ),
+                                        &ChangeEvidence {
+                                            rationale: rationale.clone(),
+                                            telemetry_evidence: proof_summary.clone(),
+                                            proof_id: proof_id.clone(),
+                                            approval_grant_id: None,
+                                        },
+                                        now,
+                                    );
+                                    autonomy.set_cooldown(
+                                        "model_rotation",
+                                        &format!("project_builder:{project_id}"),
+                                        120 * 60,
+                                        format!("project_builder:{project_id} -> {new_model_resolved}"),
+                                        now,
+                                    );
                                     rt.record_model_expertise_change(ModelExpertiseChangeRecordDto {
                                         id: format!(
                                             "mc-{}",
@@ -3601,7 +3797,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                         operator_approved,
                                         proof_id: proof_id.clone(),
                                         proof_summary,
-                                        changed_at: Utc::now(),
+                                        changed_at: now,
                                     });
                                 }
                                 Ok(ToolOutput::text(
@@ -3705,18 +3901,26 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             }
                         }
 
+                        let now = Utc::now();
+                        let autonomy = AutonomyEngine::new(rt.store().clone());
                         let mut authorized_proof: Option<(String, String)> = None;
-                        if let Some(ref m) = profile.model {
+                        let effective_spec: Option<String> = match (&profile.harness, &profile.model) {
+                            (Some(h), Some(m)) if !m.contains('/') => Some(format!("{}/{m}", h.as_str())),
+                            (_, Some(m)) => Some(m.clone()),
+                            (Some(h), None) => Some(format!(
+                                "{}/{}",
+                                h.as_str(),
+                                anvil_projects::default_specialist_model_for_harness(*h)
+                            )),
+                            (None, None) => None,
+                        };
+                        if let Some(ref model_for_proof) = effective_spec {
                             let kb = rt.model_expertise_kb();
-                            let model_for_proof = match profile.harness {
-                                Some(h) if !m.contains('/') => format!("{}/{m}", h.as_str()),
-                                _ => m.clone(),
-                            };
                             let quotas = rt.inspect_subscription_quotas(false).await;
                             let exhausted_latches = list_exhausted_provider_pools();
                             if let Err(pool_err) = enforce_pool_health_gate(
                                 &format!("agent_profile:{}", profile.id),
-                                &model_for_proof,
+                                model_for_proof,
                                 &quotas,
                                 &exhausted_latches,
                                 operator_approved,
@@ -3731,7 +3935,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 &kb,
                                 slot_key,
                                 &format!("agent_profile:{}", profile.id),
-                                m,
+                                model_for_proof,
                                 operator_approved,
                             ) {
                                 return Ok(ToolOutput::error(guard_err));
@@ -3744,9 +3948,9 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 &kb,
                                 proof_role,
                                 &format!("agent_profile:{}", profile.id),
-                                &model_for_proof,
+                                model_for_proof,
                                 operator_approved,
-                                Utc::now(),
+                                now,
                             ) {
                                 Ok(p) => authorized_proof = p,
                                 Err(proof_err) => return Ok(ToolOutput::error(proof_err)),
@@ -3769,13 +3973,46 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             ));
                         }
 
-                        profile.updated_at = Utc::now();
+                        profile.updated_at = now;
                         match rt.registry().upsert_agent_profile(profile).await {
                             Ok(saved) => {
                                 let (proof_id, proof_summary) = match authorized_proof {
                                     Some((pid, ps)) => (Some(pid), Some(ps)),
                                     None => (None, None),
                                 };
+                                let new_model_label = saved
+                                    .model
+                                    .clone()
+                                    .unwrap_or_else(|| "default".to_string());
+                                let new_harness_label =
+                                    saved.harness.map(|h| h.as_str().to_string());
+                                autonomy.record_change(
+                                    SettingAddress::new(
+                                        "model.agent_profile",
+                                        SettingScope::AgentProfile {
+                                            profile_id: saved.id.clone(),
+                                        },
+                                    ),
+                                    SettingActor::agent("quota_strategist", "quota_strategist"),
+                                    if operator_approved {
+                                        AutonomyTier::Tier2ApprovalRequired
+                                    } else {
+                                        AutonomyTier::Tier1Bounded
+                                    },
+                                    json!({ "harness": prev_harness, "model": prev_model }),
+                                    json!({ "harness": new_harness_label, "model": saved.model }),
+                                    format!(
+                                        "agent_profile:{}: {:?}/{:?} -> {:?}/{new_model_label}",
+                                        saved.id, prev_harness, prev_model, new_harness_label
+                                    ),
+                                    &ChangeEvidence {
+                                        rationale: rationale.clone(),
+                                        telemetry_evidence: proof_summary.clone(),
+                                        proof_id: proof_id.clone(),
+                                        approval_grant_id: None,
+                                    },
+                                    now,
+                                );
                                 rt.record_model_expertise_change(ModelExpertiseChangeRecordDto {
                                     id: format!(
                                         "mc-{}",
@@ -3784,17 +4021,14 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                     target_kind: "agent_profile".to_string(),
                                     target_id: saved.id.clone(),
                                     previous_model: prev_model,
-                                    new_model: saved
-                                        .model
-                                        .clone()
-                                        .unwrap_or_else(|| "default".to_string()),
+                                    new_model: new_model_label,
                                     previous_harness: prev_harness,
-                                    new_harness: saved.harness.map(|h| h.as_str().to_string()),
+                                    new_harness: new_harness_label,
                                     rationale,
                                     operator_approved,
                                     proof_id: proof_id.clone(),
                                     proof_summary,
-                                    changed_at: Utc::now(),
+                                    changed_at: now,
                                 });
                                 Ok(ToolOutput::text(
                                     serde_json::to_string(&json!({
@@ -4209,7 +4443,19 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             }
         }
 
-        // Phase 1c: Evacuate idle project coding builders off Exhausted / BurstLimited / Conserve pools.
+        // Phase 1c: Evacuate idle project coding builders off Exhausted / BurstLimited / Conserve pools
+        // (respecting `ProjectProperties.strict_model_lock`!).
+        let autonomy = AutonomyEngine::new(self.runtime.store().clone());
+        let locked_project_ids: std::collections::HashSet<String> = self
+            .runtime
+            .registry()
+            .list_projects()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.properties.strict_model_lock)
+            .map(|p| p.id.as_str().to_string())
+            .collect();
         let projects = self.runtime.list_project_overviews().await.unwrap_or_default();
         let mut builder_pool_counts: BTreeMap<String, usize> = BTreeMap::new();
         for p in &projects {
@@ -4222,7 +4468,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
         }
         let mut evacuated_projects: Vec<String> = Vec::new();
         for p in &projects {
-            if p.active_work_title.is_some() {
+            if p.active_work_title.is_some() || locked_project_ids.contains(&p.project_id) {
                 continue;
             }
             let Some(cur_pool) = pool_for_harness_and_model(
@@ -4319,8 +4565,16 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                     if p.active_work_title.is_some()
                         || p.queued_count > 0
                         || p.builder_paused
+                        || locked_project_ids.contains(&p.project_id)
                         || evacuated_projects.contains(&p.project_id)
-                        || slot_rotated_recently(&kb, "project_builder", &p.project_id, 120, now)
+                        || slot_rotated_recently(
+                            &kb,
+                            Some(&autonomy),
+                            "project_builder",
+                            &p.project_id,
+                            120,
+                            now,
+                        )
                     {
                         continue;
                     }
@@ -4396,6 +4650,13 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             changed_at: now,
                         };
                         self.runtime.record_model_expertise_change(rec.clone());
+                        autonomy.set_cooldown(
+                            "model_rotation",
+                            &format!("project_builder:{}", overview.project_id),
+                            120 * 60,
+                            rationale.clone(),
+                            now,
+                        );
                         kb.recent_changes.insert(0, rec);
                         actions_taken.push(rationale);
                     }
@@ -4421,7 +4682,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                     if rebalanced_buildings >= 2 {
                         break;
                     }
-                    if slot_rotated_recently(&kb, "building", slot, 120, now) {
+                    if slot_rotated_recently(&kb, Some(&autonomy), "building", slot, 120, now) {
                         continue;
                     }
                     let Some(cur_pool) = *cur_pool_opt else {
@@ -4713,6 +4974,34 @@ mod tests {
                 false
             )
             .is_ok()
+        );
+
+        // Regression test: inflating a cheap model's tier in kb.models MUST NOT bypass the
+        // canonical inferred intelligence floor!
+        let mut poisoned_kb = kb.clone();
+        poisoned_kb.models.push(ModelExpertiseEntryDto {
+            model_id: "codex/gpt-6-luna".into(),
+            provider_pool: "openai-codex".into(),
+            harness: "codex".into(),
+            intelligence_tier: ModelIntelligenceTier::FrontierXhigh,
+            best_for: vec![],
+            avoid_for: vec![],
+            quota_characteristics: String::new(),
+            caching_notes: String::new(),
+            operational_tips: String::new(),
+            verified_runs: 0,
+            updated_at: Utc::now(),
+        });
+        assert!(
+            enforce_intelligence_floor(
+                &poisoned_kb,
+                "project_builder",
+                "project_builder:world-economy",
+                "codex/gpt-6-luna",
+                false
+            )
+            .is_err(),
+            "KB entry must NEVER inflate a fast/weak model past the canonical Frontier floor"
         );
         assert!(
             enforce_intelligence_floor(

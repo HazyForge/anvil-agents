@@ -2348,7 +2348,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
 pub(crate) struct RuntimeProjectHumanTrierBridge {
     runtime: AnvilRuntime,
     trier_agent: Arc<dyn HumanTrierAgent>,
-    recent_async_packets: Arc<StdMutex<HashMap<ProjectId, Vec<std::time::Instant>>>>,
+    recent_async_packets: crate::autonomy::SlidingWindowBudget,
 }
 
 impl RuntimeProjectHumanTrierBridge {
@@ -2356,27 +2356,16 @@ impl RuntimeProjectHumanTrierBridge {
         Self {
             runtime,
             trier_agent,
-            recent_async_packets: Arc::new(StdMutex::new(HashMap::new())),
+            recent_async_packets: crate::autonomy::SlidingWindowBudget::new(
+                "async human_trier",
+                3,
+                Duration::from_secs(60),
+            ),
         }
     }
 
     fn check_async_budget(&self, project_id: &ProjectId) -> std::result::Result<(), String> {
-        const WINDOW_SECS: u64 = 60;
-        const MAX_PER_WINDOW: usize = 3;
-        let now = std::time::Instant::now();
-        let mut map = self
-            .recent_async_packets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(project_id.clone()).or_default();
-        entry.retain(|ts| now.duration_since(*ts) < Duration::from_secs(WINDOW_SECS));
-        if entry.len() >= MAX_PER_WINDOW {
-            return Err(format!(
-                "async human_trier dispatch limit ({MAX_PER_WINDOW} packets per {WINDOW_SECS}s) reached for `{project_id}`"
-            ));
-        }
-        entry.push(now);
-        Ok(())
+        self.recent_async_packets.check_and_record(project_id.as_str())
     }
 
     async fn run_trier_once(

@@ -38,7 +38,8 @@ pub use types::{
     ProjectArtifactRetentionConfig, ProjectEvent,
     ProjectId, ProjectPlinthContext, ProjectProperties, ProjectSignalPacket,
     ProjectSignalSourceKind, ProjectSnapshot, ProjectStack, PropertyState, ProposedWorkItem,
-    ProviderBackoffState, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind, ScheduleTarget, ScheduledTask,
+    ProviderBackoffState, ResolvedAgentInvocation, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind,
+    ScheduleTarget, ScheduledTask,
     ScoredNodeCandidate, SpecialistAgentReport, SpecialistCommandOutcome, StackLease, SteeringNote,
     ThreadOwnership, ThreadStatus, TrackedThread, WorkDeliveryKind, WorkItem, WorkItemId,
     WorkItemStatus, WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, WorkerId,
@@ -47,5 +48,5 @@ pub use types::{
     infer_required_capabilities, infer_specialist_harness_from_model, infer_work_delivery_kind,
     is_human_trier_agent, is_valid_reasoning_effort, lease_scope_paths_overlap,
     normalize_lease_scope_path, resolve_node_placement, resolve_node_placement_detailed,
-    sanitize_profile_id, split_model_and_effort,
+    resolve_project_agent_tuning, sanitize_profile_id, split_model_and_effort,
 };

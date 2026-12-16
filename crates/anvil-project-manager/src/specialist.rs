@@ -1647,20 +1647,29 @@ async fn run_specialist_via_worker_harness(
     {
         Ok(out) => {
             let parsed = parse_ephemeral_specialist_verdict(&out.final_text);
-            // Honor optional schedule self-tuning if woken by a calling interval schedule.
+            // Honor optional schedule self-tuning through the single canonical self-tune guard
+            // (enforces ScheduleSelfTune capability, !is_global(), matching project/profile,
+            // non-empty reason, bounded 30..=86_400s range, and 4x max per-step change).
             if let (Some(deps), Some(sched), Some(new_secs)) =
                 (runtime_deps, calling_schedule, parsed.tune_schedule_interval_secs)
-                && matches!(sched.schedule, ScheduleKind::Interval { .. })
+                && rendered_process_contexts.has_auto_tool("tune_schedule")
             {
-                let mut updated = sched.clone();
-                let clamped = new_secs.clamp(30, 86_400);
-                updated.schedule = ScheduleKind::Interval {
-                    interval_secs: clamped,
-                    next_run_at: chrono::Utc::now() + chrono::Duration::seconds(clamped as i64),
-                };
-                updated.last_tuned_reason = parsed.tune_schedule_reason.clone();
-                updated.updated_at = chrono::Utc::now();
-                let _ = deps.registry.upsert_scheduled_task(updated).await;
+                let reason = parsed
+                    .tune_schedule_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("External specialist cadence self-tune");
+                let _ = apply_schedule_self_tune(
+                    &deps.registry,
+                    &sched.id,
+                    target_project_id,
+                    &profile.id,
+                    "update_interval",
+                    Some(new_secs),
+                    reason,
+                )
+                .await;
             }
             let final_model_str = format!(
                 "{exec_harness}:{}",
@@ -2555,7 +2564,7 @@ where
                         },
                         "interval_secs": {
                             "type": ["integer", "null"],
-                            "description": "New recurring interval in seconds (10..=86400; required when action='update_interval')."
+                            "description": "New recurring interval in seconds (30..=86400, max 4x per step; required when action='update_interval')."
                         },
                         "reason": {
                             "type": "string",
@@ -2573,101 +2582,21 @@ where
                 let prof_id_check = prof_id_check.clone();
                 async move {
                     let action = args["action"].as_str().unwrap_or("").trim();
-                    let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
-                    if reason.is_empty() {
-                        return Ok(ToolOutput::error(
-                            "tune_schedule requires a non-empty `reason`",
-                        ));
-                    }
-                    let task_opt = match reg.get_scheduled_task(&calling_task_id).await {
-                        Ok(t) => t,
-                        Err(e) => {
-                            return Ok(ToolOutput::error(format!(
-                                "failed to read calling schedule `{calling_task_id}`: {e}"
-                            )));
-                        }
-                    };
-                    let Some(mut task) = task_opt else {
-                        return Ok(ToolOutput::error(format!(
-                            "calling schedule `{calling_task_id}` no longer exists (already cancelled or removed)"
-                        )));
-                    };
-                    if task.is_global() {
-                        return Ok(ToolOutput::error(
-                            "scope violation: global (*) fleet-wide schedules are managed globally and cannot be paused or retuned from a single project wake",
-                        ));
-                    }
-                    if task.project_id != pid_check {
-                        return Ok(ToolOutput::error(
-                            "scope violation: cannot tune a schedule belonging to another project",
-                        ));
-                    }
-                    if let ScheduleTarget::RunAgent { ref profile_id, .. } = task.target
-                        && profile_id != &prof_id_check
+                    let reason = args["reason"].as_str().unwrap_or("").trim();
+                    let raw_secs = args["interval_secs"].as_u64();
+                    match apply_schedule_self_tune(
+                        &reg,
+                        &calling_task_id,
+                        &pid_check,
+                        &prof_id_check,
+                        action,
+                        raw_secs,
+                        reason,
+                    )
+                    .await
                     {
-                        return Ok(ToolOutput::error(
-                            "scope violation: cannot tune a schedule targeting a different agent",
-                        ));
-                    }
-                    let now = chrono::Utc::now();
-                    match action {
-                        "update_interval" => {
-                            let Some(raw_secs) = args["interval_secs"].as_u64() else {
-                                return Ok(ToolOutput::error(
-                                    "tune_schedule(action='update_interval') requires integer `interval_secs`",
-                                ));
-                            };
-                            let clamped = raw_secs.clamp(10, 86_400);
-                            let prev_secs = match task.schedule {
-                                ScheduleKind::Interval { interval_secs, .. } => interval_secs,
-                                ScheduleKind::OneShot { .. } => 0,
-                            };
-                            let next_run_at = now + chrono::Duration::seconds(clamped as i64);
-                            task.schedule = ScheduleKind::Interval {
-                                interval_secs: clamped,
-                                next_run_at,
-                            };
-                            task.skip_if_unchanged = true;
-                            task.consecutive_noops = 0;
-                            task.last_tuned_reason = Some(reason.clone());
-                            task.updated_at = now;
-                            match reg
-                                .upsert_scheduled_task_with_action(task, "self_tuned")
-                                .await
-                            {
-                                Ok(saved) => Ok(ToolOutput::text(format!(
-                                    "Self-tuned schedule `{}` interval from {}s -> {}s (next run: {}). Reason: {}",
-                                    saved.id,
-                                    prev_secs,
-                                    clamped,
-                                    next_run_at.to_rfc3339(),
-                                    reason
-                                ))),
-                                Err(e) => Ok(ToolOutput::error(format!(
-                                    "failed to save tuned schedule: {e}"
-                                ))),
-                            }
-                        }
-                        "pause" => {
-                            task.enabled = false;
-                            task.last_tuned_reason = Some(reason.clone());
-                            task.updated_at = now;
-                            match reg
-                                .upsert_scheduled_task_with_action(task, "self_tuned")
-                                .await
-                            {
-                                Ok(saved) => Ok(ToolOutput::text(format!(
-                                    "Paused calling schedule `{}`. Reason: {}",
-                                    saved.id, reason
-                                ))),
-                                Err(e) => Ok(ToolOutput::error(format!(
-                                    "failed to pause schedule: {e}"
-                                ))),
-                            }
-                        }
-                        other => Ok(ToolOutput::error(format!(
-                            "unsupported tune_schedule action '{other}' (expected update_interval|pause)"
-                        ))),
+                        Ok(msg) => Ok(ToolOutput::text(msg)),
+                        Err(err) => Ok(ToolOutput::error(err)),
                     }
                 }
             },
@@ -2937,6 +2866,116 @@ where
     report
 }
 
+/// Canonical self-tuning guard shared by BOTH the in-process `tune_schedule` tool AND
+/// external-harness `tune_schedule_interval_secs` verdicts so neither path can bypass scope,
+/// reason, global-schedule protection, range clamps (`30..=86_400s`), or anti-oscillation step caps (`4x`).
+async fn apply_schedule_self_tune(
+    reg: &ProjectRegistry,
+    calling_task_id: &str,
+    expected_project_id: &ProjectId,
+    expected_profile_id: &str,
+    action: &str,
+    raw_interval_secs: Option<u64>,
+    raw_reason: &str,
+) -> std::result::Result<String, String> {
+    let reason = raw_reason.trim();
+    if reason.is_empty() {
+        return Err("tune_schedule requires a non-empty `reason`".to_string());
+    }
+    let mut task = reg
+        .get_scheduled_task(calling_task_id)
+        .await
+        .map_err(|e| format!("failed to read calling schedule `{calling_task_id}`: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "calling schedule `{calling_task_id}` no longer exists (already cancelled or removed)"
+            )
+        })?;
+    if task.is_global() {
+        return Err(
+            "scope violation: global (*) fleet-wide schedules are managed globally and cannot be paused or retuned from a single project wake"
+                .to_string(),
+        );
+    }
+    if &task.project_id != expected_project_id {
+        return Err(
+            "scope violation: cannot tune a schedule belonging to another project".to_string(),
+        );
+    }
+    if let ScheduleTarget::RunAgent { ref profile_id, .. } = task.target
+        && profile_id != expected_profile_id
+    {
+        return Err(
+            "scope violation: cannot tune a schedule targeting a different agent".to_string(),
+        );
+    }
+    let now = chrono::Utc::now();
+    match action {
+        "update_interval" => {
+            let Some(raw_secs) = raw_interval_secs else {
+                return Err(
+                    "tune_schedule(action='update_interval') requires integer `interval_secs`"
+                        .to_string(),
+                );
+            };
+            let prev_secs = match task.schedule {
+                ScheduleKind::Interval { interval_secs, .. } => interval_secs,
+                ScheduleKind::OneShot { .. } => 0,
+            };
+            let bounded = clamp_self_tune_interval_secs(prev_secs, raw_secs);
+            let next_run_at = now + chrono::Duration::seconds(bounded as i64);
+            task.schedule = ScheduleKind::Interval {
+                interval_secs: bounded,
+                next_run_at,
+            };
+            task.skip_if_unchanged = true;
+            task.consecutive_noops = 0;
+            task.last_tuned_reason = Some(reason.to_string());
+            task.updated_at = now;
+            let saved = reg
+                .upsert_scheduled_task_with_action(task, "self_tuned")
+                .await
+                .map_err(|e| format!("failed to save tuned schedule: {e}"))?;
+            Ok(format!(
+                "Self-tuned schedule `{}` interval from {}s -> {}s (next run: {}). Reason: {}",
+                saved.id,
+                prev_secs,
+                bounded,
+                next_run_at.to_rfc3339(),
+                reason
+            ))
+        }
+        "pause" => {
+            task.enabled = false;
+            task.last_tuned_reason = Some(reason.to_string());
+            task.updated_at = now;
+            let saved = reg
+                .upsert_scheduled_task_with_action(task, "self_tuned")
+                .await
+                .map_err(|e| format!("failed to pause schedule: {e}"))?;
+            Ok(format!(
+                "Paused calling schedule `{}`. Reason: {}",
+                saved.id, reason
+            ))
+        }
+        other => Err(format!(
+            "unsupported tune_schedule action '{other}' (expected update_interval|pause)"
+        )),
+    }
+}
+
+/// Clamp autonomous cadence self-tuning into `30..=86_400s` with at most a 4x step change per wake
+/// (prevents a single flaky run from jumping a 60s monitor straight to 24h or vice versa).
+fn clamp_self_tune_interval_secs(prev_secs: u64, requested_secs: u64) -> u64 {
+    let hard = requested_secs.clamp(30, 86_400);
+    if prev_secs == 0 {
+        return hard;
+    }
+    let min_step = (prev_secs / 4).max(30);
+    let max_step = prev_secs.saturating_mul(4).min(86_400);
+    hard.clamp(min_step, max_step)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3099,5 +3138,14 @@ mod tests {
         assert_eq!(prose.outcome, "findings");
         assert!(prose.summary.contains("Japan"));
         assert_eq!(prose.findings.len(), 1);
+    }
+
+    #[test]
+    fn schedule_self_tune_clamps_range_and_enforces_4x_step_cap() {
+        assert_eq!(clamp_self_tune_interval_secs(60, 10), 30);
+        assert_eq!(clamp_self_tune_interval_secs(60, 86_400), 240);
+        assert_eq!(clamp_self_tune_interval_secs(3600, 60), 900);
+        assert_eq!(clamp_self_tune_interval_secs(300, 600), 600);
+        assert_eq!(clamp_self_tune_interval_secs(0, 5), 30);
     }
 }

@@ -832,6 +832,79 @@ impl ProjectAgentTuning {
     }
 }
 
+/// Canonical 4-layer resolved runtime parameters for invoking an Agent Hall profile on a project:
+/// `per-call override -> ProjectProperties.agent_tunings[profile_id] -> ProjectProperties defaults -> AgentProfile defaults`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedAgentInvocation {
+    pub target_url: Option<String>,
+    pub launch_hint: Option<String>,
+    pub target_node: Option<String>,
+    pub harness_override: Option<String>,
+    pub model_override: Option<String>,
+    pub standing_instructions: Option<String>,
+    pub attached_contexts: Vec<String>,
+    pub disabled: bool,
+}
+
+/// Resolve effective invocation parameters across the 4 tuning layers so Human Trier, Artifact
+/// Producer, and Specialist runners never duplicate or drift on override precedence.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_project_agent_tuning(
+    call_target_url: Option<&str>,
+    call_launch_hint: Option<&str>,
+    call_target_node: Option<&str>,
+    project_props: Option<&ProjectProperties>,
+    profile_id: &str,
+    profile_target_url: Option<&str>,
+    profile_launch_hint: Option<&str>,
+    profile_target_node: Option<&str>,
+    profile_harness: Option<HarnessKind>,
+    profile_model: Option<&str>,
+) -> ResolvedAgentInvocation {
+    let clean = |opt: Option<&str>| -> Option<String> {
+        opt.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let tuning = project_props.and_then(|p| {
+        p.agent_tunings
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(profile_id))
+            .map(|(_, v)| v)
+    });
+    let target_url = clean(call_target_url)
+        .or_else(|| clean(tuning.and_then(|t| t.target_url.as_deref())))
+        .or_else(|| clean(project_props.and_then(|p| p.preview_url.as_deref())))
+        .or_else(|| clean(profile_target_url));
+    let launch_hint = clean(call_launch_hint)
+        .or_else(|| clean(tuning.and_then(|t| t.launch_hint.as_deref())))
+        .or_else(|| clean(project_props.and_then(|p| p.launch_hint.as_deref())))
+        .or_else(|| clean(profile_launch_hint));
+    let target_node = clean(call_target_node)
+        .or_else(|| clean(tuning.and_then(|t| t.target_node.as_deref())))
+        .or_else(|| clean(profile_target_node));
+    let harness_override = clean(tuning.and_then(|t| t.harness_override.as_deref()))
+        .or_else(|| profile_harness.map(|h| h.as_str().to_string()));
+    let model_override = clean(tuning.and_then(|t| t.model_override.as_deref()))
+        .or_else(|| clean(profile_model));
+    let standing_instructions = clean(tuning.and_then(|t| t.instructions.as_deref()));
+    let attached_contexts = tuning
+        .map(|t| t.attached_contexts.clone())
+        .unwrap_or_default();
+    let disabled = tuning.is_some_and(|t| t.disabled);
+
+    ResolvedAgentInvocation {
+        target_url,
+        launch_hint,
+        target_node,
+        harness_override,
+        model_override,
+        standing_instructions,
+        attached_contexts,
+        disabled,
+    }
+}
+
 /// Dedicated structured properties tracked on each project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectProperties {

@@ -20,7 +20,6 @@
 //!   PM Docking Pad. User ratings/critiques in Chat or Studio also flow straight back via
 //!   [`dispatch_artifact_feedback`].
 
-use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -153,7 +152,7 @@ impl Hook for ArtifactProducerCapabilityHook {
 pub(crate) struct RuntimeProjectArtifactProducerBridge {
     runtime: AnvilRuntime,
     building_models: Option<BuildingModelRegistry>,
-    recent_async_packets: Arc<StdMutex<HashMap<ProjectId, Vec<std::time::Instant>>>>,
+    recent_async_packets: crate::autonomy::SlidingWindowBudget,
 }
 
 impl RuntimeProjectArtifactProducerBridge {
@@ -164,27 +163,16 @@ impl RuntimeProjectArtifactProducerBridge {
         Self {
             runtime,
             building_models,
-            recent_async_packets: Arc::new(StdMutex::new(HashMap::new())),
+            recent_async_packets: crate::autonomy::SlidingWindowBudget::new(
+                "async artifact_producer",
+                3,
+                Duration::from_secs(60),
+            ),
         }
     }
 
     fn check_async_budget(&self, project_id: &ProjectId) -> std::result::Result<(), String> {
-        const WINDOW_SECS: u64 = 60;
-        const MAX_PER_WINDOW: usize = 3;
-        let now = std::time::Instant::now();
-        let mut map = self
-            .recent_async_packets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(project_id.clone()).or_default();
-        entry.retain(|ts| now.duration_since(*ts) < Duration::from_secs(WINDOW_SECS));
-        if entry.len() >= MAX_PER_WINDOW {
-            return Err(format!(
-                "async artifact_producer dispatch limit ({MAX_PER_WINDOW} runs per {WINDOW_SECS}s) reached for `{project_id}`"
-            ));
-        }
-        entry.push(now);
-        Ok(())
+        self.recent_async_packets.check_and_record(project_id.as_str())
     }
 }
 

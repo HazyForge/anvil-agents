@@ -1010,6 +1010,11 @@ async fn run_steward_harness(
     let active_law_ids: Arc<HashSet<String>> =
         Arc::new(active_laws.iter().map(|c| c.id.clone()).collect());
     let has_auto_approve_law = active_laws.iter().any(|c| {
+        // Only Operator-authored Inbox Laws may grant auto-approve authority (prevents indirect
+        // LLM privilege escalation via agent-authored Composable Contexts).
+        if c.origin != anvil_tools::ContextOrigin::Operator {
+            return false;
+        }
         let low = c.directive.to_ascii_lowercase();
         low.contains("auto-approve") || low.contains("auto_approve")
     });

@@ -507,6 +507,35 @@ fn derive_short_label(id: &str, name: &str) -> String {
     }
 }
 
+/// Authorship origin of a [`ComposableContext`].
+/// Protects `Operator` and `Builtin` Guardrails, Laws, and Inbox Laws from silent agent
+/// tampering or privilege escalation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextOrigin {
+    /// Authored or customized by the human operator (default for existing persisted contexts).
+    #[default]
+    Operator,
+    /// Created by an autonomous Anvil agent (e.g., System Ops guidance).
+    Agent,
+    /// Seeded built-in platform context or capability spec.
+    Builtin,
+}
+
+impl ContextOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::Agent => "agent",
+            Self::Builtin => "builtin",
+        }
+    }
+
+    pub fn is_protected_from_agent(self) -> bool {
+        matches!(self, Self::Operator | Self::Builtin)
+    }
+}
+
 /// Canonical application-level named composable Context piece.
 ///
 /// Unifies built-in runtime Process Contexts (`Capability`) and user-authored standing
@@ -554,6 +583,10 @@ pub struct ComposableContext {
     pub enabled: bool,
     #[serde(default)]
     pub builtin: bool,
+    /// Authorship provenance: defaults to `Operator` for existing user entries (or `Builtin`
+    /// when `builtin == true`) so Operator Laws & Guardrails are never silently overwritten.
+    #[serde(default)]
+    pub origin: ContextOrigin,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_tools: Vec<String>,
     #[serde(default)]
@@ -599,6 +632,7 @@ impl ComposableContext {
             excluded_projects: Vec::new(),
             enabled: true,
             builtin: false,
+            origin: ContextOrigin::Operator,
             auto_tools: Vec::new(),
             injects_live_context: false,
             updated_at: String::new(),
@@ -624,10 +658,31 @@ impl ComposableContext {
             excluded_projects: Vec::new(),
             enabled: true,
             builtin: true,
+            origin: ContextOrigin::Builtin,
             auto_tools: spec.auto_tools.iter().map(|t| (*t).to_string()).collect(),
             injects_live_context: spec.injects_live_context,
             updated_at: String::new(),
         }
+    }
+
+    /// Effective authorship origin (honors legacy persisted rows where `builtin: true` predates `origin`).
+    pub fn effective_origin(&self) -> ContextOrigin {
+        if self.builtin {
+            ContextOrigin::Builtin
+        } else {
+            self.origin
+        }
+    }
+
+    /// Returns `true` when autonomous agents may NOT overwrite, disable, or delete this context
+    /// without explicit operator approval.
+    pub fn is_protected_from_agent(&self) -> bool {
+        self.effective_origin().is_protected_from_agent()
+    }
+
+    pub fn with_origin(mut self, origin: ContextOrigin) -> Self {
+        self.origin = origin;
+        self
     }
 
     pub fn with_short_label(mut self, label: impl Into<String>) -> Self {
@@ -689,6 +744,9 @@ impl ComposableContext {
 
     pub fn with_builtin(mut self, builtin: bool) -> Self {
         self.builtin = builtin;
+        if builtin {
+            self.origin = ContextOrigin::Builtin;
+        }
         self
     }
 
@@ -1264,6 +1322,8 @@ pub struct ResolvedComposedContext {
     pub target_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    #[serde(default)]
+    pub origin: ContextOrigin,
     pub directive: String,
 }
 
@@ -1565,6 +1625,7 @@ pub fn compose_contexts_for_target_with_profile(
             target_models: ctx.target_models.clone(),
             target_profiles: ctx.target_profiles.clone(),
             skills: ctx.skills.clone(),
+            origin: ctx.effective_origin(),
             directive: ctx.directive.clone(),
         });
     }
@@ -2096,5 +2157,28 @@ mod tests {
         let suite_pm_ids: Vec<&str> = suite_pm.active.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(suite_pm_ids, vec![CAPABILITY_SUITE_STEWARD_CONTEXT_ID]);
         assert!(suite_pm.prompt_markdown.contains("production-history.md"));
+    }
+
+    #[test]
+    fn context_origin_protects_operator_and_builtin_entries_by_default() {
+        assert_eq!(ContextOrigin::default(), ContextOrigin::Operator);
+        let op_ctx = ComposableContext::new(
+            "direct-to-master",
+            "Direct to Master",
+            ContextKind::Law,
+            "Commit directly to master.",
+        );
+        assert_eq!(op_ctx.effective_origin(), ContextOrigin::Operator);
+        assert!(op_ctx.is_protected_from_agent());
+
+        let agent_ctx = ComposableContext::new("ops-note", "Ops Note", ContextKind::Guidance, "Tip")
+            .with_origin(ContextOrigin::Agent);
+        assert_eq!(agent_ctx.effective_origin(), ContextOrigin::Agent);
+        assert!(!agent_ctx.is_protected_from_agent());
+
+        let builtin_ctx = ComposableContext::new("core", "Core", ContextKind::Guardrail, "Guard")
+            .with_builtin(true);
+        assert_eq!(builtin_ctx.effective_origin(), ContextOrigin::Builtin);
+        assert!(builtin_ctx.is_protected_from_agent());
     }
 }

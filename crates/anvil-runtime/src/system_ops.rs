@@ -730,7 +730,9 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             "cpu_used_warn_percent": { "type": ["number", "null"], "description": "Warn when any online node's CPU usage % stays above this % across consecutive samples (0 disables; e.g. 90.0)." },
                             "consecutive_samples_required": { "type": ["integer", "null"], "description": "Consecutive breached samples required before alerting (1..=10, default 2)." },
                             "hysteresis_buffer_percent": { "type": ["number", "null"], "description": "Recovery buffer in percentage points required to re-arm an alert (0..=40, default 5.0)." },
-                            "cooldown_secs": { "type": ["integer", "null"], "description": "Minimum seconds between repeat alerts for the same resource/quota key (60..=86400, default 1800)." }
+                            "cooldown_secs": { "type": ["integer", "null"], "description": "Minimum seconds between repeat alerts for the same resource/quota key (60..=86400, default 1800)." },
+                            "rationale": { "type": ["string", "null"], "description": "Concise operational reason recorded in the durable setting-change audit ledger." },
+                            "operator_approved": { "type": ["boolean", "null"], "description": "Set true ONLY when the operator explicitly approved a Tier-2 high-impact toggle (e.g. enabling autonomous low-disk cleanup, disabling telemetry watch, or disabling periodic checkpoints)." }
                         },
                         "additionalProperties": false
                     }),
@@ -738,6 +740,27 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                 move |args, _ctx| {
                     let rt = rt.clone();
                     async move {
+                        let autonomy = crate::autonomy::AutonomyEngine::new(rt.store().clone());
+                        let now = chrono::Utc::now();
+                        let operator_approved = args
+                            .get("operator_approved")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let rationale = args
+                            .get("rationale")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("System Ops runtime config adjustment")
+                            .to_string();
+                        let change_ev = anvil_protocol::ChangeEvidence {
+                            rationale: rationale.clone(),
+                            telemetry_evidence: None,
+                            proof_id: None,
+                            approval_grant_id: None,
+                        };
+                        let actor = anvil_protocol::SettingActor::agent("system_ops", "system_ops");
+
                         let mut updates: Vec<String> = Vec::new();
                         let cur_burst = rt.burst_config();
                         let q_ms = args
@@ -755,11 +778,22 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             .unwrap_or(cur_burst.max_messages);
                         let chk_secs = args.get("checkpoint_interval_secs").and_then(Value::as_u64);
 
+                        if chk_secs == Some(0) && !operator_approved {
+                            return Ok(ToolOutput::error(
+                                "AUTONOMY GATE BLOCKED (Tier-2): setting `checkpoint_interval_secs=0` disables periodic builder recovery checkpoints and requires explicit operator approval (`operator_approved=true`).",
+                            ));
+                        }
+
                         if args.get("quiet_window_ms").and_then(Value::as_u64).is_some()
                             || args.get("max_window_ms").and_then(Value::as_u64).is_some()
                             || args.get("max_messages").and_then(Value::as_u64).is_some()
                             || chk_secs.is_some()
                         {
+                            let before_burst_json = json!({
+                                "quiet_window_ms": cur_burst.quiet_window.as_millis() as u64,
+                                "max_window_ms": cur_burst.max_window.as_millis() as u64,
+                                "max_messages": cur_burst.max_messages,
+                            });
                             let next_cfg = BurstConfig {
                                 quiet_window: Duration::from_millis(q_ms),
                                 max_window: Duration::from_millis(m_ms),
@@ -767,13 +801,33 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             };
                             match rt.update_burst_config(next_cfg, chk_secs).await {
                                 Ok((saved, saved_chk)) => {
-                                    updates.push(format!(
+                                    let summary = format!(
                                         "burst(quiet={}ms, max={}ms, cap={}), checkpoint={}s",
                                         saved.quiet_window.as_millis(),
                                         saved.max_window.as_millis(),
                                         saved.max_messages,
                                         saved_chk
-                                    ));
+                                    );
+                                    autonomy.record_change(
+                                        anvil_protocol::SettingAddress::cluster("runtime.burst"),
+                                        actor.clone(),
+                                        if operator_approved {
+                                            anvil_protocol::AutonomyTier::Tier2ApprovalRequired
+                                        } else {
+                                            anvil_protocol::AutonomyTier::Tier1Bounded
+                                        },
+                                        before_burst_json,
+                                        json!({
+                                            "quiet_window_ms": saved.quiet_window.as_millis() as u64,
+                                            "max_window_ms": saved.max_window.as_millis() as u64,
+                                            "max_messages": saved.max_messages,
+                                            "checkpoint_interval_secs": saved_chk,
+                                        }),
+                                        summary.clone(),
+                                        &change_ev,
+                                        now,
+                                    );
+                                    updates.push(summary);
                                 }
                                 Err(err) => return Ok(ToolOutput::error(err.to_string())),
                             }
@@ -783,6 +837,11 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             .get("codex_persist_external_sessions")
                             .and_then(Value::as_bool)
                         {
+                            let before_persist = rt
+                                .store()
+                                .get_meta("harness:codex:persist_external_sessions")
+                                .ok()
+                                .flatten();
                             match rt
                                 .workers()
                                 .set_persist_external_sessions(
@@ -797,9 +856,21 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                         "harness:codex:persist_external_sessions",
                                         if persist { "true" } else { "false" },
                                     );
-                                    updates.push(format!(
-                                        "codex_persist_external_sessions={persist}"
-                                    ));
+                                    let summary =
+                                        format!("codex_persist_external_sessions={persist}");
+                                    autonomy.record_change(
+                                        anvil_protocol::SettingAddress::cluster(
+                                            "runtime.codex_persist_sessions",
+                                        ),
+                                        actor.clone(),
+                                        anvil_protocol::AutonomyTier::Tier1Bounded,
+                                        json!({ "persist": before_persist }),
+                                        json!({ "persist": persist }),
+                                        summary.clone(),
+                                        &change_ev,
+                                        now,
+                                    );
+                                    updates.push(summary);
                                 }
                                 Ok(false) => {
                                     return Ok(ToolOutput::error(
@@ -810,9 +881,15 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             }
                         }
 
-                        let mut watch_cfg = rt.telemetry_watch_config();
+                        let prev_watch = rt.telemetry_watch_config();
+                        let mut watch_cfg = prev_watch.clone();
                         let mut watch_changed = false;
                         if let Some(v) = args.get("telemetry_watch_enabled").and_then(Value::as_bool) {
+                            if !v && prev_watch.enabled && !operator_approved {
+                                return Ok(ToolOutput::error(
+                                    "AUTONOMY GATE BLOCKED (Tier-2): disabling the deterministic telemetry watcher (`telemetry_watch_enabled=false`) requires explicit operator approval (`operator_approved=true`).",
+                                ));
+                            }
                             watch_cfg.enabled = v;
                             watch_changed = true;
                         }
@@ -839,6 +916,11 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             .get("disk_cleanup_on_low_disk")
                             .and_then(Value::as_bool)
                         {
+                            if v && !prev_watch.disk_cleanup_on_low_disk && !operator_approved {
+                                return Ok(ToolOutput::error(
+                                    "AUTONOMY GATE BLOCKED (Tier-2): enabling autonomous host disk cleanup (`disk_cleanup_on_low_disk=true`) authorizes automated file/cache deletion and requires explicit operator approval (`operator_approved=true`).",
+                                ));
+                            }
                             watch_cfg.disk_cleanup_on_low_disk = v;
                             watch_changed = true;
                         }
@@ -871,7 +953,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                         let mut saved_watch = None;
                         if watch_changed {
                             let saved = rt.update_telemetry_watch_config(watch_cfg);
-                            updates.push(format!(
+                            let summary = format!(
                                 "telemetry_watch(enabled={}, quota<{:.1}%, disk_free<{:.1}%, disk_auto_cleanup={}, mem>{:.1}%, cpu>{:.1}%, streak={}, hysteresis={:.1}%, cooldown={}s)",
                                 saved.enabled,
                                 saved.quota_remaining_warn_percent,
@@ -882,7 +964,22 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                 saved.consecutive_samples_required,
                                 saved.hysteresis_buffer_percent,
                                 saved.cooldown_secs
-                            ));
+                            );
+                            autonomy.record_change(
+                                anvil_protocol::SettingAddress::cluster("runtime.telemetry_watch"),
+                                actor,
+                                if operator_approved {
+                                    anvil_protocol::AutonomyTier::Tier2ApprovalRequired
+                                } else {
+                                    anvil_protocol::AutonomyTier::Tier1Bounded
+                                },
+                                serde_json::to_value(&prev_watch).unwrap_or(Value::Null),
+                                serde_json::to_value(&saved).unwrap_or(Value::Null),
+                                summary.clone(),
+                                &change_ev,
+                                now,
+                            );
+                            updates.push(summary);
                             saved_watch = Some(saved);
                         }
 
@@ -1819,7 +1916,10 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                             "harness": { "type": ["string", "null"], "description": "Optional specific builder harness for preview ('codex', 'claude', 'pi', 'agy')" },
                             "default_context_policy": { "type": ["string", "null"], "enum": ["strict", "project_only", "host_default", null], "description": "Per-project builder isolation policy (for configure_project)" },
                             "attached_contexts": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Per-project attached context IDs (for configure_project)" },
-                            "disabled_contexts": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Per-project disabled global context IDs (for configure_project)" }
+                            "disabled_contexts": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Per-project disabled global context IDs (for configure_project)" },
+                            "preview_url": { "type": ["string", "null"], "description": "Optional per-project preview/dev URL (for configure_project)" },
+                            "launch_hint": { "type": ["string", "null"], "description": "Optional per-project launch command hint (for configure_project)" },
+                            "operator_approved": { "type": ["boolean", "null"], "description": "Set true ONLY when the operator explicitly requested editing/disabling/deleting an Operator-authored Law/Guardrail or weakening a project's Strict context policy." }
                         },
                         "required": ["action"],
                         "additionalProperties": false
@@ -1828,6 +1928,13 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                 move |args: Value, _ctx: RunContext| {
                     let rt = rt.clone();
                     async move {
+                        let autonomy = crate::autonomy::AutonomyEngine::new(rt.store().clone());
+                        let now = chrono::Utc::now();
+                        let operator_approved = args
+                            .get("operator_approved")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let actor = anvil_protocol::SettingActor::agent("system_ops", "system_ops");
                         let action = args
                             .get("action")
                             .and_then(Value::as_str)
@@ -1892,9 +1999,28 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                     .map(str::to_string)
                                     .or_else(|| existing.as_ref().map(|c| c.directive.clone()))
                                     .unwrap_or_default();
+                                if let Some(ref ex) = existing
+                                    && ex.is_protected_from_agent()
+                                    && !operator_approved
+                                {
+                                    return Ok(ToolOutput::error(format!(
+                                        "ORIGIN PROTECTION BLOCKED (Tier-2): Composable Context `{}` is `{}`-authored and cannot be overwritten autonomously by System Ops without explicit operator approval (`operator_approved=true`).",
+                                        ex.id,
+                                        ex.effective_origin().as_str()
+                                    )));
+                                }
+                                let before_json = existing
+                                    .as_ref()
+                                    .and_then(|e| serde_json::to_value(e).ok())
+                                    .unwrap_or(Value::Null);
+                                let is_new = existing.is_none();
                                 let mut ctx = existing.unwrap_or_else(|| {
                                     ComposableContext::new(id, &name, kind, &directive)
+                                        .with_origin(anvil_tools::ContextOrigin::Agent)
                                 });
+                                if is_new {
+                                    ctx.origin = anvil_tools::ContextOrigin::Agent;
+                                }
                                 if !id.is_empty() {
                                     ctx.id = id.to_string();
                                 }
@@ -1948,6 +2074,32 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                 }
                                 match rt.registry().upsert_composable_context(ctx).await {
                                     Ok(saved) => {
+                                        autonomy.record_change(
+                                            anvil_protocol::SettingAddress::new(
+                                                "context.entry",
+                                                anvil_protocol::SettingScope::Context {
+                                                    context_id: saved.id.clone(),
+                                                },
+                                            ),
+                                            actor,
+                                            if operator_approved {
+                                                anvil_protocol::AutonomyTier::Tier2ApprovalRequired
+                                            } else {
+                                                anvil_protocol::AutonomyTier::Tier1Bounded
+                                            },
+                                            before_json,
+                                            serde_json::to_value(&saved).unwrap_or(Value::Null),
+                                            format!("upsert composable context `{}`", saved.id),
+                                            &anvil_protocol::ChangeEvidence {
+                                                rationale: format!(
+                                                    "System Ops upserted context `{}` ({})",
+                                                    saved.id,
+                                                    saved.kind.as_str()
+                                                ),
+                                                ..Default::default()
+                                            },
+                                            now,
+                                        );
                                         sync_all_projects_stack_contracts(
                                             &rt.registry(),
                                             &rt.workers(),
@@ -1980,12 +2132,48 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                         "composable context `{id}` not found"
                                     )));
                                 };
+                                if ctx.is_protected_from_agent() && !operator_approved {
+                                    return Ok(ToolOutput::error(format!(
+                                        "ORIGIN PROTECTION BLOCKED (Tier-2): Composable Context `{}` is `{}`-authored and cannot be toggled autonomously without explicit operator approval (`operator_approved=true`).",
+                                        ctx.id,
+                                        ctx.effective_origin().as_str()
+                                    )));
+                                }
+                                let before_enabled = ctx.enabled;
                                 ctx.enabled = args
                                     .get("enabled")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(!ctx.enabled);
                                 match rt.registry().upsert_composable_context(ctx).await {
                                     Ok(saved) => {
+                                        autonomy.record_change(
+                                            anvil_protocol::SettingAddress::new(
+                                                "context.entry",
+                                                anvil_protocol::SettingScope::Context {
+                                                    context_id: saved.id.clone(),
+                                                },
+                                            ),
+                                            actor,
+                                            if operator_approved {
+                                                anvil_protocol::AutonomyTier::Tier2ApprovalRequired
+                                            } else {
+                                                anvil_protocol::AutonomyTier::Tier1Bounded
+                                            },
+                                            json!({ "enabled": before_enabled }),
+                                            json!({ "enabled": saved.enabled }),
+                                            format!(
+                                                "toggle context `{}`: {before_enabled} -> {}",
+                                                saved.id, saved.enabled
+                                            ),
+                                            &anvil_protocol::ChangeEvidence {
+                                                rationale: format!(
+                                                    "System Ops toggled context `{}`",
+                                                    saved.id
+                                                ),
+                                                ..Default::default()
+                                            },
+                                            now,
+                                        );
                                         sync_all_projects_stack_contracts(
                                             &rt.registry(),
                                             &rt.workers(),
@@ -2005,9 +2193,53 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                     .and_then(Value::as_str)
                                     .map(str::trim)
                                     .unwrap_or("");
+                                let existing_ctx = rt
+                                    .registry()
+                                    .get_composable_context(id)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                if let Some(ref ex) = existing_ctx
+                                    && ex.is_protected_from_agent()
+                                    && !operator_approved
+                                {
+                                    return Ok(ToolOutput::error(format!(
+                                        "ORIGIN PROTECTION BLOCKED (Tier-2): Composable Context `{}` is `{}`-authored and cannot be deleted autonomously without explicit operator approval (`operator_approved=true`).",
+                                        ex.id,
+                                        ex.effective_origin().as_str()
+                                    )));
+                                }
+                                let before_json = existing_ctx
+                                    .as_ref()
+                                    .and_then(|e| serde_json::to_value(e).ok())
+                                    .unwrap_or(Value::Null);
                                 match rt.registry().delete_composable_context(id).await {
                                     Ok(deleted) => {
                                         if deleted {
+                                            autonomy.record_change(
+                                                anvil_protocol::SettingAddress::new(
+                                                    "context.entry",
+                                                    anvil_protocol::SettingScope::Context {
+                                                        context_id: id.to_string(),
+                                                    },
+                                                ),
+                                                actor,
+                                                if operator_approved {
+                                                    anvil_protocol::AutonomyTier::Tier2ApprovalRequired
+                                                } else {
+                                                    anvil_protocol::AutonomyTier::Tier1Bounded
+                                                },
+                                                before_json,
+                                                Value::Null,
+                                                format!("delete context `{id}`"),
+                                                &anvil_protocol::ChangeEvidence {
+                                                    rationale: format!(
+                                                        "System Ops deleted context `{id}`"
+                                                    ),
+                                                    ..Default::default()
+                                                },
+                                                now,
+                                            );
                                             sync_all_projects_stack_contracts(
                                                 &rt.registry(),
                                                 &rt.workers(),
@@ -2087,6 +2319,22 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                     .get("default_context_policy")
                                     .and_then(Value::as_str)
                                     .and_then(ContextPolicy::parse_loose);
+                                let prev_proj = rt
+                                    .registry()
+                                    .get_project(&ProjectId::new(raw_pid))
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                if let (Some(prev), Some(next_pol)) = (prev_proj.as_ref(), policy)
+                                    && prev.properties.default_context_policy
+                                        == ContextPolicy::Strict
+                                    && next_pol == ContextPolicy::HostDefault
+                                    && !operator_approved
+                                {
+                                    return Ok(ToolOutput::error(format!(
+                                        "AUTONOMY GATE BLOCKED (Tier-2): weakening `{raw_pid}` isolation from `strict` to `host_default` requires explicit operator approval (`operator_approved=true`)."
+                                    )));
+                                }
                                 let attached = read_str_list("attached_contexts");
                                 let disabled = read_str_list("disabled_contexts");
                                 let skills = read_str_list("skills");
@@ -2109,6 +2357,43 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                     .await
                                 {
                                     Ok(proj) => {
+                                        autonomy.record_change(
+                                            anvil_protocol::SettingAddress::new(
+                                                "context.project_policy",
+                                                anvil_protocol::SettingScope::Project {
+                                                    project_id: proj.id.as_str().to_string(),
+                                                },
+                                            ),
+                                            actor,
+                                            if operator_approved {
+                                                anvil_protocol::AutonomyTier::Tier2ApprovalRequired
+                                            } else {
+                                                anvil_protocol::AutonomyTier::Tier1Bounded
+                                            },
+                                            json!({
+                                                "default_context_policy": prev_proj.as_ref().map(|p| p.properties.default_context_policy.as_str()),
+                                                "attached_contexts": prev_proj.as_ref().map(|p| &p.properties.attached_contexts),
+                                                "disabled_contexts": prev_proj.as_ref().map(|p| &p.properties.disabled_contexts),
+                                            }),
+                                            json!({
+                                                "default_context_policy": proj.properties.default_context_policy.as_str(),
+                                                "attached_contexts": &proj.properties.attached_contexts,
+                                                "disabled_contexts": &proj.properties.disabled_contexts,
+                                            }),
+                                            format!(
+                                                "configure project context policy on `{}` ({})",
+                                                proj.id,
+                                                proj.properties.default_context_policy.as_str()
+                                            ),
+                                            &anvil_protocol::ChangeEvidence {
+                                                rationale: format!(
+                                                    "System Ops updated project context config for `{}`",
+                                                    proj.id
+                                                ),
+                                                ..Default::default()
+                                            },
+                                            now,
+                                        );
                                         sync_all_projects_stack_contracts(
                                             &rt.registry(),
                                             &rt.workers(),
