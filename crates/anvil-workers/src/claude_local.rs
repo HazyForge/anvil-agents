@@ -397,16 +397,26 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 .arg("--disallowedTools")
                 .arg("Edit,Write,Bash");
         }
-        cmd.arg(&spec.prompt)
-            .current_dir(&ws_path)
+        // Pipe prompt via stdin rather than passing it as a positional arg after variadic
+        // `--disallowedTools` (which otherwise swallows the prompt and exits with code 1) and to
+        // avoid Linux MAX_ARG_STRLEN limits on large QA/specialist prompts.
+        cmd.current_dir(&ws_path)
             .env_remove("CLAUDECODE")
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         let timeout_secs = spec.timeout_secs.clamp(30, 900);
-        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        let mut child = cmd.spawn().map_err(|e| {
+            WorkerError::Process(format!("failed to spawn claude ephemeral specialist: {e}"))
+        })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(spec.prompt.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
             .await
             .map_err(|_| {
                 WorkerError::Process(format!(
@@ -414,7 +424,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 ))
             })?
             .map_err(|e| {
-                WorkerError::Process(format!("failed to spawn claude ephemeral specialist: {e}"))
+                WorkerError::Process(format!("failed waiting on claude ephemeral specialist: {e}"))
             })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
