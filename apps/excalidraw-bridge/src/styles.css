@@ -11189,3 +11189,42 @@ textarea:focus-visible,
   }
 }
 
+/* Work Item Markdown Rendering & Hostname Tooltip Affordance (wi-19) */
+.wb-md-content .chat-md {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: inherit;
+}
+
+.wb-md-content .chat-md-p {
+  margin: 0 0 6px;
+}
+
+.wb-md-content .chat-md-p:last-child,
+.wb-md-content .chat-md > :last-child {
+  margin-bottom: 0;
+}
+
+.wb-md-content .chat-md-list {
+  margin: 4px 0 6px;
+  padding-left: 18px;
+}
+
+.wb-md-content .chat-md-h1,
+.wb-md-content .chat-md-h2,
+.wb-md-content .chat-md-h3,
+.wb-md-content .chat-md-h4 {
+  margin: 8px 0 4px;
+}
+
+.wb-md-content .chat-md > .chat-md-h1:first-child,
+.wb-md-content .chat-md > .chat-md-h2:first-child,
+.wb-md-content .chat-md > .chat-md-h3:first-child,
+.wb-md-content .chat-md > .chat-md-h4:first-child {
+  margin-top: 0;
+}
+
+.wb-host-label[title] {
+  text-decoration: underline dotted rgba(100, 116, 139, 0.45);
+  text-underline-offset: 2px;
+}

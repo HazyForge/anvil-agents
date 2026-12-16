@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { bridgeApi } from "./client";
 import { isShortBurstQuotaWindow } from "./QuotasResourcesModal";
+import { sanitizePromptCachePercentages } from "./studioFormatters";
 import type {
   GlobalGoalDto,
   GlobalGoalKind,
@@ -553,7 +554,9 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
             }}
           >
             <strong>Latest decision:</strong>{" "}
-            {renderInlineDecisionMarkdown(overview.config.last_decision_summary)}
+            {renderInlineDecisionMarkdown(
+              sanitizePromptCachePercentages(overview.config.last_decision_summary)
+            )}
           </div>
         )}
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -669,7 +672,9 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                     : ""}
                 </span>
               </div>
-              <div style={{ color: "#334155", marginBottom: 6 }}>{d.rationale}</div>
+              <div style={{ color: "#334155", marginBottom: 6 }}>
+                {sanitizePromptCachePercentages(d.rationale)}
+              </div>
               <div style={{ display: "flex", gap: 6 }}>
                 <button
                   type="button"
@@ -1774,8 +1779,11 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                           {pr.proof_kind} · {pr.checks_passed}/{pr.checks_total} · {pr.latency_ms}ms
                         </span>
                       </div>
-                      <div style={{ color: "#475569", fontSize: 10.2, marginTop: 2 }}>
-                        {pr.evidence_summary}
+                      <div
+                        className="goal-proof-evidence"
+                        style={{ color: "#475569", fontSize: 10.2, marginTop: 2 }}
+                      >
+                        {sanitizePromptCachePercentages(pr.evidence_summary)}
                       </div>
                     </div>
                   ))}
@@ -1856,19 +1864,37 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                       key={c.id}
                       style={{ borderBottom: "1px solid #f1f5f9", paddingBottom: 4 }}
                     >
-                      <div>
-                        <strong>[{c.target_kind}]</strong> <code>{c.target_id}</code>:{" "}
-                        <code>{c.previous_model ?? "default"}</code> → <code>{c.new_model}</code>
+                      <div
+                        className="goal-change-head"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          flexWrap: "wrap",
+                          gap: "3px 6px",
+                        }}
+                      >
+                        <span>
+                          <strong>[{c.target_kind}]</strong> <code>{c.target_id}</code>:{" "}
+                          <code>{c.previous_model ?? "default"}</code> → <code>{c.new_model}</code>
+                        </span>
                         {c.proof_id && (
-                          <span className="badge" style={{ fontSize: 9.5, marginLeft: 5 }}>
-                            proof:{c.proof_id}
-                          </span>
+                          <>
+                            {" "}
+                            <span className="badge goal-proof-badge" style={{ fontSize: 9.5 }}>
+                              proof:{c.proof_id}
+                            </span>
+                          </>
                         )}
                       </div>
-                      <div style={{ color: "#64748b", fontSize: 10 }}>{c.rationale}</div>
+                      <div style={{ color: "#64748b", fontSize: 10 }}>
+                        {sanitizePromptCachePercentages(c.rationale)}
+                      </div>
                       {c.proof_summary && (
-                        <div style={{ color: "#047857", fontSize: 9.8, marginTop: 1 }}>
-                          Evidence: {c.proof_summary}
+                        <div
+                          className="goal-change-evidence"
+                          style={{ color: "#047857", fontSize: 9.8, marginTop: 1 }}
+                        >
+                          Evidence: {sanitizePromptCachePercentages(c.proof_summary)}
                         </div>
                       )}
                     </div>
@@ -1907,7 +1933,9 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   {d.title} → <code>{d.project_id}</code> ({d.required_harness})
                 </div>
                 {d.resolution_note && (
-                  <div style={{ color: "#64748b", fontSize: 10.5 }}>{d.resolution_note}</div>
+                  <div style={{ color: "#64748b", fontSize: 10.5 }}>
+                    {sanitizePromptCachePercentages(d.resolution_note)}
+                  </div>
                 )}
               </div>
             ))}

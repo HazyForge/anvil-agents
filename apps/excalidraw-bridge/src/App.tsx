@@ -61,6 +61,13 @@ import {
   sliceLatestDescending,
   truncatePreview,
 } from "./dockWindowing";
+import {
+  buildNodeLabelMap,
+  parseAutomationSubTabParam,
+  resolveNodeDisplay,
+  syncStudioUrlParams,
+  type NodeLabelSource,
+} from "./studioFormatters";
 import { ExecutionInboxView } from "./ExecutionInboxView";
 import { WorkItemsView } from "./WorkItemsView";
 import { ClusterCapacityView } from "./ClusterCapacityView";
@@ -635,9 +642,13 @@ const VERIFICATION_SCENARIOS: VerificationScenario[] = [
   },
 ];
 
-function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; color: string } {
+function describeTimelineEvent(
+  ev: VizEvent,
+  nodeLabelMap: Readonly<Record<string, string>> = {}
+): { badge: string; detail: string; color: string } {
   const s = (k: string) => (typeof ev[k] === "string" ? (ev[k] as string) : "");
   const n = (k: string) => (typeof ev[k] === "number" ? (ev[k] as number) : 0);
+  const host = (k: string) => resolveNodeDisplay(s(k), nodeLabelMap).display;
 
   switch (ev.type) {
     case "project_upserted":
@@ -835,13 +846,13 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
     case "project_properties_updated":
       return {
         badge: `PROP ${s("git_repo_state").toUpperCase()}`,
-        detail: `${s("project_id")} git_repo=${s("git_repo_state")}${s("workspace_path") ? ` (${s("worker_id")}:${s("workspace_path")})` : ""}${ev.builder_paused ? " [PAUSED]" : ""}`,
+        detail: `${s("project_id")} git_repo=${s("git_repo_state")}${s("workspace_path") ? ` (${host("worker_id")}:${s("workspace_path")})` : ""}${ev.builder_paused ? " [PAUSED]" : ""}`,
         color: s("git_repo_state") === "acquired" ? "#15803d" : "#b45309",
       };
     case "builder_thread_updated":
       return {
         badge: `${s("harness").toUpperCase() || "PI"} ${s("status").toUpperCase()}`,
-        detail: `${s("project_id")} [${s("ownership")} @ ${s("worker_id")}] ${s("model") || ""}`,
+        detail: `${s("project_id")} [${s("ownership")} @ ${host("worker_id")}] ${s("model") || ""}`,
         color: s("status") === "busy" ? "#ea580c" : s("status") === "error" ? "#dc2626" : "#0e7490",
       };
     case "builder_tool_activity":
@@ -853,7 +864,7 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
     case "feeder_dispatched":
       return {
         badge: `FEED ${s("mode").toUpperCase()}`,
-        detail: `${s("project_id")} AI → ${s("harness")} (${s("worker_id")}): ${s("prompt_preview").slice(0, 64)}`,
+        detail: `${s("project_id")} AI → ${s("harness")} (${host("worker_id")}): ${s("prompt_preview").slice(0, 64)}`,
         color: s("mode") === "steer" ? "#dc2626" : "#0e7490",
       };
     case "builder_checkpoint_received": {
@@ -1196,7 +1207,7 @@ function describeTimelineEvent(ev: VizEvent): { badge: string; detail: string; c
       const dirty = ev.dirty_snapshot ? " · dirty" : "";
       return {
         badge: "JIT SYNC",
-        detail: `${s("project_id")}: ${s("source_worker_id")} → ${s("target_worker_id")} (${sizeStr}${dirty})`,
+        detail: `${s("project_id")}: ${host("source_worker_id")} → ${host("target_worker_id")} (${sizeStr}${dirty})`,
         color: "#7c3aed",
       };
     }
@@ -1953,12 +1964,14 @@ export default function App() {
           : null;
       const project = sp.get("project");
       const work = sp.get("work");
+      const automationSubTab = parseAutomationSubTabParam(sp.get("tab") ?? sp.get("subtab"));
       return {
-        view,
+        view: view ?? (automationSubTab ? ("automation" as StudioWorkspaceView) : null),
         workSelection: project && work ? { projectId: project, workItemId: work } : null,
+        automationSubTab,
       };
     } catch {
-      return { view: null, workSelection: null };
+      return { view: null, workSelection: null, automationSubTab: null };
     }
   }, []);
 
@@ -1996,11 +2009,12 @@ export default function App() {
   const cmdPaletteBtnRef = useRef<HTMLButtonElement | null>(null);
   const [devToolsModalOpen, setDevToolsModalOpen] = useState(false);
   const [automationSubTab, setAutomationSubTab] = useState<"schedules" | "goals" | "agents">(
-    initialLayoutPrefs.automationSubTab === "schedules"
-      ? "schedules"
-      : initialLayoutPrefs.automationSubTab === "agents"
-        ? "agents"
-        : "goals"
+    initialUrlParams.automationSubTab ??
+      (initialLayoutPrefs.automationSubTab === "schedules"
+        ? "schedules"
+        : initialLayoutPrefs.automationSubTab === "agents"
+          ? "agents"
+          : "goals")
   );
 
   const [renderScene, setRenderScene] = useState<RenderScene | null>(null);
@@ -2727,13 +2741,20 @@ export default function App() {
     setStackBuilderEvents(loaded.stackBuilderEvents);
     setShowParallelTracks(loaded.showParallelTracks);
     if (
-      loaded.automationSubTab === "schedules" ||
-      loaded.automationSubTab === "goals" ||
-      loaded.automationSubTab === "agents"
+      !initialUrlParams.automationSubTab &&
+      (loaded.automationSubTab === "schedules" ||
+        loaded.automationSubTab === "goals" ||
+        loaded.automationSubTab === "agents")
     ) {
       setAutomationSubTab(loaded.automationSubTab);
     }
-  }, [layoutUserScope, showcaseMode, liveIsoMode, initialUrlParams.view]);
+  }, [
+    layoutUserScope,
+    showcaseMode,
+    liveIsoMode,
+    initialUrlParams.view,
+    initialUrlParams.automationSubTab,
+  ]);
 
   useEffect(() => {
     if (showcaseMode || liveIsoMode) return;
@@ -2771,13 +2792,7 @@ export default function App() {
     }
     try {
       const url = new URL(window.location.href);
-      const currentUrlView = url.searchParams.get("view");
-      if (currentUrlView !== activeView) {
-        url.searchParams.set("view", activeView);
-        if (activeView !== "work") {
-          url.searchParams.delete("project");
-          url.searchParams.delete("work");
-        }
+      if (syncStudioUrlParams(url, { activeView, automationSubTab })) {
         window.history.replaceState({}, "", url.toString());
       }
     } catch {
@@ -2897,6 +2912,20 @@ export default function App() {
     nodes.sort((a, b) => Number(b.online) - Number(a.online) || a.label.localeCompare(b.label));
     return nodes;
   }, [daemonCluster, daemonHealth]);
+
+  const nodeLabelMap = useMemo(() => {
+    const sources: NodeLabelSource[] = [];
+    if (daemonHealth?.node) sources.push(daemonHealth.node);
+    if (daemonCluster?.self_node) sources.push(daemonCluster.self_node);
+    for (const p of daemonCluster?.peers ?? []) sources.push(p);
+    for (const m of capacityReport?.machines ?? []) sources.push(m);
+    for (const entry of globalContext.projects) {
+      for (const rep of entry.project.properties?.workspace_replicas ?? []) {
+        sources.push(rep);
+      }
+    }
+    return buildNodeLabelMap(sources);
+  }, [daemonHealth, daemonCluster, capacityReport, globalContext.projects]);
 
   useEffect(() => {
     if (!connectedToRustServer) {
@@ -7962,6 +7991,7 @@ export default function App() {
               <WorkItemsView
                 initialSelection={selectedWorkItem}
                 clusterMachines={capacityReport?.machines ?? []}
+                nodeLabelMap={nodeLabelMap}
                 workbenchEpoch={workbenchEpoch}
                 onOpenFileDiff={(pid, p) => void openFileVisualDiff(pid, p)}
                 onTraceMessage={openMessageTrace}
@@ -8070,6 +8100,7 @@ export default function App() {
                 snapshot={timeTravelSnapshot}
                 cursor={timelineCursor}
                 totalEvents={timelineEvents.length}
+                nodeLabelMap={nodeLabelMap}
                 isRecordingReplay={Boolean(activeRecording)}
                 recordingName={activeRecording?.name ?? null}
                 savedSnapshots={profilesCatalog?.snapshots ?? []}
@@ -9311,6 +9342,7 @@ export default function App() {
                                       }}
                                     >
                                       <span
+                                        className="wb-host-label"
                                         style={{
                                           fontWeight: 600,
                                           color:
@@ -9323,7 +9355,7 @@ export default function App() {
                                         title={binding ? `${binding.worker_id}:${binding.path}` : "git_repo property"}
                                       >
                                         {gitState === "acquired" && binding
-                                          ? `git✓ ${binding.worker_id}:${binding.path.split("/").slice(-2).join("/")}`
+                                          ? `git✓ ${resolveNodeDisplay(binding.worker_id, nodeLabelMap).display}:${binding.path.split("/").slice(-2).join("/")}`
                                           : gitState === "dismissed"
                                             ? "git— dismissed"
                                             : "git? missing"}
@@ -9344,21 +9376,33 @@ export default function App() {
                                         }}
                                       >
                                         <span style={{ fontWeight: 600 }}>replicas:</span>
-                                        {project.properties?.workspace_replicas?.map((rep) => (
-                                          <span
-                                            key={rep.worker_id}
-                                            title={`${rep.worker_label || rep.worker_id}:${rep.path}${rep.branch ? ` @ ${rep.branch}` : ""}`}
-                                            style={{
-                                              background: "#f1f5f9",
-                                              border: "1px solid #cbd5e1",
-                                              borderRadius: 4,
-                                              padding: "0 5px",
-                                            }}
-                                          >
-                                            {rep.worker_label || rep.worker_id}
-                                            {rep.has_dirty_snapshot ? " · dirty" : ""}
-                                          </span>
-                                        ))}
+                                        {project.properties?.workspace_replicas?.map((rep) => {
+                                          const repHost = rep.worker_label
+                                            ? {
+                                                display: rep.worker_label,
+                                                title: `${rep.worker_label} (${rep.worker_id}):${rep.path}${rep.branch ? ` @ ${rep.branch}` : ""}`,
+                                              }
+                                            : {
+                                                display: resolveNodeDisplay(rep.worker_id, nodeLabelMap).display,
+                                                title: `${rep.worker_id}:${rep.path}${rep.branch ? ` @ ${rep.branch}` : ""}`,
+                                              };
+                                          return (
+                                            <span
+                                              key={rep.worker_id}
+                                              className="wb-host-label"
+                                              title={repHost.title}
+                                              style={{
+                                                background: "#f1f5f9",
+                                                border: "1px solid #cbd5e1",
+                                                borderRadius: 4,
+                                                padding: "0 5px",
+                                              }}
+                                            >
+                                              {repHost.display}
+                                              {rep.has_dirty_snapshot ? " · dirty" : ""}
+                                            </span>
+                                          );
+                                        })}
                                       </div>
                                     )}
 
@@ -10098,11 +10142,24 @@ export default function App() {
                                 <div className="stack-project-head">
                                   <div className="stack-project-title">
                                     <strong>{project.name}</strong>
-                                    <span className="stack-project-id">
-                                      {shownHarness} · {ts?.model ?? (liveProps?.preferred_model?.split("/").pop() || "gemini-4-neon")} @{" "}
-                                      {ts?.workerId ?? "local"}
-                                      {typeof leaseRev === "number" ? ` · r${leaseRev}` : ""}
-                                    </span>
+                                    {(() => {
+                                      const liveBinding =
+                                        liveProps?.git_repo?.state === "acquired"
+                                          ? liveProps.git_repo.value
+                                          : null;
+                                      const rawWorker =
+                                        ts?.workerId ?? liveBinding?.worker_id ?? "local";
+                                      const hostDisp = resolveNodeDisplay(rawWorker, nodeLabelMap);
+                                      return (
+                                        <span className="stack-project-id">
+                                          {shownHarness} · {ts?.model ?? (liveProps?.preferred_model?.split("/").pop() || "gemini-4-neon")} @{" "}
+                                          <span className="wb-host-label" title={hostDisp.title}>
+                                            {hostDisp.display}
+                                          </span>
+                                          {typeof leaseRev === "number" ? ` · r${leaseRev}` : ""}
+                                        </span>
+                                      );
+                                    })()}
                                   </div>
                                   <span
                                     className="badge"
@@ -10459,11 +10516,18 @@ export default function App() {
                                     })()}
                                   </div>
                                 )}
-                                {ts?.workspacePath && (
-                                  <div className="stack-project-summary" style={{ fontFamily: "monospace", fontSize: 10 }}>
-                                    {ts.workerId}:{ts.workspacePath}
-                                  </div>
-                                )}
+                                {ts?.workspacePath && (() => {
+                                  const wsHost = resolveNodeDisplay(ts.workerId, nodeLabelMap);
+                                  return (
+                                    <div
+                                      className="stack-project-summary wb-host-label"
+                                      style={{ fontFamily: "monospace", fontSize: 10 }}
+                                      title={`${ts.workerId}:${ts.workspacePath}`}
+                                    >
+                                      {wsHost.display}:{ts.workspacePath}
+                                    </div>
+                                  );
+                                })()}
                                 {ts?.lastNote && (
                                   <div className="stack-project-summary">{ts.lastNote}</div>
                                 )}
@@ -10871,7 +10935,7 @@ export default function App() {
                           ) : (
                             <>
                             {builderMilestoneWindow.visible.map(({ ev, stepNum }) => {
-                              const info = describeTimelineEvent(ev);
+                              const info = describeTimelineEvent(ev, nodeLabelMap);
                               const isCurrent = stepNum === timelineCursor;
                               const isFuture = stepNum > timelineCursor;
                               return (
@@ -12359,6 +12423,7 @@ export default function App() {
               snapshot={timeTravelSnapshot}
               cursor={timelineCursor}
               totalEvents={timelineEvents.length}
+              nodeLabelMap={nodeLabelMap}
               isRecordingReplay={Boolean(activeRecording)}
               recordingName={activeRecording?.name ?? null}
               savedSnapshots={profilesCatalog?.snapshots ?? []}

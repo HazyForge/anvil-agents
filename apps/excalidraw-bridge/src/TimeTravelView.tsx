@@ -1,11 +1,13 @@
 import React, { useState } from "react";
 import { bridgeApi } from "./client";
+import { resolveNodeDisplay } from "./studioFormatters";
 import type { RuntimeSnapshotDto, TimeTravelStateSnapshot } from "./types";
 
 interface TimeTravelViewProps {
   snapshot: TimeTravelStateSnapshot | null;
   cursor: number;
   totalEvents: number;
+  nodeLabelMap?: Readonly<Record<string, string>>;
   isRecordingReplay?: boolean;
   recordingName?: string | null;
   resolvedDaemonSeq?: number | null;
@@ -32,6 +34,7 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
   snapshot,
   cursor,
   totalEvents,
+  nodeLabelMap = {},
   isRecordingReplay = false,
   recordingName = null,
   resolvedDaemonSeq = null,
@@ -299,25 +302,31 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
             {snapshot.projects.length === 0 ? (
               <div className="wb-empty-xs">No projects existed at event #{cursor}.</div>
             ) : (
-              snapshot.projects.map((p) => (
-                <div key={p.project_id} className="wb-section-box">
-                  <div className="wb-iv-head">
-                    <strong>{p.name}</strong>
-                    <span className="wb-pill-muted">rev {p.stack_revision}</span>
+              snapshot.projects.map((p) => {
+                const host = resolveNodeDisplay(p.worker_id, nodeLabelMap);
+                return (
+                  <div key={p.project_id} className="wb-section-box" data-testid={`tt-project-${p.project_id}`}>
+                    <div className="wb-iv-head">
+                      <strong>{p.name}</strong>
+                      <span className="wb-pill-muted">rev {p.stack_revision}</span>
+                    </div>
+                    <div className="wb-meta-xs">
+                      {p.project_id} · host{" "}
+                      <span className="wb-host-label" title={host.title}>
+                        {host.display}
+                      </span>
+                      {p.builder_paused ? " · PAUSED" : ""}
+                    </div>
+                    {p.summary && <p style={{ marginTop: 6 }}>{p.summary}</p>}
+                    <div className="wb-chip-wrap" style={{ marginTop: 6 }}>
+                      <span className="wb-pill-blue">{p.active_count} active</span>
+                      <span className="wb-pill-muted">{p.queued_count} queued</span>
+                      <span className="wb-pill-ok">{p.completed_count} done</span>
+                      <span className="wb-pill-muted">{p.worktrees_count} worktrees</span>
+                    </div>
                   </div>
-                  <div className="wb-meta-xs">
-                    {p.project_id} · host {p.worker_id}
-                    {p.builder_paused ? " · PAUSED" : ""}
-                  </div>
-                  {p.summary && <p style={{ marginTop: 6 }}>{p.summary}</p>}
-                  <div className="wb-chip-wrap" style={{ marginTop: 6 }}>
-                    <span className="wb-pill-blue">{p.active_count} active</span>
-                    <span className="wb-pill-muted">{p.queued_count} queued</span>
-                    <span className="wb-pill-ok">{p.completed_count} done</span>
-                    <span className="wb-pill-muted">{p.worktrees_count} worktrees</span>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         ) : tab === "agents" ? (
@@ -325,28 +334,35 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
             {snapshot.agents.length === 0 ? (
               <div className="wb-empty-xs">No agents existed at event #{cursor}.</div>
             ) : (
-              snapshot.agents.map((a, idx) => (
-                <div key={`${a.project_id}:${a.harness}:${idx}`} className="wb-section-box">
-                  <div className="wb-iv-head">
-                    <strong>
-                      {a.project_id} · {a.harness}
-                    </strong>
-                    <span className="wb-pill-blue">{a.status}</span>
-                  </div>
-                  <div className="wb-meta-xs">
-                    {a.model} · node {a.worker_id} · {a.input_tokens} in / {a.output_tokens} out
-                  </div>
-                  {a.active_tool && (
-                    <div className="wb-meta-xs">Active tool: {a.active_tool}</div>
-                  )}
-                  {a.reasoning_summary && (
-                    <div className="wb-callout-reasoning" style={{ marginTop: 6 }}>
-                      {a.reasoning_summary}
+              snapshot.agents.map((a, idx) => {
+                const node = resolveNodeDisplay(a.worker_id, nodeLabelMap);
+                return (
+                  <div key={`${a.project_id}:${a.harness}:${idx}`} className="wb-section-box">
+                    <div className="wb-iv-head">
+                      <strong>
+                        {a.project_id} · {a.harness}
+                      </strong>
+                      <span className="wb-pill-blue">{a.status}</span>
                     </div>
-                  )}
-                  {a.rolling_summary && <p style={{ marginTop: 6 }}>{a.rolling_summary}</p>}
-                </div>
-              ))
+                    <div className="wb-meta-xs">
+                      {a.model} · node{" "}
+                      <span className="wb-host-label" title={node.title}>
+                        {node.display}
+                      </span>{" "}
+                      · {a.input_tokens} in / {a.output_tokens} out
+                    </div>
+                    {a.active_tool && (
+                      <div className="wb-meta-xs">Active tool: {a.active_tool}</div>
+                    )}
+                    {a.reasoning_summary && (
+                      <div className="wb-callout-reasoning" style={{ marginTop: 6 }}>
+                        {a.reasoning_summary}
+                      </div>
+                    )}
+                    {a.rolling_summary && <p style={{ marginTop: 6 }}>{a.rolling_summary}</p>}
+                  </div>
+                );
+              })
             )}
           </div>
         ) : tab === "kb" ? (

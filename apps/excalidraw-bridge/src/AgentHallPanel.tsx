@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bridgeApi } from "./client";
+import { resolveFocusRestoreTarget } from "./studioA11y";
 import type { AgentProfileSnapshot, ProjectSnapshot } from "./types";
 
 interface AgentHallPanelProps {
@@ -152,7 +153,48 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editorFocusNonce, setEditorFocusNonce] = useState(0);
   const [saving, setSaving] = useState(false);
+  const newAgentBtnRef = useRef<HTMLButtonElement | null>(null);
+  const editorTriggerRef = useRef<HTMLElement | null>(null);
+  const editorFormRef = useRef<HTMLFormElement | null>(null);
+  const editorNameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const captureEditorTrigger = () => {
+    const active = document.activeElement;
+    editorTriggerRef.current = active instanceof HTMLElement ? active : null;
+  };
+
+  const closeEditor = useCallback((restoreFocus = true) => {
+    setShowCreateForm(false);
+    setEditingId(null);
+    if (restoreFocus) {
+      const target = resolveFocusRestoreTarget(
+        editorTriggerRef.current,
+        newAgentBtnRef.current
+      );
+      target?.focus();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!showCreateForm) return;
+    editorFormRef.current?.scrollIntoView({ block: "nearest" });
+    editorNameInputRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const form = editorFormRef.current;
+      if (form && form.contains(document.activeElement)) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeEditor(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [showCreateForm, editorFocusNonce, closeEditor]);
 
   const defaultProj = projects[0]?.project.id ?? "";
   const [draft, setDraft] = useState<AgentDraft>(() => emptyDraft(defaultProj));
@@ -286,11 +328,14 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         enabled: true,
       });
     }
+    captureEditorTrigger();
     setEditingId(null);
     setShowCreateForm(true);
+    setEditorFocusNonce((n) => n + 1);
   };
 
   const startCloneForProject = (p: AgentProfileSnapshot, targetProjectId: string) => {
+    captureEditorTrigger();
     const cleanProj = targetProjectId.trim();
     const projSlug = slugify(cleanProj);
     const clonedId = projSlug ? `${projSlug}-${p.id}` : `${p.id}-clone`;
@@ -322,12 +367,14 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
       enabled: true,
     });
     setShowCreateForm(true);
+    setEditorFocusNonce((n) => n + 1);
     onToast(
       `Pre-filled project clone "${clonedId}" for ${projLabel} — review & save to pin it.`
     );
   };
 
   const startEdit = (p: AgentProfileSnapshot) => {
+    captureEditorTrigger();
     setEditingId(p.id);
     setDraft({
       id: p.id,
@@ -352,6 +399,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
       enabled: p.enabled,
     });
     setShowCreateForm(true);
+    setEditorFocusNonce((n) => n + 1);
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -390,8 +438,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
           ? `Updated agent "${draft.name.trim()}"`
           : `Saved hand-tailored agent "${draft.name.trim()}"`,
       );
-      setShowCreateForm(false);
-      setEditingId(null);
+      closeEditor(true);
       setDraft(emptyDraft(defaultProj));
       await refresh();
     } catch (err) {
@@ -726,12 +773,21 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             {loading ? "Refreshing…" : "Refresh"}
           </button>
           <button
+            ref={newAgentBtnRef}
             type="button"
             className="btn primary"
+            aria-expanded={showCreateForm}
+            aria-controls="agent-hall-editor-form"
             onClick={() => {
+              if (showCreateForm) {
+                closeEditor(true);
+                return;
+              }
+              captureEditorTrigger();
               setEditingId(null);
               setDraft(emptyDraft(defaultProj));
-              setShowCreateForm((v) => !v);
+              setShowCreateForm(true);
+              setEditorFocusNonce((n) => n + 1);
             }}
           >
             {showCreateForm ? "Close Form" : "+ New Hand-Tailored Agent"}
@@ -765,7 +821,21 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
       </div>
 
       {showCreateForm && (
-        <form className="ctx-card" onSubmit={(e) => void handleSave(e)}>
+        <form
+          ref={editorFormRef}
+          id="agent-hall-editor-form"
+          role="region"
+          aria-label={editingId ? `Edit Agent (${editingId})` : "Create Hand-Tailored Agent"}
+          className="ctx-card"
+          onSubmit={(e) => void handleSave(e)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              closeEditor(true);
+            }
+          }}
+        >
           <h4 style={{ margin: "0 0 10px" }}>
             {editingId ? `Edit Agent (${editingId})` : "Create Hand-Tailored Agent (By You)"}
           </h4>
@@ -818,6 +888,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             <label className="ctx-field">
               <span>Display Name</span>
               <input
+                ref={editorNameInputRef}
                 type="text"
                 value={draft.name}
                 onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
@@ -999,10 +1070,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             <button
               type="button"
               className="btn"
-              onClick={() => {
-                setShowCreateForm(false);
-                setEditingId(null);
-              }}
+              onClick={() => closeEditor(true)}
             >
               Cancel
             </button>

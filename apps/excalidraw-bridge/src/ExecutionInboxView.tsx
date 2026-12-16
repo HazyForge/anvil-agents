@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { normalizeQuestionMultiSelect } from "@anvil/ui";
 import { bridgeApi } from "./client";
+import {
+  collectReviewableTargets,
+  computeInboxCategoryCounts,
+  unwrapStewardText,
+} from "./studioFormatters";
 import type {
   ExecutionInboxDto,
   InboxActionDto,
@@ -102,7 +107,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     setCurating(true);
     try {
       const res = await bridgeApi.triggerInboxCuration(true);
-      const summary = res.inbox.steward_status?.last_summary;
+      const summary = unwrapStewardText(res.inbox.steward_status?.last_summary);
       onNotify(summary || "Inbox Steward curation pass complete.");
       onRefresh();
     } catch (err) {
@@ -279,20 +284,29 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     });
   }, [inbox]);
 
+  const activeEntries = useMemo(
+    () => (inbox?.entries ?? []).filter((e) => !optimisticallyResolvedIds[e.id]),
+    [inbox, optimisticallyResolvedIds]
+  );
+
+  const liveCounts = useMemo(() => {
+    if (inbox?.entries) {
+      return computeInboxCategoryCounts(activeEntries);
+    }
+    return {
+      total: inbox?.total_count ?? 0,
+      critical: inbox?.critical_count ?? 0,
+      byCategory: inbox?.counts_by_category ?? {},
+    };
+  }, [inbox, activeEntries]);
+
   const filteredEntries = useMemo(() => {
-    const entries = (inbox?.entries ?? []).filter((e) => !optimisticallyResolvedIds[e.id]);
-    if (filter === "all") return entries;
-    return entries.filter((e) => e.category === filter);
-  }, [inbox, filter, optimisticallyResolvedIds]);
+    if (filter === "all") return activeEntries;
+    return activeEntries.filter((e) => e.category === filter);
+  }, [activeEntries, filter]);
 
   const reviewableInFilter = useMemo(
-    () =>
-      filteredEntries.filter(
-        (e) =>
-          e.category === "completed_awaiting_inspection" &&
-          Boolean(e.project_id) &&
-          Boolean(e.work_item_id)
-      ),
+    () => collectReviewableTargets(filteredEntries),
     [filteredEntries]
   );
 
@@ -324,21 +338,35 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   }, [viewMode, filteredEntries.length]);
 
   const approveAllReviewed = async () => {
-    if (reviewableInFilter.length === 0 || batchBusy) return;
+    if (reviewableInFilter.targets.length === 0 || batchBusy) return;
     setBatchBusy(true);
     let okCount = 0;
+    const totalByEntry = new Map<string, number>();
+    const okByEntry = new Map<string, number>();
+    for (const target of reviewableInFilter.targets) {
+      totalByEntry.set(target.entryId, (totalByEntry.get(target.entryId) ?? 0) + 1);
+    }
     try {
-      for (const entry of reviewableInFilter) {
-        if (!entry.project_id || !entry.work_item_id) continue;
+      for (const target of reviewableInFilter.targets) {
         await bridgeApi.acknowledgeWorkReview(
-          entry.project_id,
-          entry.work_item_id,
+          target.projectId,
+          target.workItemId,
           true,
           "Batch approved from Execution Inbox"
         );
         okCount += 1;
+        okByEntry.set(target.entryId, (okByEntry.get(target.entryId) ?? 0) + 1);
       }
       if (okCount > 0) {
+        setOptimisticallyResolvedIds((prev) => {
+          const next = { ...prev };
+          for (const [eid, total] of totalByEntry) {
+            if ((okByEntry.get(eid) ?? 0) >= total) {
+              next[eid] = true;
+            }
+          }
+          return next;
+        });
         setAddressedCount((c) => c + okCount);
         onNotify(`Approved ${okCount} completed work item${okCount === 1 ? "" : "s"}.`);
         onRefresh();
@@ -735,7 +763,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
         <p className="wb-inbox-summary">{entry.summary}</p>
         {entry.curation_note && (
           <div className="wb-steward-note">
-            <span>✦ Steward:</span> {entry.curation_note}
+            <span>✦ Steward:</span> {unwrapStewardText(entry.curation_note)}
           </div>
         )}
         {bundledIds.length > 0 && (
@@ -1042,20 +1070,24 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
               All Cards
             </button>
           </div>
-          {reviewableInFilter.length >= 2 && (
+          {reviewableInFilter.targets.length >= 2 && (
             <button
               type="button"
               className="btn-primary-sm"
               disabled={batchBusy}
               onClick={() => void approveAllReviewed()}
-              title="Approve all completed work items awaiting inspection in this view"
+              title={
+                reviewableInFilter.hasBundledTargets
+                  ? `Approve all ${reviewableInFilter.targets.length} completed work items across ${reviewableInFilter.coveredEntryIds.length} inspection card(s) in this view`
+                  : "Approve all completed work items awaiting inspection in this view"
+              }
             >
-              {batchBusy ? "Approving…" : `✓ Approve All (${reviewableInFilter.length})`}
+              {batchBusy ? "Approving…" : `✓ Approve All (${reviewableInFilter.targets.length})`}
             </button>
           )}
-          <span className="wb-pill-muted">{inbox?.total_count ?? 0} total</span>
-          {(inbox?.critical_count ?? 0) > 0 && (
-            <span className="wb-pill-danger">{inbox!.critical_count} critical</span>
+          <span className="wb-pill-muted">{liveCounts.total} total</span>
+          {liveCounts.critical > 0 && (
+            <span className="wb-pill-danger">{liveCounts.critical} critical</span>
           )}
           <button
             type="button"
@@ -1093,11 +1125,14 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
               {inbox.steward_status.total_zero_llm_skips === 1 ? "" : "s"} ·{" "}
               {inbox.steward_status.active_curations_count} curated
             </span>
-            {inbox.steward_status.last_summary && (
-              <span className="wb-meta-xs wb-steward-summary">
-                — {inbox.steward_status.last_summary}
-              </span>
-            )}
+            {(() => {
+              const stewardSummary = unwrapStewardText(inbox.steward_status.last_summary);
+              return stewardSummary ? (
+                <span className="wb-meta-xs wb-steward-summary" title={stewardSummary}>
+                  — {stewardSummary}
+                </span>
+              ) : null;
+            })()}
             {inbox.steward_status.last_error && (
               <span className="wb-pill-danger" title={inbox.steward_status.last_error}>
                 Steward error
@@ -1118,8 +1153,8 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
         {CATEGORY_META.map((cat) => {
           const count =
             cat.id === "all"
-              ? inbox?.total_count ?? 0
-              : inbox?.counts_by_category?.[cat.id] ?? 0;
+              ? liveCounts.total
+              : (liveCounts.byCategory as Record<string, number>)[cat.id] ?? 0;
           return (
             <button
               key={cat.id}
@@ -1257,7 +1292,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                         </strong>
                       </div>
                       <div className="wb-meta-xs">
-                        {rec.reason} · {fmtTime(rec.updated_at)}
+                        {unwrapStewardText(rec.reason)} · {fmtTime(rec.updated_at)}
                       </div>
                     </div>
                     <button

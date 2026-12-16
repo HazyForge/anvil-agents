@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bridgeApi } from "./client";
+import { ChatMarkdown } from "./ChatMarkdown";
+import { resolveFocusRestoreTarget } from "./studioA11y";
+import { buildNodeLabelMap, resolveNodeDisplay } from "./studioFormatters";
 import type {
   CheckpointRecoveryAssessmentDto,
   ExecutionCheckpointDto,
@@ -11,6 +14,7 @@ import type {
 interface WorkItemsViewProps {
   initialSelection?: { projectId: string; workItemId: string } | null;
   clusterMachines: MachineCapacityDto[];
+  nodeLabelMap?: Readonly<Record<string, string>>;
   workbenchEpoch: number;
   onOpenFileDiff: (projectId: string, path: string) => void;
   onTraceMessage: (messageId: string) => void;
@@ -53,12 +57,21 @@ interface CheckpointResumeDraft {
 export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
   initialSelection,
   clusterMachines,
+  nodeLabelMap,
   workbenchEpoch,
   onOpenFileDiff,
   onTraceMessage,
   onFocusIsoNode,
   onNotify,
 }) => {
+  const effectiveNodeLabelMap = useMemo(() => {
+    const merged: Record<string, string> = { ...(nodeLabelMap ?? {}) };
+    const fromMachines = buildNodeLabelMap(clusterMachines);
+    for (const [k, v] of Object.entries(fromMachines)) {
+      if (!merged[k]) merged[k] = v;
+    }
+    return merged;
+  }, [nodeLabelMap, clusterMachines]);
   const [items, setItems] = useState<WorkItemSummaryRow[]>([]);
   const [checkpoints, setCheckpoints] = useState<ExecutionCheckpointDto[]>([]);
   const [selected, setSelected] = useState<{ projectId: string; workItemId: string } | null>(
@@ -90,6 +103,9 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
   const [scopePrompt, setScopePrompt] = useState("");
   const [scopePriority, setScopePriority] = useState("");
   const [scopeDependsOn, setScopeDependsOn] = useState("");
+  const scopeToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const scopeTitleInputRef = useRef<HTMLInputElement | null>(null);
+  const scopeFormRef = useRef<HTMLFormElement | null>(null);
 
   // Reopen form (ANV-23)
   const [reopenReason, setReopenReason] = useState("");
@@ -276,13 +292,46 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
     }
   };
 
+  const closeScopeEditor = useCallback((restoreFocus = true) => {
+    setScopeOpen(false);
+    if (restoreFocus) {
+      resolveFocusRestoreTarget(scopeToggleBtnRef.current, null)?.focus();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!scopeOpen) return;
+    scopeTitleInputRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const form = scopeFormRef.current;
+      if (form && form.contains(document.activeElement)) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeScopeEditor(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [scopeOpen, closeScopeEditor]);
+
+  useEffect(() => {
+    setScopeOpen(false);
+  }, [selected?.projectId, selected?.workItemId]);
+
   const openScopeEditor = () => {
     if (!detail) return;
+    if (scopeOpen) {
+      closeScopeEditor(true);
+      return;
+    }
     setScopeTitle(detail.title);
     setScopePrompt(detail.prompt);
     setScopePriority(String(detail.priority));
     setScopeDependsOn(detail.dependencies.map((d) => d.work_item_id).join(", "));
-    setScopeOpen((v) => !v);
+    setScopeOpen(true);
   };
 
   const handleSaveScope = async (e: React.FormEvent) => {
@@ -302,7 +351,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
         depends_on: deps,
       });
       setDetail(res.detail);
-      setScopeOpen(false);
+      closeScopeEditor(true);
       onNotify("Work item scope & dependencies updated.");
       void loadList();
     } catch (err) {
@@ -491,6 +540,9 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
               const isSel =
                 selected?.projectId === row.project_id &&
                 selected?.workItemId === row.work_item_id;
+              const machineDisp = row.assigned_machine
+                ? resolveNodeDisplay(row.assigned_machine, effectiveNodeLabelMap)
+                : null;
               return (
                 <button
                   key={`${row.project_id}:${row.work_item_id}`}
@@ -509,7 +561,14 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                   </div>
                   <div className="wb-meta-xs">
                     {row.project_name} · {row.work_item_id} · {row.agent_name}
-                    {row.assigned_machine ? ` @ ${row.assigned_machine}` : ""}
+                    {machineDisp ? (
+                      <>
+                        {" @ "}
+                        <span className="wb-host-label" title={machineDisp.title}>
+                          {machineDisp.display}
+                        </span>
+                      </>
+                    ) : null}
                   </div>
                   <div className="wb-chip-wrap" style={{ marginTop: 4 }}>
                     {row.review_status === "pending_review" && (
@@ -538,7 +597,29 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
 
         {/* Right Detail */}
         <section className="wb-detail-pane">
-          {!detail ? (
+          {filteredItems.length === 0 ? (
+            <div className="wb-empty-hero" data-testid="work-detail-empty-filter">
+              <h3>{items.length === 0 ? "No work items yet" : "No matching work items"}</h3>
+              <p className="wb-muted">
+                {items.length === 0
+                  ? "Work items queued across projects will appear here with their evidence, diffs, and checkpoints."
+                  : "No work items match the current search or filter criteria."}
+              </p>
+              {items.length > 0 && (
+                <button
+                  type="button"
+                  className="btn-secondary-sm"
+                  onClick={() => {
+                    setSearch("");
+                    setFilterProject("all");
+                    setFilterStatus("all");
+                  }}
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          ) : !detail ? (
             <div className="wb-empty-hero">
               <h3>Select a work item</h3>
               <p className="wb-muted">
@@ -579,9 +660,21 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                     {detail.required_model && (
                       <span className="wb-pill-muted">Req Model: {detail.required_model}</span>
                     )}
-                    {detail.assigned_machine && (
-                      <span className="wb-pill-muted">Machine: {detail.assigned_machine}</span>
-                    )}
+                    {detail.assigned_machine && (() => {
+                      const detailMachine = resolveNodeDisplay(
+                        detail.assigned_machine,
+                        effectiveNodeLabelMap
+                      );
+                      return (
+                        <span
+                          className="wb-pill-muted wb-host-label"
+                          data-testid="work-detail-machine"
+                          title={detailMachine.title}
+                        >
+                          Machine: {detailMachine.display}
+                        </span>
+                      );
+                    })()}
                     {detail.assigned_thread_id && (
                       <span className="wb-pill-muted" title={detail.assigned_thread_id}>
                         Thread: {detail.assigned_thread_id.slice(0, 12)}
@@ -594,8 +687,11 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                 </div>
                 <div className="wb-btn-row">
                   <button
+                    ref={scopeToggleBtnRef}
                     type="button"
                     className="btn-secondary-sm"
+                    aria-expanded={scopeOpen}
+                    aria-controls="wb-scope-editor-form"
                     onClick={openScopeEditor}
                     disabled={busy}
                   >
@@ -621,13 +717,25 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
 
               {scopeOpen && (
                 <form
+                  ref={scopeFormRef}
+                  id="wb-scope-editor-form"
+                  role="region"
+                  aria-label="Edit Scope, Priority and Dependencies"
                   className="wb-section-box wb-form-stack"
                   style={{ marginBottom: 10 }}
                   onSubmit={(e) => void handleSaveScope(e)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      closeScopeEditor(true);
+                    }
+                  }}
                 >
                   <div className="wb-section-label">Edit Scope, Priority &amp; Dependencies</div>
                   <div className="wb-form-row">
                     <input
+                      ref={scopeTitleInputRef}
                       type="text"
                       className="wb-input"
                       value={scopeTitle}
@@ -664,7 +772,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                     <button
                       type="button"
                       className="btn-ghost-xs"
-                      onClick={() => setScopeOpen(false)}
+                      onClick={() => closeScopeEditor(true)}
                     >
                       Cancel
                     </button>
@@ -676,7 +784,9 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
               <div className="wb-card-grid-2">
                 <div className="wb-section-box">
                   <div className="wb-section-label">Original User Request</div>
-                  <p>{detail.original_request || detail.prompt}</p>
+                  <div className="wb-md-content" data-testid="work-original-request">
+                    <ChatMarkdown content={detail.original_request || detail.prompt} />
+                  </div>
                   {detail.original_request &&
                     detail.prompt &&
                     detail.original_request.trim() !== detail.prompt.trim() && (
@@ -704,13 +814,14 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                 </div>
                 <div className="wb-section-box">
                   <div className="wb-section-label">Why It Was Created &amp; Progress / Summary</div>
-                  <p>
-                    <strong>Origin ({detail.origin}):</strong>{" "}
-                    {detail.creation_reason || "Queued for project execution."}
-                  </p>
+                  <div className="wb-md-content">
+                    <ChatMarkdown
+                      content={`**Origin (${detail.origin}):** ${detail.creation_reason || "Queued for project execution."}`}
+                    />
+                  </div>
                   {detail.progress_note && (
-                    <div className="wb-meta-xs" style={{ marginTop: 6 }}>
-                      <strong>Latest Progress:</strong> {detail.progress_note}
+                    <div className="wb-meta-xs wb-md-content" style={{ marginTop: 6 }}>
+                      <ChatMarkdown content={`**Latest Progress:** ${detail.progress_note}`} />
                     </div>
                   )}
                   {detail.completion_summary && (
@@ -724,14 +835,17 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                       }
                       style={{ marginTop: 8 }}
                     >
-                      <strong>
-                        {detail.status === "failed"
-                          ? "Failure Summary:"
-                          : detail.status === "cancelled"
-                            ? "Cancellation Summary:"
-                            : "Completion Summary:"}
-                      </strong>{" "}
-                      {detail.completion_summary}
+                      <div className="wb-md-content">
+                        <ChatMarkdown
+                          content={`**${
+                            detail.status === "failed"
+                              ? "Failure Summary:"
+                              : detail.status === "cancelled"
+                                ? "Cancellation Summary:"
+                                : "Completion Summary:"
+                          }** ${detail.completion_summary}`}
+                        />
+                      </div>
                     </div>
                   )}
                   {detail.last_reopen_reason && (
@@ -739,25 +853,44 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                       <strong>Last Reopen Reason:</strong> {detail.last_reopen_reason}
                     </div>
                   )}
-                  {detail.placement_decision && (
-                    <div
-                      style={{
-                        marginTop: 8,
-                        paddingTop: 6,
-                        borderTop: "1px dashed #cbd5e1",
-                        fontSize: 12,
-                      }}
-                    >
-                      <strong>
-                        Machine Placement ({detail.placement_decision.chosen_node_label || detail.placement_decision.chosen_node_id || "auto"} · {detail.placement_decision.strategy}):
-                      </strong>
-                      <ul className="wb-reason-list" style={{ marginTop: 4 }}>
-                        {detail.placement_decision.reasons.map((r, i) => (
-                          <li key={i}>{r}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
+                  {detail.placement_decision && (() => {
+                    const chosenDisp = detail.placement_decision.chosen_node_label
+                      ? {
+                          display: detail.placement_decision.chosen_node_label,
+                          title: detail.placement_decision.chosen_node_id
+                            ? `${detail.placement_decision.chosen_node_label} (${detail.placement_decision.chosen_node_id})`
+                            : detail.placement_decision.chosen_node_label,
+                        }
+                      : detail.placement_decision.chosen_node_id
+                        ? resolveNodeDisplay(
+                            detail.placement_decision.chosen_node_id,
+                            effectiveNodeLabelMap
+                          )
+                        : { display: "auto", title: "auto" };
+                    return (
+                      <div
+                        style={{
+                          marginTop: 8,
+                          paddingTop: 6,
+                          borderTop: "1px dashed #cbd5e1",
+                          fontSize: 12,
+                        }}
+                      >
+                        <strong>
+                          Machine Placement (
+                          <span className="wb-host-label" title={chosenDisp.title}>
+                            {chosenDisp.display}
+                          </span>{" "}
+                          · {detail.placement_decision.strategy}):
+                        </strong>
+                        <ul className="wb-reason-list" style={{ marginTop: 4 }}>
+                          {detail.placement_decision.reasons.map((r, i) => (
+                            <li key={i}>{r}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -1131,11 +1264,19 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                     {(detail.checkpoints ?? []).map((cp) => {
                       const assess = assessments[cp.checkpoint_id];
                       const draft = getResumeDraft(cp);
+                      const cpHost = resolveNodeDisplay(cp.worker_id, effectiveNodeLabelMap);
+                      const resumedHost = cp.resumed_by_worker_id
+                        ? resolveNodeDisplay(cp.resumed_by_worker_id, effectiveNodeLabelMap)
+                        : null;
                       return (
                         <div key={cp.checkpoint_id} className="wb-checkpoint-card">
                           <div className="wb-iv-head">
                             <strong>
-                              {cp.harness_kind} · {cp.model} ({cp.worker_id})
+                              {cp.harness_kind} · {cp.model} (
+                              <span className="wb-host-label" title={cpHost.title}>
+                                {cpHost.display}
+                              </span>
+                              )
                             </strong>
                             <span className="wb-pill-muted">
                               {cp.trigger_reason} · {cp.status}
@@ -1145,9 +1286,20 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                             Captured {fmtDateTime(cp.created_at)} · Ref{" "}
                             <code>{cp.git_checkpoint_ref || cp.git_head || "workspace"}</code> ·{" "}
                             {cp.dirty_files.length} dirty file(s)
-                            {cp.resumed_by_harness
-                              ? ` · Resumed by ${cp.resumed_by_harness}@${cp.resumed_by_worker_id || "auto"}`
-                              : ""}
+                            {cp.resumed_by_harness ? (
+                              <>
+                                {" · Resumed by "}
+                                {cp.resumed_by_harness}@
+                                <span
+                                  className="wb-host-label"
+                                  title={resumedHost?.title ?? "auto"}
+                                >
+                                  {resumedHost?.display ?? "auto"}
+                                </span>
+                              </>
+                            ) : (
+                              ""
+                            )}
                           </div>
                           <p style={{ margin: "6px 0" }}>
                             <strong>Objective:</strong> {cp.objective}
