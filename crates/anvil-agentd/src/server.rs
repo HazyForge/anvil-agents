@@ -26,6 +26,7 @@ pub struct RunningDaemon {
     pub socket_path: Option<PathBuf>,
     pid_file: Option<PathBuf>,
     http_shutdown_tx: Option<oneshot::Sender<()>>,
+    http_task: Option<JoinHandle<()>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -131,13 +132,22 @@ impl DaemonServer {
         // Start Unix Domain Socket listener if configured.
         let socket_path = config.socket_path.clone();
         if let Some(ref sock) = socket_path {
-            let handle = spawn_uds_server(sock.clone(), mesh.clone())
-                .map_err(|e| format!("bind UDS {}: {e}", sock.display()))?;
-            tasks.push(handle);
+            match spawn_uds_server(sock.clone(), mesh.clone()) {
+                Ok(handle) => tasks.push(handle),
+                Err(e) => {
+                    for h in tasks.drain(..) {
+                        h.abort();
+                    }
+                    mesh.shutdown_remote_relays().await;
+                    runtime.shutdown().await;
+                    return Err(format!("bind UDS {}: {e}", sock.display()));
+                }
+            }
         }
 
         // Start Axum HTTP/WS listener if configured.
         let mut http_shutdown_tx = None;
+        let mut http_task = None;
         if let Some(tcp_listener) = listener {
             let state = HttpState {
                 mesh: mesh.clone(),
@@ -149,7 +159,7 @@ impl DaemonServer {
             let app = build_http_router(state);
             let (tx, rx) = oneshot::channel::<()>();
             http_shutdown_tx = Some(tx);
-            tasks.push(tokio::spawn(async move {
+            http_task = Some(tokio::spawn(async move {
                 let _ = axum::serve(
                     tcp_listener,
                     app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -181,6 +191,7 @@ impl DaemonServer {
             socket_path,
             pid_file,
             http_shutdown_tx,
+            http_task,
             tasks,
         })
     }
@@ -196,14 +207,43 @@ impl RunningDaemon {
         if let Some(tx) = self.http_shutdown_tx.take() {
             let _ = tx.send(());
         }
+        if let Some(mut http_task) = self.http_task.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut http_task)
+                .await
+                .is_err()
+            {
+                http_task.abort();
+            }
+        }
         for h in self.tasks.drain(..) {
             h.abort();
         }
+        self.mesh.shutdown_remote_relays().await;
         self.runtime.shutdown().await;
-        if let Some(ref sock) = self.socket_path {
+        if let Some(sock) = self.socket_path.take() {
             let _ = std::fs::remove_file(sock);
         }
-        if let Some(ref pid) = self.pid_file {
+        if let Some(pid) = self.pid_file.take() {
+            let _ = std::fs::remove_file(pid);
+        }
+    }
+}
+
+impl Drop for RunningDaemon {
+    fn drop(&mut self) {
+        if let Some(tx) = self.http_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(http_task) = self.http_task.take() {
+            http_task.abort();
+        }
+        for h in self.tasks.drain(..) {
+            h.abort();
+        }
+        if let Some(sock) = self.socket_path.take() {
+            let _ = std::fs::remove_file(sock);
+        }
+        if let Some(pid) = self.pid_file.take() {
             let _ = std::fs::remove_file(pid);
         }
     }

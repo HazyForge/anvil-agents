@@ -697,3 +697,154 @@ fn normalizes_antigravity_3p_claude_and_gemini_effort_slugs() {
         ("gemini-4-hydrogen-low".to_string(), Some("low".to_string()))
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_side_consult_avoids_grandchild_stderr_deadlock_and_specialist_surfaces_result_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("anvil-agy-audit-{}", uuid::Uuid::new_v4()));
+    let ws = tmp.join("ws");
+    let contracts = tmp.join("contracts");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+    let grandchild_pid_file = tmp.join("grandchild.pid");
+
+    // Mock `agy` script that:
+    // - In plan mode (side consult): spawns a long-lived grandchild inheriting stderr, prints stderr,
+    //   and exits non-zero without emitting a result frame. Previously this deadlocked forever on
+    //   `stderr_task.await` because `_pgid_guard` hadn't dropped yet!
+    // - In specialist mode (non-plan): streams partial agent_response text and THEN emits
+    //   `result.status == "ERROR"`. Previously this was masked as `Ok(partial_text)`!
+    let mock_bin = tmp.join("mock-agy.sh");
+    let script = format!(
+        r#"#!/bin/sh
+if echo "$*" | grep -q -- "--mode plan"; then
+  read -r _line
+  sleep 30 &
+  echo $! > "{pid_file}"
+  echo "simulated side consult crash" >&2
+  exit 2
+fi
+read -r _line
+echo '{{"event":"step_update","step_update":{{"step_type":"agent_response","text_delta":"partial streamed output"}}}}'
+echo '{{"event":"result","result":{{"status":"ERROR","error":"provider quota exhausted"}}}}'
+exit 0
+"#,
+        pid_file = grandchild_pid_file.display()
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_bin, perms).unwrap();
+
+    let adapter = AgyLocalAdapter::new(contracts).with_agy_binary(mock_bin);
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    // 1. Side consultation must finish promptly (no deadlock) with an error and kill the grandchild.
+    let side_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.consult_side_thread(&binding, "gemini-4-neon-high", "check status"),
+    )
+    .await
+    .expect("consult_side_thread must not deadlock when grandchild holds stderr open");
+    assert!(
+        side_res.is_err(),
+        "non-zero side consult must return Err, got: {side_res:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    if let Ok(raw) = std::fs::read_to_string(&grandchild_pid_file)
+        && let Ok(gpid) = raw.trim().parse::<u32>()
+    {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &gpid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "grandchild pid {gpid} must be terminated with pgid");
+    }
+
+    // 2. Ephemeral specialist with `result.status == "ERROR"` after streamed text must return Err.
+    let spec = anvil_workers::EphemeralHarnessRunSpec {
+        model: "gemini-4-neon-high".into(),
+        prompt: "inspect repo".into(),
+        allow_web_research: false,
+        allow_browseros: false,
+        timeout_secs: 30,
+    };
+    let spec_res = adapter.run_ephemeral_specialist(&binding, &spec).await;
+    match spec_res {
+        Err(err) => assert!(
+            err.to_string().contains("provider quota exhausted"),
+            "unexpected error: {err}"
+        ),
+        Ok(out) => panic!("expected Err for result.status=ERROR, got Ok({out:?})"),
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_managed_shutdown_kills_grandchild_process_group() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("anvil-agy-pgid-{}", uuid::Uuid::new_v4()));
+    let ws = tmp.join("ws");
+    let contracts = tmp.join("contracts");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+    let grandchild_pid_file = tmp.join("managed-grandchild.pid");
+
+    let mock_bin = tmp.join("mock-agy-managed.sh");
+    let script = format!(
+        r#"#!/bin/sh
+sleep 30 &
+echo $! > "{pid_file}"
+while read -r _line; do
+  sleep 1
+done
+"#,
+        pid_file = grandchild_pid_file.display()
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_bin, perms).unwrap();
+
+    let adapter = AgyLocalAdapter::new(contracts).with_agy_binary(mock_bin);
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+    let pid = ProjectId::new("agy-pgid-cleanup");
+    adapter
+        .ensure_managed_thread(&pid, &binding, "gemini-4-neon-high")
+        .await
+        .unwrap();
+
+    // Wait for mock script to write the grandchild PID.
+    let mut gpid = None;
+    for _ in 0..40 {
+        if let Ok(raw) = std::fs::read_to_string(&grandchild_pid_file)
+            && let Ok(parsed) = raw.trim().parse::<u32>()
+        {
+            gpid = Some(parsed);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let gpid = gpid.expect("mock managed agy should record grandchild pid");
+
+    adapter.shutdown_project(&pid).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let alive = std::process::Command::new("kill")
+        .args(["-0", &gpid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        !alive,
+        "shutdown_project must kill managed agy grandchild pid {gpid} via process group"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

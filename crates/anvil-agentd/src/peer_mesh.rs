@@ -225,6 +225,20 @@ impl PeerMeshManager {
         self.cluster_token.as_deref()
     }
 
+    /// Abort and clear all active remote peer worker WebSocket event relays on daemon shutdown.
+    pub async fn shutdown_remote_relays(&self) {
+        let relays: Vec<Arc<PeerWorkerEventRelay>> = self
+            .remote_worker_relays
+            .lock()
+            .await
+            .drain()
+            .map(|(_, r)| r)
+            .collect();
+        for relay in relays {
+            relay.abort();
+        }
+    }
+
     /// Execute a [`ClientRequestFrame`] locally if allowed, or transparently forward mutations
     /// from a Follower to the current elected Leader!
     pub async fn execute_or_forward(

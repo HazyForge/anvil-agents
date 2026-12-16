@@ -21,7 +21,7 @@ use crate::agy_sessions::{default_agy_summaries_db, discover_agy_external_sessio
 use crate::error::{Result, WorkerError};
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
-use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
+use crate::runtime::{AbortOnDrop, HarnessCapabilities, ManagedRuntimeState};
 use crate::skills::{BuilderLaunchScope, apply_launch_scope_extra_env};
 use crate::types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
@@ -36,6 +36,7 @@ pub const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-high";
 
 struct ManagedAgyProcess {
     child: Mutex<Child>,
+    pgid: Option<u32>,
     stdin: Arc<Mutex<ChildStdin>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
     launch_scope: BuilderLaunchScope,
@@ -59,8 +60,23 @@ impl ManagedAgyProcess {
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
+        if let Some(pid) = self.pgid {
+            anvil_cli_runtime::kill_process_group(pid);
+        }
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
+    }
+}
+
+impl Drop for ManagedAgyProcess {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        if let Some(t) = &self.stderr_task {
+            t.abort();
+        }
+        if let Some(pid) = self.pgid {
+            anvil_cli_runtime::kill_process_group(pid);
+        }
     }
 }
 
@@ -306,7 +322,12 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         let mut child = side_consult_command(&self.agy_binary, model)
             .current_dir(&ws_path)
             .spawn()
-            .map_err(|e| WorkerError::Process(format!("failed to spawn agy side consultation: {e}")))?;
+            .map_err(|e| {
+                WorkerError::Process(format!(
+                    "failed to spawn agy side consultation ({}): {e}",
+                    self.agy_binary.display()
+                ))
+            })?;
         let _pgid_guard = ProcessGroupKillGuard::new(child.id());
         let mut stdin = child
             .stdin
@@ -324,67 +345,161 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .take()
             .ok_or_else(|| WorkerError::Process("agy consultation stdout unavailable".into()))?;
         let stderr_pipe = child.stderr.take();
-        let stderr_task = tokio::spawn(async move {
+        let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
             let mut buf = Vec::new();
             if let Some(mut se) = stderr_pipe {
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut se, &mut buf).await;
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut se, &mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() < 32 * 1024 {
+                        let take = (32 * 1024 - buf.len()).min(n);
+                        buf.extend_from_slice(&tmp[..take]);
+                    }
+                }
             }
             String::from_utf8_lossy(&buf).into_owned()
-        });
+        }));
 
-        let mut lines = BufReader::new(stdout_pipe).lines();
+        let mut stdout_pipe = stdout_pipe;
+        let mut pending_stdout: Vec<u8> = Vec::with_capacity(4096);
         let mut answer: Option<String> = None;
         let mut result_err: Option<String> = None;
         let mut agent_chunks: Vec<String> = Vec::new();
-        let read_res = tokio::time::timeout(Duration::from_secs(60), async {
-            while let Ok(Some(line)) = lines.next_line().await {
-                let trimmed = line.trim();
-                if !trimmed.starts_with('{') {
-                    continue;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
-                };
-                match val.get("event").and_then(|v| v.as_str()) {
-                    Some("step_update") => {
-                        if let Some(su) = val.get("step_update")
-                            && su.get("step_type").and_then(|v| v.as_str()) == Some("agent_response")
-                            && let Some(delta) = su.get("text_delta").and_then(|v| v.as_str())
-                            && !delta.trim().is_empty()
-                        {
-                            agent_chunks.push(delta.to_string());
-                        }
+        let mut child_exit_status: Option<std::process::ExitStatus> = None;
+        let process_line = |raw_line: &[u8],
+                            answer: &mut Option<String>,
+                            result_err: &mut Option<String>,
+                            agent_chunks: &mut Vec<String>|
+         -> bool {
+            let line = String::from_utf8_lossy(raw_line);
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                return false;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                return false;
+            };
+            match val.get("event").and_then(|v| v.as_str()) {
+                Some("step_update") => {
+                    if let Some(su) = val.get("step_update")
+                        && su.get("step_type").and_then(|v| v.as_str()) == Some("agent_response")
+                        && let Some(delta) = su.get("text_delta").and_then(|v| v.as_str())
+                        && !delta.trim().is_empty()
+                    {
+                        agent_chunks.push(delta.to_string());
                     }
-                    Some("result") => {
-                        let res = val.get("result").unwrap_or(&val);
-                        if res
-                            .get("status")
+                    false
+                }
+                Some("result") => {
+                    let res = val.get("result").unwrap_or(&val);
+                    if res
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.eq_ignore_ascii_case("SUCCESS"))
+                    {
+                        *result_err = res
+                            .get("error")
+                            .or_else(|| res.get("message"))
                             .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.eq_ignore_ascii_case("SUCCESS"))
-                        {
-                            result_err = res
-                                .get("error")
-                                .or_else(|| res.get("message"))
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string);
-                        } else if let Some(txt) = res
-                            .get("response")
-                            .or_else(|| res.get("text"))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            answer = Some(txt.to_string());
-                        }
+                            .map(str::to_string);
+                    } else if let Some(txt) = res
+                        .get("response")
+                        .or_else(|| res.get("text"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        *answer = Some(txt.to_string());
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+
+        let read_res = tokio::time::timeout(Duration::from_secs(60), async {
+            use tokio::io::AsyncReadExt;
+            let mut saw_result = false;
+            loop {
+                while let Some(nl) = pending_stdout.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = pending_stdout.drain(..=nl).collect();
+                    if process_line(&line_bytes, &mut answer, &mut result_err, &mut agent_chunks) {
+                        saw_result = true;
                         break;
                     }
-                    _ => {}
+                }
+                if saw_result {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    read_n = stdout_pipe.read_buf(&mut pending_stdout) => {
+                        match read_n {
+                            Ok(0) => {
+                                if !pending_stdout.is_empty() {
+                                    let tail = std::mem::take(&mut pending_stdout);
+                                    let _ = process_line(&tail, &mut answer, &mut result_err, &mut agent_chunks);
+                                }
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    wait_res = child.wait(), if child_exit_status.is_none() => {
+                        if let Ok(st) = wait_res {
+                            child_exit_status = Some(st);
+                        }
+                        // Direct child exited! Drain any buffered stdout briefly without hanging
+                        // if a background grandchild inherited stdout/stderr FDs.
+                        let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                            loop {
+                                while let Some(nl) = pending_stdout.iter().position(|&b| b == b'\n') {
+                                    let line_bytes: Vec<u8> = pending_stdout.drain(..=nl).collect();
+                                    if process_line(&line_bytes, &mut answer, &mut result_err, &mut agent_chunks) {
+                                        return;
+                                    }
+                                }
+                                match stdout_pipe.read_buf(&mut pending_stdout).await {
+                                    Ok(0) | Err(_) => {
+                                        if !pending_stdout.is_empty() {
+                                            let tail = std::mem::take(&mut pending_stdout);
+                                            let _ = process_line(&tail, &mut answer, &mut result_err, &mut agent_chunks);
+                                        }
+                                        return;
+                                    }
+                                    Ok(_) => {}
+                                }
+                            }
+                        })
+                        .await;
+                        break;
+                    }
                 }
             }
         })
         .await;
 
-        let _ = child.kill().await;
+        let status_opt = if let Some(st) = child_exit_status {
+            Some(st)
+        } else if read_res.is_ok() {
+            match tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
+                Ok(Ok(status)) => Some(status),
+                _ => {
+                    let _ = child.kill().await;
+                    None
+                }
+            }
+        } else {
+            let _ = child.kill().await;
+            None
+        };
+        // Kill the entire process group BEFORE awaiting stderr_task so a grandchild holding stderr
+        // open can never deadlock consult_side_thread.
+        drop(_pgid_guard);
+
         if let Some(err_msg) = result_err {
             return Err(WorkerError::Process(format!(
                 "agy side consultation error: {}",
@@ -403,11 +518,21 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 "agy read-only side consultation timed out after 60s".into(),
             ));
         }
-        let stderr = stderr_task.await.unwrap_or_default();
-        if !stderr.trim().is_empty() {
-            return Err(WorkerError::Process(format!(
-                "agy side consultation failed: {}",
+        let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task.into_inner())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        if status_opt.is_some_and(|s| !s.success()) || !stderr.trim().is_empty() {
+            let detail = if stderr.trim().is_empty() {
+                status_opt
+                    .map(|s| format!("exited with {s}"))
+                    .unwrap_or_else(|| "unknown error".into())
+            } else {
                 truncate_line(&stderr, 240)
+            };
+            return Err(WorkerError::Process(format!(
+                "agy side consultation failed: {detail}"
             )));
         }
         Ok("(agy side consultation completed with no assistant text)".to_string())
@@ -459,7 +584,10 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         anvil_cli_runtime::configure_process_group(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|e| {
-            WorkerError::Process(format!("failed to spawn agy ephemeral specialist: {e}"))
+            WorkerError::Process(format!(
+                "failed to spawn agy ephemeral specialist ({}): {e}",
+                self.agy_binary.display()
+            ))
         })?;
         // RAII guard kills the entire process group (-pgid) whenever this run finishes, errors,
         // or is cancelled — eliminating leaked dev servers and inherited pipe hangs!
@@ -480,7 +608,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .take()
             .ok_or_else(|| WorkerError::Process("agy ephemeral specialist stdout unavailable".into()))?;
         let stderr_pipe = child.stderr.take();
-        let stderr_task = tokio::spawn(async move {
+        let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
             let mut buf = Vec::new();
             if let Some(mut se) = stderr_pipe {
                 let mut tmp = [0u8; 4096];
@@ -495,7 +623,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 }
             }
             String::from_utf8_lossy(&buf).into_owned()
-        });
+        }));
 
         let mut lines = BufReader::new(stdout_pipe).lines();
         let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
@@ -586,11 +714,14 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         .await
         .is_err();
 
-        let status_opt = if saw_result_frame {
-            tokio::time::timeout(Duration::from_millis(250), child.wait())
-                .await
-                .ok()
-                .and_then(|r| r.ok())
+        let status_opt = if !timed_out {
+            match tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
+                Ok(Ok(status)) => Some(status),
+                _ => {
+                    let _ = child.kill().await;
+                    None
+                }
+            }
         } else {
             let _ = child.kill().await;
             None
@@ -607,6 +738,12 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             None => agy_model,
         };
 
+        if let Some(err_msg) = result_err {
+            return Err(WorkerError::Process(format!(
+                "agy ephemeral specialist error: {}",
+                truncate_line(&err_msg, 240)
+            )));
+        }
         if let Some(answer) = last_answer {
             let final_text = if timed_out && !saw_result_frame {
                 format!(
@@ -640,26 +777,26 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 cached_input_tokens: cached_tok,
             });
         }
-        if let Some(err_msg) = result_err {
-            return Err(WorkerError::Process(format!(
-                "agy ephemeral specialist error: {}",
-                truncate_line(&err_msg, 240)
-            )));
-        }
         if timed_out {
             return Err(WorkerError::Process(format!(
                 "agy ephemeral specialist timed out after {timeout_secs}s"
             )));
         }
-        let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task)
+        let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task.into_inner())
             .await
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or_default();
         if status_opt.is_some_and(|s| !s.success()) || !stderr.trim().is_empty() {
-            return Err(WorkerError::Process(format!(
-                "agy ephemeral specialist failed: {}",
+            let detail = if stderr.trim().is_empty() {
+                status_opt
+                    .map(|s| format!("exited with {s}"))
+                    .unwrap_or_else(|| "unknown error".into())
+            } else {
                 truncate_line(&stderr, 240)
+            };
+            return Err(WorkerError::Process(format!(
+                "agy ephemeral specialist failed: {detail}"
             )));
         }
         Ok(crate::types::EphemeralHarnessRunOutput {
@@ -955,8 +1092,10 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             })
         });
 
+        let pgid = child.id();
         let proc_handle = Arc::new(ManagedAgyProcess {
             child: Mutex::new(child),
+            pgid,
             stdin: stdin_arc,
             state: Arc::clone(&state),
             launch_scope: scope,

@@ -734,6 +734,28 @@ impl PeerWorkerEventRelay {
             _task: task,
         })
     }
+
+    pub fn abort(&self) {
+        self._task.abort();
+    }
+}
+
+impl Drop for PeerWorkerEventRelay {
+    fn drop(&mut self) {
+        self._task.abort();
+    }
+}
+
+/// Compute an appropriate HTTP RPC timeout for a remote peer worker operation so long-running
+/// remote specialist or side-thread runs are not prematurely terminated at the default 75s limit.
+pub fn peer_worker_rpc_timeout(req: &PeerWorkerRpcRequest) -> Duration {
+    match req {
+        PeerWorkerRpcRequest::RunEphemeralSpecialist { spec, .. } => {
+            Duration::from_secs(spec.timeout_secs.clamp(30, 900).saturating_add(30))
+        }
+        PeerWorkerRpcRequest::ConsultSideThread { .. } => Duration::from_secs(90),
+        _ => Duration::from_secs(75),
+    }
 }
 
 /// Client-side [`WorkerHarnessAdapter`] proxying all calls over authenticated HTTP RPC to a remote
@@ -827,7 +849,8 @@ impl RemotePeerWorkerAdapter {
         }
 
         let url = format!("{}/v1/peer/worker/rpc", self.peer_addr);
-        let mut req = self.http.post(&url).json(&req_body);
+        let timeout = peer_worker_rpc_timeout(&req_body);
+        let mut req = self.http.post(&url).timeout(timeout).json(&req_body);
         if let Some(ref tok) = self.cluster_token {
             req = req.header(CLUSTER_TOKEN_HEADER, tok);
         }
@@ -1158,5 +1181,52 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
             })
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_worker_rpc_timeout_scales_for_long_ephemeral_specialists() {
+        let default_spec = anvil_workers::EphemeralHarnessRunSpec {
+            model: "claude-opus-5-5".into(),
+            prompt: "audit".into(),
+            allow_web_research: false,
+            allow_browseros: false,
+            timeout_secs: 180,
+        };
+        let req_default = PeerWorkerRpcRequest::RunEphemeralSpecialist {
+            harness: HarnessKind::Claude,
+            binding: WorkspaceBinding::local("/tmp/ws"),
+            spec: default_spec,
+        };
+        assert!(
+            peer_worker_rpc_timeout(&req_default) >= Duration::from_secs(210),
+            "default 180s ephemeral specialist must not be clipped at 75s"
+        );
+
+        let max_spec = anvil_workers::EphemeralHarnessRunSpec {
+            model: "claude-opus-5-5".into(),
+            prompt: "audit".into(),
+            allow_web_research: false,
+            allow_browseros: false,
+            timeout_secs: 900,
+        };
+        let req_max = PeerWorkerRpcRequest::RunEphemeralSpecialist {
+            harness: HarnessKind::Claude,
+            binding: WorkspaceBinding::local("/tmp/ws"),
+            spec: max_spec,
+        };
+        assert_eq!(peer_worker_rpc_timeout(&req_max), Duration::from_secs(930));
+
+        let consult = PeerWorkerRpcRequest::ConsultSideThread {
+            harness: HarnessKind::Agy,
+            binding: WorkspaceBinding::local("/tmp/ws"),
+            model: "gemini-4-neon-high".into(),
+            question: "hi".into(),
+        };
+        assert_eq!(peer_worker_rpc_timeout(&consult), Duration::from_secs(90));
     }
 }

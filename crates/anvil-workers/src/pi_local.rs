@@ -73,6 +73,7 @@ struct PendingPiUiRequest {
 
 struct ManagedPiProcess {
     child: Mutex<Child>,
+    pgid: Option<u32>,
     stdin: Mutex<ChildStdin>,
     pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     pending_user_input: Arc<Mutex<HashMap<String, PendingPiUiRequest>>>,
@@ -114,16 +115,21 @@ impl ManagedPiProcess {
             }
         }
 
-        let resp = tokio::time::timeout(Duration::from_secs(20), rx)
-            .await
-            .map_err(|_| {
-                WorkerError::Process(format!("timed out waiting for pi RPC `{command_name}`"))
-            })?
-            .map_err(|_| {
-                WorkerError::Process(format!(
+        let resp = match tokio::time::timeout(Duration::from_secs(20), rx).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(_)) => {
+                self.pending_rpc.lock().await.remove(&req_id);
+                return Err(WorkerError::Process(format!(
                     "pi RPC channel closed while waiting for `{command_name}`"
-                ))
-            })?;
+                )));
+            }
+            Err(_) => {
+                self.pending_rpc.lock().await.remove(&req_id);
+                return Err(WorkerError::Process(format!(
+                    "timed out waiting for pi RPC `{command_name}`"
+                )));
+            }
+        };
 
         if resp.get("success").and_then(|v| v.as_bool()) == Some(false) {
             let err = resp
@@ -149,8 +155,23 @@ impl ManagedPiProcess {
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
+        if let Some(pid) = self.pgid {
+            anvil_cli_runtime::kill_process_group(pid);
+        }
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
+    }
+}
+
+impl Drop for ManagedPiProcess {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        if let Some(t) = &self.stderr_task {
+            t.abort();
+        }
+        if let Some(pid) = self.pgid {
+            anvil_cli_runtime::kill_process_group(pid);
+        }
     }
 }
 
@@ -341,12 +362,25 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .stderr(Stdio::piped());
         anvil_cli_runtime::configure_process_group(&mut cmd);
 
-        let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
-            .await
-            .map_err(|_| {
-                WorkerError::Process("read-only side consultation timed out after 45s".into())
-            })?
-            .map_err(|e| WorkerError::Process(format!("failed to spawn side consultation: {e}")))?;
+        let child = cmd.spawn().map_err(|e| {
+            WorkerError::Process(format!(
+                "failed to spawn pi side consultation ({}): {e}",
+                self.pi_binary.display()
+            ))
+        })?;
+        let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
+        let output = match tokio::time::timeout(Duration::from_secs(45), child.wait_with_output()).await {
+            Ok(res) => {
+                pg_guard.disarm();
+                res.map_err(|e| WorkerError::Process(format!("pi side consultation I/O failed: {e}")))?
+            }
+            Err(_) => {
+                drop(pg_guard);
+                return Err(WorkerError::Process(
+                    "read-only side consultation timed out after 45s".into(),
+                ));
+            }
+        };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut last_assistant: Option<String> = None;
@@ -391,10 +425,14 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = if stderr.trim().is_empty() {
+                truncate_line(&stdout, 240)
+            } else {
+                truncate_line(&stderr, 240)
+            };
             return Err(WorkerError::Process(format!(
                 "read-only side consultation failed ({}): {}",
-                output.status,
-                truncate_line(&stderr, 240)
+                output.status, detail
             )));
         }
         Ok("(side consultation completed with no assistant text)".to_string())
@@ -479,16 +517,32 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         anvil_cli_runtime::configure_process_group(&mut cmd);
 
         let timeout_secs = spec.timeout_secs.clamp(30, 900);
-        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
-            .await
-            .map_err(|_| {
-                WorkerError::Process(format!(
+        let child = cmd.spawn().map_err(|e| {
+            WorkerError::Process(format!(
+                "failed to spawn pi ephemeral specialist ({}): {e}",
+                self.pi_binary.display()
+            ))
+        })?;
+        let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
+        let output = match tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            child.wait_with_output(),
+        )
+        .await
+        {
+            Ok(res) => {
+                pg_guard.disarm();
+                res.map_err(|e| {
+                    WorkerError::Process(format!("pi ephemeral specialist I/O failed: {e}"))
+                })?
+            }
+            Err(_) => {
+                drop(pg_guard);
+                return Err(WorkerError::Process(format!(
                     "pi ephemeral specialist timed out after {timeout_secs}s"
-                ))
-            })?
-            .map_err(|e| {
-                WorkerError::Process(format!("failed to spawn pi ephemeral specialist: {e}"))
-            })?;
+                )));
+            }
+        };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut last_assistant: Option<String> = None;
@@ -545,10 +599,14 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = if stderr.trim().is_empty() {
+                truncate_line(&stdout, 240)
+            } else {
+                truncate_line(&stderr, 240)
+            };
             return Err(WorkerError::Process(format!(
                 "pi ephemeral specialist failed ({}): {}",
-                output.status,
-                truncate_line(&stderr, 240)
+                output.status, detail
             )));
         }
         Ok(crate::types::EphemeralHarnessRunOutput {
@@ -843,8 +901,10 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             })
         });
 
+        let pgid = child.id();
         let proc_handle = Arc::new(ManagedPiProcess {
             child: Mutex::new(child),
+            pgid,
             stdin: Mutex::new(stdin),
             pending_rpc,
             pending_user_input,
@@ -988,6 +1048,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             }
         };
 
+        let set_busy = matches!(mode, DispatchMode::Prompt) || !is_busy;
         let thread_id = {
             let mut st = proc_handle.state.write().await;
             st.push_note(format!(
@@ -995,7 +1056,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                 mode.as_str(),
                 truncate_line(message, 140)
             ));
-            if matches!(mode, DispatchMode::Prompt) || !is_busy {
+            if set_busy {
                 st.is_busy = true;
             }
             st.thread_id.clone()
@@ -1016,7 +1077,15 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .to_string(),
         });
 
-        let resp = proc_handle.send_rpc(rpc_cmd).await?;
+        let resp = match proc_handle.send_rpc(rpc_cmd).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if set_busy {
+                    proc_handle.state.write().await.is_busy = false;
+                }
+                return Err(err);
+            }
+        };
         let disposition = resp
             .get("data")
             .and_then(|d| d.get("disposition"))

@@ -7,6 +7,30 @@ use serde::{Deserialize, Serialize};
 use crate::pi_sessions::truncate_line;
 use crate::types::ThreadSnapshot;
 
+/// RAII guard that aborts a spawned [`tokio::task::JoinHandle`] when dropped unless explicitly
+/// unwrapped via [`Self::into_inner`], preventing detached reader/stderr tasks on early returns.
+pub(crate) struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    pub(crate) fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    pub(crate) fn into_inner(mut self) -> tokio::task::JoinHandle<T> {
+        self.0
+            .take()
+            .expect("AbortOnDrop handle taken more than once")
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 const MAX_ROLLING_LINES: usize = 36;
 const MAX_DELTA_LINES: usize = 48;
 
@@ -349,9 +373,11 @@ fn extract_slash_pair(line: &str) -> Option<(u32, u32)> {
 }
 
 fn extract_retry_delay_ms(lower: &str) -> Option<u64> {
-    // Match `in <num>ms` or `in <num>s`
+    // Match `in <num>ms`, `in <num>s`, `in <num>m`, or `retry-after: <num>`.
+    // Scan every occurrence of each marker so earlier prose containing `" in "` (e.g.
+    // `"rate limit in api call; retrying in 30s"`) does not mask the actual delay token.
     for marker in [" in ", "retry-after:", "retry-after=", "retry_after="] {
-        if let Some(idx) = lower.find(marker) {
+        for (idx, _) in lower.match_indices(marker) {
             let rest = lower[idx + marker.len()..].trim_start();
             let num_end = rest
                 .find(|c: char| !(c.is_ascii_digit() || c == '.'))
@@ -364,7 +390,7 @@ fn extract_retry_delay_ms(lower: &str) -> Option<u64> {
                 let unit = &rest[num_end..];
                 if unit.starts_with("ms") {
                     return Some(val.round() as u64);
-                } else if unit.starts_with("m") && !unit.starts_with("ms") {
+                } else if unit.starts_with('m') && !unit.starts_with("ms") {
                     return Some((val * 60_000.0).round() as u64);
                 } else if unit.starts_with('s')
                     || unit.is_empty()
@@ -420,5 +446,12 @@ mod anv33_backoff_tests {
         assert_eq!(unk.max_attempts, Some(5));
         assert!(unk.retry_delay_ms.is_none());
         assert!(unk.next_retry_at.is_none());
+
+        // Earlier prose `" in "` must not prevent parsing `" in 30s"` later in the same line.
+        let multi_in = "WARN rate limit in upstream api call; retrying in 30s (attempt 1/5)";
+        let parsed = parse_provider_backoff_stderr_line(multi_in, now)
+            .expect("must parse retry delay even when prose contains ' in '");
+        assert_eq!(parsed.retry_delay_ms, Some(30_000));
+        assert!(parsed.next_retry_at.is_some());
     }
 }

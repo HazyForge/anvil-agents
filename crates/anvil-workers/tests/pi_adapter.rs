@@ -395,3 +395,79 @@ for raw in sys.stdin:
     adapter.shutdown_project(&pid).await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_dispatch_resets_is_busy_on_rpc_error_and_shutdown_kills_grandchild_pgid() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    use anvil_workers::DispatchMode;
+
+    let tmp = std::env::temp_dir().join(format!("anvil-pi-audit-{}", uuid::Uuid::new_v4()));
+    let ws = tmp.join("ws");
+    let sessions = tmp.join("sessions");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&sessions).unwrap();
+    let grandchild_pid_file = tmp.join("pi-grandchild.pid");
+
+    let mock_bin = tmp.join("mock-pi-rpc.sh");
+    let script = format!(
+        r#"#!/bin/sh
+sleep 30 &
+echo $! > "{pid_file}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  if printf '%s' "$line" | grep -q '"type":"get_state"'; then
+    printf '{{"type":"response","id":"%s","success":true,"data":{{"sessionId":"sess-err-test","sessionFile":"/tmp/sess.jsonl","model":{{"id":"mock-pi"}}}}}}\n' "$id"
+  else
+    printf '{{"type":"response","id":"%s","success":false,"error":"simulated prompt rejection"}}\n' "$id"
+  fi
+done
+"#,
+        pid_file = grandchild_pid_file.display()
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_bin, perms).unwrap();
+
+    let adapter = PiLocalAdapter::new(sessions).with_pi_binary(mock_bin);
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+    let pid = ProjectId::new("pi-err-reset");
+
+    adapter
+        .ensure_managed_thread(&pid, &binding, "mock-pi")
+        .await
+        .expect("managed pi thread should start");
+
+    let err = adapter
+        .dispatch(&pid, DispatchMode::Prompt, "run failing rpc")
+        .await;
+    assert!(err.is_err(), "expected RPC rejection error");
+
+    let snap = adapter.thread_snapshot(&pid).await.unwrap().unwrap();
+    assert!(
+        !snap.is_busy,
+        "PiLocalAdapter::dispatch must reset is_busy=false when send_rpc fails"
+    );
+
+    let gpid: u32 = std::fs::read_to_string(&grandchild_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    adapter.shutdown_project(&pid).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let alive = std::process::Command::new("kill")
+        .args(["-0", &gpid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        !alive,
+        "shutdown_project must kill pi grandchild pid {gpid} via process group"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

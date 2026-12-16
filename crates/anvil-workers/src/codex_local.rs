@@ -55,6 +55,7 @@ struct PendingCodexInput {
 
 struct ManagedCodexProcess {
     child: Mutex<Child>,
+    pgid: Option<u32>,
     stdin: Arc<Mutex<ChildStdin>>,
     pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     pending_user_input: Arc<Mutex<HashMap<String, PendingCodexInput>>>,
@@ -113,8 +114,23 @@ impl ManagedCodexProcess {
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
+        if let Some(pid) = self.pgid {
+            anvil_cli_runtime::kill_process_group(pid);
+        }
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
+    }
+}
+
+impl Drop for ManagedCodexProcess {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        if let Some(t) = &self.stderr_task {
+            t.abort();
+        }
+        if let Some(pid) = self.pgid {
+            anvil_cli_runtime::kill_process_group(pid);
+        }
     }
 }
 
@@ -152,16 +168,21 @@ async fn send_codex_jsonrpc(
         }
     }
 
-    let resp = tokio::time::timeout(Duration::from_secs(25), rx)
-        .await
-        .map_err(|_| {
-            WorkerError::Process(format!("timed out waiting for codex RPC `{method}`"))
-        })?
-        .map_err(|_| {
-            WorkerError::Process(format!(
+    let resp = match tokio::time::timeout(Duration::from_secs(25), rx).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(_)) => {
+            pending_rpc.lock().await.remove(&req_id);
+            return Err(WorkerError::Process(format!(
                 "codex RPC channel closed while waiting for `{method}`"
-            ))
-        })?;
+            )));
+        }
+        Err(_) => {
+            pending_rpc.lock().await.remove(&req_id);
+            return Err(WorkerError::Process(format!(
+                "timed out waiting for codex RPC `{method}`"
+            )));
+        }
+    };
 
     if let Some(err_obj) = resp.get("error") {
         let err_msg = err_obj
@@ -476,14 +497,27 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             cmd.env("CODEX_HOME", staged_home);
         }
 
-        let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
-            .await
-            .map_err(|_| {
-                WorkerError::Process("codex read-only side consultation timed out after 45s".into())
-            })?
-            .map_err(|e| {
-                WorkerError::Process(format!("failed to spawn codex side consultation: {e}"))
-            })?;
+        let child = cmd.spawn().map_err(|e| {
+            WorkerError::Process(format!(
+                "failed to spawn codex side consultation ({}): {e}",
+                self.codex_binary.display()
+            ))
+        })?;
+        let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
+        let output = match tokio::time::timeout(Duration::from_secs(45), child.wait_with_output()).await {
+            Ok(res) => {
+                pg_guard.disarm();
+                res.map_err(|e| {
+                    WorkerError::Process(format!("codex side consultation I/O failed: {e}"))
+                })?
+            }
+            Err(_) => {
+                drop(pg_guard);
+                return Err(WorkerError::Process(
+                    "codex read-only side consultation timed out after 45s".into(),
+                ));
+            }
+        };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         if let Some(answer) = parse_codex_exec_last_agent_message(&stdout) {
@@ -491,10 +525,14 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = if stderr.trim().is_empty() {
+                truncate_line(&stdout, 240)
+            } else {
+                truncate_line(&stderr, 240)
+            };
             return Err(WorkerError::Process(format!(
                 "codex side consultation failed ({}): {}",
-                output.status,
-                truncate_line(&stderr, 240)
+                output.status, detail
             )));
         }
         Ok("(codex side consultation completed with no assistant text)".to_string())
@@ -545,16 +583,32 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         }
 
         let timeout_secs = spec.timeout_secs.clamp(30, 900);
-        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
-            .await
-            .map_err(|_| {
-                WorkerError::Process(format!(
+        let child = cmd.spawn().map_err(|e| {
+            WorkerError::Process(format!(
+                "failed to spawn codex ephemeral specialist ({}): {e}",
+                self.codex_binary.display()
+            ))
+        })?;
+        let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
+        let output = match tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            child.wait_with_output(),
+        )
+        .await
+        {
+            Ok(res) => {
+                pg_guard.disarm();
+                res.map_err(|e| {
+                    WorkerError::Process(format!("codex ephemeral specialist I/O failed: {e}"))
+                })?
+            }
+            Err(_) => {
+                drop(pg_guard);
+                return Err(WorkerError::Process(format!(
                     "codex ephemeral specialist timed out after {timeout_secs}s"
-                ))
-            })?
-            .map_err(|e| {
-                WorkerError::Process(format!("failed to spawn codex ephemeral specialist: {e}"))
-            })?;
+                )));
+            }
+        };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
@@ -591,10 +645,14 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = if stderr.trim().is_empty() {
+                truncate_line(&stdout, 240)
+            } else {
+                truncate_line(&stderr, 240)
+            };
             return Err(WorkerError::Process(format!(
                 "codex ephemeral specialist failed ({}): {}",
-                output.status,
-                truncate_line(&stderr, 240)
+                output.status, detail
             )));
         }
         Ok(crate::types::EphemeralHarnessRunOutput {
@@ -830,8 +888,10 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             })
         });
 
+        let pgid = child.id();
         let proc_handle = Arc::new(ManagedCodexProcess {
             child: Mutex::new(child),
+            pgid,
             stdin: stdin_arc,
             pending_rpc,
             pending_user_input,

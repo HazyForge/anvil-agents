@@ -6,17 +6,21 @@
 //! operators (able to create pairing codes and revoke devices without a bearer token).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anvil_protocol::{
     ClientRequest, ClientRequestFrame, DaemonWireFrame, SubscriptionTopic, WireError, WireErrorCode,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::peer_mesh::PeerMeshManager;
+
+/// Maximum single newline-delimited JSON request frame accepted on the local UDS control plane.
+pub(crate) const MAX_UDS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct ActiveSubscription {
@@ -39,7 +43,7 @@ pub fn spawn_uds_server(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
     }
 
     Ok(tokio::spawn(async move {
@@ -52,8 +56,8 @@ pub fn spawn_uds_server(
                     });
                 }
                 Err(err) => {
-                    warn!("UDS accept error: {err}");
-                    break;
+                    warn!("UDS accept error (backing off 50ms): {err}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
         }
@@ -70,16 +74,21 @@ fn cleanup_stale_socket(path: &Path) -> std::io::Result<()> {
             std::io::ErrorKind::AddrInUse,
             format!("another anvil-agentd instance is already listening on {}", path.display()),
         )),
-        Err(_) => {
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) =>
+        {
             std::fs::remove_file(path)?;
             Ok(())
         }
+        Err(err) => Err(err),
     }
 }
 
 async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+    let (mut read_half, mut write_half) = stream.into_split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<DaemonWireFrame>();
 
     // Dedicated writer task serializing all wire frames as JSONL.
@@ -118,72 +127,70 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
     let mut sub_rx: broadcast::Receiver<anvil_protocol::DaemonEventEnvelope> =
         mesh.runtime().subscribe();
     let mut active_sub: Option<ActiveSubscription> = None;
-    let mut line_buf = String::new();
+    let mut pending_bytes: Vec<u8> = Vec::with_capacity(4096);
 
     loop {
-        tokio::select! {
-            read_res = reader.read_line(&mut line_buf) => {
-                match read_res {
-                    Ok(0) => break, // EOF
-                    Ok(_) => {
-                        let raw = line_buf.trim().to_string();
-                        line_buf.clear();
-                        if raw.is_empty() {
-                            continue;
-                        }
-                        let frame: ClientRequestFrame = match serde_json::from_str(&raw) {
-                            Ok(f) => f,
-                            Err(err) => {
-                                let _ = out_tx.send(DaemonWireFrame::err(
-                                    "parse-error",
-                                    WireError::new(WireErrorCode::InvalidRequest, format!("invalid JSON frame: {err}")),
-                                ));
-                                continue;
-                            }
-                        };
+        // Drain any complete newline-delimited frames already buffered before entering `select!`.
+        if let Some(nl_pos) = pending_bytes.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = pending_bytes.drain(..=nl_pos).collect();
+            if line_bytes.len() > MAX_UDS_FRAME_BYTES {
+                let _ = out_tx.send(DaemonWireFrame::err(
+                    "frame-too-large",
+                    WireError::new(
+                        WireErrorCode::InvalidRequest,
+                        format!(
+                            "UDS request frame exceeds maximum size of {} bytes",
+                            MAX_UDS_FRAME_BYTES
+                        ),
+                    ),
+                ));
+                break;
+            }
+            if !process_uds_raw_line(&line_bytes, &mesh, &out_tx, &mut active_sub).await {
+                break;
+            }
+            continue;
+        }
+        if pending_bytes.len() > MAX_UDS_FRAME_BYTES {
+            let _ = out_tx.send(DaemonWireFrame::err(
+                "frame-too-large",
+                WireError::new(
+                    WireErrorCode::InvalidRequest,
+                    format!(
+                        "UDS request frame exceeds maximum size of {} bytes",
+                        MAX_UDS_FRAME_BYTES
+                    ),
+                ),
+            ));
+            break;
+        }
 
-                        match frame.request {
-                            ClientRequest::Subscribe {
-                                topics,
-                                since,
-                                destination,
-                            } => {
-                                let resolved_topics = if topics.is_empty() {
-                                    SubscriptionTopic::all()
-                                } else {
-                                    topics
-                                };
-                                let after_seq = since.map(|c| c.seq).unwrap_or(0);
-                                let last_replayed = stream_paginated_replay(
-                                    mesh.runtime(),
-                                    &resolved_topics,
-                                    destination.as_deref(),
-                                    after_seq,
-                                    &out_tx,
-                                );
-                                active_sub = Some(ActiveSubscription {
-                                    topics: resolved_topics,
-                                    destination,
-                                    min_seq: last_replayed,
-                                });
-                            }
-                            ClientRequest::Unsubscribe => {
-                                active_sub = None;
-                                let _ = out_tx.send(DaemonWireFrame::ok(
-                                    frame.request_id,
-                                    anvil_protocol::ClientResponsePayload::Ack {
-                                        message: "unsubscribed".to_string(),
-                                    },
+        tokio::select! {
+            // `AsyncReadExt::read_buf` is cancel-safe, preventing partial-frame corruption when
+            // subscribed `sub_rx` events arrive mid-frame.
+            read_res = read_half.read_buf(&mut pending_bytes) => {
+                match read_res {
+                    Ok(0) => {
+                        if !pending_bytes.is_empty() {
+                            if pending_bytes.len() <= MAX_UDS_FRAME_BYTES {
+                                let tail = std::mem::take(&mut pending_bytes);
+                                let _ = process_uds_raw_line(&tail, &mesh, &out_tx, &mut active_sub).await;
+                            } else {
+                                let _ = out_tx.send(DaemonWireFrame::err(
+                                    "frame-too-large",
+                                    WireError::new(
+                                        WireErrorCode::InvalidRequest,
+                                        format!(
+                                            "UDS request frame exceeds maximum size of {} bytes",
+                                            MAX_UDS_FRAME_BYTES
+                                        ),
+                                    ),
                                 ));
                             }
-                            _ => {
-                                let resp = mesh.execute_or_forward(frame, true).await;
-                                if out_tx.send(resp).is_err() {
-                                    break;
-                                }
-                            }
                         }
+                        break; // EOF
                     }
+                    Ok(_) => {}
                     Err(err) => {
                         debug!("UDS read error: {err}");
                         break;
@@ -235,6 +242,92 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
     let _ = writer_task.await;
 }
 
+/// Process one newline-delimited UDS request line. Returns `false` if the outbound channel closed.
+async fn process_uds_raw_line(
+    line_bytes: &[u8],
+    mesh: &PeerMeshManager,
+    out_tx: &mpsc::UnboundedSender<DaemonWireFrame>,
+    active_sub: &mut Option<ActiveSubscription>,
+) -> bool {
+    let raw = match std::str::from_utf8(line_bytes) {
+        Ok(s) => s.trim(),
+        Err(err) => {
+            return out_tx
+                .send(DaemonWireFrame::err(
+                    "parse-error",
+                    WireError::new(
+                        WireErrorCode::InvalidRequest,
+                        format!("invalid UTF-8 frame: {err}"),
+                    ),
+                ))
+                .is_ok();
+        }
+    };
+    if raw.is_empty() {
+        return true;
+    }
+    let frame: ClientRequestFrame = match serde_json::from_str(raw) {
+        Ok(f) => f,
+        Err(err) => {
+            return out_tx
+                .send(DaemonWireFrame::err(
+                    "parse-error",
+                    WireError::new(
+                        WireErrorCode::InvalidRequest,
+                        format!("invalid JSON frame: {err}"),
+                    ),
+                ))
+                .is_ok();
+        }
+    };
+
+    match frame.request {
+        ClientRequest::Subscribe {
+            topics,
+            since,
+            destination,
+        } => {
+            let resolved_topics = if topics.is_empty() {
+                SubscriptionTopic::all()
+            } else {
+                topics
+            };
+            let after_seq = since.map(|c| c.seq).unwrap_or(0);
+            let last_replayed = stream_paginated_replay(
+                mesh.runtime(),
+                &resolved_topics,
+                destination.as_deref(),
+                after_seq,
+                out_tx,
+            );
+            if out_tx.is_closed() {
+                return false;
+            }
+            *active_sub = Some(ActiveSubscription {
+                topics: resolved_topics,
+                destination,
+                min_seq: last_replayed,
+            });
+            true
+        }
+        ClientRequest::Unsubscribe => {
+            *active_sub = None;
+            out_tx
+                .send(DaemonWireFrame::ok(
+                    frame.request_id,
+                    anvil_protocol::ClientResponsePayload::Ack {
+                        message: "unsubscribed".to_string(),
+                    },
+                ))
+                .is_ok()
+        }
+        _ => {
+            let resp = mesh.execute_or_forward(frame, true).await;
+            out_tx.send(resp).is_ok()
+        }
+    }
+}
+
 /// Canonical paginated replay streamer shared by UDS and WebSocket transports (`ANV-08`).
 ///
 /// Streams ALL matching durable events strictly after `after_seq` across as many 500-event pages
@@ -248,19 +341,19 @@ pub(crate) fn stream_paginated_replay(
     out_tx: &mpsc::UnboundedSender<DaemonWireFrame>,
 ) -> u64 {
     const PAGE_SIZE: usize = 500;
+    const MAX_PAGES: usize = 10_000;
     let mut cursor_seq = after_seq;
     let mut last_replayed = after_seq;
     let mut replayed_count = 0u64;
     let mut total_to_replay: Option<u64> = None;
     let mut final_head = runtime.head_cursor();
-    let mut complete = true;
+    let mut complete = false;
 
-    for _ in 0..10_000 {
+    for _ in 0..MAX_PAGES {
         let Ok(page) = runtime
             .store()
             .events_after_paginated(cursor_seq, topics, destination, PAGE_SIZE)
         else {
-            complete = false;
             break;
         };
         if total_to_replay.is_none() {
@@ -288,6 +381,7 @@ pub(crate) fn stream_paginated_replay(
                 return last_replayed;
             }
             if page.next_after_seq <= cursor_seq {
+                complete = true;
                 break;
             }
             cursor_seq = page.next_after_seq;
@@ -318,6 +412,7 @@ pub(crate) fn stream_paginated_replay(
                 }
             }
         }
+        complete = true;
         break;
     }
 

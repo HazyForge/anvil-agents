@@ -6930,3 +6930,199 @@ async fn leader_pushed_drain_safe_peer_auto_update_rollout_and_rollback() {
     let _ = std::fs::remove_dir_all(&dir_leader);
     let _ = std::fs::remove_dir_all(&dir_peer);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uds_handles_malformed_json_live_socket_collision_cancel_safe_partial_frames_and_drop_cleanup() {
+    use anvil_protocol::ClientRequestFrame;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let tmp = temp_dir("uds-audit");
+    let sock_path = tmp.join("daemon.sock");
+
+    let cfg = fast_node_config(tmp.clone(), "uds-audit-node", free_local_port(), Vec::new(), None);
+    let daemon = DaemonServer::start(cfg).await.expect("start daemon");
+
+    // 1. Live socket collision must fail cleanly with AddrInUse rather than unlinking active socket.
+    let mut dup_cfg = fast_node_config(
+        temp_dir("uds-audit-dup"),
+        "uds-audit-dup",
+        free_local_port(),
+        Vec::new(),
+        None,
+    );
+    let dup_dir = dup_cfg.data_dir.clone().unwrap();
+    dup_cfg.socket_path = Some(sock_path.clone());
+    dup_cfg.http_bind = None;
+    let dup_err = DaemonServer::start(dup_cfg)
+        .await
+        .err()
+        .expect("second daemon binding active UDS socket must fail");
+    assert!(
+        dup_err.contains("already listening") || dup_err.contains("Address already in use"),
+        "unexpected duplicate UDS error: {dup_err}"
+    );
+    let _ = std::fs::remove_dir_all(&dup_dir);
+
+    // 2. Malformed JSON returns structured InvalidRequest error frame without dropping connection.
+    {
+        let mut stream = UnixStream::connect(&sock_path).await.unwrap();
+        stream.write_all(b"{not valid json\n").await.unwrap();
+        stream.flush().await.unwrap();
+        let (rh, mut wh) = stream.into_split();
+        let mut reader = BufReader::new(rh);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let frame: DaemonWireFrame = serde_json::from_str(line.trim()).unwrap();
+        match frame {
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => assert_eq!(err.code, anvil_protocol::WireErrorCode::InvalidRequest),
+            other => panic!("expected InvalidRequest error frame, got {other:?}"),
+        }
+
+        // Connection must remain healthy for a follow-up valid GetHealth request.
+        let health_req = ClientRequestFrame {
+            request_id: "req-after-bad-json".into(),
+            idempotency_key: None,
+            request: ClientRequest::GetHealth,
+        };
+        let mut enc = serde_json::to_string(&health_req).unwrap();
+        enc.push('\n');
+        wh.write_all(enc.as_bytes()).await.unwrap();
+        wh.flush().await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let ok_frame: DaemonWireFrame = serde_json::from_str(line.trim()).unwrap();
+        assert!(
+            matches!(ok_frame, DaemonWireFrame::Response { ok: true, .. }),
+            "expected valid response after malformed JSON, got {ok_frame:?}"
+        );
+    }
+
+    // 3. Cancel-safety regression test: subscribe over UDS, send FIRST HALF of a JSON frame,
+    // emit live daemon events so `sub_rx.recv()` wins `tokio::select!`, then send SECOND HALF.
+    // With non-cancel-safe `read_line`, the first half would be dropped and JSON parsing would fail!
+    {
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (rh, mut wh) = stream.into_split();
+        let mut reader = BufReader::new(rh);
+
+        let sub_req = ClientRequestFrame {
+            request_id: "sub-cancel-safe".into(),
+            idempotency_key: None,
+            request: ClientRequest::Subscribe {
+                topics: Vec::new(),
+                since: None,
+                destination: None,
+            },
+        };
+        let mut sub_enc = serde_json::to_string(&sub_req).unwrap();
+        sub_enc.push('\n');
+        wh.write_all(sub_enc.as_bytes()).await.unwrap();
+        wh.flush().await.unwrap();
+
+        // Drain until ReplayComplete so `active_sub` is armed on the server side.
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            if matches!(
+                serde_json::from_str::<DaemonWireFrame>(line.trim()),
+                Ok(DaemonWireFrame::ReplayComplete { .. })
+            ) {
+                break;
+            }
+        }
+
+        let health_req = ClientRequestFrame {
+            request_id: "split-frame-1".into(),
+            idempotency_key: None,
+            request: ClientRequest::GetHealth,
+        };
+        let full = format!("{}\n", serde_json::to_string(&health_req).unwrap());
+        let split_at = full.len() / 2;
+
+        // Send only the first half of the JSON line.
+        wh.write_all(&full.as_bytes()[..split_at]).await.unwrap();
+        wh.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Trigger multiple live events on the daemon so `sub_rx.recv()` fires repeatedly while
+        // the partial UDS request is buffered.
+        let client = DaemonClient::unix(&sock_path);
+        for i in 0..3 {
+            let _ = client
+                .call(
+                    ClientRequest::RegisterProject {
+                        id: format!("split-proj-{i}"),
+                        name: Some(format!("Split Project {i}")),
+                        aliases: Vec::new(),
+                        summary: Some(String::new()),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Now send the remaining half of the split JSON line!
+        wh.write_all(&full.as_bytes()[split_at..]).await.unwrap();
+        wh.flush().await.unwrap();
+
+        // Read frames until we see the exact `split-frame-1` ok response (zero parse-error!).
+        let mut saw_split_ok = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            line.clear();
+            match tokio::time::timeout(Duration::from_millis(500), reader.read_line(&mut line)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(_)) => {
+                    let f: DaemonWireFrame = serde_json::from_str(line.trim()).unwrap();
+                    match f {
+                        DaemonWireFrame::Response {
+                            request_id,
+                            ok: true,
+                            ..
+                        } if request_id == "split-frame-1" => {
+                            saw_split_ok = true;
+                            break;
+                        }
+                        DaemonWireFrame::Response {
+                            request_id,
+                            ok: false,
+                            error,
+                            ..
+                        } => panic!(
+                            "split UDS frame was corrupted during concurrent events: id={request_id}, err={error:?}"
+                        ),
+                        _ => continue,
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            saw_split_ok,
+            "server must assemble split UDS frame intact across concurrent subscription events"
+        );
+    }
+
+    // 4. Dropping RunningDaemon without calling .shutdown().await must clean up socket & PID file.
+    let pid_path = tmp.join("anvil-agentd.pid");
+    assert!(sock_path.exists());
+    assert!(pid_path.exists());
+    drop(daemon);
+    assert!(!sock_path.exists(), "Drop must remove daemon.sock");
+    assert!(!pid_path.exists(), "Drop must remove anvil-agentd.pid");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

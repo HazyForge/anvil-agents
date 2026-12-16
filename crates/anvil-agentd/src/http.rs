@@ -96,21 +96,33 @@ struct AuthenticatedCaller {
     auth_kind: &'static str,
 }
 
-fn is_allowed_cors_origin(origin: &HeaderValue, advertise_origin: Option<&str>) -> bool {
+fn is_valid_port_suffix(rest: &str) -> bool {
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<u16>().is_ok()
+}
+
+pub(crate) fn is_allowed_cors_origin(origin: &HeaderValue, advertise_origin: Option<&str>) -> bool {
     let Ok(raw) = origin.to_str() else {
         return false;
     };
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.starts_with("http://localhost:")
-        || lower == "http://localhost"
-        || lower.starts_with("http://127.0.0.1:")
+    if lower == "http://localhost"
         || lower == "http://127.0.0.1"
-        || lower.starts_with("http://[::1]:")
         || lower == "http://[::1]"
-        || lower.starts_with("https://localhost:")
         || lower == "https://localhost"
         || lower == "tauri://localhost"
         || lower == "https://tauri.localhost"
+        || lower
+            .strip_prefix("http://localhost:")
+            .is_some_and(is_valid_port_suffix)
+        || lower
+            .strip_prefix("http://127.0.0.1:")
+            .is_some_and(is_valid_port_suffix)
+        || lower
+            .strip_prefix("http://[::1]:")
+            .is_some_and(is_valid_port_suffix)
+        || lower
+            .strip_prefix("https://localhost:")
+            .is_some_and(is_valid_port_suffix)
     {
         return true;
     }
@@ -378,7 +390,13 @@ async fn claim_pairing_code(
 ) -> impl IntoResponse {
     // ANV-04: Brute-force rate limiting on pairing code redemption (max 10 failures / 5 min per IP).
     {
-        let mut guard = state.pair_failures.lock().expect("pair_failures lock");
+        let mut guard = state
+            .pair_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 256 {
+            guard.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(300));
+        }
         if let Some((fails, since)) = guard.get(&remote.ip()).copied() {
             if since.elapsed() < Duration::from_secs(300) && fails >= 10 {
                 return (
@@ -3014,4 +3032,28 @@ async fn peer_update_rollback(
         StatusCode::OK,
         Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cors_origin_allows_valid_loopback_ports_and_rejects_domain_suffix_bypass() {
+        let ok = |s: &str| is_allowed_cors_origin(&HeaderValue::from_str(s).unwrap(), None);
+        assert!(ok("http://localhost"));
+        assert!(ok("http://localhost:4177"));
+        assert!(ok("http://127.0.0.1:4180"));
+        assert!(ok("http://[::1]:4180"));
+        assert!(ok("https://localhost:8443"));
+        assert!(ok("tauri://localhost"));
+
+        // Must reject crafted origins using localhost prefix with evil suffix or invalid port.
+        assert!(!ok("http://localhost:80.evil.com"));
+        assert!(!ok("http://127.0.0.1:4180.attacker.test"));
+        assert!(!ok("http://[::1]:80/path"));
+        assert!(!ok("http://localhost:"));
+        assert!(!ok("http://localhost:99999"));
+        assert!(!ok("https://evil.example"));
+    }
 }

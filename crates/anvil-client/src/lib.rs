@@ -20,7 +20,7 @@ use anvil_protocol::{
 };
 use futures_util::{SinkExt, StreamExt};
 #[cfg(all(unix, feature = "uds"))]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(all(unix, feature = "uds"))]
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -131,6 +131,12 @@ impl EventStreamHandle {
     }
 }
 
+impl Drop for EventStreamHandle {
+    fn drop(&mut self) {
+        self._task.abort();
+    }
+}
+
 #[derive(Clone)]
 pub struct DaemonClient {
     target: DaemonClientTarget,
@@ -177,27 +183,50 @@ impl DaemonClient {
         match &self.target {
             #[cfg(all(unix, feature = "uds"))]
             DaemonClientTarget::UnixSocket(path) => {
-                let mut stream = UnixStream::connect(path)
-                    .await
-                    .map_err(|e| format!("connect UDS {}: {e}", path.display()))?;
-                let mut encoded = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
-                encoded.push('\n');
-                stream
-                    .write_all(encoded.as_bytes())
-                    .await
-                    .map_err(|e| format!("write UDS: {e}"))?;
-                stream.flush().await.map_err(|e| format!("flush UDS: {e}"))?;
+                const MAX_CLIENT_UDS_FRAME_BYTES: usize = 32 * 1024 * 1024;
+                let timeout =
+                    request_http_timeout(&frame.request).unwrap_or(Duration::from_secs(30));
+                let encoded = {
+                    let mut s = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
+                    s.push('\n');
+                    s
+                };
+                let io_res = tokio::time::timeout(timeout, async {
+                    let mut stream = UnixStream::connect(path)
+                        .await
+                        .map_err(|e| format!("connect UDS {}: {e}", path.display()))?;
+                    stream
+                        .write_all(encoded.as_bytes())
+                        .await
+                        .map_err(|e| format!("write UDS: {e}"))?;
+                    stream.flush().await.map_err(|e| format!("flush UDS: {e}"))?;
 
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                let n = reader
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|e| format!("read UDS: {e}"))?;
-                if n == 0 {
-                    return Err("daemon closed UDS connection unexpectedly".to_string());
+                    let mut reader = BufReader::new(stream).take((MAX_CLIENT_UDS_FRAME_BYTES + 1) as u64);
+                    let mut line = String::new();
+                    let n = reader
+                        .read_line(&mut line)
+                        .await
+                        .map_err(|e| format!("read UDS: {e}"))?;
+                    if n == 0 {
+                        return Err("daemon closed UDS connection unexpectedly".to_string());
+                    }
+                    if line.len() > MAX_CLIENT_UDS_FRAME_BYTES {
+                        return Err(format!(
+                            "daemon UDS response exceeded maximum size of {} bytes",
+                            MAX_CLIENT_UDS_FRAME_BYTES
+                        ));
+                    }
+                    serde_json::from_str(line.trim()).map_err(|e| format!("parse UDS response: {e}"))
+                })
+                .await;
+                match io_res {
+                    Ok(res) => res,
+                    Err(_) => Err(format!(
+                        "UDS RPC to {} timed out after {}s",
+                        path.display(),
+                        timeout.as_secs()
+                    )),
                 }
-                serde_json::from_str(line.trim()).map_err(|e| format!("parse UDS response: {e}"))
             }
             DaemonClientTarget::RemoteHttp {
                 base_url,
@@ -216,7 +245,13 @@ impl DaemonClient {
                     .await
                     .map_err(|e| format!("POST {url} failed: {e}"))?;
                 if !resp.status().is_success() {
-                    return Err(format!("POST {url} returned HTTP {}", resp.status()));
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let snippet = truncate_preview(&body, 512);
+                    if snippet.is_empty() {
+                        return Err(format!("POST {url} returned HTTP {status}"));
+                    }
+                    return Err(format!("POST {url} returned HTTP {status}: {snippet}"));
                 }
                 resp.json::<DaemonWireFrame>()
                     .await
@@ -363,13 +398,18 @@ impl DaemonClient {
                 bearer_token,
             } => {
                 let ws_base = to_ws_base_url(base_url);
+                let ws_url_redacted = format!("{ws_base}/v1/ws");
                 let ws_url = match bearer_token {
                     Some(tok) => format!("{ws_base}/v1/ws?token={}", url_encode(tok)),
-                    None => format!("{ws_base}/v1/ws"),
+                    None => ws_url_redacted.clone(),
                 };
-                let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
-                    .await
-                    .map_err(|e| format!("connect WS {ws_url}: {e}"))?;
+                let (mut ws_stream, _) = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    tokio_tungstenite::connect_async(&ws_url),
+                )
+                .await
+                .map_err(|_| format!("connect WS {ws_url_redacted}: timed out after 15s"))?
+                .map_err(|e| format!("connect WS {ws_url_redacted}: {e}"))?;
 
                 let hello = ClientRequestFrame {
                     request_id: "hello-1".to_string(),
@@ -390,17 +430,61 @@ impl DaemonClient {
                     .await
                     .map_err(|e| format!("send WS hello: {e}"))?;
 
-                // Wait for HelloAck (or auth error).
-                if let Some(Ok(WsMsg::Text(raw))) = ws_stream.next().await {
-                    let parsed: DaemonWireFrame =
-                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-                    if let DaemonWireFrame::Response {
-                        ok: false,
-                        error: Some(err),
-                        ..
-                    } = parsed
-                    {
-                        return Err(format!("WS auth failed ({:?}): {}", err.code, err.message));
+                // Strictly await HelloAck (answering Ping frames, failing on premature close/error/timeout).
+                let ack_res = tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        match ws_stream.next().await {
+                            Some(Ok(WsMsg::Text(raw))) => {
+                                let parsed: DaemonWireFrame =
+                                    serde_json::from_str(&raw).map_err(|e| {
+                                        format!("parse WS HelloAck failed: {e}")
+                                    })?;
+                                match parsed {
+                                    DaemonWireFrame::HelloAck { .. }
+                                    | DaemonWireFrame::Response { ok: true, .. } => return Ok(()),
+                                    DaemonWireFrame::Response {
+                                        ok: false,
+                                        error: Some(err),
+                                        ..
+                                    } => {
+                                        return Err(format!(
+                                            "WS auth failed ({:?}): {}",
+                                            err.code, err.message
+                                        ));
+                                    }
+                                    other => {
+                                        return Err(format!(
+                                            "unexpected WS HelloAck frame: {other:?}"
+                                        ));
+                                    }
+                                }
+                            }
+                            Some(Ok(WsMsg::Ping(payload))) => {
+                                let _ = ws_stream.send(WsMsg::Pong(payload)).await;
+                            }
+                            Some(Ok(WsMsg::Pong(_))) => continue,
+                            Some(Ok(WsMsg::Close(_))) | None => {
+                                return Err(format!(
+                                    "WS {ws_url_redacted} closed before HelloAck"
+                                ));
+                            }
+                            Some(Err(e)) => {
+                                return Err(format!(
+                                    "WS {ws_url_redacted} error awaiting HelloAck: {e}"
+                                ));
+                            }
+                            Some(Ok(_)) => continue,
+                        }
+                    }
+                })
+                .await;
+                match ack_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        return Err(format!(
+                            "WS {ws_url_redacted} timed out awaiting HelloAck"
+                        ));
                     }
                 }
 
@@ -417,6 +501,11 @@ impl DaemonClient {
                                 if let Ok(frame) = serde_json::from_str::<DaemonWireFrame>(&raw)
                                     && tx.send(frame).is_err()
                                 {
+                                    break;
+                                }
+                            }
+                            Ok(WsMsg::Ping(payload)) => {
+                                if ws_stream.send(WsMsg::Pong(payload)).await.is_err() {
                                     break;
                                 }
                             }
@@ -737,7 +826,11 @@ impl DaemonClient {
         surface: Option<ClientSurface>,
     ) -> Result<ClaimedDeviceTokenDto, String> {
         let url = format!("{}/v1/pair/claim", base_url.trim_end_matches('/'));
-        let resp = reqwest::Client::new()
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let resp = http
             .post(&url)
             .json(&serde_json::json!({
                 "code": code,
@@ -748,7 +841,13 @@ impl DaemonClient {
             .await
             .map_err(|e| format!("POST {url}: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("claim failed with HTTP {}", resp.status()));
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let snippet = truncate_preview(&body, 512);
+            if snippet.is_empty() {
+                return Err(format!("claim failed with HTTP {status}"));
+            }
+            return Err(format!("claim failed with HTTP {status}: {snippet}"));
         }
         resp.json::<ClaimedDeviceTokenDto>()
             .await
@@ -2497,5 +2596,93 @@ mod tests {
             Some(Duration::from_secs(35))
         );
         assert_eq!(request_http_timeout(&ClientRequest::GetHealth), None);
+    }
+
+    #[tokio::test]
+    async fn http_call_preserves_non_2xx_error_body_and_ws_redacts_token_on_premature_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Mock HTTP server returning 400 Bad Request with diagnostic JSON error body.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":"invalid request payload: missing project_id"}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = DaemonClient::remote(format!("http://{addr}"), None);
+        let err = client
+            .call(ClientRequest::GetHealth, None)
+            .await
+            .expect_err("HTTP 400 must fail");
+        assert!(
+            err.contains("400") && err.contains("missing project_id"),
+            "error must preserve server body diagnostics, got: {err}"
+        );
+        let _ = srv.await;
+
+        // 2. Mock TCP server accepting and immediately closing WS connection -> subscribe must
+        // fail cleanly AND never leak the bearer token into the error string.
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_srv = tokio::spawn(async move {
+            if let Ok((sock, _)) = ws_listener.accept().await {
+                drop(sock);
+            }
+        });
+        let secret_tok = "super-secret-bearer-token-9999";
+        let ws_client = DaemonClient::remote(format!("http://{ws_addr}"), Some(secret_tok.into()));
+        let ws_err = ws_client
+            .subscribe(Vec::new(), None, None, ClientSurface::Cli)
+            .await
+            .err()
+            .expect("closed WS listener must return Err");
+        assert!(
+            !ws_err.contains(secret_tok),
+            "WS subscribe error must redact bearer token, got: {ws_err}"
+        );
+        let _ = ws_srv.await;
+    }
+
+    #[tokio::test]
+    async fn event_stream_handle_drop_aborts_background_reader_task() {
+        let (tx, rx) = mpsc::unbounded_channel::<DaemonWireFrame>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled_clone = std::sync::Arc::clone(&cancelled);
+
+        struct FlagOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for FlagOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let task = tokio::spawn(async move {
+            let _keep_tx = tx;
+            let _flag = FlagOnDrop(cancelled_clone);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+
+        let handle = EventStreamHandle { rx, _task: task };
+        drop(handle);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            cancelled.load(std::sync::atomic::Ordering::SeqCst),
+            "dropping EventStreamHandle without calling .close() must abort background task"
+        );
     }
 }
