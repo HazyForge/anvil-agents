@@ -175,15 +175,29 @@ pub fn compute_inbox_state_fingerprint(
     let mut entry_sigs: Vec<String> = raw_entries
         .iter()
         .map(|e| {
-            format!(
-                "{}|{}|{}|{}|{}|{}",
-                e.id,
-                serde_json::to_string(&e.category).unwrap_or_default(),
-                serde_json::to_string(&e.severity).unwrap_or_default(),
-                e.topic_key.as_deref().unwrap_or(""),
-                e.fingerprint.as_deref().unwrap_or(""),
-                e.title
-            )
+            // `AgentWaitingResources` alerts (quotas, disk/RAM gauges) embed fluctuating numbers
+            // in `title` and `fingerprint` (e.g. 14.3% -> 14.2%) on every telemetry poll. Hash
+            // only their stable identity (`id | category | severity | topic_key`) so minor gauge
+            // ticks do not churn the Inbox Steward LLM every few minutes.
+            if e.category == anvil_protocol::InboxCategory::AgentWaitingResources {
+                format!(
+                    "{}|{}|{}|{}",
+                    e.id,
+                    serde_json::to_string(&e.category).unwrap_or_default(),
+                    serde_json::to_string(&e.severity).unwrap_or_default(),
+                    e.topic_key.as_deref().unwrap_or("")
+                )
+            } else {
+                format!(
+                    "{}|{}|{}|{}|{}|{}",
+                    e.id,
+                    serde_json::to_string(&e.category).unwrap_or_default(),
+                    serde_json::to_string(&e.severity).unwrap_or_default(),
+                    e.topic_key.as_deref().unwrap_or(""),
+                    e.fingerprint.as_deref().unwrap_or(""),
+                    e.title
+                )
+            }
         })
         .collect();
     entry_sigs.sort();
@@ -697,5 +711,36 @@ mod tests {
             .expect("stale replay");
         let open_after = store.list_question_prompts(None, false).expect("list open after");
         assert!(open_after.is_empty(), "stale replay must not reopen resolved prompt");
+    }
+
+    #[test]
+    fn inbox_state_fingerprint_ignores_volatile_resource_gauge_fluctuations() {
+        use anvil_protocol::{InboxCategory, InboxEntryDto, InboxSeverity};
+
+        let make_quota_entry = |pct: &str| InboxEntryDto {
+            id: "quota_low:openai-codex:primary".into(),
+            category: InboxCategory::AgentWaitingResources,
+            severity: InboxSeverity::High,
+            title: format!("OpenAI Codex dropped to {pct}% remaining"),
+            summary: format!("Remaining {pct}%"),
+            detail: None,
+            project_id: None,
+            work_item_id: None,
+            iso_node_id: Some("cluster_mesh".into()),
+            created_at: Utc::now(),
+            metadata: serde_json::json!({}),
+            actions: Vec::new(),
+            topic_key: Some("quota_low:openai-codex:primary".into()),
+            fingerprint: Some(format!("fp-{pct}")),
+            bundled_entry_ids: Vec::new(),
+            superseded_entry_ids: Vec::new(),
+            curation_note: None,
+        };
+        let fp1 = compute_inbox_state_fingerprint(&[make_quota_entry("14.3")], &[], &[]);
+        let fp2 = compute_inbox_state_fingerprint(&[make_quota_entry("14.2")], &[], &[]);
+        assert_eq!(
+            fp1, fp2,
+            "minor quota/resource percentage fluctuations must not trigger redundant Inbox Steward sweeps"
+        );
     }
 }

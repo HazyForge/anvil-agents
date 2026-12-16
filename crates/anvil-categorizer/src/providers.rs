@@ -60,6 +60,7 @@ const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(150);
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const TRANSIENT_RATE_LIMIT_COOLDOWN_SECS: u64 = 120;
+const BURST_LIMIT_COOLDOWN_SECS: u64 = 15 * 60;
 const HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS: u64 = 6 * 3600;
 
 // ============================================================================
@@ -72,6 +73,9 @@ const HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS: u64 = 6 * 3600;
 pub enum ExhaustionSeverity {
     /// Short burst / transient rate limit (429/overload; short 2-minute cooldown).
     TransientRateLimit,
+    /// Explicit multi-hour session/burst cap (e.g. Claude "You've hit your 5-hour limit";
+    /// 15-minute cooldown unless cleared early by a successful call or probe).
+    BurstLimit,
     /// Hard weekly or monthly allowance exhaustion (e.g. Google AI Ultra external monthly cap;
     /// 6-hour cooldown unless cleared early by a successful call or probe).
     HardQuota,
@@ -81,6 +85,7 @@ impl ExhaustionSeverity {
     pub fn cooldown_secs(self) -> u64 {
         match self {
             Self::TransientRateLimit => TRANSIENT_RATE_LIMIT_COOLDOWN_SECS,
+            Self::BurstLimit => BURST_LIMIT_COOLDOWN_SECS,
             Self::HardQuota => HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS,
         }
     }
@@ -135,6 +140,17 @@ pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeveri
     ];
     if HARD_QUOTA_PATTERNS.iter().any(|pat| lower.contains(pat)) {
         return Some(ExhaustionSeverity::HardQuota);
+    }
+    const BURST_LIMIT_PATTERNS: &[&str] = &[
+        "5-hour limit",
+        "five-hour limit",
+        "hit your 5-hour",
+        "hit your limit",
+        "session limit",
+        "usage cap",
+    ];
+    if BURST_LIMIT_PATTERNS.iter().any(|pat| lower.contains(pat)) {
+        return Some(ExhaustionSeverity::BurstLimit);
     }
     const TRANSIENT_PATTERNS: &[&str] = &[
         "http 429",
@@ -2241,18 +2257,37 @@ fn parse_agy_cli_output(
         .unwrap_or_default();
     let (usage, cached) = match parsed.get("usage") {
         Some(u) => {
-            let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let cache_create = u
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let cached = u
+            let raw_cached = u
                 .get("cache_read_tokens")
                 .or_else(|| u.get("cache_read_input_tokens"))
                 .or_else(|| u.get("cached_input_tokens"))
                 .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .min(input_tokens);
+                .unwrap_or(0);
+            let total_reported = u.get("total_tokens").and_then(Value::as_u64).unwrap_or(0);
+            // `agy` CLI reports `input_tokens` separately from `cache_read_tokens` (uncached vs cached).
+            let input_already_includes_cached = raw_cached > 0
+                && raw_in >= raw_cached
+                && total_reported > 0
+                && total_reported
+                    <= raw_in
+                        .saturating_add(output_tokens)
+                        .saturating_add(cache_create)
+                        .saturating_add(64);
+            let total_input = if input_already_includes_cached {
+                raw_in.saturating_add(cache_create)
+            } else {
+                raw_in.saturating_add(cache_create).saturating_add(raw_cached)
+            };
+            let cached = raw_cached.min(total_input);
             (
                 Some(Usage {
-                    input_tokens,
+                    input_tokens: total_input,
                     output_tokens,
                 }),
                 cached,
@@ -3142,6 +3177,12 @@ mod tests {
         assert_eq!(
             classify_quota_exhaustion_error("HTTP 429 Too Many Requests"),
             Some(ExhaustionSeverity::TransientRateLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error(
+                "You've hit your 5-hour limit · resets 2:50pm (America/Chicago)"
+            ),
+            Some(ExhaustionSeverity::BurstLimit)
         );
         assert_eq!(
             classify_quota_exhaustion_error("model returned invalid JSON"),

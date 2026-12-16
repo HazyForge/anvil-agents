@@ -398,51 +398,136 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 .arg("Edit,Write,Bash");
         }
         // Pipe prompt via stdin rather than passing it as a positional arg after variadic
-        // `--disallowedTools` (which otherwise swallows the prompt and exits with code 1) and to
-        // avoid Linux MAX_ARG_STRLEN limits on large QA/specialist prompts.
+        // `--disallowedTools` (which otherwise swallows the prompt and exits with code 1) and run
+        // inside an isolated process group (`process_group(0)`) so temporary dev servers or MCP
+        // bridges are always cleaned up on completion/timeout.
         cmd.current_dir(&ws_path)
             .env_remove("CLAUDECODE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         let timeout_secs = spec.timeout_secs.clamp(30, 900);
         let mut child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!("failed to spawn claude ephemeral specialist: {e}"))
         })?;
+        let _pgid_guard = crate::agy_local::ProcessGroupKillGuard::new(child.id());
+
         if let Some(mut stdin) = child.stdin.take() {
             use tokio::io::AsyncWriteExt;
             let _ = stdin.write_all(spec.prompt.as_bytes()).await;
             let _ = stdin.shutdown().await;
         }
-        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-            .await
-            .map_err(|_| {
-                WorkerError::Process(format!(
-                    "claude ephemeral specialist timed out after {timeout_secs}s"
-                ))
-            })?
-            .map_err(|e| {
-                WorkerError::Process(format!("failed waiting on claude ephemeral specialist: {e}"))
-            })?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
-        for line in stdout.lines() {
-            if let Ok(val) = serde_json::from_str::<Value>(line.trim())
-                && let Some((di, do_, dc)) = extract_claude_result_usage(&val)
-            {
-                in_tok = in_tok.saturating_add(di);
-                out_tok = out_tok.saturating_add(do_);
-                cached_tok = cached_tok.saturating_add(dc);
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| WorkerError::Process("claude ephemeral specialist stdout unavailable".into()))?;
+        let stderr_pipe = child.stderr.take();
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut se) = stderr_pipe {
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut se, &mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() < 32 * 1024 {
+                        let take = (32 * 1024 - buf.len()).min(n);
+                        buf.extend_from_slice(&tmp[..take]);
+                    }
+                }
             }
-        }
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let mut lines = BufReader::new(stdout_pipe).lines();
+        let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
+        let mut collected_stdout = String::new();
+        let mut last_assistant_text: Option<String> = None;
+        let mut saw_result = false;
+        let mut result_is_error = false;
+        let mut result_error_text: Option<String> = None;
+
+        let timed_out = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if collected_stdout.len() < 512 * 1024 {
+                    collected_stdout.push_str(trimmed);
+                    collected_stdout.push('\n');
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if let Some((di, do_, dc)) = extract_claude_result_usage(&val) {
+                        in_tok = in_tok.saturating_add(di);
+                        out_tok = out_tok.saturating_add(do_);
+                        cached_tok = cached_tok.saturating_add(dc);
+                    }
+                    match val.get("type").and_then(|v| v.as_str()) {
+                        Some("assistant") => {
+                            if let Some(blocks) = val
+                                .pointer("/message/content")
+                                .and_then(|v| v.as_array())
+                            {
+                                let text: String = blocks
+                                    .iter()
+                                    .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+                                    .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                if !text.trim().is_empty() {
+                                    last_assistant_text = Some(text.trim().to_string());
+                                }
+                            }
+                        }
+                        Some("result") => {
+                            saw_result = true;
+                            if val.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                result_is_error = true;
+                                result_error_text = val
+                                    .get("result")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .is_err();
+
+        let status_opt = if saw_result {
+            tokio::time::timeout(Duration::from_millis(250), child.wait())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+        } else {
+            let _ = child.kill().await;
+            None
+        };
+        drop(_pgid_guard);
+
         let resolved_model = match claude_effort {
             Some(ref e) => format!("{claude_base_model}:{e}"),
             None => claude_base_model,
         };
-        if let Some(answer) = parse_claude_stream_last_result(&stdout) {
+        if result_is_error {
+            let err_detail = result_error_text.unwrap_or_else(|| "claude returned is_error=true".into());
+            return Err(WorkerError::Process(format!(
+                "claude ephemeral specialist error: {}",
+                truncate_line(&err_detail, 240)
+            )));
+        }
+        if let Some(answer) = parse_claude_stream_last_result(&collected_stdout) {
             return Ok(crate::types::EphemeralHarnessRunOutput {
                 final_text: answer,
                 resolved_model: Some(resolved_model),
@@ -451,11 +536,35 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 cached_input_tokens: cached_tok,
             });
         }
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(partial) = last_assistant_text {
+            let final_text = if timed_out {
+                format!(
+                    "{partial}\n\n[Note: claude ephemeral specialist reached its {timeout_secs}s time limit; partial findings collected before timeout were preserved.]"
+                )
+            } else {
+                partial
+            };
+            return Ok(crate::types::EphemeralHarnessRunOutput {
+                final_text,
+                resolved_model: Some(resolved_model),
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cached_input_tokens: cached_tok,
+            });
+        }
+        if timed_out {
             return Err(WorkerError::Process(format!(
-                "claude ephemeral specialist failed ({}): {}",
-                output.status,
+                "claude ephemeral specialist timed out after {timeout_secs}s"
+            )));
+        }
+        let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        if status_opt.is_some_and(|s| !s.success()) || !stderr.trim().is_empty() {
+            return Err(WorkerError::Process(format!(
+                "claude ephemeral specialist failed: {}",
                 truncate_line(&stderr, 240)
             )));
         }

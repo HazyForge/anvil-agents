@@ -307,6 +307,9 @@ impl<M: Model + Clone + 'static> HarnessResponder<M> {
         let fallback_name = active_model.name().trim().to_string();
         let mut builder = Harness::builder(active_model)
             .system_prompt(system)
+            .hook(crate::providers::CachedTokensHook::new(format!(
+                "anvil:building:{slot}"
+            )))
             .max_turns(if attach_archive_tool { 4 } else { 2 });
         if let Some((factory, call_id, desc, sink)) = hook_meta {
             builder = builder.hook(MiniFactoryCapabilityHook::new(factory, call_id, desc, sink));

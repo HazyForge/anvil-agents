@@ -1791,6 +1791,9 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
         let fallback_name = active_model.name().trim().to_string();
         let mut builder = Harness::builder(active_model)
             .system_prompt(OUTBOUND_COMPOSER_PROMPT)
+            .hook(crate::providers::CachedTokensHook::new(
+                "anvil:building:outbound_composer",
+            ))
             .hook(JsonSchemaHook::new(
                 "anvil_outbound_compose",
                 self.schema.clone(),

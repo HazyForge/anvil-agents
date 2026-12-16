@@ -2834,6 +2834,9 @@ pub(crate) async fn run_hybrid_browser_cua<M: Model + Clone + 'static>(
 
     let mut builder = Harness::builder(model)
         .system_prompt(system_prompt)
+        .hook(anvil_categorizer::CachedTokensHook::new(
+            "anvil:building:browser_subagent",
+        ))
         .max_turns(max_turns)
         .parallel_tool_calls(false)
         .tool_timeout(Some(Duration::from_secs(60)));
@@ -3336,6 +3339,9 @@ impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
         let fallback_name = active_model.name().trim().to_string();
         let mut builder = Harness::builder(active_model)
             .system_prompt(ops_system_prompt)
+            .hook(anvil_categorizer::CachedTokensHook::new(
+                "anvil:building:system_ops",
+            ))
             .hook(hook)
             .max_turns(SYSTEM_OPS_MAX_TURNS)
             .tool_timeout(Some(Duration::from_secs(300)));

@@ -493,8 +493,12 @@ fn build_pool_rotation_table(
             .map(|s| ((s as f64 / 3600.0) * 10.0).round() / 10.0);
 
         let hard_latched = latch.is_some_and(|r| r.severity == ExhaustionSeverity::HardQuota);
-        let transient_latched =
-            latch.is_some_and(|r| r.severity == ExhaustionSeverity::TransientRateLimit);
+        let transient_latched = latch.is_some_and(|r| {
+            matches!(
+                r.severity,
+                ExhaustionSeverity::TransientRateLimit | ExhaustionSeverity::BurstLimit
+            )
+        });
         let metered_zero = primary_window.is_some_and(|w| w.metered && w.remaining_percent <= 1.0);
         let all_models_down = sub.is_some_and(|s| {
             !s.model_availability.is_empty() && s.model_availability.values().all(|ok| !*ok)

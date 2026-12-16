@@ -366,7 +366,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             prompt,
             allow_web_research: false,
             allow_browseros: true,
-            timeout_secs: 600,
+            timeout_secs: 720,
         };
         let run_out = workers
             .run_ephemeral_specialist(&binding, exec_harness, &spec)
@@ -2050,6 +2050,9 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
 
         let mut builder = Harness::builder(active_model)
             .system_prompt(system_prompt)
+            .hook(anvil_categorizer::CachedTokensHook::new(
+                "anvil:building:human_trier",
+            ))
             .hook(hook)
             .max_turns(HUMAN_TRIER_MAX_TURNS)
             .parallel_tool_calls(false)

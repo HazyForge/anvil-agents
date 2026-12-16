@@ -438,6 +438,9 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
         let fallback_name = active_model.name().trim().to_string();
         let mut builder = Harness::builder(active_model)
             .system_prompt(GOAL_DIRECTOR_SYSTEM_PROMPT.to_string())
+            .hook(anvil_categorizer::CachedTokensHook::new(
+                "anvil:building:goal_director",
+            ))
             .hook(hook)
             .max_turns(GOAL_DIRECTOR_MAX_TURNS)
             .tool_timeout(Some(Duration::from_secs(90)));
