@@ -458,6 +458,7 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
         cluster_idle: true,
         idle_secs: 4200,
         active_builders_count: 0,
+        model_expertise_kb: Some(anvil_protocol::default_model_expertise_kb(now)),
     };
 
     // Every ClientResponsePayload wrapped in DaemonWireFrame must roundtrip cleanly
@@ -532,6 +533,9 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
             goal_id: goal.id.clone(),
         },
         DaemonEvent::GoalDirectorConfigUpdated { config },
+        DaemonEvent::ModelExpertiseKbUpdated {
+            kb: anvil_protocol::default_model_expertise_kb(now),
+        },
         DaemonEvent::GoalDispatchUpdated { dispatch },
         DaemonEvent::GoalDirectorRunStatus {
             run_id: "gd-sweep-1".into(),

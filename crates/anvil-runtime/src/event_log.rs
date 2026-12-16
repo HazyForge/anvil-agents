@@ -4685,6 +4685,7 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::ProfilesCatalogChanged => "profiles_catalog_changed",
         DaemonEvent::BurstConfigUpdated { .. } => "burst_config_updated",
         DaemonEvent::BuildingModelsUpdated { .. } => "building_models_updated",
+        DaemonEvent::ModelExpertiseKbUpdated { .. } => "model_expertise_kb_updated",
         DaemonEvent::GlobalGoalUpdated { .. } => "global_goal_updated",
         DaemonEvent::GlobalGoalDeleted { .. } => "global_goal_deleted",
         DaemonEvent::GoalDirectorConfigUpdated { .. } => "goal_director_config_updated",

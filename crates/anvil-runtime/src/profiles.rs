@@ -17,9 +17,9 @@ use std::sync::Mutex;
 use anvil_projects::{DEFAULT_BUILDER_MODEL, HarnessKind, Project};
 use anvil_protocol::{
     BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, DaemonEvent,
-    DaemonEventEnvelope, EventCursor, GoalDirectorConfigDto, NodeId, PeerRuntimeSnapshot,
-    PendingReplyItem, ProfileCatalogDto, ProfileStateSummary, ReplicatedKbDoc, RuntimeProfileDto,
-    RuntimeSnapshotDto, SubscriptionTopic, WorkspaceHostStatus,
+    DaemonEventEnvelope, EventCursor, GoalDirectorConfigDto, ModelExpertiseKbDto, NodeId,
+    PeerRuntimeSnapshot, PendingReplyItem, ProfileCatalogDto, ProfileStateSummary, ReplicatedKbDoc,
+    RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionTopic, WorkspaceHostStatus,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,8 @@ pub struct IncrementalSnapshotDelta {
     pub goal_dispatches_json: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_director_config: Option<GoalDirectorConfigDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_expertise_kb: Option<ModelExpertiseKbDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub question_prompts_json: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -893,6 +895,7 @@ pub fn build_empty_snapshot(
         global_goals_json: Vec::new(),
         goal_dispatches_json: Vec::new(),
         goal_director_config: None,
+        model_expertise_kb: None,
         question_prompts_json: Vec::new(),
         idempotency_keys_json: Vec::new(),
         expected_message_count: Some(0),
@@ -989,6 +992,7 @@ fn build_incremental_delta(
         global_goals_json: next.global_goals_json.clone(),
         goal_dispatches_json: next.goal_dispatches_json.clone(),
         goal_director_config: next.goal_director_config.clone(),
+        model_expertise_kb: next.model_expertise_kb.clone(),
         question_prompts_json: next.question_prompts_json.clone(),
         idempotency_keys_json: next.idempotency_keys_json.clone(),
         expected_message_count: next.expected_message_count,
@@ -1047,6 +1051,7 @@ fn apply_incremental_delta(
         global_goals_json: delta.global_goals_json,
         goal_dispatches_json: delta.goal_dispatches_json,
         goal_director_config: delta.goal_director_config,
+        model_expertise_kb: delta.model_expertise_kb,
         question_prompts_json: delta.question_prompts_json,
         idempotency_keys_json: delta.idempotency_keys_json,
         expected_message_count: delta.expected_message_count,

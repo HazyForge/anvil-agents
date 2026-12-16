@@ -877,15 +877,21 @@ impl AnvilRuntime {
         default_model_expertise_kb(Utc::now())
     }
 
-    /// Persist an updated Model Expertise Knowledge Base to `daemon.db`.
+    fn persist_model_expertise_kb_local(&self, kb: &ModelExpertiseKbDto) {
+        if let Ok(raw) = serde_json::to_string(kb) {
+            let _ = self.daemon_store.set_meta("model_expertise_kb_json", &raw);
+        }
+    }
+
+    /// Persist an updated Model Expertise Knowledge Base to `daemon.db` and replicate it across
+    /// all cluster peers via [`DaemonEvent::ModelExpertiseKbUpdated`].
     pub fn update_model_expertise_kb(&self, mut kb: ModelExpertiseKbDto) -> ModelExpertiseKbDto {
         kb.updated_at = Utc::now();
         if kb.recent_changes.len() > 40 {
             kb.recent_changes.truncate(40);
         }
-        if let Ok(raw) = serde_json::to_string(&kb) {
-            let _ = self.daemon_store.set_meta("model_expertise_kb_json", &raw);
-        }
+        self.persist_model_expertise_kb_local(&kb);
+        let _ = self.emit_event(DaemonEvent::ModelExpertiseKbUpdated { kb: kb.clone() });
         kb
     }
 
@@ -1009,6 +1015,7 @@ impl AnvilRuntime {
             agg.total_cached = agg.total_cached.saturating_add(span.cached_input_tokens);
         }
 
+        let mut kb = self.model_expertise_kb();
         let mut recorded = Vec::new();
         for ((_, role), agg) in groups {
             let total = agg.completed.saturating_add(agg.failed);
@@ -1047,8 +1054,11 @@ impl AnvilRuntime {
                 verified_at: now,
                 expires_at: Some(now + chrono::Duration::days(7)),
             };
-            let _ = self.record_model_proof(proof.clone());
+            kb.record_proof(proof.clone());
             recorded.push(proof);
+        }
+        if !recorded.is_empty() {
+            let _ = self.update_model_expertise_kb(kb);
         }
         recorded
     }
@@ -2147,6 +2157,9 @@ impl AnvilRuntime {
             .unwrap_or_default()
             .clamped();
         let _ = self.update_goal_director_config(next_gd_cfg);
+        if let Some(kb) = snapshot.model_expertise_kb {
+            self.persist_model_expertise_kb_local(&kb);
+        }
 
         // 5. Restore building models & burst config.
         let restored_models = self.apply_building_models_state(snapshot.building_models);
@@ -2218,6 +2231,9 @@ impl AnvilRuntime {
 
         let _ = self.emit_event(DaemonEvent::BuildingModelsUpdated {
             models: restored_models,
+        });
+        let _ = self.emit_event(DaemonEvent::ModelExpertiseKbUpdated {
+            kb: self.model_expertise_kb(),
         });
         let _ = self.emit_event(DaemonEvent::BurstConfigUpdated {
             quiet_window_ms: next_burst.quiet_window.as_millis() as u64,
@@ -13925,6 +13941,7 @@ impl AnvilRuntime {
             global_goals_json,
             goal_dispatches_json,
             goal_director_config: Some(self.goal_director_config()),
+            model_expertise_kb: Some(self.model_expertise_kb()),
             question_prompts_json,
             idempotency_keys_json,
             expected_message_count: Some(expected_msg_count),
@@ -14156,6 +14173,9 @@ impl AnvilRuntime {
                 .goal_director_config
                 .write()
                 .expect("goal_director_config lock") = gd_cfg.clamped();
+        }
+        if let Some(kb) = snapshot.model_expertise_kb {
+            self.persist_model_expertise_kb_local(&kb);
         }
         if !snapshot.building_models.is_empty() {
             let restored = self.apply_building_models_state(snapshot.building_models);
@@ -15043,6 +15063,9 @@ impl AnvilRuntime {
             }
             DaemonEvent::BuildingModelsUpdated { models } => {
                 let _ = self.apply_building_models_state(models.clone());
+            }
+            DaemonEvent::ModelExpertiseKbUpdated { kb } => {
+                self.persist_model_expertise_kb_local(kb);
             }
             DaemonEvent::AgentProfileChanged {
                 project_id,

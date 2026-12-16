@@ -10,7 +10,7 @@ use crate::chat::{
     ReplyContextDto,
 };
 use crate::cursor::{ClientSurface, EventCursor, SubscriptionTopic};
-use crate::goals::{GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto};
+use crate::goals::{GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto, ModelExpertiseKbDto};
 use crate::node::{
     ClusterHealthState, NodeId, NodeRole, PeerInfo, ReconciliationSummaryDto,
 };
@@ -681,6 +681,11 @@ pub enum DaemonEvent {
     BuildingModelsUpdated {
         models: BTreeMap<String, String>,
     },
+    /// Broadcast when Quota Strategist's durable Model Expertise KB, empirical proofs ledger, or
+    /// fleet model audit log is updated (replicated across all cluster peers).
+    ModelExpertiseKbUpdated {
+        kb: ModelExpertiseKbDto,
+    },
 
     // --- Global Goals & Goal Director ---
     GlobalGoalUpdated {
@@ -761,6 +766,7 @@ impl DaemonEvent {
             | Self::GlobalGoalUpdated { .. }
             | Self::GlobalGoalDeleted { .. }
             | Self::GoalDirectorConfigUpdated { .. }
+            | Self::ModelExpertiseKbUpdated { .. }
             | Self::GoalDispatchUpdated { .. }
             | Self::GoalDirectorRunStatus { .. }
             | Self::ExecutionCheckpointUpdated { .. }
@@ -841,6 +847,7 @@ impl DaemonEvent {
             | Self::GlobalGoalUpdated { .. }
             | Self::GlobalGoalDeleted { .. }
             | Self::GoalDirectorConfigUpdated { .. }
+            | Self::ModelExpertiseKbUpdated { .. }
             | Self::GoalDispatchUpdated { .. }
             | Self::ExecutionCheckpointUpdated { .. }
             | Self::InterventionUpdated { .. }

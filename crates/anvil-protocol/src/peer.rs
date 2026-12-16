@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::chat::{ChatActivityState, PendingReplyItem};
 use crate::cursor::EventCursor;
 use crate::events::DaemonEventEnvelope;
-use crate::goals::GoalDirectorConfigDto;
+use crate::goals::{GoalDirectorConfigDto, ModelExpertiseKbDto};
 use crate::node::{MeshProviderKind, NodeId, NodePlatform, PeerInfo};
 use crate::profiles::BurstConfigSnapshot;
 use crate::wire::{ClientRequestFrame, DaemonWireFrame};
@@ -207,6 +207,9 @@ pub struct PeerRuntimeSnapshot {
     pub goal_dispatches_json: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_director_config: Option<GoalDirectorConfigDto>,
+    /// Replicated Quota Strategist Model Expertise KB, empirical proofs ledger, and audit trail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_expertise_kb: Option<ModelExpertiseKbDto>,
     /// Persisted interactive question prompts (open and resolved) so profile switches never drop them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub question_prompts_json: Vec<Value>,
