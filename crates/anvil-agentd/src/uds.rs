@@ -85,8 +85,25 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
     // Dedicated writer task serializing all wire frames as JSONL.
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
-            let Ok(mut line) = serde_json::to_string(&frame) else {
-                continue;
+            let mut line = match serde_json::to_string(&frame) {
+                Ok(s) => s,
+                Err(err) => {
+                    let req_id = match &frame {
+                        DaemonWireFrame::Response { request_id, .. } => request_id.clone(),
+                        _ => "serialize-error".to_string(),
+                    };
+                    let fallback = DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::Internal,
+                            format!("failed serializing daemon wire frame: {err}"),
+                        ),
+                    );
+                    match serde_json::to_string(&fallback) {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    }
+                }
             };
             line.push('\n');
             if write_half.write_all(line.as_bytes()).await.is_err() {

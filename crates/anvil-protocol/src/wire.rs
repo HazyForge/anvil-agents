@@ -1319,7 +1319,9 @@ pub enum ClientResponsePayload {
     ClusterUpdateRollout(ClusterUpdateRolloutResponse),
     ClusterUpdateRollback(ClusterUpdateRollbackResponse),
     AgentDirectory(AgentDirectoryDto),
-    PromptOverrides(Vec<PromptOverrideDto>),
+    PromptOverrides {
+        overrides: Vec<PromptOverrideDto>,
+    },
 }
 
 /// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.
@@ -1383,6 +1385,44 @@ impl DaemonWireFrame {
             ok: false,
             payload: None,
             error: Some(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod entity_wire_roundtrip_tests {
+    use super::*;
+
+    #[test]
+    fn entity_and_prompt_wire_frames_serialize_cleanly_under_internal_tag() {
+        let frames = vec![
+            DaemonWireFrame::ok(
+                "r1",
+                ClientResponsePayload::AgentDirectory(AgentDirectoryDto {
+                    entities: Vec::new(),
+                    generated_at: Utc::now(),
+                }),
+            ),
+            DaemonWireFrame::ok(
+                "r2",
+                ClientResponsePayload::PromptOverrides {
+                    overrides: Vec::new(),
+                },
+            ),
+            DaemonWireFrame::ok(
+                "r3",
+                ClientResponsePayload::Json(serde_json::json!({ "history": [] })),
+            ),
+            DaemonWireFrame::ok(
+                "r4",
+                ClientResponsePayload::Json(serde_json::json!({ "messages": [] })),
+            ),
+        ];
+        for frame in frames {
+            let raw = serde_json::to_string(&frame).expect("wire frame must serialize cleanly");
+            let back: DaemonWireFrame =
+                serde_json::from_str(&raw).expect("wire frame must deserialize cleanly");
+            assert_eq!(back, frame);
         }
     }
 }

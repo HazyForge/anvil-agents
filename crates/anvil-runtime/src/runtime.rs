@@ -13573,15 +13573,13 @@ impl AnvilRuntime {
             }
             ClientRequest::ListPromptOverrides => {
                 let overrides = self.prompt_overrides.list_active();
-                DaemonWireFrame::ok(req_id, ClientResponsePayload::PromptOverrides(overrides))
+                DaemonWireFrame::ok(req_id, ClientResponsePayload::PromptOverrides { overrides })
             }
             ClientRequest::GetPromptHistory { prompt_id } => {
                 let history = self.prompt_overrides.history_for(&prompt_id);
                 DaemonWireFrame::ok(
                     req_id,
-                    ClientResponsePayload::Json(
-                        serde_json::to_value(history).unwrap_or_else(|_| json!([])),
-                    ),
+                    ClientResponsePayload::Json(json!({ "history": history })),
                 )
             }
             ClientRequest::UpsertPromptOverride {
@@ -13647,9 +13645,7 @@ impl AnvilRuntime {
                 );
                 DaemonWireFrame::ok(
                     req_id,
-                    ClientResponsePayload::Json(
-                        serde_json::to_value(list).unwrap_or_else(|_| json!([])),
-                    ),
+                    ClientResponsePayload::Json(json!({ "messages": list })),
                 )
             }
             ClientRequest::InvokeEfficiencyArchitect {

@@ -2309,7 +2309,7 @@ impl DaemonClient {
             "list_prompt_overrides",
             true,
             |p| match p {
-                ClientResponsePayload::PromptOverrides(list) => Ok(list),
+                ClientResponsePayload::PromptOverrides { overrides } => Ok(overrides),
                 other => Err(other),
             },
         )
@@ -2329,7 +2329,8 @@ impl DaemonClient {
                 true,
             )
             .await?;
-        serde_json::from_value(val).map_err(|e| format!("decode prompt history: {e}"))
+        let arr = val.get("history").cloned().unwrap_or(val);
+        serde_json::from_value(arr).map_err(|e| format!("decode prompt history: {e}"))
     }
 
     pub async fn upsert_prompt_override(
@@ -2405,7 +2406,8 @@ impl DaemonClient {
                 true,
             )
             .await?;
-        serde_json::from_value(val).map_err(|e| format!("decode inter-agent messages: {e}"))
+        let arr = val.get("messages").cloned().unwrap_or(val);
+        serde_json::from_value(arr).map_err(|e| format!("decode inter-agent messages: {e}"))
     }
 
     pub async fn invoke_efficiency_architect(
