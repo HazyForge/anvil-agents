@@ -1575,6 +1575,104 @@ pub struct SlotIntelligencePolicyDto {
     pub notes: String,
 }
 
+/// Category of empirical evidence authorizing a model promotion for a specific role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelProofKind {
+    /// Live direct single-provider probe (zero silent fallback) testing tool-calling, JSON schema,
+    /// Decisions/Jev routing, or role-specific reasoning assertions.
+    LiveProbe,
+    /// Side-by-side live probe comparing candidate model against the current incumbent on the exact
+    /// same role fixture (accuracy, latency, cache hit rate).
+    ShadowComparison,
+    /// Observed real production reliability harvested from completed `execution_spans` (>=3 runs,
+    /// >=85% success rate).
+    ProductionTelemetry,
+    /// Explicit operator authorization (e.g. via interactive Inbox/Chat decision or direct request).
+    OperatorApproved,
+}
+
+impl ModelProofKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LiveProbe => "live_probe",
+            Self::ShadowComparison => "shadow_comparison",
+            Self::ProductionTelemetry => "production_telemetry",
+            Self::OperatorApproved => "operator_approved",
+        }
+    }
+}
+
+/// Durable empirical proof verifying that a specific `model_id` works reliably for `target_role`.
+/// Required by the runtime Proof Gate before Quota Strategist can promote a model onto any slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProofRecordDto {
+    pub id: String,
+    pub model_id: String,
+    /// Canonical role key (e.g. `"categorizer"`, `"inbox_steward"`, `"project_manager"`,
+    /// `"system_ops"`, `"quota_strategist"`, `"project_builder"`, `"agent_profile"`).
+    pub target_role: String,
+    pub proof_kind: ModelProofKind,
+    pub passed: bool,
+    /// `0..=100` assertion / reliability score.
+    pub score_percent: u8,
+    pub checks_passed: u32,
+    pub checks_total: u32,
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compared_against_model: Option<String>,
+    pub evidence_summary: String,
+    pub verified_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Normalize a slot/target key into its canonical proof role (e.g. `"project_manager:world-economy"`
+/// -> `"project_manager"`, `"project_builder:scout"` -> `"project_builder"`).
+pub fn normalize_proof_role(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.starts_with("project_manager:") || trimmed == "pm" {
+        return "project_manager".to_string();
+    }
+    if trimmed.starts_with("project_builder") || trimmed == "builder" || trimmed == "coding_builder" {
+        return "project_builder".to_string();
+    }
+    if trimmed.starts_with("agent_profile") || trimmed == "specialist" {
+        return "agent_profile".to_string();
+    }
+    match trimmed.as_str() {
+        "belt" | "router" | "machine_categorizer" => "categorizer".to_string(),
+        "outbound_bus" | "composer" => "outbound_composer".to_string(),
+        "general_q" | "lane_q_ai" | "q" => "lane_q".to_string(),
+        "lookback" | "unsure" | "lane_unsure_ai" => "lane_unsure".to_string(),
+        "lane_ops" | "ops" => "system_ops".to_string(),
+        "goals" | "lane_goals" => "goal_director".to_string(),
+        "quota" | "quota-strategist" => "quota_strategist".to_string(),
+        "trier" | "human-trier" => "human_trier".to_string(),
+        "inbox" | "steward" | "inbox-steward" => "inbox_steward".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Normalize a model spec for proof matching (case-insensitive, trims whitespace, treats bare
+/// `google-ai-ultra/*` as equivalent to `pi/google-ai-ultra/*` and bare `gpt-*` as `codex/gpt-*`).
+pub fn canonical_proof_model_key(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("google-ai-ultra/") {
+        return format!("pi/{lower}");
+    }
+    if lower.starts_with("gpt-") || lower.starts_with("o3") || lower.starts_with("o4-") {
+        return format!("codex/{lower}");
+    }
+    lower
+}
+
 /// Durable audit trail entry recording every fleet model change performed by Quota Strategist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelExpertiseChangeRecordDto {
@@ -1592,6 +1690,12 @@ pub struct ModelExpertiseChangeRecordDto {
     pub rationale: String,
     #[serde(default)]
     pub operator_approved: bool,
+    /// Empirical proof record ID (`prf-...`) that authorized this model update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_id: Option<String>,
+    /// Short summary of the empirical evidence that authorized this model update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_summary: Option<String>,
     pub changed_at: DateTime<Utc>,
 }
 
@@ -1606,15 +1710,60 @@ pub struct ModelExpertiseKbDto {
     pub models: Vec<ModelExpertiseEntryDto>,
     #[serde(default)]
     pub slot_policies: Vec<SlotIntelligencePolicyDto>,
+    /// Durable empirical proof records verifying `(model_id, target_role)` performance before promotion.
+    #[serde(default)]
+    pub proofs: Vec<ModelProofRecordDto>,
     #[serde(default)]
     pub recent_changes: Vec<ModelExpertiseChangeRecordDto>,
     pub updated_at: DateTime<Utc>,
 }
 
+impl ModelExpertiseKbDto {
+    /// Locate the freshest valid, passing, non-expired empirical proof authorizing `model_id` for
+    /// `target_role` at or above `min_score_percent`.
+    pub fn find_valid_proof(
+        &self,
+        model_id: &str,
+        target_role: &str,
+        min_score_percent: u8,
+        now: DateTime<Utc>,
+    ) -> Option<&ModelProofRecordDto> {
+        let want_model = canonical_proof_model_key(model_id);
+        let want_role = normalize_proof_role(target_role);
+        self.proofs
+            .iter()
+            .filter(|p| {
+                p.passed
+                    && p.score_percent >= min_score_percent
+                    && canonical_proof_model_key(&p.model_id) == want_model
+                    && normalize_proof_role(&p.target_role) == want_role
+                    && p.expires_at.is_none_or(|exp| exp > now)
+            })
+            .max_by_key(|p| p.verified_at)
+    }
+
+    /// Record or replace a proof entry (keeping the latest 60 empirical proof records sorted newest first).
+    pub fn record_proof(&mut self, proof: ModelProofRecordDto) {
+        let key_m = canonical_proof_model_key(&proof.model_id);
+        let key_r = normalize_proof_role(&proof.target_role);
+        let kind = proof.proof_kind;
+        // Replace older proof of the same `(model, role, kind)` so proofs stay crisp and non-duplicative.
+        self.proofs.retain(|existing| {
+            !(canonical_proof_model_key(&existing.model_id) == key_m
+                && normalize_proof_role(&existing.target_role) == key_r
+                && existing.proof_kind == kind)
+        });
+        self.proofs.insert(0, proof);
+        if self.proofs.len() > 60 {
+            self.proofs.truncate(60);
+        }
+    }
+}
+
 /// Construct the initial curated Model Expertise KB grounded in the operator's frontier-first philosophy.
 pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
     ModelExpertiseKbDto {
-        operator_philosophy: "Prefer the best frontier models at extra high (xhigh) for coding builders, complex Project Managers, and deep architectural reasoning. NEVER blindly put weak/dumb models into builders or critical reasoning slots. When a quota pool is over-burning (e.g. Codex burning faster than its weekly runway), perform lateral cross-provider frontier swaps onto healthy/expiring pools (Google AI Ultra Neon, Antigravity Claude Opus/Sonnet 5.5, Claude CLI) and route lightweight slots (Categorizer, Inbox Steward, Outbound Composer) onto System One (Gemini Decisions API / TypeSafe Jev) or fast non-Codex pools. Always ask the operator via Chat/Inbox before lowering intelligence below any slot's floor.".to_string(),
+        operator_philosophy: "Prove before promoting: Quota Strategist has full authority to update models across buildings, builders, and Agent Hall profiles ONLY after gathering real empirical proof (direct single-provider probe, shadow comparison against the incumbent, or verified production telemetry) showing the candidate model works reliably for that exact role. Prefer the best frontier models at extra high (xhigh) for coding builders, complex Project Managers, and deep architectural reasoning. NEVER blindly put weak/dumb models into builders or critical reasoning slots. Always ask the operator via Chat/Inbox before lowering intelligence below any slot's floor, attaching your empirical proof numbers.".to_string(),
         playbook_markdown: "## Live Model Operations Playbook\n- **Coding Builders (`project_builder:*`):** Frontier floor (`frontier_high` / `frontier_xhigh`). Safe lateral swaps: `pi` + `google-ai-ultra/gemini-4-neon` (unmetered monthly external pool, ~92% cached), `agy` + `gemini-4-neon-xhigh` (Gemini weekly pool), `agy` + `claude-opus-5-5-high` (Antigravity 3P weekly pool), `codex` + `gpt-6.3-astra:xhigh` (Codex 7-day pool). Reserve `master` multi-agent driver strictly for explicit flagship passes so it does not silently drain Codex.\n- **Project Managers & System Ops (`project_manager`, `system_ops`):** Keep at `frontier_high`+ (e.g. `pi/google-ai-ultra/gemini-4-neon`, `agy/claude-opus-5-5-high`, `agy/claude-sonnet-5-5-high`, or cached `codex/gpt-6.3-astra`). Never downgrade to `gpt-6-luna` or `flash-lite` without operator sign-off.\n- **Control-Plane Strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`):** `balanced`+ tier works reliably (`pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-hydrogen`, `agy/claude-sonnet-5-5-high`). Moving these off Codex eliminates tens of millions of uncached weekly Codex tokens.\n- **Router & Curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`):** Ideal candidates for System One zero-output-token primitives (`decisions/gemini-decision-1` with `GEMINI_API_KEY`, `jev/jev-latest` with `TYPESAFE_API_KEY`) on `categorizer`, or fast low-overhead `pi/google-ai-ultra/gemini-4-hydrogen` / `agy/claude-sonnet-5-5-low`.".to_string(),
         models: vec![
             ModelExpertiseEntryDto {
@@ -1838,6 +1987,7 @@ pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
                 notes: "Asks concise clarifying questions.".to_string(),
             },
         ],
+        proofs: Vec::new(),
         recent_changes: Vec::new(),
         updated_at: now,
     }
@@ -2243,6 +2393,65 @@ mod tests {
         assert!(
             infer_model_intelligence_tier("decisions/gemini-decision-1")
                 .satisfies(ModelIntelligenceTier::FastRouter)
+        );
+    }
+
+    #[test]
+    fn model_proof_ledger_enforces_freshness_role_normalization_and_score_floor() {
+        let now = Utc::now();
+        let mut kb = default_model_expertise_kb(now);
+        assert!(
+            kb.find_valid_proof("agy/claude-sonnet-5-5-high", "project_manager:world-economy", 80, now)
+                .is_none()
+        );
+
+        // Passing fresh proof for project_manager authorizes project_manager:<any>.
+        kb.record_proof(ModelProofRecordDto {
+            id: "prf-1".into(),
+            model_id: "agy/claude-sonnet-5-5-high".into(),
+            target_role: "project_manager".into(),
+            proof_kind: ModelProofKind::LiveProbe,
+            passed: true,
+            score_percent: 100,
+            checks_passed: 3,
+            checks_total: 3,
+            latency_ms: 1450,
+            input_tokens: 1200,
+            output_tokens: 90,
+            cached_input_tokens: 600,
+            compared_against_model: None,
+            evidence_summary: "3/3 tool-calling + fidelity checks passed".into(),
+            verified_at: now,
+            expires_at: Some(now + ChronoDuration::days(14)),
+        });
+        assert_eq!(
+            kb.find_valid_proof("agy/claude-sonnet-5-5-high", "project_manager:world-economy", 100, now)
+                .map(|p| p.id.as_str()),
+            Some("prf-1")
+        );
+
+        // Expired proof is rejected.
+        kb.record_proof(ModelProofRecordDto {
+            id: "prf-expired".into(),
+            model_id: "pi/google-ai-ultra/gemini-4-neon".into(),
+            target_role: "project_builder".into(),
+            proof_kind: ModelProofKind::ProductionTelemetry,
+            passed: true,
+            score_percent: 96,
+            checks_passed: 24,
+            checks_total: 25,
+            latency_ms: 4200,
+            input_tokens: 100_000,
+            output_tokens: 2000,
+            cached_input_tokens: 92_000,
+            compared_against_model: None,
+            evidence_summary: "expired telemetry".into(),
+            verified_at: now - ChronoDuration::days(20),
+            expires_at: Some(now - ChronoDuration::days(1)),
+        });
+        assert!(
+            kb.find_valid_proof("google-ai-ultra/gemini-4-neon", "project_builder:world-economy", 85, now)
+                .is_none()
         );
     }
 }

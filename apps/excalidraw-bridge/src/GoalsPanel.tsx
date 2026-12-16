@@ -1689,13 +1689,20 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
         </details>
       )}
 
-      {/* Quota Strategist · Model Expertise Knowledge Base & Fleet Swaps */}
+      {/* Quota Strategist · Model Expertise Knowledge Base & Empirical Proof Gate */}
       {overview?.model_expertise_kb && (
-        <details className="card" open={(overview.model_expertise_kb.recent_changes?.length ?? 0) > 0}>
+        <details
+          className="card"
+          open={
+            (overview.model_expertise_kb.proofs?.length ?? 0) > 0 ||
+            (overview.model_expertise_kb.recent_changes?.length ?? 0) > 0
+          }
+        >
           <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 700 }}>
-            Model Expertise KB & Intelligence Guardrails (
+            Model Expertise KB & Proof Gate (
             {overview.model_expertise_kb.models.length} models ·{" "}
-            {overview.model_expertise_kb.recent_changes.length} fleet swaps)
+            {overview.model_expertise_kb.proofs?.length ?? 0} proofs ·{" "}
+            {overview.model_expertise_kb.recent_changes.length} swaps)
           </summary>
           <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 8, fontSize: 11 }}>
             <div
@@ -1709,10 +1716,50 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
               }}
             >
               <strong style={{ fontSize: 10.5, textTransform: "uppercase", color: "#1d4ed8" }}>
-                Operator Philosophy
+                Operator Philosophy (Prove Before Promote)
               </strong>
               <div style={{ marginTop: 2 }}>{overview.model_expertise_kb.operator_philosophy}</div>
             </div>
+
+            {(overview.model_expertise_kb.proofs?.length ?? 0) > 0 && (
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 10.5, color: "#475569", marginBottom: 4 }}>
+                  Empirical Model Proofs ({overview.model_expertise_kb.proofs?.length ?? 0})
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  {(overview.model_expertise_kb.proofs ?? []).slice(0, 12).map((pr) => (
+                    <div
+                      key={pr.id}
+                      style={{
+                        border: pr.passed
+                          ? "1px solid rgba(16, 185, 129, 0.35)"
+                          : "1px solid rgba(239, 68, 68, 0.35)",
+                        background: pr.passed
+                          ? "rgba(16, 185, 129, 0.05)"
+                          : "rgba(239, 68, 68, 0.05)",
+                        borderRadius: 5,
+                        padding: "5px 7px",
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                        <span>
+                          <strong style={{ color: pr.passed ? "#047857" : "#b91c1c" }}>
+                            {pr.passed ? "PASS" : "FAIL"} {pr.score_percent}%
+                          </strong>{" "}
+                          <code>{pr.model_id}</code> → <code>{pr.target_role}</code>
+                        </span>
+                        <span className="badge" style={{ fontSize: 9.5 }}>
+                          {pr.proof_kind} · {pr.checks_passed}/{pr.checks_total} · {pr.latency_ms}ms
+                        </span>
+                      </div>
+                      <div style={{ color: "#475569", fontSize: 10.2, marginTop: 2 }}>
+                        {pr.evidence_summary}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div>
               <div style={{ fontWeight: 700, fontSize: 10.5, color: "#475569", marginBottom: 4 }}>
@@ -1763,6 +1810,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                       <code>{m.model_id}</code>
                       <span className="badge" style={{ fontSize: 9.5 }}>
                         {m.intelligence_tier} · {m.provider_pool}
+                        {m.verified_runs > 0 ? ` · ${m.verified_runs} verified` : ""}
                       </span>
                     </div>
                     {m.operational_tips && (
@@ -1778,7 +1826,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
             {overview.model_expertise_kb.recent_changes.length > 0 && (
               <div>
                 <div style={{ fontWeight: 700, fontSize: 10.5, color: "#475569", marginBottom: 4 }}>
-                  Recent Fleet Model Swaps
+                  Recent Proof-Authorized Fleet Model Swaps
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                   {overview.model_expertise_kb.recent_changes.slice(0, 8).map((c) => (
@@ -1789,8 +1837,18 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                       <div>
                         <strong>[{c.target_kind}]</strong> <code>{c.target_id}</code>:{" "}
                         <code>{c.previous_model ?? "default"}</code> → <code>{c.new_model}</code>
+                        {c.proof_id && (
+                          <span className="badge" style={{ fontSize: 9.5, marginLeft: 5 }}>
+                            proof:{c.proof_id}
+                          </span>
+                        )}
                       </div>
                       <div style={{ color: "#64748b", fontSize: 10 }}>{c.rationale}</div>
+                      {c.proof_summary && (
+                        <div style={{ color: "#047857", fontSize: 9.8, marginTop: 1 }}>
+                          Evidence: {c.proof_summary}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>

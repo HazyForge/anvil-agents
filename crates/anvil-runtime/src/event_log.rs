@@ -3254,6 +3254,36 @@ impl DaemonStore {
         })
     }
 
+    pub fn list_recent_execution_spans(
+        &self,
+        since_iso: &str,
+        limit: usize,
+    ) -> Result<Vec<ExecutionSpanDto>> {
+        let cap = limit.clamp(1, 5000) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT span_json FROM execution_spans
+                     WHERE started_at >= ?1
+                     ORDER BY started_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![since_iso, cap], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let Ok(parsed) =
+                    serde_json::from_str::<ExecutionSpanDto>(&row.map_err(sqlite_err)?)
+                {
+                    out.push(parsed);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     pub fn count_execution_spans_for_project(&self, project_id: &str) -> Result<usize> {
         self.with_conn(|conn| {
             let count: i64 = conn

@@ -69,7 +69,7 @@ use anvil_protocol::{
     GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto, GoalDirectorOverviewDto,
     GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchStatus, GoalProgressNoteDto,
     InboxStewardConfigDto, MeshProviderKind, ModelExpertiseChangeRecordDto, ModelExpertiseKbDto,
-    NodeActiveBuilderDto, NodeId, NodeIdentity, NodePlatform,
+    ModelProofKind, ModelProofRecordDto, NodeActiveBuilderDto, NodeId, NodeIdentity, NodePlatform,
     NodeResourceSnapshot, OperationalProjectDigest, OperationalStateSummaryDto, OpsCallerPrincipal,
     OpsCodeBatchResult, OpsCodeExecRequest, OpsCodeLanguage, OpsCodeNodeResult, OpsPolicySummary,
     PROTOCOL_VERSION, PeerBrowserRpcRequest, PeerBrowserRpcResponse, PeerChatActivity,
@@ -85,7 +85,8 @@ use anvil_protocol::{
     TelemetryThresholdBreach, TelemetryWatchConfig, WireError, WireErrorCode, WorkspaceHostStatus,
     WorkspaceReplicaDto, WorkspaceSyncConflictDto, WorkspaceSyncResolution,
     compute_project_quota_allocations_with_profiles, default_model_expertise_kb,
-    effective_weekly_reserve_floor, evaluate_weekly_window_pacing,
+    effective_weekly_reserve_floor, evaluate_weekly_window_pacing, canonical_proof_model_key,
+    normalize_proof_role,
 };
 use anvil_workers::{
     BuilderQuestionAnswer, BuilderQuestionItem, BuilderUserInputResolution, CanonicalThreadEvent,
@@ -899,6 +900,144 @@ impl AnvilRuntime {
             kb.recent_changes.truncate(40);
         }
         self.update_model_expertise_kb(kb)
+    }
+
+    /// Persist a durable empirical [`ModelProofRecordDto`] into Quota Strategist's Model Expertise
+    /// KB (incrementing `verified_runs` on matching model entries when passed).
+    pub fn record_model_proof(&self, proof: ModelProofRecordDto) -> ModelExpertiseKbDto {
+        let mut kb = self.model_expertise_kb();
+        let norm_m = canonical_proof_model_key(&proof.model_id);
+        if proof.passed {
+            for entry in &mut kb.models {
+                if canonical_proof_model_key(&entry.model_id) == norm_m {
+                    entry.verified_runs = entry.verified_runs.saturating_add(1);
+                    entry.updated_at = proof.verified_at;
+                }
+            }
+        }
+        kb.record_proof(proof);
+        self.update_model_expertise_kb(kb)
+    }
+
+    /// Analyze recent real `execution_spans` in `daemon.db` over the last `lookback_hours` and
+    /// persist verified `production_telemetry` proofs for every `(model, role)` with >= 3 terminal
+    /// runs (passing when completion success rate >= 85%).
+    pub fn harvest_production_model_proofs(&self, lookback_hours: i64) -> Vec<ModelProofRecordDto> {
+        let now = Utc::now();
+        let since = now - chrono::Duration::hours(lookback_hours.clamp(1, 336));
+        let spans = self
+            .daemon_store
+            .list_recent_execution_spans(&since.to_rfc3339(), 3000)
+            .unwrap_or_default();
+
+        #[derive(Default)]
+        struct Agg {
+            display_model: String,
+            completed: u32,
+            failed: u32,
+            total_latency_ms: u64,
+            total_in: u64,
+            total_out: u64,
+            total_cached: u64,
+        }
+
+        let mut groups: std::collections::BTreeMap<(String, String), Agg> =
+            std::collections::BTreeMap::new();
+        for span in &spans {
+            if !matches!(span.status.as_str(), "completed" | "failed") {
+                continue;
+            }
+            let model_raw = span.model.trim();
+            if model_raw.is_empty() || model_raw == "unknown" {
+                continue;
+            }
+            let role = if span.building_id.starts_with("builder:") {
+                "project_builder".to_string()
+            } else if span.building_id.starts_with("project:") {
+                "project_manager".to_string()
+            } else if span.building_id == "belt" {
+                "categorizer".to_string()
+            } else if span.building_id == "outbound_bus" {
+                "outbound_composer".to_string()
+            } else if span.building_id == "lane_ops" {
+                "system_ops".to_string()
+            } else if span.building_id == "lane_q" {
+                "lane_q".to_string()
+            } else if span.building_id == "lane_unsure" {
+                "lane_unsure".to_string()
+            } else if span.building_id == "agent_hall" {
+                "agent_profile".to_string()
+            } else {
+                normalize_proof_role(&span.building_id)
+            };
+
+            // Normalize builder model display into `<harness>/<model>` when harness is explicit.
+            let display_model = if role == "project_builder"
+                && !model_raw.contains('/')
+                && let Some(h) = span.harness.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                format!("{h}/{model_raw}")
+            } else {
+                model_raw.to_string()
+            };
+            let norm_model = canonical_proof_model_key(&display_model);
+            let agg = groups.entry((norm_model, role)).or_default();
+            if agg.display_model.is_empty() {
+                agg.display_model = display_model;
+            }
+            if span.status == "completed" {
+                agg.completed = agg.completed.saturating_add(1);
+            } else {
+                agg.failed = agg.failed.saturating_add(1);
+            }
+            agg.total_latency_ms = agg.total_latency_ms.saturating_add(span.duration_ms);
+            agg.total_in = agg.total_in.saturating_add(span.input_tokens);
+            agg.total_out = agg.total_out.saturating_add(span.output_tokens);
+            agg.total_cached = agg.total_cached.saturating_add(span.cached_input_tokens);
+        }
+
+        let mut recorded = Vec::new();
+        for ((_, role), agg) in groups {
+            let total = agg.completed.saturating_add(agg.failed);
+            if total < 3 {
+                continue;
+            }
+            let score_pct = ((agg.completed as f64 / total as f64) * 100.0).round() as u8;
+            let passed = score_pct >= 85;
+            let avg_latency = agg.total_latency_ms / (total as u64).max(1);
+            let avg_in = agg.total_in / (total as u64).max(1);
+            let avg_out = agg.total_out / (total as u64).max(1);
+            let avg_cached = agg.total_cached / (total as u64).max(1);
+            let cache_pct = if agg.total_in > 0 {
+                (agg.total_cached as f64 / agg.total_in as f64) * 100.0
+            } else {
+                0.0
+            };
+            let proof = ModelProofRecordDto {
+                id: format!("prf-prod-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                model_id: agg.display_model.clone(),
+                target_role: role.clone(),
+                proof_kind: ModelProofKind::ProductionTelemetry,
+                passed,
+                score_percent: score_pct,
+                checks_passed: agg.completed,
+                checks_total: total,
+                latency_ms: avg_latency,
+                input_tokens: avg_in,
+                output_tokens: avg_out,
+                cached_input_tokens: avg_cached,
+                compared_against_model: None,
+                evidence_summary: format!(
+                    "Observed {}/{} completed real prod spans ({score_pct}% success, avg {}ms, {:.1}% prompt cache) over last {}h.",
+                    agg.completed, total, avg_latency, cache_pct, lookback_hours
+                ),
+                verified_at: now,
+                expires_at: Some(now + chrono::Duration::days(7)),
+            };
+            let _ = self.record_model_proof(proof.clone());
+            recorded.push(proof);
+        }
+        recorded
     }
 
     /// Update a tracked project's coding builder preferred harness & model cleanly (shared by both

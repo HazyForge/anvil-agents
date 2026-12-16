@@ -729,6 +729,31 @@ export interface SlotIntelligencePolicyDto {
   notes?: string;
 }
 
+export type ModelProofKind =
+  | "live_probe"
+  | "shadow_comparison"
+  | "production_telemetry"
+  | "operator_approved";
+
+export interface ModelProofRecordDto {
+  id: string;
+  model_id: string;
+  target_role: string;
+  proof_kind: ModelProofKind;
+  passed: boolean;
+  score_percent: number;
+  checks_passed: number;
+  checks_total: number;
+  latency_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  compared_against_model?: string | null;
+  evidence_summary: string;
+  verified_at: string;
+  expires_at?: string | null;
+}
+
 export interface ModelExpertiseChangeRecordDto {
   id: string;
   target_kind: string;
@@ -739,6 +764,8 @@ export interface ModelExpertiseChangeRecordDto {
   new_harness?: string | null;
   rationale: string;
   operator_approved: boolean;
+  proof_id?: string | null;
+  proof_summary?: string | null;
   changed_at: string;
 }
 
@@ -747,6 +774,7 @@ export interface ModelExpertiseKbDto {
   playbook_markdown: string;
   models: ModelExpertiseEntryDto[];
   slot_policies: SlotIntelligencePolicyDto[];
+  proofs?: ModelProofRecordDto[];
   recent_changes: ModelExpertiseChangeRecordDto[];
   updated_at: string;
 }

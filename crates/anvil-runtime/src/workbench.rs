@@ -3263,9 +3263,11 @@ impl AnvilRuntime {
         {
             let kb = self.model_expertise_kb();
             let kb_text = format!(
-                "# Operator Model Philosophy\n{}\n\n{}\n\n# Registered Model Profiles ({})\n{}",
+                "# Operator Model Philosophy\n{}\n\n{}\n\n# Empirical Model Proofs ({})\n{}\n\n# Registered Model Profiles ({})\n{}",
                 kb.operator_philosophy,
                 kb.playbook_markdown,
+                kb.proofs.len(),
+                serde_json::to_string_pretty(&kb.proofs).unwrap_or_else(|_| "[]".into()),
                 kb.models.len(),
                 serde_json::to_string_pretty(&kb.models).unwrap_or_else(|_| "[]".into())
             );

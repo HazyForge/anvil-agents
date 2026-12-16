@@ -830,8 +830,9 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
               <div className="quota-card" style={{ marginTop: 10 }}>
                 <div className="quota-card-header">
                   <strong>
-                    Model Expertise KB & Intelligence Guardrails (
+                    Model Expertise KB & Proof Gate (
                     {overview.model_expertise_kb.models.length} models ·{" "}
+                    {overview.model_expertise_kb.proofs?.length ?? 0} proofs ·{" "}
                     {overview.model_expertise_kb.recent_changes.length} swaps)
                   </strong>
                 </div>
@@ -839,6 +840,40 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                   <div style={{ opacity: 0.9, lineHeight: 1.45 }}>
                     {overview.model_expertise_kb.operator_philosophy}
                   </div>
+                  {(overview.model_expertise_kb.proofs?.length ?? 0) > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <div className="section-label">
+                        Empirical Model Proofs ({overview.model_expertise_kb.proofs?.length ?? 0})
+                      </div>
+                      {(overview.model_expertise_kb.proofs ?? []).slice(0, 10).map((pr) => (
+                        <div
+                          key={pr.id}
+                          style={{
+                            padding: "5px 8px",
+                            borderRadius: 6,
+                            border: pr.passed
+                              ? "1px solid rgba(16,185,129,0.4)"
+                              : "1px solid rgba(239,68,68,0.4)",
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                            <span>
+                              <strong style={{ color: pr.passed ? "#34d399" : "#f87171" }}>
+                                {pr.passed ? "PASS" : "FAIL"} {pr.score_percent}%
+                              </strong>{" "}
+                              <code>{pr.model_id}</code> → <code>{pr.target_role}</code>
+                            </span>
+                            <span style={{ fontSize: 11, opacity: 0.75 }}>
+                              {pr.proof_kind} · {pr.checks_passed}/{pr.checks_total} · {pr.latency_ms}ms
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 11, opacity: 0.78, marginTop: 2 }}>
+                            {pr.evidence_summary}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                     {overview.model_expertise_kb.slot_policies.map((sp) => (
                       <span key={sp.slot_key} className="pill-chip" title={sp.notes || sp.label}>
@@ -860,6 +895,7 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                           <code>{m.model_id}</code>
                           <span style={{ fontSize: 11, opacity: 0.75 }}>
                             {m.intelligence_tier} · {m.provider_pool}
+                            {m.verified_runs > 0 ? ` · ${m.verified_runs} verified` : ""}
                           </span>
                         </div>
                         {m.operational_tips && (
@@ -872,11 +908,12 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                   </div>
                   {overview.model_expertise_kb.recent_changes.length > 0 && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                      <div className="section-label">Recent Fleet Model Swaps</div>
+                      <div className="section-label">Recent Proof-Authorized Fleet Swaps</div>
                       {overview.model_expertise_kb.recent_changes.slice(0, 8).map((c) => (
                         <div key={c.id} style={{ fontSize: 11.5 }}>
                           <strong>[{c.target_kind}]</strong> <code>{c.target_id}</code>:{" "}
-                          <code>{c.previous_model ?? "default"}</code> → <code>{c.new_model}</code>{" "}
+                          <code>{c.previous_model ?? "default"}</code> → <code>{c.new_model}</code>
+                          {c.proof_id ? ` [proof:${c.proof_id}]` : ""}{" "}
                           <span style={{ opacity: 0.75 }}>— {c.rationale}</span>
                         </div>
                       ))}

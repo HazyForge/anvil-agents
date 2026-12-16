@@ -482,6 +482,158 @@ fn classify_model_override(model_override: Option<&str>) -> ProviderModelRoute {
     ProviderModelRoute::DefaultChain(Some(raw.to_string()))
 }
 
+/// Construct a **strict single-provider** [`DynamicModel`] with **ZERO silent fallback tiers**
+/// for empirical model verification (`prove_model_for_role`).
+///
+/// Unlike [`build_live_openai_model_with_override`] (which wraps a resilient fallback chain so
+/// production traffic never stalls), this builder fails immediately if the requested provider
+/// binary, OAuth file, or API key is missing or returns an error — preventing false proofs from
+/// silently succeeding on a fallback model!
+pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicModel, String)> {
+    let secrets_path = default_secrets_env_path();
+    let route = classify_model_override(Some(model_spec));
+    match route {
+        ProviderModelRoute::Pi(spec) => {
+            let m = PiCliModel::new(&spec)?;
+            Ok((DynamicModel::from_model(m), "google-ai-ultra-external".into()))
+        }
+        ProviderModelRoute::Agy(spec) => {
+            let lower = spec.to_ascii_lowercase();
+            let pool = if lower.contains("claude")
+                || lower.contains("opus")
+                || lower.contains("sonnet")
+                || lower.contains("gpt-")
+            {
+                "antigravity-3p"
+            } else {
+                "google-ai-ultra"
+            };
+            let m = AgyCliModel::new(&spec)?;
+            Ok((DynamicModel::from_model(m), pool.into()))
+        }
+        ProviderModelRoute::ClaudeCli(spec) => {
+            let m = ClaudeCliModel::new(&spec)?;
+            Ok((DynamicModel::from_model(m), "anthropic-claude".into()))
+        }
+        ProviderModelRoute::GeminiHttp(spec) => {
+            let api_key = read_setting("GEMINI_API_KEY", secrets_path.as_deref())
+                .or_else(|| read_setting("GOOGLE_API_KEY", secrets_path.as_deref()))
+                .ok_or_else(|| {
+                    CategorizerError::NotConfigured(
+                        "GEMINI_API_KEY not configured in ~/.config/anvil-agents/secrets.env or env".into(),
+                    )
+                })?;
+            let m = GeminiHttpModel::new(api_key, &spec)?;
+            Ok((DynamicModel::from_model(m), "google-gemini-api".into()))
+        }
+        ProviderModelRoute::AnthropicHttp(spec) => {
+            let api_key = read_setting("ANTHROPIC_API_KEY", secrets_path.as_deref()).ok_or_else(
+                || {
+                    CategorizerError::NotConfigured(
+                        "ANTHROPIC_API_KEY not configured in ~/.config/anvil-agents/secrets.env or env".into(),
+                    )
+                },
+            )?;
+            let m = AnthropicHttpModel::new(api_key, &spec)?;
+            Ok((DynamicModel::from_model(m), "anthropic-api".into()))
+        }
+        ProviderModelRoute::Codex(model_name) => {
+            let codex_auth_path = read_setting("CODEX_AUTH_FILE", secrets_path.as_deref())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .map(|h| PathBuf::from(h).join(".codex").join("auth.json"))
+                })
+                .filter(|p| p.is_file())
+                .ok_or_else(|| {
+                    CategorizerError::NotConfigured("Codex OAuth file (~/.codex/auth.json) missing".into())
+                })?;
+            let ep = read_setting("CODEX_RESPONSES_URL", secrets_path.as_deref());
+            let m = CachingOpenAiResponsesModel::from_oauth_file(
+                codex_auth_path,
+                model_name,
+                ep,
+                Some("anvil:probe:codex".into()),
+            )?;
+            Ok((DynamicModel::from_model(m), "openai-codex".into()))
+        }
+        ProviderModelRoute::OpenAiApiKey(model_name) => {
+            let api_key = read_setting("OPENAI_API_KEY", secrets_path.as_deref()).ok_or_else(|| {
+                CategorizerError::NotConfigured("OPENAI_API_KEY not configured".into())
+            })?;
+            let ep = read_setting("OPENAI_RESPONSES_URL", secrets_path.as_deref());
+            let m = CachingOpenAiResponsesModel::from_api_key(
+                api_key,
+                model_name,
+                ep,
+                Some("anvil:probe:openai".into()),
+            )?;
+            Ok((DynamicModel::from_model(m), "openai-api".into()))
+        }
+        ProviderModelRoute::Local(model_name) => {
+            let endpoint = read_setting("ANVIL_LOCAL_LLM_URL", secrets_path.as_deref())
+                .unwrap_or_else(|| DEFAULT_LOCAL_CHAT_COMPLETIONS_URL.to_string());
+            let resolved_model = if model_name.eq_ignore_ascii_case("ollama-auto") {
+                discover_local_ollama_model(&endpoint).ok_or_else(|| {
+                    CategorizerError::NotConfigured(
+                        "Local Ollama not reachable at 127.0.0.1:11434".into(),
+                    )
+                })?
+            } else {
+                model_name
+            };
+            let mut builder = OpenAiChatCompletionsModel::builder(endpoint, resolved_model)
+                .timeout(Duration::from_secs(60));
+            if let Some(key) = read_setting("ANVIL_LOCAL_LLM_API_KEY", secrets_path.as_deref()) {
+                builder = builder.api_key(key);
+            }
+            let m = builder.build()?;
+            Ok((DynamicModel::from_model(m), "local-llm".into()))
+        }
+        ProviderModelRoute::DefaultChain(Some(model_name)) => {
+            // Bare model name (e.g. `gpt-6.3-astra`) -> test Codex OAuth first if present, else OPENAI_API_KEY.
+            let codex_auth_path = read_setting("CODEX_AUTH_FILE", secrets_path.as_deref())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .map(|h| PathBuf::from(h).join(".codex").join("auth.json"))
+                })
+                .filter(|p| p.is_file());
+            if let Some(auth_path) = codex_auth_path {
+                let ep = read_setting("CODEX_RESPONSES_URL", secrets_path.as_deref());
+                let m = CachingOpenAiResponsesModel::from_oauth_file(
+                    auth_path,
+                    model_name,
+                    ep,
+                    Some("anvil:probe:codex".into()),
+                )?;
+                Ok((DynamicModel::from_model(m), "openai-codex".into()))
+            } else if let Some(api_key) = read_setting("OPENAI_API_KEY", secrets_path.as_deref()) {
+                let ep = read_setting("OPENAI_RESPONSES_URL", secrets_path.as_deref());
+                let m = CachingOpenAiResponsesModel::from_api_key(
+                    api_key,
+                    model_name,
+                    ep,
+                    Some("anvil:probe:openai".into()),
+                )?;
+                Ok((DynamicModel::from_model(m), "openai-api".into()))
+            } else {
+                Err(CategorizerError::NotConfigured(
+                    "No Codex OAuth or OPENAI_API_KEY configured for bare OpenAI model".into(),
+                ))
+            }
+        }
+        ProviderModelRoute::DefaultChain(None) => Err(CategorizerError::NotConfigured(
+            "model_spec must be non-empty".into(),
+        )),
+        ProviderModelRoute::SystemOneFallback => Err(CategorizerError::NotConfigured(
+            "System One models (decisions/* or jev/*) must be probed via try_route_burst_with_decisions on role 'categorizer'".into(),
+        )),
+    }
+}
+
 /// Build a resilient multi-provider [`FallbackModel`] with an optional explicit `model_override`.
 ///
 /// Supports ALL control-plane providers cleanly:

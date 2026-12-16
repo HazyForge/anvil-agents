@@ -1107,7 +1107,7 @@ pub enum QuotaStrategistTool {
     )]
     UpdateQuotaStrategy,
 
-    // Row 2 — Model Expertise Knowledge Base (2 cols)
+    // Row 2 — Model Expertise Knowledge Base & Empirical Verification (4 cols)
     #[tool(
         name = "read_model_expertise_kb",
         label = "rdKB",
@@ -1116,7 +1116,7 @@ pub enum QuotaStrategistTool {
         row = 2,
         col = 0,
         mutates_stack = false,
-        desc = "Read Quota Strategist's durable Model Expertise Knowledge Base: operator intelligence philosophy, living operational playbook, per-model strengths/caching/quota profiles, slot intelligence-floor policies, and recent fleet model changes."
+        desc = "Read Quota Strategist's durable Model Expertise Knowledge Base: operator intelligence philosophy, living operational playbook, per-model strengths/caching/quota profiles, slot intelligence-floor policies, empirical proofs, and recent fleet model changes."
     )]
     ReadModelExpertiseKb,
     #[tool(
@@ -1130,6 +1130,28 @@ pub enum QuotaStrategistTool {
         desc = "Persist newly learned empirical model/provider operational knowledge into the Model Expertise Knowledge Base (upsert model profile entries, update living playbook notes, or refine slot notes)."
     )]
     UpdateModelExpertiseKb,
+    #[tool(
+        name = "prove_model_for_role",
+        label = "prov",
+        group = Testing,
+        target = RuntimeConfig,
+        row = 2,
+        col = 2,
+        mutates_stack = false,
+        desc = "Run a real, direct single-provider empirical probe (ZERO silent fallback) testing a candidate model on a specific role (tool calling, strict JSON schema, Decisions/Jev System One routing, prose constraints, or coding-builder reasoning — optionally side-by-side against the incumbent) and record a durable ModelProofRecordDto required before promoting the model."
+    )]
+    ProveModelForRole,
+    #[tool(
+        name = "harvest_production_model_proofs",
+        label = "evid",
+        group = Inspect,
+        target = RuntimeConfig,
+        row = 2,
+        col = 3,
+        mutates_stack = false,
+        desc = "Analyze recent real execution spans in daemon.db per (model, role) to compute observed completion rate, latency, and cache hit rate, recording verified production_telemetry proofs for reliable models (>=3 completed runs, >=85% success rate)."
+    )]
+    HarvestProductionModelProofs,
 
     // Row 3 — Fleet-Wide Model Control & Operator Escalation (4 cols)
     #[tool(
@@ -1527,18 +1549,18 @@ mod tests {
     }
 
     #[test]
-    fn quota_strategist_catalog_has_thirteen_real_tools_and_valid_slots() {
+    fn quota_strategist_catalog_has_fifteen_real_tools_and_valid_slots() {
         assert_eq!(
             QuotaStrategistTool::ALL.len(),
             QuotaStrategistTool::CATALOG.len()
         );
-        assert_eq!(QuotaStrategistTool::ALL.len(), 13);
+        assert_eq!(QuotaStrategistTool::ALL.len(), 15);
         assert_catalog_well_formed(QuotaStrategistTool::CATALOG);
         assert_eq!(
             HarnessFactoryId::parse("quota_strategist"),
             Some(HarnessFactoryId::QuotaStrategist)
         );
-        assert_eq!(HarnessFactoryId::QuotaStrategist.catalog().len(), 13);
+        assert_eq!(HarnessFactoryId::QuotaStrategist.catalog().len(), 15);
         for tool in QuotaStrategistTool::ALL {
             assert_eq!(tool.kind(), CapabilityKind::Tool);
             assert_eq!(QuotaStrategistTool::from_name(tool.name()), Some(*tool));
@@ -1553,6 +1575,8 @@ mod tests {
         assert!(!QuotaStrategistTool::InspectQuotaPacing.mutates_stack());
         assert!(!QuotaStrategistTool::InspectFleetModels.mutates_stack());
         assert!(!QuotaStrategistTool::ReadModelExpertiseKb.mutates_stack());
+        assert!(!QuotaStrategistTool::ProveModelForRole.mutates_stack());
+        assert!(!QuotaStrategistTool::HarvestProductionModelProofs.mutates_stack());
     }
 
     #[test]
