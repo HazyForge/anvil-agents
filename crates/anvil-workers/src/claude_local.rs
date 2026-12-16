@@ -35,6 +35,13 @@ use crate::workspace::{
 
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
 const DEFAULT_CLAUDE_PERMISSION_MODE: &str = "auto";
+/// Non-plan permission mode for headless read-only runs (Human Trier QA, ephemeral specialists,
+/// side consultations, and read-only builder leases): executes `--allowedTools` without prompting
+/// or entering plan mode and auto-denies every other or `--disallowedTools` tool.
+const CLAUDE_READ_ONLY_PERMISSION_MODE: &str = "dontAsk";
+/// File-mutation tools ALWAYS denied on read-only Human Trier, specialist, and side-consult runs.
+const CLAUDE_READ_ONLY_DISALLOWED_EDIT_TOOLS: &[&str] =
+    &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
 #[derive(Debug, Clone)]
 struct PendingClaudeQuestion {
@@ -112,8 +119,8 @@ fn claude_user_turn_json(content: &str) -> Value {
 ///   100% verbatim `RawHarnessEmit` records.
 /// - Emulates follow-up queuing inside Layer 2 (`ManagedRuntimeState::queued_follow_ups`), draining
 ///   queued follow-ups automatically on `result` before emitting `AgentSettled`.
-/// - Uses ephemeral read-only `claude -p --permission-mode plan --tools Read,Grep,Glob` for side
-///   consultations without disturbing the running managed thread.
+/// - Uses ephemeral read-only `claude -p --permission-mode dontAsk --tools Read,Grep,Glob` for
+///   side consultations without disturbing the running managed thread.
 pub struct ClaudeLocalAdapter {
     worker_id: WorkerId,
     claude_binary: PathBuf,
@@ -207,7 +214,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             supports_mid_turn_steer: true,
             native_plan_stream: true,
             side_thread_strategy:
-                "claude -p --output-format stream-json --permission-mode plan --tools Read,Grep,Glob --no-session-persistence"
+                "claude -p --output-format stream-json --permission-mode dontAsk --tools Read,Grep,Glob --no-session-persistence"
                     .to_string(),
             default_model: DEFAULT_CLAUDE_MODEL.to_string(),
             persist_external_sessions: None,
@@ -279,44 +286,34 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         if !ws_path.is_dir() {
             return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
         }
-        let (claude_base_model, claude_effort) = normalize_claude_model_and_effort(model);
+        let args = build_claude_side_consult_args(model);
         let mut cmd = Command::new(&self.claude_binary);
-        cmd.arg("-p")
-            .arg("--output-format")
-            .arg("stream-json")
-            .arg("--verbose")
-            .arg("--model")
-            .arg(&claude_base_model);
-        if let Some(ref effort) = claude_effort {
-            cmd.arg("--effort").arg(effort);
-        }
-        cmd.arg("--permission-mode")
-            .arg("plan")
-            .arg("--tools")
-            .arg("Read,Grep,Glob")
-            .arg("--safe-mode")
-            .arg("--setting-sources")
-            .arg("")
-            .arg("--strict-mcp-config")
-            .arg("--mcp-config")
-            .arg(r#"{"mcpServers":{}}"#)
-            .arg("--disable-slash-commands")
-            .arg("--no-session-persistence")
-            .arg(question)
+        // Pipe the prompt via stdin rather than passing a positional arg after variadic
+        // `--disallowedTools` / `--allowedTools` (which otherwise swallows the prompt).
+        cmd.args(&args)
             .current_dir(&ws_path)
             .env_remove("CLAUDECODE")
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         anvil_cli_runtime::configure_process_group(&mut cmd);
 
-        let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+        let mut child = cmd.spawn().map_err(|e| {
+            WorkerError::Process(format!("failed to spawn claude side consultation: {e}"))
+        })?;
+        let _pgid_guard = crate::agy_local::ProcessGroupKillGuard::new(child.id());
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(question.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
             .await
             .map_err(|_| {
                 WorkerError::Process("claude read-only side consultation timed out after 60s".into())
             })?
             .map_err(|e| {
-                WorkerError::Process(format!("failed to spawn claude side consultation: {e}"))
+                WorkerError::Process(format!("failed to await claude side consultation: {e}"))
             })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -349,54 +346,9 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         } else {
             None
         };
-        let mut tools = vec!["Read", "Grep", "Glob"];
-        if spec.allow_web_research {
-            tools.push("WebSearch");
-            tools.push("WebFetch");
-        }
+        let args = build_claude_ephemeral_specialist_args(spec, browseros_mcp.as_ref());
         let mut cmd = Command::new(&self.claude_binary);
-        cmd.arg("-p")
-            .arg("--output-format")
-            .arg("stream-json")
-            .arg("--verbose")
-            .arg("--model")
-            .arg(&claude_base_model);
-        if let Some(ref effort) = claude_effort {
-            cmd.arg("--effort").arg(effort);
-        }
-        cmd.arg("--permission-mode")
-            .arg("plan")
-            .arg("--tools")
-            .arg(tools.join(","))
-            .arg("--setting-sources")
-            .arg("")
-            .arg("--disable-slash-commands")
-            .arg("--no-session-persistence")
-            .arg("--strict-mcp-config");
-        if let Some(ref ep) = browseros_mcp {
-            let mut allowed_list: Vec<String> = tools.iter().map(|t| (*t).to_string()).collect();
-            allowed_list.push("mcp__browseros-neo__*".to_string());
-            let mut disallowed_list = vec![
-                "Edit".to_string(),
-                "Write".to_string(),
-                "Bash".to_string(),
-            ];
-            for tool in crate::browseros::BROWSEROS_RESEARCH_DISALLOWED_TOOLS {
-                disallowed_list.push(format!("mcp__browseros-neo__{tool}"));
-            }
-            cmd.arg("--mcp-config")
-                .arg(ep.to_claude_mcp_config_json())
-                .arg("--allowedTools")
-                .arg(allowed_list.join(","))
-                .arg("--disallowedTools")
-                .arg(disallowed_list.join(","));
-        } else {
-            cmd.arg("--safe-mode")
-                .arg("--mcp-config")
-                .arg(r#"{"mcpServers":{}}"#)
-                .arg("--disallowedTools")
-                .arg("Edit,Write,Bash");
-        }
+        cmd.args(&args);
         // Pipe prompt via stdin rather than passing it as a positional arg after variadic
         // `--disallowedTools` (which otherwise swallows the prompt and exits with code 1) and run
         // inside an isolated process group (`process_group(0)`) so temporary dev servers or MCP
@@ -692,7 +644,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         };
 
         let effective_permission_mode = if desired_scope.access.is_read_only() {
-            "plan".to_string()
+            CLAUDE_READ_ONLY_PERMISSION_MODE.to_string()
         } else {
             self.permission_mode.clone()
         };
@@ -723,8 +675,12 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             None
         };
         let mut effective_disallowed = desired_scope.disallowed_tools.clone();
-        if browseros_mcp.is_some() {
-            for blocked in ["Edit", "Write", "Bash"] {
+        if desired_scope.access.is_read_only() {
+            for blocked in CLAUDE_READ_ONLY_DISALLOWED_EDIT_TOOLS
+                .iter()
+                .copied()
+                .chain(std::iter::once("Bash"))
+            {
                 if !effective_disallowed
                     .iter()
                     .any(|d| d.eq_ignore_ascii_case(blocked))
@@ -732,13 +688,15 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                     effective_disallowed.push(blocked.to_string());
                 }
             }
-            for tool in crate::browseros::BROWSEROS_RESEARCH_DISALLOWED_TOOLS {
-                let full = format!("mcp__browseros-neo__{tool}");
-                if !effective_disallowed
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(&full))
-                {
-                    effective_disallowed.push(full);
+            if browseros_mcp.is_some() {
+                for tool in crate::browseros::BROWSEROS_RESEARCH_DISALLOWED_TOOLS {
+                    let full = format!("mcp__browseros-neo__{tool}");
+                    if !effective_disallowed
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(&full))
+                    {
+                        effective_disallowed.push(full);
+                    }
                 }
             }
         }
@@ -771,9 +729,11 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         }
         if desired_scope.access.is_read_only() {
             cmd.arg("--tools").arg(enforced_allowed_tools.join(","));
+            let mut allowed_with_mcp = enforced_allowed_tools.clone();
             if browseros_mcp.is_some() {
-                let mut allowed_with_mcp = enforced_allowed_tools.clone();
                 allowed_with_mcp.push("mcp__browseros-neo__*".to_string());
+            }
+            if !allowed_with_mcp.is_empty() {
                 cmd.arg("--allowedTools").arg(allowed_with_mcp.join(","));
             }
         } else if !enforced_allowed_tools.is_empty() {
@@ -835,7 +795,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             },
             permission_mode: effective_permission_mode,
             enforced_allowed_tools,
-            enforced_disallowed_tools: desired_scope.disallowed_tools.clone(),
+            enforced_disallowed_tools: effective_disallowed,
             enforced_context_policy: desired_scope.context_policy,
             enforced_owned_paths: desired_scope.owned_paths.clone(),
             enforced_by_worker_id: self.worker_id.to_string(),
@@ -1354,11 +1314,139 @@ async fn format_turn_with_contract_delta(
     format!("[ANVIL STACK CONTRACT UPDATE]\n{latest}\n---\n{message}")
 }
 
+fn build_claude_side_consult_args(model: &str) -> Vec<String> {
+    let (claude_base_model, claude_effort) = normalize_claude_model_and_effort(model);
+    let mut disallowed: Vec<String> = CLAUDE_READ_ONLY_DISALLOWED_EDIT_TOOLS
+        .iter()
+        .map(|t| (*t).to_string())
+        .collect();
+    disallowed.push("Bash".to_string());
+
+    let mut args = vec![
+        "-p".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+        "--model".to_string(),
+        claude_base_model,
+    ];
+    if let Some(effort) = claude_effort {
+        args.push("--effort".to_string());
+        args.push(effort);
+    }
+    args.extend([
+        "--permission-mode".to_string(),
+        CLAUDE_READ_ONLY_PERMISSION_MODE.to_string(),
+        "--tools".to_string(),
+        "Read,Grep,Glob".to_string(),
+        "--allowedTools".to_string(),
+        "Read,Grep,Glob".to_string(),
+        "--disallowedTools".to_string(),
+        disallowed.join(","),
+        "--safe-mode".to_string(),
+        "--setting-sources".to_string(),
+        String::new(),
+        "--strict-mcp-config".to_string(),
+        "--mcp-config".to_string(),
+        r#"{"mcpServers":{}}"#.to_string(),
+        "--disable-slash-commands".to_string(),
+        "--no-session-persistence".to_string(),
+    ]);
+    args
+}
+
+fn build_claude_ephemeral_specialist_args(
+    spec: &crate::types::EphemeralHarnessRunSpec,
+    browseros_mcp: Option<&crate::browseros::LocalBrowserOsEndpoint>,
+) -> Vec<String> {
+    let (claude_base_model, claude_effort) = normalize_claude_model_and_effort(&spec.model);
+    let mut tools = vec!["Read", "Grep", "Glob"];
+    if spec.allow_web_research {
+        tools.push("WebSearch");
+        tools.push("WebFetch");
+    }
+    if spec.allow_browseros {
+        tools.push("Bash");
+    }
+
+    let mut allowed_list: Vec<String> = tools.iter().map(|t| (*t).to_string()).collect();
+    let mut disallowed_list: Vec<String> = CLAUDE_READ_ONLY_DISALLOWED_EDIT_TOOLS
+        .iter()
+        .map(|t| (*t).to_string())
+        .collect();
+    if !spec.allow_browseros {
+        disallowed_list.push("Bash".to_string());
+    }
+    if browseros_mcp.is_some() {
+        allowed_list.push("mcp__browseros-neo__*".to_string());
+        for tool in crate::browseros::BROWSEROS_RESEARCH_DISALLOWED_TOOLS {
+            disallowed_list.push(format!("mcp__browseros-neo__{tool}"));
+        }
+    }
+
+    let mut args = vec![
+        "-p".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+        "--model".to_string(),
+        claude_base_model,
+    ];
+    if let Some(effort) = claude_effort {
+        args.push("--effort".to_string());
+        args.push(effort);
+    }
+    args.extend([
+        "--permission-mode".to_string(),
+        CLAUDE_READ_ONLY_PERMISSION_MODE.to_string(),
+        "--tools".to_string(),
+        tools.join(","),
+        "--setting-sources".to_string(),
+        String::new(),
+        "--disable-slash-commands".to_string(),
+        "--no-session-persistence".to_string(),
+        "--strict-mcp-config".to_string(),
+    ]);
+    if let Some(ep) = browseros_mcp {
+        args.extend([
+            "--mcp-config".to_string(),
+            ep.to_claude_mcp_config_json(),
+        ]);
+    } else {
+        if !spec.allow_browseros {
+            args.push("--safe-mode".to_string());
+        }
+        args.extend([
+            "--mcp-config".to_string(),
+            r#"{"mcpServers":{}}"#.to_string(),
+        ]);
+    }
+    args.extend([
+        "--allowedTools".to_string(),
+        allowed_list.join(","),
+        "--disallowedTools".to_string(),
+        disallowed_list.join(","),
+    ]);
+    args
+}
+
 fn is_claude_read_only_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name.trim().to_ascii_lowercase().as_str(),
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
         "read" | "grep" | "glob" | "ls" | "find" | "webfetch" | "websearch"
-    )
+    ) {
+        return true;
+    }
+    if let Some(rest) = lower
+        .strip_prefix("mcp__browseros-neo__")
+        .or_else(|| lower.strip_prefix("mcp__browseros_neo__"))
+    {
+        return !crate::browseros::BROWSEROS_RESEARCH_DISALLOWED_TOOLS
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(rest));
+    }
+    false
 }
 
 fn validate_claude_launch_scope(scope: &BuilderLaunchScope) -> Result<()> {
@@ -2530,4 +2618,211 @@ fn extract_tool_result_text(content: Option<&Value>) -> String {
         }
     }
     truncate_line(&c.to_string(), 160)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browseros::LocalBrowserOsEndpoint;
+    use crate::types::EphemeralHarnessRunSpec;
+
+    fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|idx| args.get(idx + 1))
+            .map(String::as_str)
+    }
+
+    fn split_csv(val: &str) -> Vec<&str> {
+        val.split(',').filter(|s| !s.is_empty()).collect()
+    }
+
+    #[test]
+    fn claude_ephemeral_human_trier_uses_non_plan_mode_with_bash_and_browseros_mcp_while_denying_edits()
+    {
+        let prompt = "Run live black-box QA against http://127.0.0.1:4177";
+        let spec = EphemeralHarnessRunSpec {
+            model: "claude-sonnet-5-5:high".to_string(),
+            prompt: prompt.to_string(),
+            allow_web_research: false,
+            allow_browseros: true,
+            timeout_secs: 300,
+        };
+        let ep = LocalBrowserOsEndpoint::WslStdioBridge {
+            node_exe: "/mnt/c/nvm4w/nodejs/node.exe".to_string(),
+            bridge_path: "/home/tester/.local/share/browseros-neo-mcp/windows-bridge.cjs"
+                .to_string(),
+        };
+
+        let args = build_claude_ephemeral_specialist_args(&spec, Some(&ep));
+
+        assert_eq!(flag_value(&args, "--permission-mode"), Some("dontAsk"));
+        assert!(
+            !args.iter().any(|a| a == "plan"),
+            "Human Trier must not launch in Claude plan mode: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--safe-mode"),
+            "Human Trier with BrowserOS/Bash must omit --safe-mode: {args:?}"
+        );
+
+        let tools = split_csv(flag_value(&args, "--tools").expect("--tools missing"));
+        for required in ["Read", "Grep", "Glob", "Bash"] {
+            assert!(tools.contains(&required), "--tools missing `{required}`: {tools:?}");
+        }
+
+        let allowed = split_csv(
+            flag_value(&args, "--allowedTools").expect("--allowedTools missing"),
+        );
+        for required in ["Read", "Grep", "Glob", "Bash", "mcp__browseros-neo__*"] {
+            assert!(
+                allowed.contains(&required),
+                "--allowedTools missing `{required}`: {allowed:?}"
+            );
+        }
+
+        let disallowed = split_csv(
+            flag_value(&args, "--disallowedTools").expect("--disallowedTools missing"),
+        );
+        for blocked in [
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+            "mcp__browseros-neo__credentials",
+            "mcp__browseros-neo__payment_cards",
+            "mcp__browseros-neo__upload",
+            "mcp__browseros-neo__run",
+            "mcp__browseros-neo__evaluate_in_page",
+        ] {
+            assert!(
+                disallowed.contains(&blocked),
+                "--disallowedTools missing `{blocked}`: {disallowed:?}"
+            );
+        }
+        assert!(
+            !disallowed.contains(&"Bash"),
+            "Human Trier must not disallow Bash: {disallowed:?}"
+        );
+
+        let mcp_cfg = flag_value(&args, "--mcp-config").expect("--mcp-config missing");
+        assert!(mcp_cfg.contains("browseros-neo"));
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+
+        // Prompt must NEVER appear as a positional arg where variadic `--disallowedTools` can swallow it.
+        assert!(
+            !args.iter().any(|a| a == prompt),
+            "prompt must be piped via stdin, never passed as positional argv: {args:?}"
+        );
+    }
+
+    #[test]
+    fn claude_ephemeral_human_trier_without_browseros_bridge_keeps_bash_and_denies_edits() {
+        let spec = EphemeralHarnessRunSpec {
+            model: "claude-sonnet-5-5".to_string(),
+            prompt: "Verify local health and report BrowserOS bridge status".to_string(),
+            allow_web_research: false,
+            allow_browseros: true,
+            timeout_secs: 180,
+        };
+
+        let args = build_claude_ephemeral_specialist_args(&spec, None);
+        assert_eq!(flag_value(&args, "--permission-mode"), Some("dontAsk"));
+        assert!(!args.iter().any(|a| a == "--safe-mode"));
+
+        let allowed = split_csv(flag_value(&args, "--allowedTools").unwrap());
+        assert!(allowed.contains(&"Bash"));
+        assert!(!allowed.contains(&"mcp__browseros-neo__*"));
+
+        let disallowed = split_csv(flag_value(&args, "--disallowedTools").unwrap());
+        for blocked in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            assert!(disallowed.contains(&blocked));
+        }
+        assert!(!disallowed.contains(&"Bash"));
+    }
+
+    #[test]
+    fn claude_ephemeral_plain_read_only_specialist_uses_non_plan_mode_and_blocks_bash_and_edits() {
+        let prompt = "Audit read-only files without running shell commands";
+        let spec = EphemeralHarnessRunSpec {
+            model: "claude-haiku-5-5:low".to_string(),
+            prompt: prompt.to_string(),
+            allow_web_research: true,
+            allow_browseros: false,
+            timeout_secs: 180,
+        };
+
+        let args = build_claude_ephemeral_specialist_args(&spec, None);
+        assert_eq!(flag_value(&args, "--permission-mode"), Some("dontAsk"));
+        assert!(!args.iter().any(|a| a == "plan"));
+        assert!(args.iter().any(|a| a == "--safe-mode"));
+
+        let tools = split_csv(flag_value(&args, "--tools").unwrap());
+        assert_eq!(tools, vec!["Read", "Grep", "Glob", "WebSearch", "WebFetch"]);
+
+        let allowed = split_csv(flag_value(&args, "--allowedTools").unwrap());
+        assert_eq!(allowed, vec!["Read", "Grep", "Glob", "WebSearch", "WebFetch"]);
+
+        let disallowed = split_csv(flag_value(&args, "--disallowedTools").unwrap());
+        for blocked in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"] {
+            assert!(disallowed.contains(&blocked));
+        }
+        assert!(!args.iter().any(|a| a == prompt));
+    }
+
+    #[test]
+    fn claude_side_consult_uses_non_plan_mode_denies_edits_and_bash_and_omits_positional_prompt() {
+        let args = build_claude_side_consult_args("opus 5.5:medium");
+
+        assert_eq!(flag_value(&args, "--permission-mode"), Some("dontAsk"));
+        assert!(!args.iter().any(|a| a == "plan"));
+        assert_eq!(flag_value(&args, "--effort"), Some("medium"));
+        assert_eq!(flag_value(&args, "--tools"), Some("Read,Grep,Glob"));
+        assert_eq!(flag_value(&args, "--allowedTools"), Some("Read,Grep,Glob"));
+
+        let disallowed = split_csv(flag_value(&args, "--disallowedTools").unwrap());
+        for blocked in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"] {
+            assert!(disallowed.contains(&blocked));
+        }
+        // `--disallowedTools` is immediately followed by the next `--flag`, never a positional prompt.
+        let dis_idx = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        assert!(
+            args.get(dis_idx + 2).is_some_and(|next| next.starts_with("--")),
+            "next token after `--disallowedTools <value>` must be a flag, not a positional prompt: {args:?}"
+        );
+    }
+
+    #[test]
+    fn claude_read_only_tool_filter_allows_safe_browseros_and_blocks_script_exec_and_edits() {
+        for allowed in [
+            "Read",
+            "Grep",
+            "Glob",
+            "WebSearch",
+            "WebFetch",
+            "mcp__browseros-neo__tabs",
+            "mcp__browseros-neo__navigate",
+            "mcp__browseros-neo__snapshot",
+            "mcp__browseros-neo__screenshot",
+            "mcp__browseros-neo__act",
+            "mcp__browseros-neo__read",
+            "mcp__browseros-neo__wait",
+        ] {
+            assert!(is_claude_read_only_tool(allowed), "expected `{allowed}` allowed");
+        }
+        for blocked in [
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+            "Bash",
+            "mcp__browseros-neo__credentials",
+            "mcp__browseros-neo__payment_cards",
+            "mcp__browseros-neo__upload",
+            "mcp__browseros-neo__run",
+            "mcp__browseros-neo__evaluate_in_page",
+        ] {
+            assert!(!is_claude_read_only_tool(blocked), "expected `{blocked}` blocked");
+        }
+    }
 }

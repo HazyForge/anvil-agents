@@ -446,7 +446,13 @@ for raw in sys.stdin:
     assert!(argv_lines[0].contains(&"claude-opus-5-5".to_string()));
     assert!(argv_lines[0].contains(&"--append-system-prompt".to_string()));
     assert!(argv_lines[1].contains(&"--permission-mode".to_string()));
-    assert!(argv_lines[1].contains(&"plan".to_string()));
+    assert!(argv_lines[1].contains(&"dontAsk".to_string()));
+    assert!(!argv_lines[1].contains(&"plan".to_string()));
+    assert!(argv_lines[1].contains(&"--disallowedTools".to_string()));
+    assert!(
+        !argv_lines[1].contains(&"What layout does Hero use?".to_string()),
+        "side consultation prompt must be piped over stdin, not passed as positional argv"
+    );
     assert!(argv_lines[1].contains(&"--no-session-persistence".to_string()));
 
     adapter.shutdown_project(&pid).await.unwrap();
@@ -694,6 +700,22 @@ for raw in sys.stdin:
     assert_eq!(argv[effort_idx + 1], "low");
     let model_idx = argv.iter().position(|a| a == "--model").expect("--model passed");
     assert_eq!(argv[model_idx + 1], "claude-haiku-5-5");
+    let perm_idx = argv
+        .iter()
+        .position(|a| a == "--permission-mode")
+        .expect("--permission-mode passed");
+    assert_eq!(argv[perm_idx + 1], "dontAsk");
+    let dis_idx = argv
+        .iter()
+        .position(|a| a == "--disallowedTools")
+        .expect("--disallowedTools passed");
+    for blocked in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"] {
+        assert!(
+            argv[dis_idx + 1].split(',').any(|t| t == blocked),
+            "read-only managed Claude lease must disallow `{blocked}`: {}",
+            argv[dis_idx + 1]
+        );
+    }
 
     adapter.shutdown_project(&pid).await.unwrap();
 
@@ -720,5 +742,134 @@ for raw in sys.stdin:
     );
 
     adapter.shutdown_project(&pid).await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn claude_side_consult_and_ephemeral_trier_pipe_prompt_over_stdin_without_plan_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-claude-stdin-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ws = tmp.join("ws");
+    let contracts = tmp.join("contracts");
+    let capture_log = tmp.join("capture.jsonl");
+    let mock_bin = tmp.join("mock-claude-stdin.py");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+capture_path = {capture_path:?}
+stdin_text = sys.stdin.read()
+with open(capture_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"argv": sys.argv[1:], "stdin": stdin_text}}) + "\n")
+
+print(json.dumps({{
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "session_id": "stdin-ok-1",
+    "result": "stdin_len=" + str(len(stdin_text))
+}}), flush=True)
+"#,
+        capture_path = capture_log.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = ClaudeLocalAdapter::new(contracts).with_claude_binary(&mock_bin);
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    let side_prompt = "Check header layout without editing files";
+    let side_out = adapter
+        .consult_side_thread(&binding, "claude-sonnet-5-5", side_prompt)
+        .await
+        .expect("side consult ok");
+    assert_eq!(side_out, format!("stdin_len={}", side_prompt.len()));
+
+    let trier_prompt = "Drive Studio UI via BrowserOS neo and check logs via Bash";
+    let trier_out = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "claude-sonnet-5-5".to_string(),
+                prompt: trier_prompt.to_string(),
+                allow_web_research: false,
+                allow_browseros: true,
+                timeout_secs: 60,
+            },
+        )
+        .await
+        .expect("ephemeral trier ok");
+    assert_eq!(
+        trier_out.final_text,
+        format!("stdin_len={}", trier_prompt.len())
+    );
+
+    let captures: Vec<serde_json::Value> = std::fs::read_to_string(&capture_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(captures.len(), 2);
+
+    // 1. Side consultation: stdin carries prompt, argv uses dontAsk, Bash & edits disallowed.
+    assert_eq!(captures[0]["stdin"], side_prompt);
+    let side_argv: Vec<&str> = captures[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(!side_argv.contains(&side_prompt));
+    assert!(!side_argv.contains(&"plan"));
+    let side_perm = side_argv
+        .iter()
+        .position(|a| *a == "--permission-mode")
+        .unwrap();
+    assert_eq!(side_argv[side_perm + 1], "dontAsk");
+
+    // 2. Human Trier ephemeral run: stdin carries prompt, argv uses dontAsk, Bash allowed, edits disallowed.
+    assert_eq!(captures[1]["stdin"], trier_prompt);
+    let trier_argv: Vec<&str> = captures[1]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(!trier_argv.contains(&trier_prompt));
+    assert!(!trier_argv.contains(&"plan"));
+    let trier_perm = trier_argv
+        .iter()
+        .position(|a| *a == "--permission-mode")
+        .unwrap();
+    assert_eq!(trier_argv[trier_perm + 1], "dontAsk");
+    let trier_allowed = trier_argv
+        .iter()
+        .position(|a| *a == "--allowedTools")
+        .unwrap();
+    assert!(trier_argv[trier_allowed + 1].split(',').any(|t| t == "Bash"));
+    let trier_disallowed = trier_argv
+        .iter()
+        .position(|a| *a == "--disallowedTools")
+        .unwrap();
+    for blocked in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+        assert!(
+            trier_argv[trier_disallowed + 1]
+                .split(',')
+                .any(|t| t == blocked)
+        );
+    }
+    assert!(
+        !trier_argv[trier_disallowed + 1]
+            .split(',')
+            .any(|t| t == "Bash")
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

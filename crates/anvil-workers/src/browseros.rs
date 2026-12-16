@@ -10,9 +10,15 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-/// Sensitive BrowserOS neo tools ALWAYS excluded from automated research agents & read-only leases.
-pub const BROWSEROS_RESEARCH_DISALLOWED_TOOLS: &[&str] =
-    &["credentials", "payment_cards", "upload"];
+/// Sensitive & script-executing BrowserOS neo tools ALWAYS excluded from automated research
+/// agents & read-only leases (`credentials`, `payment_cards`, `upload`, `run`, `evaluate_in_page`).
+pub const BROWSEROS_RESEARCH_DISALLOWED_TOOLS: &[&str] = &[
+    "credentials",
+    "payment_cards",
+    "upload",
+    "run",
+    "evaluate_in_page",
+];
 
 /// Safe BrowserOS neo tools exposed to read-only Agent Hall research specialists.
 pub const BROWSEROS_RESEARCH_ALLOWED_TOOLS: &[&str] = &[
@@ -28,8 +34,6 @@ pub const BROWSEROS_RESEARCH_ALLOWED_TOOLS: &[&str] = &[
     "grep",
     "screenshot",
     "wait",
-    "run",
-    "evaluate_in_page",
     "windows",
 ];
 
@@ -98,6 +102,10 @@ impl LocalBrowserOsEndpoint {
                 out.push_str(&format!("args = [{}]\n", toml_basic_string(&win_arg)));
             }
         }
+        // Staged CODEX_HOME runs non-interactively with `approval_policy = "never"`; without a
+        // per-server `default_tools_approval_mode`, Codex rejects every MCP call as requiring
+        // approval. Pre-approve vetted non-disabled BrowserOS tools while keeping `--sandbox read-only`.
+        out.push_str("default_tools_approval_mode = \"approve\"\n");
         if restrict_sensitive_tools {
             let list: Vec<String> = BROWSEROS_RESEARCH_DISALLOWED_TOOLS
                 .iter()
@@ -221,7 +229,32 @@ mod tests {
 
         let codex_toml = ep.to_codex_config_toml_section(true);
         assert!(codex_toml.contains("[mcp_servers.browseros-neo]"));
-        assert!(codex_toml.contains("disabled_tools = [\"credentials\", \"payment_cards\", \"upload\"]"));
+        assert!(codex_toml.contains("default_tools_approval_mode = \"approve\""));
+        assert!(codex_toml.contains(
+            "disabled_tools = [\"credentials\", \"payment_cards\", \"upload\", \"run\", \"evaluate_in_page\"]"
+        ));
+
+        let codex_http_toml = LocalBrowserOsEndpoint::Http("http://127.0.0.1:9222/mcp".to_string())
+            .to_codex_config_toml_section(true);
+        assert!(codex_http_toml.contains("url = \"http://127.0.0.1:9222/mcp\""));
+        assert!(codex_http_toml.contains("default_tools_approval_mode = \"approve\""));
+        assert!(codex_http_toml.contains(
+            "disabled_tools = [\"credentials\", \"payment_cards\", \"upload\", \"run\", \"evaluate_in_page\"]"
+        ));
+
+        // Disallowed tools must never overlap the safe QA allowlist.
+        for blocked in BROWSEROS_RESEARCH_DISALLOWED_TOOLS {
+            assert!(
+                !BROWSEROS_RESEARCH_ALLOWED_TOOLS.contains(blocked),
+                "disallowed BrowserOS tool `{blocked}` must not appear in BROWSEROS_RESEARCH_ALLOWED_TOOLS"
+            );
+        }
+        for qa_tool in ["tabs", "navigate", "snapshot", "screenshot", "act", "read", "wait"] {
+            assert!(
+                BROWSEROS_RESEARCH_ALLOWED_TOOLS.contains(&qa_tool),
+                "QA BrowserOS tool `{qa_tool}` must remain allowed"
+            );
+        }
 
         let pi_json: Value =
             serde_json::from_str(&ep.to_pi_mcp_json(true)).expect("valid pi mcp json");
@@ -229,17 +262,12 @@ mod tests {
             pi_json["mcpServers"]["browseros-neo"]["exposure"],
             json!("direct")
         );
-        assert_eq!(
-            pi_json["mcpServers"]["browseros-neo"]["toolExposure"]["credentials"],
-            json!("hidden")
-        );
-        assert_eq!(
-            pi_json["mcpServers"]["browseros-neo"]["toolExposure"]["payment_cards"],
-            json!("hidden")
-        );
-        assert_eq!(
-            pi_json["mcpServers"]["browseros-neo"]["toolExposure"]["upload"],
-            json!("hidden")
-        );
+        for blocked in ["credentials", "payment_cards", "upload", "run", "evaluate_in_page"] {
+            assert_eq!(
+                pi_json["mcpServers"]["browseros-neo"]["toolExposure"][blocked],
+                json!("hidden"),
+                "Pi browseros config must hide `{blocked}`"
+            );
+        }
     }
 }
