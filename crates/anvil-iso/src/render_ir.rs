@@ -158,6 +158,22 @@ pub enum RenderPrimitive {
         color: String,
         dashed: bool,
         animated: bool,
+        /// Source draggable node ID (`"global"`, `"project:0"`, `"scheduler"`, `"agent_hall"`,
+        /// `"cluster_mesh"`, `"fs:<proj>@<node>"`, etc.) for hover-triggered line reveal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_node_id: Option<String>,
+        /// Destination draggable node ID for hover-triggered line reveal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_node_id: Option<String>,
+        /// Optional sub-entity focus ID (e.g. a specialist profile ID, schedule task ID, or
+        /// cluster node bay index) so hovering one bay/card reveals only its own lines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_id: Option<String>,
+        /// Visibility tier: `"always"` (bare-minimum local structural lines), `"active_or_hover"`
+        /// (live work conduits visible only while firing or hovered), or `"hover"` (reference/context
+        /// wiring hidden at rest and revealed cleanly on hover/pin).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visibility: Option<String>,
     },
     /// Elevated architectural conduit wire showing where an application-level Composable Context
     /// (`Law`, `Guardrail`, `Guidance`, `Capability`) on `contexts_hub` is actively applied.

@@ -479,6 +479,10 @@ impl IsoSceneEngine {
             color: "#3b5bdb".into(),
             dashed: true,
             animated: false,
+            from_node_id: Some("global".into()),
+            to_node_id: Some("belt".into()),
+            focus_id: None,
+            visibility: Some("hover".into()),
         });
 
         // -------------------------------------------------------------------
@@ -2366,6 +2370,10 @@ impl IsoSceneEngine {
                 color: badge_pal.colors().stroke.into(),
                 dashed: true,
                 animated: proj.active.is_some() || proj_answering || proj_active_tool.is_some(),
+                from_node_id: Some("global".into()),
+                to_node_id: Some(format!("project:{pidx}")),
+                focus_id: None,
+                visibility: Some("hover".into()),
             });
 
             // Dedicated Project Input Dock (`in`) mounted on the -X apron feeding straight into Project AI Housing
@@ -2549,6 +2557,10 @@ impl IsoSceneEngine {
                     color: if ro_failed { "#dc2626" } else { "#06b6d4" }.into(),
                     dashed: !ro_running,
                     animated: ro_fresh,
+                    from_node_id: Some("agent_hall".into()),
+                    to_node_id: Some(format!("project:{pidx}")),
+                    focus_id: Some(format!("agent:{}", latest_ro.requester_profile_id)),
+                    visibility: Some("active_or_hover".into()),
                 });
 
                 // Wire 2: Direct read-only context link RO·PM pod -> Project Stack & KB Plinth (bypasses pm_inbox!)
@@ -2559,6 +2571,10 @@ impl IsoSceneEngine {
                     color: "#0891b2".into(),
                     dashed: true,
                     animated: ro_fresh,
+                    from_node_id: Some(format!("project:{pidx}")),
+                    to_node_id: Some(format!("project:{pidx}")),
+                    focus_id: Some(format!("agent:{}", latest_ro.requester_profile_id)),
+                    visibility: Some("active_or_hover".into()),
                 });
             }
 
@@ -2830,6 +2846,10 @@ impl IsoSceneEngine {
                     color: sig_color.into(),
                     dashed: !sig_is_fresh,
                     animated: sig_is_fresh,
+                    from_node_id: Some(format!("project:{pidx}")),
+                    to_node_id: Some(format!("project:{pidx}")),
+                    focus_id: None,
+                    visibility: Some("active_or_hover".into()),
                 });
 
                 if matches!(
@@ -2905,6 +2925,10 @@ impl IsoSceneEngine {
                         color: if sig_is_fresh { "#ea580c" } else { "#1d4ed8" }.into(),
                         dashed: !sig_is_fresh,
                         animated: sig_is_fresh,
+                        from_node_id: Some("scheduler".into()),
+                        to_node_id: Some(format!("project:{pidx}")),
+                        focus_id: None,
+                        visibility: Some("active_or_hover".into()),
                     });
                 } else if sig.source_kind == "system_ops" {
                     // Internal return packet from System Ops & Cluster Gate (`lane_ops`) -> Project Docking Pad (`DOCK`)
@@ -2915,6 +2939,10 @@ impl IsoSceneEngine {
                         color: if sig_is_fresh { "#ea580c" } else { "#0284c7" }.into(),
                         dashed: !sig_is_fresh,
                         animated: sig_is_fresh,
+                        from_node_id: Some("lane_ops".into()),
+                        to_node_id: Some(format!("project:{pidx}")),
+                        focus_id: None,
+                        visibility: Some("active_or_hover".into()),
                     });
                 } else if sig.source_kind == "goal_director" {
                     // Goal brief arc from Goal Director (`goal_director`) -> Project Docking Pad (`DOCK`)
@@ -2925,6 +2953,10 @@ impl IsoSceneEngine {
                         color: if sig_is_fresh { "#d97706" } else { "#b45309" }.into(),
                         dashed: !sig_is_fresh,
                         animated: sig_is_fresh,
+                        from_node_id: Some("goal_director".into()),
+                        to_node_id: Some(format!("project:{pidx}")),
+                        focus_id: None,
+                        visibility: Some("active_or_hover".into()),
                     });
                 } else if sig.source_kind == "quota_strategist" {
                     // Quota-backed review brief arc from Quota Strategist (`quota_strategist`) -> Project Docking Pad (`DOCK`)
@@ -2935,6 +2967,10 @@ impl IsoSceneEngine {
                         color: if sig_is_fresh { "#0d9488" } else { "#0f766e" }.into(),
                         dashed: !sig_is_fresh,
                         animated: sig_is_fresh,
+                        from_node_id: Some("quota_strategist".into()),
+                        to_node_id: Some(format!("project:{pidx}")),
+                        focus_id: None,
+                        visibility: Some("active_or_hover".into()),
                     });
                 }
             }
@@ -3361,6 +3397,10 @@ impl IsoSceneEngine {
                 },
                 dashed: !inbox_has_activity,
                 animated: inbox_has_activity,
+                from_node_id: Some(format!("project:{pidx}")),
+                to_node_id: Some(format!("project:{pidx}")),
+                focus_id: None,
+                visibility: Some("active_or_hover".into()),
             });
 
             // Dedicated Project Agent / Q&A AI Building (reuses distinct green Model Box + ModelTag when answering!)
@@ -3527,6 +3567,10 @@ impl IsoSceneEngine {
                 },
                 dashed: proj_active_tool.is_none(),
                 animated: proj_active_tool.is_some(),
+                from_node_id: Some(format!("project:{pidx}")),
+                to_node_id: Some(format!("project:{pidx}")),
+                focus_id: None,
+                visibility: Some("active_or_hover".into()),
             });
             if let Some(p_ans) = self
                 .answer_flows
@@ -3714,6 +3758,10 @@ impl IsoSceneEngine {
                         color: "#e03131".into(),
                         dashed: false,
                         animated: true,
+                        from_node_id: Some(format!("project:{pidx}")),
+                        to_node_id: Some(format!("project:{pidx}")),
+                        focus_id: None,
+                        visibility: Some("active_or_hover".into()),
                     });
                 }
             }
@@ -3862,6 +3910,10 @@ impl IsoSceneEngine {
                         color: "#15803d".into(),
                         dashed: true,
                         animated: true,
+                        from_node_id: Some(format!("project:{pidx}")),
+                        to_node_id: Some(format!("project:{pidx}")),
+                        focus_id: None,
+                        visibility: Some("hover".into()),
                     });
                 }
             }
@@ -4123,6 +4175,10 @@ impl IsoSceneEngine {
                         color: "#ea580c".into(),
                         dashed: false,
                         animated: true,
+                        from_node_id: Some(format!("project:{pidx}")),
+                        to_node_id: Some(format!("project:{pidx}")),
+                        focus_id: None,
+                        visibility: Some("active_or_hover".into()),
                     });
                 }
             }
@@ -4287,6 +4343,10 @@ impl IsoSceneEngine {
                     color: down_color.into(),
                     dashed: !active_is_dispatch && slot_lease_state.is_none(),
                     animated: active_is_dispatch || slot_busy,
+                    from_node_id: Some(format!("project:{pidx}")),
+                    to_node_id: Some(format!("project:{pidx}")),
+                    focus_id: None,
+                    visibility: Some("active_or_hover".into()),
                 });
                 let up_color = if active_is_inspect {
                     "#0891b2"
@@ -4306,6 +4366,10 @@ impl IsoSceneEngine {
                     color: up_color.into(),
                     dashed: true,
                     animated: active_is_inspect,
+                    from_node_id: Some(format!("project:{pidx}")),
+                    to_node_id: Some(format!("project:{pidx}")),
+                    focus_id: None,
+                    visibility: Some("active_or_hover".into()),
                 });
 
                 // Per-bay Lease Pod
@@ -4679,8 +4743,8 @@ impl IsoSceneEngine {
                     let sync_fresh = latest_proj_rep
                         .is_some_and(|r| self.event_count.saturating_sub(r.tick) <= 4);
                     for pair_idx in 0..(island_header_links.len() - 1) {
-                        let (_, left_cell, left_w) = &island_header_links[pair_idx];
-                        let (_, right_cell, _) = &island_header_links[pair_idx + 1];
+                        let (left_node_id, left_cell, left_w) = &island_header_links[pair_idx];
+                        let (right_node_id, right_cell, _) = &island_header_links[pair_idx + 1];
                         let from_pt = IsoCoord::new(left_cell.x + *left_w, left_cell.y + 1.25, 0.85);
                         let to_pt = IsoCoord::new(right_cell.x, right_cell.y + 1.25, 0.85);
                         primitives.push(RenderPrimitive::Connector {
@@ -4694,6 +4758,10 @@ impl IsoSceneEngine {
                             },
                             dashed: !sync_fresh,
                             animated: sync_fresh,
+                            from_node_id: Some(left_node_id.clone()),
+                            to_node_id: Some(right_node_id.clone()),
+                            focus_id: Some(format!("project:{pidx}")),
+                            visibility: Some("active_or_hover".into()),
                         });
                     }
                 }
@@ -4709,32 +4777,44 @@ impl IsoSceneEngine {
                 let down_x = bay_x + if multi_bay { 2.3 } else { 2.4 };
                 let up_x = bay_x + bay_w - if multi_bay { 2.1 } else { 2.2 };
 
-                let (bridge_from, target_in, target_out, bridge_to) = if let Some(mc) =
-                    mounted_bay_coords.get(&(proj.id.clone(), slot.harness.clone()))
-                {
-                    if mc.node_id == node_key {
-                        (
-                            IsoCoord::new(down_x, pcell.y + 24.0, 0.72),
-                            mc.north_port,
-                            mc.south_port,
-                            IsoCoord::new(up_x, pcell.y + 24.0, 0.72),
-                        )
+                let (bridge_from, target_in, target_out, bridge_to, target_island_node_id) =
+                    if let Some(mc) =
+                        mounted_bay_coords.get(&(proj.id.clone(), slot.harness.clone()))
+                    {
+                        if mc.node_id == node_key {
+                            (
+                                IsoCoord::new(down_x, pcell.y + 24.0, 0.72),
+                                mc.north_port,
+                                mc.south_port,
+                                IsoCoord::new(up_x, pcell.y + 24.0, 0.72),
+                                mc.node_id.clone(),
+                            )
+                        } else {
+                            (
+                                IsoCoord::new(
+                                    bridge_right,
+                                    pcell.y + 21.8 + (idx as f64) * 0.55,
+                                    0.82,
+                                ),
+                                mc.north_port,
+                                mc.south_port,
+                                IsoCoord::new(
+                                    bridge_right,
+                                    pcell.y + 22.8 + (idx as f64) * 0.55,
+                                    0.82,
+                                ),
+                                mc.node_id.clone(),
+                            )
+                        }
                     } else {
                         (
-                            IsoCoord::new(bridge_right, pcell.y + 21.8 + (idx as f64) * 0.55, 0.82),
-                            mc.north_port,
-                            mc.south_port,
-                            IsoCoord::new(bridge_right, pcell.y + 22.8 + (idx as f64) * 0.55, 0.82),
+                            IsoCoord::new(down_x, pcell.y + 24.0, 0.72),
+                            IsoCoord::new(down_x, pcell.y + 25.0, 0.72),
+                            IsoCoord::new(up_x, pcell.y + 25.0, 0.72),
+                            IsoCoord::new(up_x, pcell.y + 24.0, 0.72),
+                            node_key.clone(),
                         )
-                    }
-                } else {
-                    (
-                        IsoCoord::new(down_x, pcell.y + 24.0, 0.72),
-                        IsoCoord::new(down_x, pcell.y + 25.0, 0.72),
-                        IsoCoord::new(up_x, pcell.y + 25.0, 0.72),
-                        IsoCoord::new(up_x, pcell.y + 24.0, 0.72),
-                    )
-                };
+                    };
 
                 primitives.push(RenderPrimitive::Connector {
                     id: if idx == 0 {
@@ -4755,6 +4835,10 @@ impl IsoSceneEngine {
                     },
                     dashed: !slot_busy,
                     animated: slot_busy,
+                    from_node_id: Some(node_key.clone()),
+                    to_node_id: Some(target_island_node_id.clone()),
+                    focus_id: None,
+                    visibility: Some("active_or_hover".into()),
                 });
 
                 let up_color = if active_is_inspect {
@@ -4775,6 +4859,10 @@ impl IsoSceneEngine {
                     color: up_color.into(),
                     dashed: true,
                     animated: active_is_inspect,
+                    from_node_id: Some(target_island_node_id),
+                    to_node_id: Some(node_key.clone()),
+                    focus_id: None,
+                    visibility: Some("active_or_hover".into()),
                 });
             }
 
@@ -5069,6 +5157,10 @@ impl IsoSceneEngine {
                 color: if q_thinking { "#15803d".into() } else { "#0e7490".into() },
                 dashed: true,
                 animated: q_thinking,
+                from_node_id: Some("global".into()),
+                to_node_id: Some("lane_q".into()),
+                focus_id: None,
+                visibility: Some("hover".into()),
             });
         }
 
@@ -5223,6 +5315,10 @@ impl IsoSceneEngine {
                 color: "#0e7490".into(),
                 dashed: true,
                 animated: true,
+                from_node_id: Some("lane_q".into()),
+                to_node_id: Some("lane_q".into()),
+                focus_id: None,
+                visibility: Some("active_or_hover".into()),
             });
         }
 
@@ -5385,6 +5481,10 @@ impl IsoSceneEngine {
                 color: "#b45309".into(),
                 dashed: true,
                 animated: unsure_thinking,
+                from_node_id: Some("global".into()),
+                to_node_id: Some("lane_unsure".into()),
+                focus_id: None,
+                visibility: Some("hover".into()),
             });
         }
         nodes.push(DraggableNodeInfo {
@@ -5517,6 +5617,10 @@ impl IsoSceneEngine {
                 color: "#b45309".into(),
                 dashed: true,
                 animated: true,
+                from_node_id: Some("lane_unsure".into()),
+                to_node_id: Some("lane_unsure".into()),
+                focus_id: None,
+                visibility: Some("active_or_hover".into()),
             });
         }
         let (unsure_call_eff, unsure_is_override) =
@@ -5677,6 +5781,10 @@ impl IsoSceneEngine {
                 color: if ops_thinking { "#1d4ed8".into() } else { "#0284c7".into() },
                 dashed: true,
                 animated: ops_thinking,
+                from_node_id: Some("global".into()),
+                to_node_id: Some("lane_ops".into()),
+                focus_id: None,
+                visibility: Some("hover".into()),
             });
         }
         nodes.push(DraggableNodeInfo {
@@ -5855,6 +5963,10 @@ impl IsoSceneEngine {
                 color: "#0284c7".into(),
                 dashed: true,
                 animated: true,
+                from_node_id: Some("lane_ops".into()),
+                to_node_id: Some("lane_ops".into()),
+                focus_id: None,
+                visibility: Some("active_or_hover".into()),
             });
         }
         let (ops_call_eff, ops_is_override) =
@@ -9371,6 +9483,10 @@ impl IsoSceneEngine {
                     color: if *peer_online { "#0d9488".into() } else { "#94a3b8".into() },
                     dashed: !*peer_online,
                     animated: *peer_online,
+                    from_node_id: Some("cluster_mesh".into()),
+                    to_node_id: Some("cluster_mesh".into()),
+                    focus_id: None,
+                    visibility: Some("always".into()),
                 });
             }
         }
@@ -9399,6 +9515,10 @@ impl IsoSceneEngine {
                     color: "#7c3aed".into(),
                     dashed: !rep_fresh,
                     animated: rep_fresh,
+                    from_node_id: Some("cluster_mesh".into()),
+                    to_node_id: Some("cluster_mesh".into()),
+                    focus_id: None,
+                    visibility: Some("active_or_hover".into()),
                 });
                 let size_str = format_compact_bytes(rep.bytes_transferred);
                 let dirty_str = if rep.dirty_snapshot { " · dirty" } else { "" };
@@ -9449,6 +9569,10 @@ impl IsoSceneEngine {
                 color: "#0891b2".into(),
                 dashed: true,
                 animated: ops_active || rep_fresh,
+                from_node_id: Some("history".into()),
+                to_node_id: Some("cluster_mesh".into()),
+                focus_id: None,
+                visibility: Some("hover".into()),
             });
         }
 
@@ -9461,6 +9585,10 @@ impl IsoSceneEngine {
                 color: "#0284c7".into(),
                 dashed: true,
                 animated: true,
+                from_node_id: Some("lane_ops".into()),
+                to_node_id: Some("cluster_mesh".into()),
+                focus_id: None,
+                visibility: Some("active_or_hover".into()),
             });
         }
 
@@ -9477,16 +9605,17 @@ impl IsoSceneEngine {
             for (island_idx, wkey) in node_keys.iter().enumerate() {
                 let is_remote = is_remote_worker_id(wkey, Some(topo));
                 let matched_bay = if is_remote {
-                    bay_centers.iter().skip(1).find(|(nid, lbl, _, _)| {
+                    bay_centers.iter().enumerate().skip(1).find(|(_, (nid, lbl, _, _))| {
                         wkey.eq_ignore_ascii_case(nid) || wkey.eq_ignore_ascii_case(lbl)
                     })
                 } else {
-                    bay_centers.first()
+                    bay_centers.iter().enumerate().next()
                 };
-                let Some((_, _, node_center, node_online)) = matched_bay else {
+                let Some((bay_idx, (_, _, node_center, node_online))) = matched_bay else {
                     continue;
                 };
                 let island_cell = self.node_fs_anchor_for(pidx, &proj.id, wkey, island_idx);
+                let island_node_id = format!("fs:{}@{}", proj.id, wkey);
                 let node_slots = self.builder_slots_for_node(proj, wkey);
                 let is_busy = node_slots.iter().any(|s| s.status == "busy");
                 let color = if !*node_online {
@@ -9514,6 +9643,10 @@ impl IsoSceneEngine {
                     color: color.into(),
                     dashed: !is_busy,
                     animated: *node_online && is_busy,
+                    from_node_id: Some("cluster_mesh".into()),
+                    to_node_id: Some(island_node_id),
+                    focus_id: Some(format!("cluster_bay:{bay_idx}")),
+                    visibility: Some("hover".into()),
                 });
             }
         }
@@ -9998,6 +10131,10 @@ impl IsoSceneEngine {
                                 color: if just_fired { "#ea580c" } else { "#0284c7" }.into(),
                                 dashed: !just_fired,
                                 animated: just_fired || just_armed,
+                                from_node_id: Some("scheduler".into()),
+                                to_node_id: Some(format!("project:{pidx}")),
+                                focus_id: Some(format!("sched:{}", task.task_id)),
+                                visibility: Some("active_or_hover".into()),
                             });
                         }
                     }
@@ -10017,6 +10154,10 @@ impl IsoSceneEngine {
                             color: if just_armed { "#0284c7" } else { "#64748b" }.into(),
                             dashed: !just_armed,
                             animated: just_armed,
+                            from_node_id: Some(format!("project:{pidx}")),
+                            to_node_id: Some("scheduler".into()),
+                            focus_id: Some(format!("sched:{}", task.task_id)),
+                            visibility: Some("active_or_hover".into()),
                         });
                     }
                 }
@@ -10043,6 +10184,10 @@ impl IsoSceneEngine {
                         color: if ping_active { "#ea580c" } else { "#7e22ce" }.into(),
                         dashed: !ping_active,
                         animated: ping_active,
+                        from_node_id: Some("scheduler".into()),
+                        to_node_id: Some("agent_hall".into()),
+                        focus_id: Some(format!("sched:{}|agent:{aid}", task.task_id)),
+                        visibility: Some("active_or_hover".into()),
                     });
                     if just_tuned {
                         let tuner_from = IsoCoord::new(bx + 9.0, agent_hall_cell.y + 6.0, 1.65);
@@ -10053,6 +10198,10 @@ impl IsoSceneEngine {
                             color: "#15803d".into(),
                             dashed: false,
                             animated: true,
+                            from_node_id: Some("agent_hall".into()),
+                            to_node_id: Some("scheduler".into()),
+                            focus_id: Some(format!("sched:{}|agent:{aid}", task.task_id)),
+                            visibility: Some("active_or_hover".into()),
                         });
                         let new_iv = task
                             .interval_secs
@@ -10161,6 +10310,10 @@ impl IsoSceneEngine {
                     color: "#ea580c".into(),
                     dashed: false,
                     animated: true,
+                    from_node_id: Some(format!("project:{pidx}")),
+                    to_node_id: Some("agent_hall".into()),
+                    focus_id: Some(format!("agent:{}", wake.profile_id)),
+                    visibility: Some("active_or_hover".into()),
                 });
             }
         }
@@ -11020,6 +11173,10 @@ Trigger: {trigger_summary}",
                 color: trig_bg.into(),
                 dashed: !is_running && !this_sig_fresh,
                 animated: is_running || this_sig_fresh,
+                from_node_id: Some("agent_hall".into()),
+                to_node_id: Some("agent_hall".into()),
+                focus_id: Some(format!("agent:{profile_id}")),
+                visibility: Some("active_or_hover".into()),
             });
             primitives.push(RenderPrimitive::Connector {
                 id: format!("conn_spec_ctx_llm_global_{profile_id}"),
@@ -11028,6 +11185,10 @@ Trigger: {trigger_summary}",
                 color: if ctx_active { "#ea580c" } else { "#0e7490" }.into(),
                 dashed: !ctx_active,
                 animated: ctx_active,
+                from_node_id: Some("agent_hall".into()),
+                to_node_id: Some("agent_hall".into()),
+                focus_id: Some(format!("agent:{profile_id}")),
+                visibility: Some("active_or_hover".into()),
             });
 
             // 5. Kind-Aware Tool Deck (Human Trier QA tools, Artifact Producer studio tools, or
@@ -11319,6 +11480,10 @@ Trigger: {trigger_summary}",
                         color: "#ea580c".into(),
                         dashed: false,
                         animated: true,
+                        from_node_id: Some("agent_hall".into()),
+                        to_node_id: Some("agent_hall".into()),
+                        focus_id: Some(format!("agent:{profile_id}")),
+                        visibility: Some("active_or_hover".into()),
                     });
                 }
             }
@@ -11345,6 +11510,10 @@ Trigger: {trigger_summary}",
                         .into(),
                         dashed: !is_running && !this_sig_fresh,
                         animated: is_running || this_sig_fresh,
+                        from_node_id: Some(format!("project:{pidx}")),
+                        to_node_id: Some("agent_hall".into()),
+                        focus_id: Some(format!("agent:{profile_id}")),
+                        visibility: Some("active_or_hover".into()),
                     });
                 }
 
@@ -11375,6 +11544,7 @@ Trigger: {trigger_summary}",
                         .map(String::as_str)
                         .unwrap_or(primary_wkey.as_str());
                     let fs_cell = self.node_fs_anchor_for(pidx, &proj.id, target_wkey, target_idx);
+                    let fs_target_node_id = format!("fs:{}@{}", proj.id, target_wkey);
                     primitives.push(RenderPrimitive::Connector {
                         id: format!("conn_fs_to_global_agent_{}_{}", proj.id, profile_id),
                         from: fs_cell.add(4.5 + (bidx as f64) * 3.0, 0.3, 0.8),
@@ -11387,6 +11557,10 @@ Trigger: {trigger_summary}",
                         .into(),
                         dashed: !ws_tool_active && !is_running,
                         animated: ws_tool_active || is_running,
+                        from_node_id: Some(fs_target_node_id),
+                        to_node_id: Some("agent_hall".into()),
+                        focus_id: Some(format!("agent:{profile_id}")),
+                        visibility: Some("active_or_hover".into()),
                     });
                 }
             }
@@ -11757,6 +11931,10 @@ fn emit_mini_factory_tool_board(
         },
         dashed: !any_active,
         animated: any_active,
+        from_node_id: Some(spec.node_id.to_string()),
+        to_node_id: Some(spec.node_id.to_string()),
+        focus_id: None,
+        visibility: Some("active_or_hover".into()),
     });
 
     // Base dark slate Tool Board deck (identical visual language to `ptool_deck_*`)
@@ -11971,6 +12149,10 @@ fn emit_mini_factory_tool_board(
                 color: "#ea580c".into(),
                 dashed: false,
                 animated: true,
+                from_node_id: Some(spec.node_id.to_string()),
+                to_node_id: Some(spec.node_id.to_string()),
+                focus_id: None,
+                visibility: Some("active_or_hover".into()),
             });
         }
     }

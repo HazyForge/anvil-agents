@@ -6414,3 +6414,132 @@ fn shared_agent_hall_renders_kind_aware_tool_decks_for_trier_producer_and_specia
     assert!(box_ids.contains(&"spec_tool_global_drift-watch_git_diff"));
     assert!(box_ids.contains(&"spec_tool_global_drift-watch_submit_report"));
 }
+
+#[test]
+fn connector_visibility_metadata_keeps_at_rest_canvas_minimal_and_hover_scoped() {
+    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+    iso_emit!(
+        engine,
+        ProjectUpserted {
+            project_id: "alpha".into(),
+            name: "Alpha".into(),
+            summary: "Visibility test project".into(),
+            default_agent: "codex".into(),
+        }
+    );
+    iso_emit!(
+        engine,
+        WorkspaceTreeSnapshot {
+            project_id: "alpha".into(),
+            worker_id: None,
+            workspace_path: "/tmp/alpha".into(),
+            entries: vec![anvil_iso::FsTreeEntryViz {
+                path: "src/main.rs".into(),
+                is_dir: false,
+                status: "clean".into(),
+                added_lines: 0,
+                removed_lines: 0,
+            }],
+        }
+    );
+    engine.apply(anvil_iso::VizEvent::AgentProfileChanged {
+        project_id: "*".into(),
+        profile_id: "drift-watch".into(),
+        profile_name: "Drift Watch".into(),
+        enabled: true,
+        action: "upserted".into(),
+        has_stack_drained_listener: false,
+        has_agent_settled_listener: false,
+        timer_interval_secs: None,
+        description: "Test specialist".into(),
+        access: "read_only".into(),
+        skills: vec![],
+        process_contexts: vec![],
+        allowed_tools: vec![],
+        model: Some("gpt-6.3-astra".into()),
+        agent_kind: "specialist".into(),
+        origin: "builtin".into(),
+        backing_project_id: None,
+    });
+
+    let scene = engine.render_scene();
+    let connectors: Vec<_> = scene
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            anvil_iso::RenderPrimitive::Connector {
+                id,
+                from_node_id,
+                to_node_id,
+                focus_id,
+                visibility,
+                ..
+            } => Some((
+                id.as_str(),
+                from_node_id.as_deref(),
+                to_node_id.as_deref(),
+                focus_id.as_deref(),
+                visibility.as_deref(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(!connectors.is_empty(), "scene should emit connectors");
+
+    // Every connector in the scene must declare explicit visibility & endpoint node IDs.
+    for (id, from_nid, to_nid, _, vis) in &connectors {
+        assert!(
+            matches!(*vis, Some("always" | "active_or_hover" | "hover")),
+            "connector `{id}` must declare explicit visibility, got {:?}",
+            vis
+        );
+        assert!(
+            from_nid.is_some() && to_nid.is_some(),
+            "connector `{id}` must declare both from_node_id and to_node_id"
+        );
+    }
+
+    // Reference fan-out lines stay hidden at rest (`hover`) and point to exact endpoints.
+    let global_proj = connectors
+        .iter()
+        .find(|(id, ..)| *id == "conn_global_proj_0")
+        .expect("conn_global_proj_0 present");
+    assert_eq!(global_proj.1, Some("global"));
+    assert_eq!(global_proj.2, Some("project:0"));
+    assert_eq!(global_proj.4, Some("hover"));
+
+    let global_cutter = connectors
+        .iter()
+        .find(|(id, ..)| *id == "conn_global_cutter")
+        .expect("conn_global_cutter present");
+    assert_eq!(global_cutter.4, Some("hover"));
+
+    // Local FS tree branches stay visible at rest (`always`).
+    assert!(
+        connectors
+            .iter()
+            .any(|(id, _, _, _, vis)| id.starts_with("fs_edge_") && *vis == Some("always")),
+        "local FS tree edges should remain `always` visible"
+    );
+
+    // Agent Hall sub-bay lines carry agent focus_id and use `active_or_hover`.
+    let spec_ctx = connectors
+        .iter()
+        .find(|(id, ..)| *id == "conn_spec_ctx_llm_global_drift-watch")
+        .expect("conn_spec_ctx_llm_global_drift-watch present");
+    assert_eq!(spec_ctx.3, Some("agent:drift-watch"));
+    assert_eq!(spec_ctx.4, Some("active_or_hover"));
+
+    // Only tiny local structural connectors may be `always` visible at rest.
+    for (id, _, _, _, vis) in &connectors {
+        if *vis == Some("always") {
+            assert!(
+                id.starts_with("fs_edge_")
+                    || id.starts_with("conn_wt_stage_")
+                    || id.starts_with("conn_master_to_sub_")
+                    || id.starts_with("conn_cluster_bus_0_"),
+                "unexpected always-visible connector `{id}` would clutter at-rest canvas"
+            );
+        }
+    }
+}

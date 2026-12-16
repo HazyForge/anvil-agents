@@ -509,6 +509,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       byNode: Map<string, RenderPrimitive[]>;
       nodeMap: Map<string, DraggableNodeInfo>;
       sortedNodes: DraggableNodeInfo[];
+      knownAgentFocusIds: string[];
       hasAnimatedPrimitives: boolean;
     };
     const sceneCacheRef = useRef<SceneRenderCache | null>(null);
@@ -644,10 +645,12 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     const [pinnedNodeId, setPinnedNodeId] = useState<string | null>(null);
     const pinnedNodeIdRef = useRef<string | null>(null);
     pinnedNodeIdRef.current = pinnedNodeId;
+    const [pinnedPrimId, setPinnedPrimId] = useState<string | null>(null);
+    const pinnedPrimIdRef = useRef<string | null>(null);
+    pinnedPrimIdRef.current = pinnedPrimId;
     useEffect(() => {
       requestRenderRef.current();
-    }, [pinnedNodeId]);
-    const [pinnedPrimId, setPinnedPrimId] = useState<string | null>(null);
+    }, [pinnedNodeId, pinnedPrimId]);
     const [pinnedModelTargetId, setPinnedModelTargetId] = useState<string | null>(null);
     const [pinnedContextReport, setPinnedContextReport] =
       useState<ContextCompositionReportDto | null>(null);
@@ -1234,11 +1237,21 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           const badges: Extract<RenderPrimitive, { kind: "iso_badge" }>[] = [];
           const fileEditBeams: Extract<RenderPrimitive, { kind: "file_edit_beam" }>[] = [];
           const byNode = new Map<string, RenderPrimitive[]>();
+          const agentFocusSet = new Set<string>();
           let hasAnimatedPrimitives = false;
 
           for (const prim of sc.primitives) {
             if (prim.kind === "connector") {
-              if (prim.animated) hasAnimatedPrimitives = true;
+              if (prim.animated && (prim.visibility ?? "always") !== "hover") {
+                hasAnimatedPrimitives = true;
+              }
+              if (prim.focus_id) {
+                for (const tok of prim.focus_id.split("|")) {
+                  if (tok.startsWith("agent:")) {
+                    agentFocusSet.add(tok.slice("agent:".length));
+                  }
+                }
+              }
               connectors.push(prim);
             } else if (prim.kind === "context_wire") {
               contextWires.push(prim);
@@ -1283,6 +1296,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           const sortedNodes = [...sc.nodes].sort(
             (a, b) => a.anchor.x + a.anchor.y - (b.anchor.x + b.anchor.y)
           );
+          const knownAgentFocusIds = Array.from(agentFocusSet).sort((a, b) => b.length - a.length);
           cache = {
             scene: sc,
             connectors,
@@ -1298,6 +1312,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             byNode,
             nodeMap,
             sortedNodes,
+            knownAgentFocusIds,
             hasAnimatedPrimitives,
           };
           sceneCacheRef.current = cache;
@@ -2514,6 +2529,149 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             hoveredRouteIdRef.current === activeRoute.id ||
             previewRouteIdRef.current === activeRoute.id);
 
+        // Hover / pin-triggered visibility for reference & workflow connectors, floating route
+        // arches, and file edit beams. At rest, only physical floor belts, external cables,
+        // local structural edges (`visibility: "always"`), and actively firing conduits stay
+        // on-screen so the factory floor remains uncluttered.
+        const activeHoverNode = hoveredNodeIdRef.current;
+        const activeHoverPrim = hoveredIdRef.current;
+        const activePinnedNode = pinnedNodeIdRef.current;
+        const activePinnedPrim = pinnedPrimIdRef.current;
+
+        const resolveSubFocus = (
+          nodeId: string | null,
+          primId: string | null
+        ): string | null => {
+          if (!nodeId || !primId) return null;
+          if (nodeId === "cluster_mesh") {
+            const m = /^cluster_node_[a-z_]+_(\d+)(?:_|$)/.exec(primId);
+            return m ? `cluster_bay:${m[1]}` : null;
+          }
+          if (nodeId === "scheduler") {
+            const m =
+              /^sched_(?:task|dial|badge|tuned_badge|wake_badge|card)_(.+)$/.exec(primId);
+            return m ? `sched:${m[1]}` : null;
+          }
+          if (nodeId === "agent_hall") {
+            const gIdx = primId.indexOf("_global_");
+            if (gIdx >= 0) {
+              const rest = primId.slice(gIdx + "_global_".length);
+              for (const pid of cache.knownAgentFocusIds) {
+                if (rest === pid || rest.startsWith(`${pid}_`)) {
+                  return `agent:${pid}`;
+                }
+              }
+            }
+          }
+          return null;
+        };
+
+        const hoverSubFocus = resolveSubFocus(activeHoverNode, activeHoverPrim);
+        const pinSubFocus = resolveSubFocus(activePinnedNode, activePinnedPrim);
+
+        const connectorMatchesTarget = (
+          conn: Extract<RenderPrimitive, { kind: "connector" }>,
+          targetNode: string | null,
+          subFocus: string | null
+        ): boolean => {
+          if (!targetNode) return false;
+          if (conn.from_node_id !== targetNode && conn.to_node_id !== targetNode) {
+            return false;
+          }
+          if (!subFocus || !conn.focus_id) return true;
+          const focusKindPrefix = subFocus.slice(0, subFocus.indexOf(":") + 1);
+          const tokens = conn.focus_id.split("|");
+          const sameKindTokens = tokens.filter((t) => t.startsWith(focusKindPrefix));
+          if (sameKindTokens.length === 0) return true;
+          return sameKindTokens.includes(subFocus);
+        };
+
+        const classifyDynamicConnector = (
+          conn: Extract<RenderPrimitive, { kind: "connector" }>
+        ): "hidden" | "active" | "hover" => {
+          const vis = conn.visibility ?? "always";
+          if (vis === "always") return "hidden";
+          const hoverHit =
+            connectorMatchesTarget(conn, activeHoverNode, hoverSubFocus) ||
+            connectorMatchesTarget(conn, activePinnedNode, pinSubFocus);
+          if (hoverHit) return "hover";
+          if (vis === "active_or_hover" && conn.animated) return "active";
+          return "hidden";
+        };
+
+        const shouldShowRouteArc = (route: RouteDecisionViz, isActive: boolean): boolean => {
+          if (isActive) return showActiveRouteArc;
+          if (
+            hoveredRouteIdRef.current === route.id ||
+            previewRouteIdRef.current === route.id
+          ) {
+            return true;
+          }
+          if (isBeltBackedFlow(route.flow_kind)) return false;
+          if (
+            activeTrace !== null &&
+            ((route.from_node_id && isTraceNodeHighlighted(route.from_node_id)) ||
+              isTraceNodeHighlighted(route.target_node_id))
+          ) {
+            return true;
+          }
+          return (
+            (activeHoverNode !== null &&
+              (route.from_node_id === activeHoverNode ||
+                route.target_node_id === activeHoverNode)) ||
+            (activePinnedNode !== null &&
+              (route.from_node_id === activePinnedNode ||
+                route.target_node_id === activePinnedNode))
+          );
+        };
+
+        const renderDynamicConnectors = (rctx: CanvasRenderingContext2D): boolean => {
+          let anyAnimated = false;
+          for (const conn of connectors) {
+            const mode = classifyDynamicConnector(conn);
+            if (mode === "hidden") continue;
+            const a = toScreen(conn.from.x, conn.from.y, conn.from.z);
+            const b = toScreen(conn.to.x, conn.to.y, conn.to.z);
+            const emphasized = mode === "hover";
+            const animateDash = conn.animated || (emphasized && conn.dashed);
+            if (animateDash) anyAnimated = true;
+            const traceDimmed =
+              activeTrace !== null &&
+              !emphasized &&
+              !(conn.from_node_id && isTraceNodeHighlighted(conn.from_node_id)) &&
+              !(conn.to_node_id && isTraceNodeHighlighted(conn.to_node_id));
+            if (traceDimmed) {
+              rctx.save();
+              rctx.globalAlpha = 0.2;
+              drawConnectorArrow(
+                rctx,
+                a,
+                b,
+                conn.color,
+                conn.dashed,
+                animateDash,
+                now,
+                false
+              );
+              rctx.restore();
+            } else {
+              drawConnectorArrow(
+                rctx,
+                a,
+                b,
+                conn.color,
+                conn.dashed,
+                animateDash,
+                now,
+                emphasized
+              );
+            }
+          }
+          return anyAnimated;
+        };
+
+        let anyDynamicConnectorAnimating = false;
+
         if (canUseStaticLayer) {
           let sl = staticLayerRef.current;
           const needsRebuild =
@@ -2543,8 +2701,10 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               sctx.fillRect(0, 0, W, H);
               paintBatchedGrid(sctx);
 
-              // Static connectors
+              // Always-visible local structural connectors (FS tree edges, worktree links, cluster bus).
+              // Reference & workflow lines render dynamically on hover/pin or while actively firing.
               for (const conn of connectors) {
+                if ((conn.visibility ?? "always") !== "always") continue;
                 if (conn.animated) continue;
                 const a = toScreen(conn.from.x, conn.from.y, conn.from.z);
                 const b = toScreen(conn.to.x, conn.to.y, conn.to.z);
@@ -2605,13 +2765,6 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                 renderOneExternalCable(sctx, cable, staticHits);
               }
 
-              // Inactive/grayed-out route trails (physical belts replace floating route/bus_out arches unless hovered/selected)
-              for (const route of visibleRoutes) {
-                if (route.id === activeRouteId) continue;
-                if (isBeltBackedFlow(route.flow_kind)) continue;
-                renderOneRoute(sctx, route, false, staticHits);
-              }
-
               // Non-calling model tags
               for (const mt of modelTags) {
                 if (mt.status === "calling") continue;
@@ -2654,6 +2807,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           }
 
           for (const conn of connectors) {
+            if ((conn.visibility ?? "always") !== "always") continue;
             if (!conn.animated) continue;
             const a = toScreen(conn.from.x, conn.from.y, conn.from.z);
             const b = toScreen(conn.to.x, conn.to.y, conn.to.z);
@@ -2731,7 +2885,14 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             }
           }
 
-          if (activeRoute && showActiveRouteArc) {
+          anyDynamicConnectorAnimating = renderDynamicConnectors(ctx);
+
+          for (const route of visibleRoutes) {
+            if (route.id === activeRouteId) continue;
+            if (!shouldShowRouteArc(route, false)) continue;
+            renderOneRoute(ctx, route, false, hitRegions);
+          }
+          if (activeRoute && shouldShowRouteArc(activeRoute, true)) {
             renderOneRoute(ctx, activeRoute, true, hitRegions);
           }
 
@@ -2829,6 +2990,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             : cache.sortedNodes;
 
           for (const conn of connectors) {
+            if ((conn.visibility ?? "always") !== "always") continue;
             const a = toScreen(conn.from.x, conn.from.y, conn.from.z);
             const b = toScreen(conn.to.x, conn.to.y, conn.to.z);
             if (activeTrace) {
@@ -2940,12 +3102,14 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
           renderFloorCaptions(ctx);
 
+          anyDynamicConnectorAnimating = renderDynamicConnectors(ctx);
+
           for (const route of visibleRoutes) {
             if (route.id === activeRouteId) continue;
-            if (isBeltBackedFlow(route.flow_kind)) continue;
+            if (!shouldShowRouteArc(route, false)) continue;
             renderOneRoute(ctx, route, false, hitRegions);
           }
-          if (activeRoute && showActiveRouteArc) {
+          if (activeRoute && shouldShowRouteArc(activeRoute, true)) {
             renderOneRoute(ctx, activeRoute, true, hitRegions);
           }
 
@@ -3033,7 +3197,10 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
             const isWireHovered = hoveredIdRef.current === wire.id;
             const isSpotlighted = activeContextId !== null && wire.context_id === activeContextId;
+            const isBareHubOverview =
+              contextsHubActive && activeContextId === null && !isWireHovered;
             const isDimmed =
+              isBareHubOverview ||
               (activeContextId !== null && wire.context_id !== activeContextId) ||
               (activeTrace !== null && !isTraceNodeHighlighted(wire.to_node_id));
 
@@ -3172,7 +3339,9 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           }
         }
 
-        // Animated 3D File Edit Beams from Builder Cube -> modified File slab (or folded ancestor folder!)
+        // Animated 3D File Edit Beams from Builder Cube -> modified File slab (or folded ancestor folder!).
+        // Only show while fresh (~3.5s) or when hovering/pinning/tracing either endpoint so stale
+        // laser arcs do not linger across the canvas at rest.
         let anyBeamAnimating = false;
         const activeBeamIds = new Set<string>();
         for (const beam of fileEditBeams) {
@@ -3181,7 +3350,19 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             beamLaunchAtRef.current.set(beam.id, now);
           }
           const beamAge = now - (beamLaunchAtRef.current.get(beam.id) ?? now);
-          if (beamAge < 2600) {
+          const beamFocused =
+            (activeHoverNode !== null &&
+              (beam.from_node_id === activeHoverNode || beam.to_node_id === activeHoverNode)) ||
+            (activePinnedNode !== null &&
+              (beam.from_node_id === activePinnedNode || beam.to_node_id === activePinnedNode));
+          const beamTraced =
+            activeTrace !== null &&
+            (isTraceNodeHighlighted(beam.from_node_id) ||
+              isTraceNodeHighlighted(beam.to_node_id));
+          if (beamAge >= 3500 && !beamFocused && !beamTraced) {
+            continue;
+          }
+          if (beamAge < 3500 || beamFocused) {
             anyBeamAnimating = true;
           }
           const fromDx = activeDrag?.nodeId === beam.from_node_id ? dragIsoDelta.x : 0;
@@ -3202,7 +3383,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             ctx.save();
             ctx.globalAlpha = 0.14;
           }
-          drawFileEditBeam(ctx, p0, p1, p2, beam, now, beamAge, cam.zoom);
+          drawFileEditBeam(ctx, p0, p1, p2, beam, now, beamAge, cam.zoom, beamFocused);
           if (beamDimmed) {
             ctx.restore();
           }
@@ -3270,6 +3451,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         const keepAnimating =
           hasBriskMotion ||
           anyContextWireVisible ||
+          anyDynamicConnectorAnimating ||
           cache.hasAnimatedPrimitives ||
           activeRoute !== null ||
           activeTrace !== null;
@@ -4780,13 +4962,28 @@ function drawConnectorArrow(
   color: string,
   dashed: boolean,
   animated: boolean,
-  now: number
+  now: number,
+  emphasized = false
 ) {
   ctx.save();
+  ctx.lineCap = "round";
+
+  if (emphasized) {
+    // Soft light halo behind hover/pin-revealed conduits so they read cleanly over buildings.
+    ctx.save();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.86)";
+    ctx.lineWidth = 4.8;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   ctx.strokeStyle = color;
   ctx.fillStyle = color;
-  ctx.lineWidth = 1.8;
-  ctx.globalAlpha *= 0.72;
+  ctx.lineWidth = emphasized ? 2.3 : 1.8;
+  ctx.globalAlpha *= emphasized ? 0.94 : 0.72;
   if (dashed) {
     ctx.setLineDash([6, 4]);
     if (animated) ctx.lineDashOffset = -(now * 0.025);
@@ -4799,7 +4996,7 @@ function drawConnectorArrow(
 
   // Crisp arrowhead
   const ang = Math.atan2(b.y - a.y, b.x - a.x);
-  const head = 7;
+  const head = emphasized ? 8.5 : 7;
   ctx.beginPath();
   ctx.moveTo(b.x, b.y);
   ctx.lineTo(b.x - head * Math.cos(ang - 0.45), b.y - head * Math.sin(ang - 0.45));
@@ -5902,7 +6099,8 @@ function drawFileEditBeam(
   beam: Extract<RenderPrimitive, { kind: "file_edit_beam" }>,
   now: number,
   ageMs: number,
-  zoom: number
+  zoom: number,
+  emphasized = false
 ) {
   const isFresh = ageMs < 2400;
   ctx.save();
@@ -5913,10 +6111,10 @@ function drawFileEditBeam(
   ctx.moveTo(p0.x, p0.y);
   ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
   ctx.strokeStyle = beam.color;
-  ctx.globalAlpha = baseBeamAlpha * (isFresh ? 0.88 : 0.24);
-  ctx.lineWidth = isFresh ? 2.6 : 1.25;
-  ctx.setLineDash(isFresh ? [8, 5] : [4, 5]);
-  ctx.lineDashOffset = isFresh ? -(now * 0.06) : 0;
+  ctx.globalAlpha = baseBeamAlpha * (isFresh ? 0.88 : emphasized ? 0.78 : 0.24);
+  ctx.lineWidth = isFresh ? 2.6 : emphasized ? 2.0 : 1.25;
+  ctx.setLineDash(isFresh ? [8, 5] : emphasized ? [7, 4] : [4, 5]);
+  ctx.lineDashOffset = isFresh ? -(now * 0.06) : emphasized ? -(now * 0.035) : 0;
   if (isFresh) {
     ctx.shadowColor = beam.color;
     ctx.shadowBlur = 10;

@@ -801,6 +801,10 @@ impl IsoSceneEngine {
                 },
                 dashed: !conduit_active,
                 animated: conduit_active,
+                from_node_id: Some(host_node_id.to_string()),
+                to_node_id: Some(host_node_id.to_string()),
+                focus_id: None,
+                visibility: Some("always".into()),
             });
         } else {
             let role_face = role_label
@@ -1930,6 +1934,10 @@ impl IsoSceneEngine {
                     },
                     dashed: false,
                     animated: true,
+                    from_node_id: Some(fs_node_id.clone()),
+                    to_node_id: Some(fs_node_id.clone()),
+                    focus_id: None,
+                    visibility: Some("always".into()),
                 });
             }
         }
@@ -2079,6 +2087,10 @@ impl IsoSceneEngine {
                     color: "#64748b".into(),
                     dashed: false,
                     animated: false,
+                    from_node_id: Some(fs_node_id.clone()),
+                    to_node_id: Some(fs_node_id.clone()),
+                    focus_id: None,
+                    visibility: Some("always".into()),
                 });
             }
 

@@ -100,6 +100,10 @@ export type RenderPrimitive =
       color: string;
       dashed: boolean;
       animated: boolean;
+      from_node_id?: string;
+      to_node_id?: string;
+      focus_id?: string;
+      visibility?: "always" | "active_or_hover" | "hover" | string;
     }
   | {
       kind: "context_wire";
