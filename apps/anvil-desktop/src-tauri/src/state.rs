@@ -1918,31 +1918,7 @@ fn is_run_status_failed(status: &str) -> bool {
     )
 }
 
-fn truncate_preview(raw: &str, max_chars: usize) -> String {
-    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = single_line.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{taken}…")
-    } else {
-        taken
-    }
-}
-
-fn is_generic_blocker_question(q: &str) -> bool {
-    let normalized = q
-        .trim()
-        .trim_end_matches(['?', '.', '!'])
-        .to_ascii_lowercase();
-    matches!(
-        normalized.as_str(),
-        "how would you like to proceed"
-            | "what would you like to do"
-            | "how should we proceed"
-            | "how should i proceed"
-            | "please confirm how to proceed"
-    )
-}
+use anvil_client::{is_generic_blocker_question, truncate_preview};
 
 fn is_pending_covered_by_handoffs(
     pr: &PendingReplyItem,

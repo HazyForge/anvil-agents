@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ModelCatalogSnapshot } from "@anvil/ui";
 
 import initWasm, { WasmIsoBridge } from "./wasm-pkg/anvil_iso";
 import { bridgeApi, SERVER_WS_URL } from "./client";
@@ -143,12 +144,8 @@ type StudioTab =
   | "ops"
   | "stacks"
   | "builder"
-  | "contexts"
-  | "schedules"
-  | "goals"
   | "behaviors"
-  | "events"
-  | "recordings";
+  | "events";
 
 const KNOWN_HARNESS_PREFIXES = ["master", "claude", "codex", "agy", "pi"] as const;
 
@@ -2018,6 +2015,7 @@ export default function App() {
   );
   const [adoptModalOpen, setAdoptModalOpen] = useState(false);
   const [availableEditors, setAvailableEditors] = useState<EditorOption[]>([]);
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalogSnapshot | null>(null);
   const [preferredEditor, setPreferredEditor] = useState<string>(() => {
     try {
       return window.localStorage.getItem("anvil_preferred_editor_v1") || "auto";
@@ -4217,6 +4215,14 @@ export default function App() {
         }
       })
       .catch(() => {});
+    void bridgeApi
+      .getCatalog()
+      .then((res) => {
+        if (!disposed && res?.ok) {
+          setModelCatalog(res);
+        }
+      })
+      .catch(() => {});
     return () => {
       disposed = true;
     };
@@ -4505,7 +4511,7 @@ export default function App() {
         );
         setRecordingNameDraft("");
         await refreshSavedRecordings();
-        setTab("recordings");
+        setActiveView("time_travel");
         showToast(`Saved "${res.recording.name}" (${res.recording.event_count} events)`);
       });
     } finally {
@@ -4597,7 +4603,7 @@ export default function App() {
     if (!recId) return;
     urlRecordingLoadedRef.current = true;
     const startAtEnd = params.get("step") === "end";
-    setTab("recordings");
+    setActiveView("time_travel");
     void loadSavedRecordingById(recId, { autoPlay: !startAtEnd, startAtEnd });
   }, [showcaseMode, wasmReady, connectedToRustServer, loadSavedRecordingById]);
 
@@ -5475,7 +5481,9 @@ export default function App() {
   }, [loadClusterDoctor]);
 
   const commandPaletteItems = useMemo<CommandPaletteItem[]>(() => {
-    const openStudioTab = (targetTab: StudioTab) => {
+    const openStudioTab = (
+      targetTab: StudioTab | "contexts" | "schedules" | "goals" | "recordings"
+    ) => {
       if (targetTab === "contexts") {
         setActiveView("context");
         setContextsRefreshNonce((n) => n + 1);
@@ -7174,6 +7182,7 @@ export default function App() {
               onIsoAction={handleIsoAction}
               onUpdateBuildingModel={handleUpdateBuildingModel}
               canEditBuildingModels={connectedToRustServer && !activeRecording && !showcaseMode}
+              modelCatalog={modelCatalog}
               editors={availableEditors}
               preferredEditor={preferredEditor}
               onChangePreferredEditor={handleChangePreferredEditor}
@@ -8005,15 +8014,60 @@ export default function App() {
                 onDetach={() => detachPanel("time_travel")}
                 recordingsNode={
                   <div className="wb-recordings-embedded">
-                    <div className="wb-btn-row" style={{ marginBottom: 10 }}>
+                    <div className="wb-btn-row" style={{ marginBottom: 8, flexWrap: "wrap", gap: 6 }}>
+                      <button
+                        type="button"
+                        className={`btn-secondary-sm ${
+                          !activeRecording && timelineEvents.length >= 1000 ? "warn" : ""
+                        }`}
+                        disabled={!connectedToRustServer}
+                        onClick={() => setEventArchivesModalOpen(true)}
+                        title="Open Iso Event Archive to put older events aside or replay archived slices"
+                      >
+                        Event Archives
+                        {archiveState && archiveState.archive_count > 0
+                          ? ` (${archiveState.archive_count})`
+                          : ""}
+                      </button>
                       <button
                         type="button"
                         className="btn-secondary-sm"
                         disabled={!connectedToRustServer}
                         onClick={() => void refreshSavedRecordings()}
                       >
-                        ↻ Refresh Recordings ({savedRecordings.length})
+                        ↻ Refresh ({savedRecordings.length})
                       </button>
+                      <button
+                        type="button"
+                        className="btn-secondary-sm"
+                        disabled={!connectedToRustServer}
+                        title="Generate a fresh Remote Machine Worker walkthrough recording"
+                        onClick={() =>
+                          runServerAction(async () => {
+                            const res = await bridgeApi.saveRemoteWorkerWalkthrough();
+                            await refreshSavedRecordings();
+                            showToast(`Saved "${res.recording.name}"`);
+                          })
+                        }
+                      >
+                        + Remote Worker Demo
+                      </button>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+                      <input
+                        type="text"
+                        value={recordingNameDraft}
+                        onChange={(e) => setRecordingNameDraft(e.target.value)}
+                        placeholder="Optional run title (e.g. peer cluster test)…"
+                        style={{
+                          flex: 1,
+                          fontSize: 12,
+                          padding: "5px 8px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          background: "#fff",
+                        }}
+                      />
                       <button
                         type="button"
                         className="btn-primary-sm"
@@ -8023,41 +8077,179 @@ export default function App() {
                         {savingRecording ? "Saving…" : "Save Current Run"}
                       </button>
                     </div>
-                    <div className="wb-inbox-grid">
-                      {savedRecordings.map((rec) => (
-                        <div key={rec.id} className="wb-section-box">
-                          <div className="wb-iv-head">
-                            <strong>{rec.name}</strong>
-                            <span className="wb-pill-muted">{rec.event_count} ev</span>
-                          </div>
-                          <div className="wb-meta-xs">
-                            {formatRecordingAge(rec.recorded_at_unix_ms)} · {rec.model}
-                          </div>
-                          {rec.description && <p style={{ marginTop: 4 }}>{rec.description}</p>}
-                          <div className="wb-btn-row" style={{ marginTop: 8 }}>
-                            <button
-                              type="button"
-                              className="btn-primary-sm"
-                              onClick={() => void loadSavedRecordingById(rec.id)}
+                    {activeRecording && (
+                      <div
+                        style={{
+                          marginBottom: 10,
+                          padding: "6px 10px",
+                          borderRadius: 6,
+                          background: "#ecfeff",
+                          border: "1px solid #a5f3fc",
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                          fontSize: 12,
+                        }}
+                      >
+                        <span>
+                          Replaying: <strong>{activeRecording.name}</strong>
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-secondary-sm"
+                          onClick={() => void exitRecordingReplay()}
+                        >
+                          Back to Live
+                        </button>
+                      </div>
+                    )}
+                    {savedRecordings.length === 0 ? (
+                      <div className="wb-section-box" style={{ fontSize: 12, color: "#64748b" }}>
+                        No saved runs yet. Click <strong>Save Current Run</strong> to snapshot your
+                        live session, or click <strong>+ Remote Worker Demo</strong> to inspect a
+                        remote machine worker run in Viz.
+                      </div>
+                    ) : (
+                      <div className="wb-inbox-grid">
+                        {savedRecordings.map((rec) => {
+                          const isReplaying = activeRecording?.id === rec.id;
+                          const isArmed = armedDeleteRecId === rec.id;
+                          const exactDate = new Date(rec.recorded_at_unix_ms).toLocaleString();
+                          const sizeKb = Math.max(1, Math.round(rec.size_bytes / 1024));
+                          return (
+                            <div
+                              key={rec.id}
+                              className="wb-section-box"
+                              style={{
+                                borderColor: isReplaying ? "#0891b2" : undefined,
+                                background: isReplaying ? "#f0fdfa" : undefined,
+                              }}
                             >
-                              ▶ Load &amp; Inspect
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-secondary-sm"
-                              onClick={() =>
-                                void loadSavedRecordingById(rec.id, {
-                                  autoPlay: false,
-                                  startAtEnd: true,
-                                })
-                              }
-                            >
-                              Final State
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
+                              <div className="wb-iv-head">
+                                <strong>{rec.name}</strong>
+                                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                                  {isReplaying && (
+                                    <span
+                                      className="wb-pill-muted"
+                                      style={{ background: "#0891b2", color: "#fff" }}
+                                    >
+                                      REPLAYING
+                                    </span>
+                                  )}
+                                  {rec.has_remote_worker && (
+                                    <span
+                                      className="wb-pill-muted"
+                                      style={{ background: "#ccfbf1", color: "#0f766e" }}
+                                    >
+                                      REMOTE WORKER
+                                    </span>
+                                  )}
+                                  <span className="wb-pill-muted">{rec.event_count} ev</span>
+                                  <span className="wb-pill-muted">
+                                    {Math.max(1, Math.round(rec.duration_ms / 1000))}s
+                                  </span>
+                                  <span className="wb-pill-muted">{sizeKb} KB</span>
+                                  {(rec.total_tokens ?? 0) > 0 && (
+                                    <span
+                                      className="wb-pill-muted"
+                                      style={{ background: "#e0f2fe", color: "#0369a1", fontWeight: 700 }}
+                                      title={`Total: ${formatExactTokens(rec.total_tokens ?? 0)} tokens (${formatExactTokens(rec.total_input_tokens ?? 0)} in / ${formatExactTokens(rec.total_output_tokens ?? 0)} out${(rec.total_cached_input_tokens ?? 0) > 0 ? ` · ${formatExactTokens(rec.total_cached_input_tokens ?? 0)} cached` : ""})`}
+                                    >
+                                      Σ {formatCompactTokens(rec.total_tokens ?? 0)} tok
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="wb-meta-xs" title={exactDate}>
+                                {formatRecordingAge(rec.recorded_at_unix_ms)} · {exactDate}
+                                {rec.model ? ` · ${rec.model}` : ""}
+                                {rec.source ? ` · ${rec.source}` : ""}
+                              </div>
+                              {rec.description && <p style={{ marginTop: 4 }}>{rec.description}</p>}
+                              <div className="wb-btn-row" style={{ marginTop: 8, flexWrap: "wrap", gap: 6 }}>
+                                <button
+                                  type="button"
+                                  className="btn-primary-sm"
+                                  disabled={loadingRecordingId === rec.id}
+                                  onClick={() => void loadSavedRecordingById(rec.id)}
+                                >
+                                  {loadingRecordingId === rec.id
+                                    ? "Loading…"
+                                    : isReplaying
+                                      ? "↺ Replay"
+                                      : "▶ Load & Inspect"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-secondary-sm"
+                                  disabled={loadingRecordingId === rec.id}
+                                  onClick={() =>
+                                    void loadSavedRecordingById(rec.id, {
+                                      autoPlay: false,
+                                      startAtEnd: true,
+                                    })
+                                  }
+                                >
+                                  Final State
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-secondary-sm"
+                                  onClick={() => void downloadRecordingJson(rec.id)}
+                                  title="Download this recording as a .json file"
+                                >
+                                  ⬇ JSON
+                                </button>
+                                {!isArmed ? (
+                                  <button
+                                    type="button"
+                                    className="btn-secondary-sm"
+                                    style={{ marginLeft: "auto", color: "#b91c1c" }}
+                                    onClick={() => setArmedDeleteRecId(rec.id)}
+                                    title="Permanently delete this recording file from disk"
+                                  >
+                                    Delete
+                                  </button>
+                                ) : (
+                                  <div style={{ marginLeft: "auto", display: "flex", gap: 4 }}>
+                                    <button
+                                      type="button"
+                                      className="btn-secondary-sm"
+                                      style={{
+                                        background: "#dc2626",
+                                        color: "#fff",
+                                        borderColor: "#b91c1c",
+                                      }}
+                                      onClick={() =>
+                                        runServerAction(async () => {
+                                          await bridgeApi.deleteRecording(rec.id);
+                                          setArmedDeleteRecId(null);
+                                          if (activeRecordingRef.current?.id === rec.id) {
+                                            await exitRecordingReplay();
+                                          }
+                                          await refreshSavedRecordings();
+                                          showToast(`Permanently deleted "${rec.name}"`);
+                                        })
+                                      }
+                                    >
+                                      Confirm Delete
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-secondary-sm"
+                                      onClick={() => setArmedDeleteRecId(null)}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 }
               />
@@ -9695,67 +9887,6 @@ export default function App() {
                   </>
                   ))}
 
-                {tab === "contexts" && (
-                  <ContextsPanel
-                    connected={connectedToRustServer}
-                    projects={globalContext.projects}
-                    refreshVersion={contextsRefreshNonce}
-                    highlightedContextId={highlightedContextId}
-                    onFocusContextOnMap={(contextId) => {
-                      setHighlightedContextId((prev) => (prev === contextId ? null : contextId));
-                      viewportRef.current?.focusNode("contexts_hub");
-                    }}
-                    onToast={showToast}
-                    onProjectsUpdated={() => {
-                      void bridgeApi
-                        .getMetadataSnapshot()
-                        .then((snap) => {
-                          setGlobalContext(snap.global_context ?? { projects: [] });
-                          setGlobalPrompt(snap.global_context_prompt);
-                          if (Array.isArray(snap.composable_contexts)) {
-                            setComposableContexts(snap.composable_contexts);
-                          }
-                        })
-                        .catch(() => {});
-                      void bridgeApi
-                        .listProcessContexts()
-                        .then((res) => {
-                          if (Array.isArray(res?.contexts)) setComposableContexts(res.contexts);
-                        })
-                        .catch(() => {});
-                    }}
-                  />
-                )}
-
-                {tab === "schedules" && (
-                  <SchedulerPanel
-                    connected={connectedToRustServer}
-                    projects={globalContext.projects}
-                    initialTasks={scheduledTasks}
-                    refreshVersion={schedulesRefreshNonce}
-                    onFocusSchedulerOnMap={() => {
-                      viewportRef.current?.focusNode("scheduler");
-                    }}
-                    onToast={showToast}
-                    onTasksChanged={(nextTasks) => {
-                      setScheduledTasks(nextTasks);
-                    }}
-                  />
-                )}
-
-                {tab === "goals" && (
-                  <GoalsPanel
-                    connected={connectedToRustServer}
-                    projects={globalContext.projects}
-                    refreshVersion={goalsRefreshNonce}
-                    onFocusGoalDirectorOnMap={() => {
-                      viewportRef.current?.focusNode("goal_director");
-                    }}
-                    onToast={showToast}
-                    onOverviewChanged={applyGoalsOverviewState}
-                  />
-                )}
-
                 {tab === "behaviors" && (
                   <>
                     <div className="card">
@@ -11019,285 +11150,6 @@ export default function App() {
                   (detachedPanels.ops.open && !showcaseMode
                     ? renderDetachedPlaceholder("ops", "Ops Code Streams")
                     : opsPanelElement)}
-
-                {tab === "recordings" && (
-                  <>
-                    <div className="card">
-                      <div className="card-title">
-                        <span>Saved Run Recordings</span>
-                        <div className="row" style={{ gap: 4 }}>
-                          <button
-                            className={`mini-btn ${
-                              !activeRecording && timelineEvents.length >= 1000 ? "warn" : ""
-                            }`}
-                            disabled={!connectedToRustServer}
-                            onClick={() => setEventArchivesModalOpen(true)}
-                            title="Open Iso Event Archive to put older events aside or replay archived slices"
-                          >
-                            Event Archives
-                            {archiveState && archiveState.archive_count > 0
-                              ? ` (${archiveState.archive_count})`
-                              : ""}
-                          </button>
-                          <button
-                            className="mini-btn"
-                            disabled={!connectedToRustServer}
-                            onClick={() => void refreshSavedRecordings()}
-                          >
-                            Refresh
-                          </button>
-                          <button
-                            className="mini-btn"
-                            disabled={!connectedToRustServer}
-                            title="Generate a fresh Remote Machine Worker (Ubuntu Leader ⇄ Arch Linux WSL) walkthrough recording"
-                            onClick={() =>
-                              runServerAction(async () => {
-                                const res = await bridgeApi.saveRemoteWorkerWalkthrough();
-                                await refreshSavedRecordings();
-                                showToast(`Saved "${res.recording.name}"`);
-                              })
-                            }
-                          >
-                            + Remote Worker Demo
-                          </button>
-                        </div>
-                      </div>
-                      <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
-                        <input
-                          type="text"
-                          value={recordingNameDraft}
-                          onChange={(e) => setRecordingNameDraft(e.target.value)}
-                          placeholder="Optional run title (e.g. Arch peer test)…"
-                          style={{
-                            flex: 1,
-                            fontSize: 11,
-                            padding: "4px 7px",
-                            borderRadius: 6,
-                            border: "1px solid #cbd5e1",
-                            background: "#fff",
-                          }}
-                        />
-                        <button
-                          className="mini-btn green"
-                          disabled={!connectedToRustServer || savingRecording}
-                          onClick={() => void saveLiveRunToLibrary(recordingNameDraft)}
-                          title="Save the current live session to disk in your Recordings library"
-                        >
-                          {savingRecording ? "Saving…" : "Save Current Run"}
-                        </button>
-                      </div>
-                      {activeRecording && (
-                        <div
-                          style={{
-                            marginTop: 7,
-                            padding: "5px 8px",
-                            borderRadius: 6,
-                            background: "#ecfeff",
-                            border: "1px solid #a5f3fc",
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            gap: 8,
-                            fontSize: 11,
-                          }}
-                        >
-                          <span>
-                            Replaying: <strong>{activeRecording.name}</strong>
-                          </span>
-                          <button
-                            className="mini-btn"
-                            onClick={() => void exitRecordingReplay()}
-                          >
-                            Back to Live
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    {savedRecordings.length === 0 ? (
-                      <div className="card" style={{ fontSize: 11.5, color: "#64748b" }}>
-                        No saved runs yet. Click <strong>Save Current Run</strong> to snapshot your
-                        live session, or click <strong>+ Remote Worker Demo</strong> to inspect a
-                        remote machine worker run in Viz.
-                      </div>
-                    ) : (
-                      savedRecordings.map((rec) => {
-                        const isReplaying = activeRecording?.id === rec.id;
-                        const isArmed = armedDeleteRecId === rec.id;
-                        const ageLabel = formatRecordingAge(rec.recorded_at_unix_ms);
-                        const exactDate = new Date(rec.recorded_at_unix_ms).toLocaleString();
-                        const sizeKb = Math.max(1, Math.round(rec.size_bytes / 1024));
-                        return (
-                          <div
-                            className="card"
-                            key={rec.id}
-                            style={{
-                              borderColor: isReplaying ? "#0891b2" : undefined,
-                              background: isReplaying ? "#f0fdfa" : undefined,
-                            }}
-                          >
-                            <div
-                              className="card-title"
-                              style={{ alignItems: "flex-start", gap: 6 }}
-                            >
-                              <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                                <span style={{ fontWeight: 700, color: "#0f172a" }}>
-                                  {rec.name}
-                                </span>
-                                <span
-                                  style={{ fontSize: 10, color: "#64748b" }}
-                                  title={exactDate}
-                                >
-                                  {ageLabel} · {exactDate}
-                                </span>
-                              </div>
-                              <div style={{ display: "flex", gap: 4, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                                {isReplaying && (
-                                  <span
-                                    className="badge"
-                                    style={{ background: "#0891b2", color: "#fff" }}
-                                  >
-                                    REPLAYING
-                                  </span>
-                                )}
-                                {rec.has_remote_worker && (
-                                  <span
-                                    className="badge"
-                                    style={{ background: "#ccfbf1", color: "#0f766e" }}
-                                  >
-                                    REMOTE WORKER
-                                  </span>
-                                )}
-                                <span className="badge">{rec.source}</span>
-                              </div>
-                            </div>
-
-                            {rec.description && (
-                              <div
-                                style={{
-                                  fontSize: 11,
-                                  color: "#475569",
-                                  lineHeight: 1.4,
-                                  marginBottom: 6,
-                                }}
-                              >
-                                {rec.description}
-                              </div>
-                            )}
-
-                            <div
-                              style={{
-                                display: "flex",
-                                gap: 5,
-                                flexWrap: "wrap",
-                                marginBottom: 7,
-                                fontSize: 10,
-                              }}
-                            >
-                              <span className="badge">{rec.event_count} events</span>
-                              <span className="badge">
-                                {Math.max(1, Math.round(rec.duration_ms / 1000))}s
-                              </span>
-                              <span className="badge">{sizeKb} KB</span>
-                              {(rec.total_tokens ?? 0) > 0 && (
-                                <span
-                                  className="badge"
-                                  style={{ background: "#e0f2fe", color: "#0369a1", fontWeight: 700 }}
-                                  title={`Total: ${formatExactTokens(rec.total_tokens ?? 0)} tokens (${formatExactTokens(rec.total_input_tokens ?? 0)} in / ${formatExactTokens(rec.total_output_tokens ?? 0)} out${(rec.total_cached_input_tokens ?? 0) > 0 ? ` · ${formatExactTokens(rec.total_cached_input_tokens ?? 0)} cached` : ""})`}
-                                >
-                                  Σ {formatCompactTokens(rec.total_tokens ?? 0)} tok
-                                </span>
-                              )}
-                              {rec.model && <span className="badge">{rec.model}</span>}
-                            </div>
-
-                            <div className="row" style={{ gap: 5, flexWrap: "wrap" }}>
-                              <button
-                                className={`mini-btn ${isReplaying ? "" : "green"}`}
-                                disabled={loadingRecordingId === rec.id}
-                                onClick={() => void loadSavedRecordingById(rec.id)}
-                                title="Load and play this saved run in the 3D Viz canvas"
-                              >
-                                {loadingRecordingId === rec.id
-                                  ? "Loading…"
-                                  : isReplaying
-                                    ? "↺ Replay"
-                                    : "▶ Load in Viz"}
-                              </button>
-                              <button
-                                className="mini-btn"
-                                disabled={loadingRecordingId === rec.id}
-                                onClick={() =>
-                                  void loadSavedRecordingById(rec.id, {
-                                    autoPlay: false,
-                                    startAtEnd: true,
-                                  })
-                                }
-                                title="Jump directly to the final state of this recording to inspect every building"
-                              >
-                                Final State
-                              </button>
-                              <button
-                                className="mini-btn"
-                                onClick={() => void downloadRecordingJson(rec.id)}
-                                title="Download this recording as a .json file"
-                              >
-                                ⬇ JSON
-                              </button>
-                              {!isArmed ? (
-                                <button
-                                  className="mini-btn"
-                                  style={{ marginLeft: "auto", color: "#b91c1c" }}
-                                  onClick={() => setArmedDeleteRecId(rec.id)}
-                                  title="Permanently delete this recording file from disk"
-                                >
-                                  Delete
-                                </button>
-                              ) : (
-                                <div
-                                  style={{
-                                    marginLeft: "auto",
-                                    display: "flex",
-                                    gap: 4,
-                                    alignItems: "center",
-                                  }}
-                                >
-                                  <button
-                                    className="mini-btn"
-                                    style={{
-                                      background: "#dc2626",
-                                      color: "#fff",
-                                      borderColor: "#b91c1c",
-                                    }}
-                                    onClick={() =>
-                                      runServerAction(async () => {
-                                        await bridgeApi.deleteRecording(rec.id);
-                                        setArmedDeleteRecId(null);
-                                        if (activeRecordingRef.current?.id === rec.id) {
-                                          await exitRecordingReplay();
-                                        }
-                                        await refreshSavedRecordings();
-                                        showToast(`Permanently deleted "${rec.name}"`);
-                                      })
-                                    }
-                                  >
-                                    Confirm Delete
-                                  </button>
-                                  <button
-                                    className="mini-btn"
-                                    onClick={() => setArmedDeleteRecId(null)}
-                                  >
-                                    Cancel
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-                  </>
-                )}
               </div>
             )}
           </aside>

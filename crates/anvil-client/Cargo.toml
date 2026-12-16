@@ -1,0 +1,20 @@
+[package]
+name = "anvil-client"
+description = "Cross-platform Rust client speaking the anvil-protocol wire over local Unix Domain Socket (optional Unix feature) or remote HTTP + WebSocket, plus shared client helpers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["uds"]
+uds = ["tokio/net", "tokio/io-util"]
+
+[dependencies]
+anvil-protocol = { path = "../anvil-protocol" }
+futures-util = "0.3"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+uuid.workspace = true

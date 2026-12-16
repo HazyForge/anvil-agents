@@ -1,4 +1,11 @@
 import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import {
+  FALLBACK_BUILDER_DEFAULT_MODEL_BY_HARNESS,
+  resolveBuilderDefaultModels,
+  resolveBuilderModelPresets,
+  resolveLlmBuildingModelPresets,
+  type ModelCatalogSnapshot,
+} from "@anvil/ui";
 import type {
   BuildingModelTarget,
   ContextCompositionReportDto,
@@ -241,14 +248,6 @@ interface BuildingModelPreset {
 
 const BUILDER_HARNESS_OPTIONS = ["pi", "codex", "claude", "agy", "master"] as const;
 
-const BUILDER_DEFAULT_MODEL_BY_HARNESS: Record<string, string> = {
-  pi: "google-ai-ultra/gemini-4-neon",
-  codex: "gpt-6.3-astra",
-  claude: "claude-opus-5-5",
-  agy: "gemini-4-neon-high",
-  master: "agy:gemini-4-neon-high -> codex:gpt-6.3-astra",
-};
-
 type MasterAccessChoice = "hands_off" | "rw" | "ro";
 
 const MASTER_ACCESS_CHOICES: { value: MasterAccessChoice; label: string; title: string }[] = [
@@ -287,74 +286,16 @@ function extractMasterAccessChoice(spec: string): MasterAccessChoice {
   return "hands_off";
 }
 
-function applyMasterAccessChoice(spec: string, mode: MasterAccessChoice): string {
-  const base = stripMasterAccessSuffix(spec) || BUILDER_DEFAULT_MODEL_BY_HARNESS.master;
+function applyMasterAccessChoice(
+  spec: string,
+  mode: MasterAccessChoice,
+  fallbackMasterSpec = FALLBACK_BUILDER_DEFAULT_MODEL_BY_HARNESS.master
+): string {
+  const base = stripMasterAccessSuffix(spec) || fallbackMasterSpec;
   if (mode === "rw") return `${base} | rw`;
   if (mode === "ro") return `${base} | ro`;
   return base;
 }
-
-const BUILDER_MODEL_PRESETS: Record<string, BuildingModelPreset[]> = {
-  pi: [
-    { label: "Gemini 4 Neon (Ultra)", model: "google-ai-ultra/gemini-4-neon" },
-    { label: "Gemini 4 Hydrogen (Ultra)", model: "google-ai-ultra/gemini-4-hydrogen" },
-    { label: "Gemini 4 Carbon (Ultra)", model: "google-ai-ultra/gemini-4-carbon" },
-    { label: "Gemini 3.5 Flash-Lite", model: "google-ai-ultra/gemini-3.5-flash-lite" },
-    { label: "GPT-6.3 Astra", model: "openai-codex/gpt-6.3-astra" },
-    { label: "GPT-6.2 Sol", model: "openai-codex/gpt-6.2-sol" },
-    { label: "DeepSeek V4 Flash", model: "deepseek/deepseek-v4-flash" },
-  ],
-  agy: [
-    { label: "Neon High", model: "gemini-4-neon-high" },
-    { label: "Neon XHigh", model: "gemini-4-neon-xhigh" },
-    { label: "Hydrogen High", model: "gemini-4-hydrogen-high" },
-    { label: "Hydrogen Low (Search)", model: "gemini-4-hydrogen-low" },
-    { label: "Carbon High", model: "gemini-4-carbon-high" },
-    { label: "Claude Opus 5.5 (3P)", model: "claude-opus-5-5-high" },
-    { label: "Claude Sonnet 5.5 (3P)", model: "claude-sonnet-5-5-high" },
-    { label: "Claude Sonnet 5.5 Low (3P Search)", model: "claude-sonnet-5-5-low" },
-  ],
-  claude: [
-    { label: "Claude Opus 5.5", model: "claude-opus-5-5" },
-    { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" },
-    { label: "Claude Haiku 5.5 (Search)", model: "claude-haiku-5-5" },
-    { label: "Claude Sonnet 4.6", model: "claude-sonnet-4-6" },
-  ],
-  codex: [
-    { label: "GPT-6.3 Astra (XHigh)", model: "gpt-6.3-astra:xhigh" },
-    { label: "GPT-6.3 Astra", model: "gpt-6.3-astra" },
-    { label: "GPT-6.2 Sol", model: "gpt-6.2-sol" },
-    { label: "GPT-6 Luna (Search)", model: "gpt-6-luna" },
-    { label: "GPT-5.4", model: "gpt-5.4" },
-    { label: "o3", model: "o3" },
-  ],
-  master: [
-    { label: "Neon (Agy) → GPT-6.3 Astra", model: "agy:gemini-4-neon-high -> codex:gpt-6.3-astra" },
-    { label: "Neon XHigh → GPT-6.3 Astra XHigh", model: "agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra:xhigh" },
-    { label: "Neon (Pi) → GPT-6.3 Astra", model: "pi:google-ai-ultra/gemini-4-neon -> codex:gpt-6.3-astra" },
-    { label: "Claude Opus → GPT-6.3 Astra", model: "claude:claude-opus-5-5 -> codex:gpt-6.3-astra" },
-    { label: "Neon (Agy) → Claude Opus 5.5", model: "agy:gemini-4-neon-high -> claude:claude-opus-5-5" },
-  ],
-};
-
-const LLM_BUILDING_MODEL_PRESETS: BuildingModelPreset[] = [
-  { label: "Pi · Gemini 4 Neon (XHigh)", model: "pi/google-ai-ultra/gemini-4-neon:xhigh" },
-  { label: "Pi · Gemini 4 Neon", model: "pi/google-ai-ultra/gemini-4-neon" },
-  { label: "Pi · Gemini 4 Hydrogen (Fast)", model: "pi/google-ai-ultra/gemini-4-hydrogen" },
-  { label: "Agy 3P · Claude Opus 5.5 (High)", model: "agy/claude-opus-5-5-high" },
-  { label: "Agy 3P · Claude Sonnet 5.5 (High)", model: "agy/claude-sonnet-5-5-high" },
-  { label: "Agy 3P · Claude Sonnet 5.5 (Low)", model: "agy/claude-sonnet-5-5-low" },
-  { label: "Agy · Gemini 4 Neon (XHigh)", model: "agy/gemini-4-neon-xhigh" },
-  { label: "Agy · Gemini 4 Hydrogen (Med)", model: "agy/gemini-4-hydrogen-medium" },
-  { label: "Decisions API · gemini-decision-1 (Router)", model: "decisions/gemini-decision-1" },
-  { label: "TypeSafe Jev · jev-latest (Router)", model: "jev/jev-latest" },
-  { label: "Claude CLI · Opus", model: "claude-cli/opus" },
-  { label: "Claude CLI · Sonnet", model: "claude-cli/sonnet" },
-  { label: "Codex · GPT-6.3 Astra (XHigh)", model: "codex/gpt-6.3-astra:xhigh" },
-  { label: "Codex · GPT-6.3 Astra", model: "codex/gpt-6.3-astra" },
-  { label: "OpenAI API · GPT-5.4", model: "openai/gpt-5.4" },
-  { label: "Local · Ollama Auto", model: "local/ollama-auto" },
-];
 
 interface IsoViewportProps {
   scene: RenderScene | null;
@@ -389,6 +330,7 @@ interface IsoViewportProps {
     harness?: string;
   }) => Promise<void>;
   canEditBuildingModels?: boolean;
+  modelCatalog?: ModelCatalogSnapshot | null;
   editors?: EditorOption[];
   preferredEditor?: string;
   onChangePreferredEditor?: (editorId: string) => void;
@@ -468,6 +410,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       onIsoAction,
       onUpdateBuildingModel,
       canEditBuildingModels = false,
+      modelCatalog = null,
       editors = [],
       preferredEditor = "auto",
       onChangePreferredEditor,
@@ -480,6 +423,18 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     ref
   ) {
     const [matsBarCollapsed, setMatsBarCollapsed] = useState(false);
+    const builderDefaultModelByHarness = useMemo(
+      () => resolveBuilderDefaultModels(modelCatalog),
+      [modelCatalog]
+    );
+    const builderModelPresets = useMemo(
+      () => resolveBuilderModelPresets(modelCatalog),
+      [modelCatalog]
+    );
+    const llmBuildingModelPresets = useMemo(
+      () => resolveLlmBuildingModelPresets(modelCatalog),
+      [modelCatalog]
+    );
     const containerRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const viewportSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
@@ -4390,7 +4345,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                           disabled={!canEditBuildingModels || savingBuildingModel}
                           onClick={() => {
                             setDraftHarness(h);
-                            const nextDef = BUILDER_DEFAULT_MODEL_BY_HARNESS[h] ?? "";
+                            const nextDef = builderDefaultModelByHarness[h] ?? "";
                             setDraftModel(nextDef);
                             void submitBuildingModelUpdate(
                               activeBuildingModelTarget,
@@ -4398,7 +4353,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                               h
                             );
                           }}
-                          title={`Switch builder harness to ${h} (${BUILDER_DEFAULT_MODEL_BY_HARNESS[h]})`}
+                          title={`Switch builder harness to ${h} (${builderDefaultModelByHarness[h]})`}
                         >
                           {h}
                         </button>
@@ -4409,8 +4364,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
                 <div className="building-model-pill-row">
                   {(activeBuildingModelTarget.kind === "builder"
-                    ? BUILDER_MODEL_PRESETS[draftHarness] ?? []
-                    : LLM_BUILDING_MODEL_PRESETS
+                    ? builderModelPresets[draftHarness] ?? []
+                    : llmBuildingModelPresets
                   ).map((preset) => {
                     const currentCompared =
                       draftHarness === "master"

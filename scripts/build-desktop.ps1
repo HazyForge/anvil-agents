@@ -107,12 +107,12 @@ if ($IsUnc) {
     $WorkRoot = Join-Path $env:LOCALAPPDATA "AnvilAgentsDesktop\build-src"
     New-Item -ItemType Directory -Force -Path $WorkRoot | Out-Null
 
-    # Copy root Cargo.toml with workspace members scoped strictly to crates/anvil-protocol
+    # Copy root Cargo.toml with workspace members scoped strictly to crates/anvil-protocol & crates/anvil-client
     $RootCargo = Get-Content -Raw -Path (Join-Path $RepoRoot "Cargo.toml")
     $ScopedCargo = [regex]::Replace(
         $RootCargo,
         'members\s*=\s*\[[\s\S]*?\]',
-        'members = ["crates/anvil-protocol"]'
+        'members = ["crates/anvil-protocol", "crates/anvil-client"]'
     )
     Set-Content -Path (Join-Path $WorkRoot "Cargo.toml") -Value $ScopedCargo -Encoding UTF8
 
@@ -120,6 +120,16 @@ if ($IsUnc) {
         -Source (Join-Path $RepoRoot "crates\anvil-protocol") `
         -Destination (Join-Path $WorkRoot "crates\anvil-protocol") `
         -ExcludeDirs @("target")
+
+    Sync-Dir `
+        -Source (Join-Path $RepoRoot "crates\anvil-client") `
+        -Destination (Join-Path $WorkRoot "crates\anvil-client") `
+        -ExcludeDirs @("target")
+
+    Sync-Dir `
+        -Source (Join-Path $RepoRoot "packages\anvil-ui") `
+        -Destination (Join-Path $WorkRoot "packages\anvil-ui") `
+        -ExcludeDirs @("node_modules", "dist")
 
     Sync-Dir `
         -Source (Join-Path $RepoRoot "apps\anvil-desktop") `
@@ -164,20 +174,29 @@ $env:CARGO_TARGET_DIR = $TargetDir
 # check. Compare content hashes of our two local crates against the last successful build and
 # clean only the stale crate(s) while keeping all third-party dependency caches warm.
 $ProtocolRoot = Join-Path $WorkRoot "crates\anvil-protocol"
+$ClientRoot = Join-Path $WorkRoot "crates\anvil-client"
+$SharedUiRoot = Join-Path $WorkRoot "packages\anvil-ui"
 $ProtocolHash = Get-TreeHash -Roots @(
     (Join-Path $ProtocolRoot "Cargo.toml"),
     (Join-Path $ProtocolRoot "src")
+)
+$ClientHash = Get-TreeHash -Roots @(
+    (Join-Path $ClientRoot "Cargo.toml"),
+    (Join-Path $ClientRoot "src")
 )
 $DesktopHash = Get-TreeHash -Roots @(
     (Join-Path $AppDir "src-tauri\Cargo.toml"),
     (Join-Path $AppDir "src-tauri\tauri.conf.json"),
     (Join-Path $AppDir "src-tauri\build.rs"),
     (Join-Path $AppDir "src-tauri\src"),
-    (Join-Path $AppDir "dist")
+    (Join-Path $AppDir "dist"),
+    (Join-Path $SharedUiRoot "src")
 )
 $ProtocolStampFile = Join-Path $TargetDir ".anvil-protocol.sha256"
+$ClientStampFile = Join-Path $TargetDir ".anvil-client.sha256"
 $DesktopStampFile = Join-Path $TargetDir ".anvil-desktop.sha256"
 $PrevProtocolHash = if (Test-Path $ProtocolStampFile) { (Get-Content -Raw $ProtocolStampFile).Trim() } else { "" }
+$PrevClientHash = if (Test-Path $ClientStampFile) { (Get-Content -Raw $ClientStampFile).Trim() } else { "" }
 $PrevDesktopHash = if (Test-Path $DesktopStampFile) { (Get-Content -Raw $DesktopStampFile).Trim() } else { "" }
 
 Push-Location (Join-Path $AppDir "src-tauri")
@@ -185,11 +204,15 @@ try {
     if ($ProtocolHash -ne $PrevProtocolHash) {
         & cargo clean --release -p anvil-protocol --manifest-path $ManifestPath | Out-Null
     }
-    if ($DesktopHash -ne $PrevDesktopHash -or $ProtocolHash -ne $PrevProtocolHash) {
+    if ($ClientHash -ne $PrevClientHash -or $ProtocolHash -ne $PrevProtocolHash) {
+        & cargo clean --release -p anvil-client --manifest-path $ManifestPath | Out-Null
+    }
+    if ($DesktopHash -ne $PrevDesktopHash -or $ClientHash -ne $PrevClientHash -or $ProtocolHash -ne $PrevProtocolHash) {
         & cargo clean --release -p anvil-desktop --manifest-path $ManifestPath | Out-Null
     }
     Invoke-Checked "cargo build --release" { & cargo build --release --manifest-path $ManifestPath }
     Set-Content -Path $ProtocolStampFile -Value $ProtocolHash -NoNewline
+    Set-Content -Path $ClientStampFile -Value $ClientHash -NoNewline
     Set-Content -Path $DesktopStampFile -Value $DesktopHash -NoNewline
 } finally {
     Pop-Location

@@ -1,4 +1,10 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  formatArtifactBytes,
+  formatArtifactDuration,
+  resolveArtifactUrl,
+} from "@anvil/ui";
+import { desktopApi } from "../ipc";
 import type {
   BrowserHandoffSessionDto,
   DesktopSnapshot,
@@ -842,7 +848,137 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                                   onDismiss={onDismissQuestion}
                                   onSelectProject={onSelectProject}
                                 />
-                              ) : null
+                              ) : w.widget === "artifact_gallery" ? (() => {
+                                const daemonBaseUrl =
+                                  snapshot.profiles.find((p) => p.id === snapshot.active_profile_id)
+                                    ?.base_url ?? null;
+                                return (
+                                  <div
+                                    key={`gallery:${w.project_id}:${w.title}`}
+                                    className="queue-receipt-card"
+                                    role="region"
+                                    aria-label={w.title}
+                                  >
+                                    <div className="queue-receipt-head">
+                                      <button
+                                        type="button"
+                                        className="queue-receipt-project-btn"
+                                        onClick={() => onSelectProject(w.project_id)}
+                                      >
+                                        {w.project_id} · {w.title}
+                                      </button>
+                                      <span className="receipt-pill">
+                                        {w.artifacts.length} artifact{w.artifacts.length === 1 ? "" : "s"}
+                                      </span>
+                                    </div>
+                                    {w.summary && (
+                                      <div className="queue-receipt-understood">{w.summary}</div>
+                                    )}
+                                    <div
+                                      style={{
+                                        display: "flex",
+                                        flexDirection: "column",
+                                        gap: 10,
+                                        marginTop: 8,
+                                      }}
+                                    >
+                                      {w.artifacts.map((item) => {
+                                        const mediaUrl = resolveArtifactUrl(item.url, daemonBaseUrl);
+                                        const mime = (item.mime_type || "").toLowerCase();
+                                        const dur = formatArtifactDuration(item.duration_ms);
+                                        return (
+                                          <div
+                                            key={item.artifact_id}
+                                            style={{
+                                              border: "1px solid var(--border-subtle, #1e293b)",
+                                              borderRadius: 8,
+                                              padding: 8,
+                                              background: "rgba(15, 23, 42, 0.35)",
+                                              display: "flex",
+                                              flexDirection: "column",
+                                              gap: 6,
+                                            }}
+                                          >
+                                            {mediaUrl && mime.startsWith("video/") ? (
+                                              <video
+                                                controls
+                                                preload="metadata"
+                                                src={mediaUrl}
+                                                style={{
+                                                  width: "100%",
+                                                  maxHeight: 280,
+                                                  borderRadius: 6,
+                                                  background: "#000",
+                                                }}
+                                              />
+                                            ) : mediaUrl && mime.startsWith("image/") ? (
+                                              <img
+                                                src={mediaUrl}
+                                                alt={item.title}
+                                                style={{
+                                                  width: "100%",
+                                                  maxHeight: 280,
+                                                  objectFit: "contain",
+                                                  borderRadius: 6,
+                                                  background: "#020617",
+                                                }}
+                                              />
+                                            ) : mediaUrl && mime.startsWith("audio/") ? (
+                                              <audio controls src={mediaUrl} style={{ width: "100%" }} />
+                                            ) : null}
+                                            <div
+                                              style={{
+                                                display: "flex",
+                                                alignItems: "center",
+                                                justifyContent: "space-between",
+                                                gap: 8,
+                                                flexWrap: "wrap",
+                                              }}
+                                            >
+                                              <div style={{ minWidth: 0 }}>
+                                                <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+                                                  {item.title}
+                                                </div>
+                                                {item.caption && (
+                                                  <div
+                                                    style={{
+                                                      fontSize: 11.5,
+                                                      opacity: 0.8,
+                                                      marginTop: 2,
+                                                    }}
+                                                  >
+                                                    {item.caption}
+                                                  </div>
+                                                )}
+                                                <div
+                                                  style={{
+                                                    fontSize: 11,
+                                                    opacity: 0.7,
+                                                    marginTop: 2,
+                                                  }}
+                                                >
+                                                  {item.artifact_kind} · {formatArtifactBytes(item.size_bytes)}
+                                                  {dur ? ` · ${dur}` : ""}
+                                                  {item.retention ? ` · ${item.retention}` : ""}
+                                                </div>
+                                              </div>
+                                              {mediaUrl && (
+                                                <button
+                                                  type="button"
+                                                  className="btn-ghost-sm"
+                                                  onClick={() => void desktopApi.openExternalUrl(mediaUrl)}
+                                                >
+                                                  <ExternalLinkIcon size={12} /> Open
+                                                </button>
+                                              )}
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                );
+                              })() : null
                             )}
                           </div>
                         )}

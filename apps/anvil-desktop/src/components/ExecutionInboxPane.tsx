@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { normalizeQuestionMultiSelect } from "@anvil/ui";
 import { desktopApi } from "../ipc";
 import type {
   BrowserHandoffSessionDto,
@@ -94,7 +95,10 @@ function synthesizeQuestionPrompt(
                   }))
                   .filter((o) => o.label.length > 0)
               : [],
-            multi_select: Boolean(q.multi_select ?? q.allow_multiple),
+            multi_select: normalizeQuestionMultiSelect({
+              multi_select: typeof q.multi_select === "boolean" ? q.multi_select : undefined,
+              allow_multiple: typeof q.allow_multiple === "boolean" ? q.allow_multiple : undefined,
+            }),
             allow_other: q.allow_other === undefined ? true : Boolean(q.allow_other),
             is_secret: Boolean(q.is_secret),
           };

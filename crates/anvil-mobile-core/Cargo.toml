@@ -17,6 +17,7 @@ required-features = ["bindgen-cli"]
 [features]
 default = ["native"]
 native = [
+    "dep:anvil-client",
     "dep:futures-util",
     "dep:reqwest",
     "dep:tokio",
@@ -26,6 +27,7 @@ native = [
 bindgen-cli = ["native", "uniffi/cli"]
 
 [dependencies]
+anvil-client = { path = "../anvil-client", default-features = false, optional = true }
 anvil-protocol = { path = "../anvil-protocol" }
 chrono.workspace = true
 futures-util = { version = "0.3", optional = true }

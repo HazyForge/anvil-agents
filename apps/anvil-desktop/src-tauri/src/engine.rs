@@ -1892,46 +1892,106 @@ pub fn spawn_daemon_loop(app: AppHandle, engine: Arc<DesktopEngine>) {
                                         }
                                     }
                                     DaemonWireFrame::ReplayProgress { .. } => {}
-                                    DaemonWireFrame::ReplayComplete { head_cursor, complete, .. } => {
-                                        if complete {
-                                            engine.store.lock().unwrap().mark_replay_complete(head_cursor);
-                                            let (fresh_handoffs, fresh_pending, fresh_inbox, fresh_goals) = tokio::join!(
-                                                transport::fetch_browser_handoffs(
-                                                    &engine.http,
-                                                    &conn.base_url,
-                                                    conn.bearer_token.as_deref(),
-                                                ),
-                                                transport::fetch_pending_replies(
-                                                    &engine.http,
-                                                    &conn.base_url,
-                                                    conn.bearer_token.as_deref(),
-                                                ),
-                                                transport::fetch_execution_inbox(
-                                                    &engine.http,
-                                                    &conn.base_url,
-                                                    conn.bearer_token.as_deref(),
-                                                ),
-                                                transport::fetch_goals_overview(
-                                                    &engine.http,
-                                                    &conn.base_url,
-                                                    conn.bearer_token.as_deref(),
-                                                    7,
-                                                ),
-                                            );
-                                            let mut guard = engine.store.lock().unwrap();
-                                            if let Ok(sessions) = fresh_handoffs {
-                                                guard.set_browser_handoffs(sessions);
-                                            }
-                                            if let Ok(items) = fresh_pending {
-                                                guard.set_pending_replies(items);
-                                            }
-                                            if let Ok(inbox) = fresh_inbox {
-                                                guard.execution_inbox = Some(inbox);
-                                            }
-                                            if let Ok(ov) = fresh_goals {
-                                                guard.goals_overview = Some(ov);
+                                    DaemonWireFrame::ReplayComplete {
+                                        head_cursor,
+                                        complete,
+                                        last_replayed_seq,
+                                        ..
+                                    } => {
+                                        // ANV-08: When the initial WS replay buffer was capped or
+                                        // trailed behind head_cursor, paginate remaining missed
+                                        // events via FetchEventsPage before marking replay done.
+                                        let needs_gap_fill = !complete
+                                            || (last_replayed_seq > 0
+                                                && last_replayed_seq < head_cursor.seq);
+                                        if needs_gap_fill {
+                                            let mut after = {
+                                                let guard = engine.store.lock().unwrap();
+                                                last_replayed_seq.max(guard.head_cursor.seq)
+                                            };
+                                            let mut pages = 0usize;
+                                            while pages < 32 {
+                                                pages += 1;
+                                                let Ok(ClientResponsePayload::Json(v)) =
+                                                    transport::call_rpc(
+                                                        &engine.http,
+                                                        &conn.base_url,
+                                                        conn.bearer_token.as_deref(),
+                                                        ClientRequest::FetchEventsPage {
+                                                            after_seq: after,
+                                                            limit: 500,
+                                                            topics: anvil_protocol::SubscriptionTopic::tui_default(),
+                                                            destination: None,
+                                                        },
+                                                        None,
+                                                    )
+                                                    .await
+                                                else {
+                                                    break;
+                                                };
+                                                let events: Vec<anvil_protocol::DaemonEventEnvelope> = v
+                                                    .get("events")
+                                                    .cloned()
+                                                    .and_then(|arr| serde_json::from_value(arr).ok())
+                                                    .unwrap_or_default();
+                                                let has_more = v
+                                                    .get("has_more")
+                                                    .and_then(|b| b.as_bool())
+                                                    .unwrap_or(false);
+                                                let next_after = v
+                                                    .get("last_seq")
+                                                    .and_then(|n| n.as_u64())
+                                                    .unwrap_or(after);
+                                                {
+                                                    let mut guard = engine.store.lock().unwrap();
+                                                    for ev in events {
+                                                        let _ = guard.apply_envelope(ev);
+                                                    }
+                                                }
+                                                if !has_more || next_after <= after {
+                                                    break;
+                                                }
+                                                after = next_after;
                                             }
                                         }
+                                        engine.store.lock().unwrap().mark_replay_complete(head_cursor);
+                                        let (fresh_handoffs, fresh_pending, fresh_inbox, fresh_goals) = tokio::join!(
+                                            transport::fetch_browser_handoffs(
+                                                &engine.http,
+                                                &conn.base_url,
+                                                conn.bearer_token.as_deref(),
+                                            ),
+                                            transport::fetch_pending_replies(
+                                                &engine.http,
+                                                &conn.base_url,
+                                                conn.bearer_token.as_deref(),
+                                            ),
+                                            transport::fetch_execution_inbox(
+                                                &engine.http,
+                                                &conn.base_url,
+                                                conn.bearer_token.as_deref(),
+                                            ),
+                                            transport::fetch_goals_overview(
+                                                &engine.http,
+                                                &conn.base_url,
+                                                conn.bearer_token.as_deref(),
+                                                7,
+                                            ),
+                                        );
+                                        let mut guard = engine.store.lock().unwrap();
+                                        if let Ok(sessions) = fresh_handoffs {
+                                            guard.set_browser_handoffs(sessions);
+                                        }
+                                        if let Ok(items) = fresh_pending {
+                                            guard.set_pending_replies(items);
+                                        }
+                                        if let Ok(inbox) = fresh_inbox {
+                                            guard.execution_inbox = Some(inbox);
+                                        }
+                                        if let Ok(ov) = fresh_goals {
+                                            guard.goals_overview = Some(ov);
+                                        }
+                                        drop(guard);
                                         engine.emit_and_sync_tray(&app);
                                     }
                                     DaemonWireFrame::Pong { .. } | DaemonWireFrame::HelloAck { .. } => {}

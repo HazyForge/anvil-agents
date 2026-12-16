@@ -14,7 +14,16 @@
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
-    "noFallthroughCasesInSwitch": true
+    "noFallthroughCasesInSwitch": true,
+    "baseUrl": ".",
+    "typeRoots": ["./node_modules/@types"],
+    "paths": {
+      "react": ["./node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime.d.ts"],
+      "react/jsx-dev-runtime": ["./node_modules/@types/react/jsx-dev-runtime.d.ts"],
+      "@anvil/ui": ["../../packages/anvil-ui/src/index.ts"],
+      "@anvil/ui/*": ["../../packages/anvil-ui/src/*"]
+    }
   },
-  "include": ["src"]
+  "include": ["src", "../../packages/anvil-ui/src"]
 }

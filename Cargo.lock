@@ -28,6 +28,7 @@ name = "anvil-agentd"
 version = "0.1.0"
 dependencies = [
  "anvil-categorizer",
+ "anvil-client",
  "anvil-messages",
  "anvil-project-manager",
  "anvil-projects",
@@ -87,6 +88,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-client"
+version = "0.1.0"
+dependencies = [
+ "anvil-protocol",
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+]
+
+[[package]]
 name = "anvil-iso"
 version = "0.1.0"
 dependencies = [
@@ -115,6 +130,7 @@ name = "anvil-mobile-core"
 version = "0.1.0"
 dependencies = [
  "anvil-agentd",
+ "anvil-client",
  "anvil-protocol",
  "anvil-runtime",
  "chrono",

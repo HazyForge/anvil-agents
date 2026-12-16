@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { normalizeQuestionMultiSelect } from "@anvil/ui";
 import { bridgeApi } from "./client";
 import type {
   ExecutionInboxDto,
@@ -224,7 +225,10 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                 recommended?: boolean;
               }>)
             : [],
-          allow_multiple: Boolean(q.multi_select ?? q.allow_multiple),
+          allow_multiple: normalizeQuestionMultiSelect({
+            multi_select: typeof q.multi_select === "boolean" ? q.multi_select : undefined,
+            allow_multiple: typeof q.allow_multiple === "boolean" ? q.allow_multiple : undefined,
+          }),
           is_secret: Boolean(q.is_secret),
         };
       });

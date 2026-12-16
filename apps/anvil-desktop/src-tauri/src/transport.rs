@@ -91,15 +91,8 @@ pub fn build_http_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-pub fn to_ws_base_url(base_url: &str) -> String {
-    if let Some(rest) = base_url.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base_url.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        base_url.to_string()
-    }
-}
+pub use anvil_client::to_ws_base_url;
+use anvil_client::{request_http_timeout, url_encode};
 
 fn apply_bearer(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
     if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
@@ -573,13 +566,8 @@ pub async fn call_rpc(
     };
     let url = format!("{base_url}/v1/rpc");
     let mut req = apply_bearer(http.post(&url).json(&frame), token);
-    match &frame.request {
-        ClientRequest::CaptureBrowserHandoffFrame { .. }
-        | ClientRequest::DispatchBrowserHandoffInput { .. }
-        | ClientRequest::RelayBrowserOAuthCallback { .. } => {
-            req = req.timeout(Duration::from_secs(60));
-        }
-        _ => {}
+    if let Some(timeout) = request_http_timeout(&frame.request) {
+        req = req.timeout(timeout);
     }
     let resp = req
         .send()
@@ -902,21 +890,6 @@ fn extract_error(body: &str, fallback: &str) -> String {
     } else {
         fallback.to_string()
     }
-}
-
-fn url_encode(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                out.push_str(&format!("%{b:02X}"));
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

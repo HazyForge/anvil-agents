@@ -50,15 +50,7 @@ pub fn normalize_base_url(raw: &str) -> Result<String, MobileClientError> {
     Ok(trimmed.to_string())
 }
 
-pub fn to_ws_base_url(base_url: &str) -> String {
-    if let Some(rest) = base_url.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base_url.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        base_url.to_string()
-    }
-}
+pub use anvil_client::to_ws_base_url;
 
 pub async fn pair_with_code_http(
     http: &reqwest::Client,
@@ -224,8 +216,11 @@ pub async fn rpc_call(
         idempotency_key,
         request,
     };
-    let resp = apply_bearer(http.post(&url), token)
-        .json(&frame)
+    let mut req = apply_bearer(http.post(&url), token).json(&frame);
+    if let Some(timeout) = anvil_client::request_http_timeout(&frame.request) {
+        req = req.timeout(timeout);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| MobileClientError::Network {

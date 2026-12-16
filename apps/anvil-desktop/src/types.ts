@@ -1,3 +1,7 @@
+import type { ArtifactGalleryDto, ArtifactGalleryItemDto } from "@anvil/ui";
+
+export type { ArtifactGalleryDto, ArtifactGalleryItemDto };
+
 export type ConnectionPhase =
   | "disconnected"
   | "connecting"
@@ -220,7 +224,8 @@ export interface QuestionPromptDto {
 export type ChatWidgetDto =
   | ({ widget: "queue_receipt" } & ChatReceiptDto)
   | ({ widget: "goal_dispatch_notice" } & GoalDispatchNoticeDto)
-  | ({ widget: "question_prompt" } & QuestionPromptDto);
+  | ({ widget: "question_prompt" } & QuestionPromptDto)
+  | ({ widget: "artifact_gallery" } & ArtifactGalleryDto);
 
 export interface ReplyContextDto {
   reply_to_message_id?: string | null;

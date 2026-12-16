@@ -24,6 +24,7 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+anvil-client = { path = "../../../crates/anvil-client", default-features = false }
 anvil-protocol = { path = "../../../crates/anvil-protocol" }
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6"

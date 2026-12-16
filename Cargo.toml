@@ -10,6 +10,7 @@ members = [
     "crates/anvil-project-manager",
     "crates/anvil-iso",
     "crates/anvil-protocol",
+    "crates/anvil-client",
     "crates/anvil-cli-runtime",
     "crates/anvil-runtime",
     "crates/anvil-agentd",
