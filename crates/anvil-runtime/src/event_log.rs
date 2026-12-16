@@ -2834,38 +2834,7 @@ impl DaemonStore {
             live_remaining_percent,
             live_resets_at.map(str::to_string),
         ));
-        if samples.len() < 2 {
-            return Ok(None);
-        }
-
-        // Accumulate non-reset drops across segments since the last quota reset inside the lookback.
-        let mut seg_start_ts = samples[0].0;
-        let mut prev_rem = samples[0].1;
-        let mut prev_resets = samples[0].2.clone();
-        let mut burned = 0.0_f64;
-        for (ts, rem, resets) in samples.into_iter().skip(1) {
-            let reset_detected = (rem - prev_rem) > 15.0
-                || match (&prev_resets, &resets) {
-                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() && a != b => {
-                        rem > prev_rem + 5.0
-                    }
-                    _ => false,
-                };
-            if reset_detected {
-                seg_start_ts = ts;
-                burned = 0.0;
-            } else if prev_rem > rem {
-                burned += prev_rem - rem;
-            }
-            prev_rem = rem;
-            prev_resets = resets;
-        }
-        let elapsed_secs = now.signed_duration_since(seg_start_ts).num_seconds();
-        if elapsed_secs < 120 {
-            return Ok(None);
-        }
-        let elapsed_hours = (elapsed_secs as f64 / 3600.0).max(0.25);
-        Ok(Some(((burned / elapsed_hours) * 100.0).round() / 100.0))
+        Ok(compute_recent_burn_per_hour(&samples))
     }
 
     pub fn build_daily_usage_analytics_with_config(
@@ -5235,9 +5204,89 @@ fn compute_segment_daily_burn(
     (samples.len() as i64, day_min, day_max, rounded_burn, resets)
 }
 
+/// Compute noise-immune short-horizon hourly burn rate (`%/hour`) over ordered
+/// `(timestamp, remaining_percent, resets_at)` samples.
+///
+/// Uses the same real-reset boundary detector as [`compute_segment_daily_burn`] and computes net
+/// drawdown across the active post-reset segment via median-filtered start/end anchors (up to 3
+/// samples each) rather than summing raw negative ticks, so +/-0.3% polling/multi-node jitter
+/// never inflates recent hourly burn velocity.
+fn compute_recent_burn_per_hour(samples: &[(DateTime<Utc>, f64, Option<String>)]) -> Option<f64> {
+    if samples.len() < 2 {
+        return None;
+    }
+
+    let is_real_reset = |prev_rem: f64,
+                         prev_resets_at: Option<&str>,
+                         curr_rem: f64,
+                         curr_resets_at: Option<&str>|
+     -> bool {
+        if curr_rem > prev_rem + 15.0 {
+            return true;
+        }
+        if curr_rem > prev_rem + 2.0
+            && let (Some(p_str), Some(c_str)) = (prev_resets_at, curr_resets_at)
+            && let (Ok(p_dt), Ok(c_dt)) = (
+                DateTime::parse_from_rfc3339(p_str),
+                DateTime::parse_from_rfc3339(c_str),
+            )
+            && c_dt.signed_duration_since(p_dt).num_seconds() >= 1800
+        {
+            return true;
+        }
+        false
+    };
+
+    // Locate the start of the most recent continuous (post-reset) segment.
+    let mut seg_start_idx = 0usize;
+    for i in 1..samples.len() {
+        if is_real_reset(
+            samples[i - 1].1,
+            samples[i - 1].2.as_deref(),
+            samples[i].1,
+            samples[i].2.as_deref(),
+        ) {
+            seg_start_idx = i;
+        }
+    }
+
+    let seg = &samples[seg_start_idx..];
+    if seg.len() < 2 {
+        return None;
+    }
+
+    let seg_start_ts = seg[0].0;
+    let seg_end_ts = seg[seg.len() - 1].0;
+    let elapsed_secs = seg_end_ts.signed_duration_since(seg_start_ts).num_seconds();
+    if elapsed_secs < 120 {
+        return None;
+    }
+
+    let median_rem = |slice: &[(DateTime<Utc>, f64, Option<String>)]| -> f64 {
+        let mut vals: Vec<f64> = slice.iter().map(|s| s.1).collect();
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let mid = vals.len() / 2;
+        if vals.len() % 2 == 1 {
+            vals[mid]
+        } else {
+            (vals[mid - 1] + vals[mid]) * 0.5
+        }
+    };
+
+    // Use up to 3-sample median anchors at the start and end of the segment when enough samples
+    // exist so single-sample polling jitter cancels out cleanly.
+    let anchor_len = if seg.len() >= 6 { 3 } else { 1 };
+    let start_rem = median_rem(&seg[..anchor_len]);
+    let end_rem = median_rem(&seg[seg.len() - anchor_len..]);
+    let net_burned = (start_rem - end_rem).max(0.0);
+    let elapsed_hours = (elapsed_secs as f64 / 3600.0).max(0.25);
+    Some(((net_burned / elapsed_hours) * 100.0).round() / 100.0)
+}
+
 #[cfg(test)]
 mod quota_burn_tests {
-    use super::compute_segment_daily_burn;
+    use super::{compute_recent_burn_per_hour, compute_segment_daily_burn};
+    use chrono::{Duration, Utc};
 
     #[test]
     fn oscillating_rolling_window_does_not_inflate_daily_burn() {
@@ -5285,6 +5334,57 @@ mod quota_burn_tests {
         assert!(
             (burn - 22.6).abs() < 0.05,
             "expected 21.6 + 1.0 = 22.6% across 2 segments, got {burn}%"
+        );
+    }
+
+    #[test]
+    fn recent_burn_per_hour_ignores_polling_jitter_and_tracks_true_net_velocity() {
+        let now = Utc::now();
+        let reset = Some("2026-12-16T22:21:18Z".to_string());
+
+        // Real-world Gemini 3h span: 61.0% -> 59.1% across 360 samples with +/-0.25% polling jitter.
+        // Raw negative-tick summation would inflate this to >8%/h; true net velocity is ~0.63%/h.
+        let mut samples = Vec::new();
+        for i in 0..=360 {
+            let ts = now - Duration::minutes(180) + Duration::seconds(i * 30);
+            let trend = 61.0 - (i as f64 / 360.0) * 1.9;
+            let jitter = if i % 2 == 0 { 0.2 } else { -0.2 };
+            samples.push((ts, trend + jitter, reset.clone()));
+        }
+        let rate = compute_recent_burn_per_hour(&samples).expect("rate");
+        assert!(
+            (rate - 0.63).abs() < 0.10,
+            "expected true ~0.63%/h net burn (not jitter-inflated), got {rate}%/h"
+        );
+
+        // Flat oscillating quota (59.5 <-> 59.2 over 3h) must report ~0.0%/h.
+        let mut flat = Vec::new();
+        for i in 0..=180 {
+            let ts = now - Duration::minutes(180) + Duration::minutes(i);
+            let rem = if i % 2 == 0 { 59.5 } else { 59.2 };
+            flat.push((ts, rem, reset.clone()));
+        }
+        let flat_rate = compute_recent_burn_per_hour(&flat).expect("flat rate");
+        assert!(
+            flat_rate <= 0.15,
+            "expected ~0.0%/h on flat jittering samples, got {flat_rate}%/h"
+        );
+
+        // Real reset halfway through lookback: only post-reset segment (100% -> 94% in 1h = 6%/h) counts.
+        let r_old = Some("2026-12-15T22:00:00Z".to_string());
+        let r_new = Some("2026-12-22T22:00:00Z".to_string());
+        let reset_samples = vec![
+            (now - Duration::minutes(120), 12.0, r_old.clone()),
+            (now - Duration::minutes(90), 8.0, r_old),
+            (now - Duration::minutes(60), 100.0, r_new.clone()),
+            (now - Duration::minutes(40), 98.0, r_new.clone()),
+            (now - Duration::minutes(20), 96.0, r_new.clone()),
+            (now, 94.0, r_new),
+        ];
+        let post_reset = compute_recent_burn_per_hour(&reset_samples).expect("post reset");
+        assert!(
+            (post_reset - 6.0).abs() < 0.1,
+            "expected 6.0%/h post-reset burn, got {post_reset}%/h"
         );
     }
 }
