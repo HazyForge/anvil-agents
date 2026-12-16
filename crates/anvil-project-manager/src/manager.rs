@@ -669,6 +669,7 @@ impl Drop for PmInboxTurnGuard {
 pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
     model: M,
     building_models: Option<BuildingModelRegistry>,
+    prompt_registry: Option<anvil_categorizer::LivePromptRegistry>,
     workers: Option<WorkerRegistry>,
     outbound: Option<Arc<dyn OutboundPublisher>>,
     system_ops: Option<Arc<dyn ProjectSystemOpsPort>>,
@@ -690,6 +691,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         Self {
             model,
             building_models: None,
+            prompt_registry: None,
             workers: None,
             outbound: None,
             system_ops: None,
@@ -707,6 +709,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
 
     pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
         self.building_models = Some(registry);
+        self
+    }
+
+    pub fn with_prompt_registry(mut self, registry: anvil_categorizer::LivePromptRegistry) -> Self {
+        self.prompt_registry = Some(registry);
         self
     }
 
@@ -962,13 +969,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             None,
         )
         .await;
+        let base_pm_prompt = match &self.prompt_registry {
+            Some(reg) => reg.resolve("project_manager", PROJECT_FLOOR_SYSTEM_PROMPT),
+            None => PROJECT_FLOOR_SYSTEM_PROMPT.to_string(),
+        };
         let pm_system_prompt = if pm_composed.prompt_markdown.is_empty() {
-            PROJECT_FLOOR_SYSTEM_PROMPT.to_string()
+            base_pm_prompt
         } else {
-            format!(
-                "{PROJECT_FLOOR_SYSTEM_PROMPT}\n\n{}",
-                pm_composed.prompt_markdown
-            )
+            format!("{base_pm_prompt}\n\n{}", pm_composed.prompt_markdown)
         };
 
         let active_pm_model = self.active_pm_model(&project_id);

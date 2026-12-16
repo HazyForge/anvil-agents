@@ -1,5 +1,8 @@
 import type {
   ActiveSessionDto,
+  AgentDirectoryDto,
+  AgentEntityDescriptorDto,
+  AgentPrivilege,
   ArchiveEventsResultDto,
   AuthScope,
   AvailableSkillInfo,
@@ -23,6 +26,13 @@ import type {
   ComposableContext,
   ComposedContextsPreviewResponse,
   ContextCompositionReportDto,
+  CreateCustomEntityRequestDto,
+  EfficiencyArchitectResultDto,
+  InterAgentMessageDto,
+  InterAgentRouteRequestDto,
+  PromptMutationOutcomeDto,
+  PromptOverrideDto,
+  PromptOverrideRevisionDto,
   SystemPromptCatalogDto,
   DaemonClusterSnapshot,
   DaemonHealthSnapshot,
@@ -1044,6 +1054,66 @@ export const bridgeApi = {
     description?: string;
     switch_immediately?: boolean;
   }) => postJson<{ ok: boolean; branch: HistoricalBranchResultDto }>("/api/history/branch", body),
+  // --- Agent Game-Menu Cockpit, Prompt Overrides, Inter-Agent Router, Efficiency Architect & Entity Forge ---
+  getAgentDirectory: () =>
+    getJson<{ ok: boolean; directory: AgentDirectoryDto }>("/api/agents/directory"),
+  listPromptOverrides: () =>
+    getJson<{ ok: boolean; overrides: PromptOverrideDto[] }>("/api/prompts/overrides"),
+  getPromptHistory: (promptId: string) =>
+    getJson<{ ok: boolean; history: PromptOverrideRevisionDto[] }>(
+      `/api/prompts/${encodeURIComponent(promptId)}/history`
+    ),
+  upsertPromptOverride: (
+    promptId: string,
+    body: {
+      override_text: string;
+      pinned_by_operator?: boolean | null;
+      rationale?: string;
+      evidence?: string | null;
+    }
+  ) =>
+    postJson<{ ok: boolean; outcome: PromptMutationOutcomeDto }>(
+      `/api/prompts/${encodeURIComponent(promptId)}/override`,
+      body
+    ),
+  revertPromptOverride: (
+    promptId: string,
+    body?: { to_version?: number | null; rationale?: string }
+  ) =>
+    postJson<{ ok: boolean; outcome: PromptMutationOutcomeDto }>(
+      `/api/prompts/${encodeURIComponent(promptId)}/revert`,
+      body ?? {}
+    ),
+  listInterAgentMessages: (entityId?: string | null, limit = 50) => {
+    const params = new URLSearchParams();
+    if (entityId) params.set("entity_id", entityId);
+    params.set("limit", String(limit));
+    return getJson<{ ok: boolean; messages: InterAgentMessageDto[] }>(
+      `/api/agents/comms?${params.toString()}`
+    );
+  },
+  routeInterAgentMessage: (req: InterAgentRouteRequestDto) =>
+    postJson<{ ok: boolean; message: InterAgentMessageDto }>("/api/agents/route", req),
+  invokeEfficiencyArchitect: (body: {
+    directive: string;
+    project_id?: string | null;
+    error_context?: string | null;
+  }) =>
+    postJson<{ ok: boolean; result: EfficiencyArchitectResultDto }>(
+      "/api/agents/efficiency/invoke",
+      body
+    ),
+  createCustomEntity: (req: CreateCustomEntityRequestDto) =>
+    postJson<{
+      ok: boolean;
+      entity: AgentEntityDescriptorDto;
+      warnings?: string[];
+    }>("/api/agents/entities", req),
+  updateEntityPrivileges: (entityId: string, privileges: AgentPrivilege[]) =>
+    postJson<{ ok: boolean; entity_id: string; privileges: AgentPrivilege[] }>(
+      `/api/agents/entities/${encodeURIComponent(entityId)}/privileges`,
+      { privileges }
+    ),
   reset: () =>
     postJson<{ ok: boolean; recovery_snapshot_id?: string | null }>("/api/reset"),
 };

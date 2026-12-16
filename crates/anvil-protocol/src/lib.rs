@@ -9,6 +9,7 @@ pub mod browser;
 pub mod chat;
 pub mod cursor;
 pub mod doctor;
+pub mod entities;
 pub mod events;
 pub mod goals;
 pub mod model_spec;
@@ -44,6 +45,11 @@ pub use chat::{
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 pub use doctor::{ClusterDoctorReport, DoctorCheckDto, DoctorOverallStatus, DoctorSeverity};
+pub use entities::{
+    AgentDirectoryDto, AgentEntityDescriptorDto, AgentPrivilege, CreateCustomEntityRequestDto,
+    InterAgentMessageDto, InterAgentRouteRequestDto, PromptMutationOutcomeDto, PromptOverrideDto,
+    PromptOverrideRevisionDto,
+};
 pub use events::{DaemonEvent, DaemonEventEnvelope, PmInboxItemDto, WorkspaceHostStatus};
 pub use goals::{
     DailyModelUsageDto, DailyProviderUsageDto, DailyUsageAnalyticsDto, GlobalGoalDto,

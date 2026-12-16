@@ -1,0 +1,1686 @@
+//! Central Hybrid Inter-Agent Router / Switchboard (`agent_router`) & Unified Agent Entity Directory.
+//!
+//! Gives Anvil Agents one canonical live registry of every agent entity in the cluster
+//! (control-plane buildings, Efficiency Architect, per-project Project Managers & Builders,
+//! Shared Agent Hall specialists/triers/producers, and custom forged entities) and brokers
+//! inter-agent messages via:
+//! 1. **Direct 0-LLM Directory Routing** when `target_entity_id` is explicitly provided.
+//! 2. **Smart Capability Routing** when `target_entity_id` is omitted: prefers **System One /
+//!    Decisions API** (`gemini-decision-2` / `jev-latest`) over the live Directory candidates when
+//!    configured, with fast deterministic capability/keyword fallback so zero-LLM offline tests and
+//!    degraded networks still route cleanly.
+//! 3. Hard loop & cycle guardrails (`MAX_INTER_AGENT_HOPS = 3`, `visited_chain` cycle detection,
+//!    and `AgentPrivilege::RouteInterAgentComms` enforcement).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use anvil_categorizer::{
+    GoalDirectorRequest, QuotaStrategistRequest, SLOT_CATEGORIZER, SLOT_EFFICIENCY_ARCHITECT,
+    SLOT_GOAL_DIRECTOR, SLOT_HUMAN_TRIER, SLOT_INBOX_STEWARD, SLOT_LANE_Q, SLOT_LANE_UNSURE,
+    SLOT_OUTBOUND_COMPOSER, SLOT_QUOTA_STRATEGIST, SLOT_SYSTEM_OPS, SystemOpsRequest,
+    project_manager_slot,
+};
+use anvil_projects::{
+    AgentKind, AgentOrigin, AgentProfile, HarnessKind, ProjectId, ProjectSignalPacket,
+    ProjectSignalSourceKind,
+};
+use anvil_protocol::{
+    AgentDirectoryDto, AgentEntityDescriptorDto, AgentPrivilege, AutonomyTier, ChangeEvidence,
+    CreateCustomEntityRequestDto, InterAgentMessageDto, InterAgentRouteRequestDto, SettingActor,
+    SettingAddress, SettingScope,
+};
+use anvil_tools::HarnessFactoryId;
+use chrono::Utc;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::autonomy::AutonomyEngine;
+use crate::efficiency_architect::EfficiencyArchitectRequest;
+use crate::runtime::AnvilRuntime;
+
+const META_INTER_AGENT_COMMS_JSON: &str = "entities:inter_agent_comms_json";
+const MAX_RETAINED_COMMS: usize = 200;
+pub const MAX_INTER_AGENT_HOPS: u8 = 3;
+
+static COMMS_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+
+fn comms_lock() -> &'static Mutex<()> {
+    COMMS_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[derive(Default)]
+struct SpanStats {
+    runs: usize,
+    errors: usize,
+    running: bool,
+    total_input: u64,
+    total_cached: u64,
+    total_tokens: u64,
+    last_active: Option<chrono::DateTime<Utc>>,
+}
+
+/// Build the complete live [`AgentDirectoryDto`] covering every agent entity known to this daemon.
+pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto {
+    let now = Utc::now();
+    let active_overrides: HashMap<String, anvil_protocol::PromptOverrideDto> = runtime
+        .prompt_overrides()
+        .list_active()
+        .into_iter()
+        .map(|o| (o.prompt_id.clone(), o))
+        .collect();
+
+    // Aggregate recent execution span telemetry per building_id for live HUD stats.
+    let mut stats_by_building: HashMap<String, SpanStats> = HashMap::new();
+    let since_iso = (now - chrono::Duration::days(7)).to_rfc3339();
+    if let Ok(spans) = runtime.store().list_recent_execution_spans(&since_iso, 250) {
+        for s in spans {
+            let entry = stats_by_building.entry(s.building_id.clone()).or_default();
+            entry.runs += 1;
+            if s.status.eq_ignore_ascii_case("error") || s.status.eq_ignore_ascii_case("failed") {
+                entry.errors += 1;
+            }
+            if s.status.eq_ignore_ascii_case("running") {
+                entry.running = true;
+            }
+            entry.total_input = entry.total_input.saturating_add(s.input_tokens);
+            entry.total_cached = entry.total_cached.saturating_add(s.cached_input_tokens);
+            entry.total_tokens = entry
+                .total_tokens
+                .saturating_add(s.input_tokens.saturating_add(s.output_tokens));
+            if entry.last_active.is_none_or(|prev| s.started_at > prev) {
+                entry.last_active = Some(s.started_at);
+            }
+        }
+    }
+
+    let mut entities: Vec<AgentEntityDescriptorDto> = Vec::new();
+
+    // 1. Canonical Control-Plane & Efficiency Architect buildings.
+    struct BuiltinSpec {
+        entity_id: &'static str,
+        display_name: &'static str,
+        category: &'static str,
+        role_id: &'static str,
+        building_id: &'static str,
+        backing_project_id: Option<&'static str>,
+        icon_glyph: &'static str,
+        accent_color: &'static str,
+        description: &'static str,
+        model_slot: &'static str,
+        factory: Option<HarnessFactoryId>,
+        capabilities: &'static [&'static str],
+        prompt_ids: &'static [&'static str],
+    }
+
+    let builtins = [
+        BuiltinSpec {
+            entity_id: "efficiency_architect",
+            display_name: "Efficiency Architect",
+            category: "efficiency_architect",
+            role_id: "efficiency_architect",
+            building_id: "efficiency_architect",
+            backing_project_id: Some("anvil-agents"),
+            icon_glyph: "EFF",
+            accent_color: "#10b981",
+            description: "Fleet performance, prompt alignment & self-improvement architect backed by `anvil-agents`. Diagnoses cache misses, context bloat, and recurring errors alongside System Ops.",
+            model_slot: SLOT_EFFICIENCY_ARCHITECT,
+            factory: Some(HarnessFactoryId::EfficiencyArchitect),
+            capabilities: &[
+                "efficiency",
+                "performance",
+                "token_audit",
+                "cache_optimization",
+                "prompt_patching",
+                "self_improvement",
+                "error_diagnosis",
+                "entity_forge",
+            ],
+            prompt_ids: &["efficiency_architect"],
+        },
+        BuiltinSpec {
+            entity_id: "system_ops",
+            display_name: "System Ops & Cluster Gate",
+            category: "control_plane",
+            role_id: "system_ops",
+            building_id: "lane_ops",
+            backing_project_id: None,
+            icon_glyph: "OPS",
+            accent_color: "#38bdf8",
+            description: "Manages cluster nodes, peer mesh, browser handoffs, host diagnostics, Composable Contexts, and Global Scheduler.",
+            model_slot: SLOT_SYSTEM_OPS,
+            factory: Some(HarnessFactoryId::SystemOps),
+            capabilities: &[
+                "cluster",
+                "nodes",
+                "mesh",
+                "diagnostics",
+                "browser",
+                "oauth",
+                "scheduler",
+                "contexts",
+                "ops_code",
+            ],
+            prompt_ids: &["system_ops", "browser_ops"],
+        },
+        BuiltinSpec {
+            entity_id: "quota_strategist",
+            display_name: "Quota Strategist & Model Expert",
+            category: "control_plane",
+            role_id: "quota_strategist",
+            building_id: "quota_strategist",
+            backing_project_id: None,
+            icon_glyph: "QTA",
+            accent_color: "#f59e0b",
+            description: "Weekly quota pacing autopilot, over-burn conservation, empirical model verification, and fleet model assignment.",
+            model_slot: SLOT_QUOTA_STRATEGIST,
+            factory: Some(HarnessFactoryId::QuotaStrategist),
+            capabilities: &[
+                "quotas",
+                "pacing",
+                "burn_rate",
+                "model_routing",
+                "model_verification",
+                "model_expertise_kb",
+            ],
+            prompt_ids: &[
+                "quota_strategist",
+                "probe_categorizer",
+                "probe_communicator",
+                "probe_builder_audit",
+                "probe_control_plane",
+            ],
+        },
+        BuiltinSpec {
+            entity_id: "goal_director",
+            display_name: "Goal Director AI",
+            category: "control_plane",
+            role_id: "goal_director",
+            building_id: "goal_director",
+            backing_project_id: None,
+            icon_glyph: "GOL",
+            accent_color: "#a855f7",
+            description: "Stewards studio-wide Global Goals (finite milestones and ongoing evergreen initiatives) above project stacks.",
+            model_slot: SLOT_GOAL_DIRECTOR,
+            factory: Some(HarnessFactoryId::GoalDirector),
+            capabilities: &["global_goals", "milestones", "evergreen_goals", "strategy"],
+            prompt_ids: &["goal_director"],
+        },
+        BuiltinSpec {
+            entity_id: "categorizer",
+            display_name: "Categorizer / Belt Router",
+            category: "control_plane",
+            role_id: "categorizer",
+            building_id: "belt",
+            backing_project_id: None,
+            icon_glyph: "CAT",
+            accent_color: "#22d3ee",
+            description: "Segments incoming chat bursts into atomic typed clauses and routes them deterministically (supports System One Decisions API / Jev).",
+            model_slot: SLOT_CATEGORIZER,
+            factory: Some(HarnessFactoryId::Categorizer),
+            capabilities: &["routing", "burst_cutting", "decisions_api", "project_discovery"],
+            prompt_ids: &["categorizer", "decisions_router", "discovery"],
+        },
+        BuiltinSpec {
+            entity_id: "outbound_composer",
+            display_name: "Outbound Bus Composer",
+            category: "control_plane",
+            role_id: "outbound_composer",
+            building_id: "outbound_bus",
+            backing_project_id: None,
+            icon_glyph: "OUT",
+            accent_color: "#34d399",
+            description: "Coalesces verified agent facts, queue receipts, blockers, and questions into grounded human chat updates.",
+            model_slot: SLOT_OUTBOUND_COMPOSER,
+            factory: Some(HarnessFactoryId::OutboundComposer),
+            capabilities: &["outbound_chat", "receipts", "communication"],
+            prompt_ids: &["outbound_composer"],
+        },
+        BuiltinSpec {
+            entity_id: "general_q",
+            display_name: "General Q&A AI",
+            category: "control_plane",
+            role_id: "general_q",
+            building_id: "lane_q",
+            backing_project_id: None,
+            icon_glyph: "Q&A",
+            accent_color: "#60a5fa",
+            description: "Answers general technical questions and non-mutating cross-project status queries from GlobalProjectContext.",
+            model_slot: SLOT_LANE_Q,
+            factory: Some(HarnessFactoryId::GeneralQ),
+            capabilities: &["general_qa", "project_status", "chat_archive_search"],
+            prompt_ids: &["general_q", "project_question"],
+        },
+        BuiltinSpec {
+            entity_id: "lookback",
+            display_name: "Lookback ? Clarifier",
+            category: "control_plane",
+            role_id: "lookback",
+            building_id: "lane_unsure",
+            backing_project_id: None,
+            icon_glyph: "ASK",
+            accent_color: "#fbbf24",
+            description: "Drafts crisp clarification cards and interactive options before ambiguous work mutates project state.",
+            model_slot: SLOT_LANE_UNSURE,
+            factory: Some(HarnessFactoryId::Lookback),
+            capabilities: &["clarification", "disambiguation", "structured_questions"],
+            prompt_ids: &["lookback"],
+        },
+        BuiltinSpec {
+            entity_id: "inbox_steward",
+            display_name: "Inbox Steward AI",
+            category: "control_plane",
+            role_id: "inbox_steward",
+            building_id: "inbox_steward",
+            backing_project_id: None,
+            icon_glyph: "INB",
+            accent_color: "#f472b6",
+            description: "Event-driven Execution Inbox curator collapsing duplicate prompts, bundling noise, and enforcing Inbox Laws.",
+            model_slot: SLOT_INBOX_STEWARD,
+            factory: Some(HarnessFactoryId::InboxSteward),
+            capabilities: &["inbox_curation", "deduplication", "attention_triage"],
+            prompt_ids: &["inbox_steward"],
+        },
+        BuiltinSpec {
+            entity_id: "human_trier",
+            display_name: "Human Trier QA",
+            category: "control_plane",
+            role_id: "human_trier",
+            building_id: "human_trier",
+            backing_project_id: None,
+            icon_glyph: "QA",
+            accent_color: "#fb923c",
+            description: "Black-box human software tester driving live UIs/CLIs and docking visual Feedback Packets at Project Managers.",
+            model_slot: SLOT_HUMAN_TRIER,
+            factory: Some(HarnessFactoryId::HumanTrier),
+            capabilities: &["qa", "black_box_testing", "visual_inspection", "browser_testing"],
+            prompt_ids: &["human_trier"],
+        },
+    ];
+
+    for spec in builtins {
+        let stats = stats_by_building
+            .get(spec.building_id)
+            .or_else(|| stats_by_building.get(spec.entity_id));
+        let prompt_ids: Vec<String> = spec.prompt_ids.iter().map(|s| (*s).to_string()).collect();
+        let has_override = prompt_ids.iter().any(|p| active_overrides.contains_key(p));
+        let pinned = prompt_ids
+            .iter()
+            .any(|p| active_overrides.get(p).is_some_and(|o| o.pinned_by_operator));
+        let tools: Vec<String> = spec
+            .factory
+            .map(|f| f.catalog().iter().map(|d| d.name.to_string()).collect())
+            .unwrap_or_default();
+        let privileges = runtime
+            .prompt_overrides()
+            .resolve_privileges(spec.entity_id, &[]);
+
+        entities.push(AgentEntityDescriptorDto {
+            entity_id: spec.entity_id.to_string(),
+            display_name: spec.display_name.to_string(),
+            category: spec.category.to_string(),
+            role_id: spec.role_id.to_string(),
+            building_id: spec.building_id.to_string(),
+            project_id: None,
+            backing_project_id: spec.backing_project_id.map(str::to_string),
+            custom_profile_id: None,
+            icon_glyph: spec.icon_glyph.to_string(),
+            accent_color: spec.accent_color.to_string(),
+            description: spec.description.to_string(),
+            model_slot: Some(spec.model_slot.to_string()),
+            effective_model: runtime.effective_building_model_name(spec.model_slot),
+            harness: Some("harness-core".to_string()),
+            privileges,
+            capabilities: spec.capabilities.iter().map(|s| (*s).to_string()).collect(),
+            tools,
+            skills: Vec::new(),
+            process_contexts: Vec::new(),
+            prompt_ids,
+            has_prompt_override: has_override,
+            prompt_pinned_by_operator: pinned,
+            live_status: status_from_stats(stats, true),
+            recent_runs: stats.map(|s| s.runs).unwrap_or(0),
+            recent_errors: stats.map(|s| s.errors).unwrap_or(0),
+            avg_cache_hit_pct: cache_pct_from_stats(stats),
+            total_recent_tokens: stats.map(|s| s.total_tokens).unwrap_or(0),
+            last_active_at: stats.and_then(|s| s.last_active),
+            removable: false,
+        });
+    }
+
+    // 2. Per-Project Project Managers & Coding Builders.
+    if let Ok(projects) = runtime.registry().list_projects().await {
+        let pm_tools: Vec<String> = HarnessFactoryId::ProjectManager
+            .catalog()
+            .iter()
+            .map(|d| d.name.to_string())
+            .collect();
+        for proj in projects {
+            let pid = proj.id.as_str().to_string();
+            let pm_entity_id = format!("project_manager:{pid}");
+            let pm_building_id = format!("project:{pid}");
+            let pm_slot = project_manager_slot(&pid);
+            let pm_stats = stats_by_building.get(&pm_building_id);
+            let pm_prompt_ids = vec!["project_manager".to_string(), "readonly_pm".to_string()];
+            let pm_has_ov = pm_prompt_ids.iter().any(|p| active_overrides.contains_key(p));
+            let pm_pinned = pm_prompt_ids
+                .iter()
+                .any(|p| active_overrides.get(p).is_some_and(|o| o.pinned_by_operator));
+
+            entities.push(AgentEntityDescriptorDto {
+                entity_id: pm_entity_id.clone(),
+                display_name: format!("PM · {}", proj.name),
+                category: "project_manager".to_string(),
+                role_id: "project_manager".to_string(),
+                building_id: pm_building_id,
+                project_id: Some(pid.clone()),
+                backing_project_id: None,
+                custom_profile_id: None,
+                icon_glyph: "PM".to_string(),
+                accent_color: "#2dd4bf".to_string(),
+                description: format!(
+                    "Project Manager coordinating stack, leases, KB, and builders for `{pid}`."
+                ),
+                model_slot: Some(pm_slot.clone()),
+                effective_model: runtime.effective_building_model_name(&pm_slot),
+                harness: Some("harness-core".to_string()),
+                privileges: runtime
+                    .prompt_overrides()
+                    .resolve_privileges(&pm_entity_id, &[]),
+                capabilities: vec![
+                    "project_management".to_string(),
+                    "stack_planning".to_string(),
+                    "kb_stewardship".to_string(),
+                    pid.clone(),
+                ],
+                tools: pm_tools.clone(),
+                skills: Vec::new(),
+                process_contexts: Vec::new(),
+                prompt_ids: pm_prompt_ids,
+                has_prompt_override: pm_has_ov,
+                prompt_pinned_by_operator: pm_pinned,
+                live_status: status_from_stats(pm_stats, true),
+                recent_runs: pm_stats.map(|s| s.runs).unwrap_or(0),
+                recent_errors: pm_stats.map(|s| s.errors).unwrap_or(0),
+                avg_cache_hit_pct: cache_pct_from_stats(pm_stats),
+                total_recent_tokens: pm_stats.map(|s| s.total_tokens).unwrap_or(0),
+                last_active_at: pm_stats.and_then(|s| s.last_active),
+                removable: false,
+            });
+
+            let bld_entity_id = format!("builder:{pid}");
+            let bld_stats = stats_by_building.get(&bld_entity_id);
+            let harness_str = proj.properties.preferred_harness.as_str().to_string();
+            let bld_model = if proj.properties.preferred_model.trim().is_empty() {
+                Some(format!("{harness_str} default"))
+            } else {
+                Some(proj.properties.preferred_model.clone())
+            };
+            let bld_role = if proj.properties.preferred_harness == HarnessKind::Master {
+                "builder_master"
+            } else {
+                "builder"
+            };
+            entities.push(AgentEntityDescriptorDto {
+                entity_id: bld_entity_id.clone(),
+                display_name: format!("Builder · {}", proj.name),
+                category: "builder".to_string(),
+                role_id: bld_role.to_string(),
+                building_id: bld_entity_id,
+                project_id: Some(pid.clone()),
+                backing_project_id: None,
+                custom_profile_id: None,
+                icon_glyph: "BLD".to_string(),
+                accent_color: "#818cf8".to_string(),
+                description: format!(
+                    "Coding builder bay (`{harness_str}`) executing scoped code work for `{pid}`."
+                ),
+                model_slot: None,
+                effective_model: bld_model,
+                harness: Some(harness_str),
+                privileges: Vec::new(),
+                capabilities: vec!["coding".to_string(), "git_edits".to_string(), pid.clone()],
+                tools: vec!["stack-contract.md".to_string()],
+                skills: Vec::new(),
+                process_contexts: Vec::new(),
+                prompt_ids: vec!["builder_stack_contract".to_string()],
+                has_prompt_override: false,
+                prompt_pinned_by_operator: false,
+                live_status: status_from_stats(bld_stats, true),
+                recent_runs: bld_stats.map(|s| s.runs).unwrap_or(0),
+                recent_errors: bld_stats.map(|s| s.errors).unwrap_or(0),
+                avg_cache_hit_pct: cache_pct_from_stats(bld_stats),
+                total_recent_tokens: bld_stats.map(|s| s.total_tokens).unwrap_or(0),
+                last_active_at: bld_stats.and_then(|s| s.last_active),
+                removable: false,
+            });
+        }
+    }
+
+    // 3. Shared Agent Hall profiles & operator/agent-forged Custom Entities.
+    if let Ok(profiles) = runtime.registry().list_all_agent_profiles().await {
+        for prof in profiles {
+            let entity_id = format!("agent_hall:{}", prof.id);
+            let role_id = match prof.agent_kind {
+                AgentKind::HumanTrier => "human_trier",
+                AgentKind::ArtifactProducer => "artifact_producer",
+                AgentKind::Specialist => "specialist",
+            };
+            let category = if prof.origin == AgentOrigin::Builtin {
+                "agent_hall"
+            } else {
+                "custom"
+            };
+            let stats = stats_by_building.get(&entity_id);
+            let prompt_id = format!("agent_profile:{}", prof.id);
+            let has_ov = active_overrides.contains_key(&prompt_id);
+            let pinned = active_overrides
+                .get(&prompt_id)
+                .is_some_and(|o| o.pinned_by_operator);
+            let glyph = prof.icon_glyph.clone().unwrap_or_else(|| {
+                match prof.agent_kind {
+                    AgentKind::HumanTrier => "QA".to_string(),
+                    AgentKind::ArtifactProducer => "ART".to_string(),
+                    AgentKind::Specialist => "AGT".to_string(),
+                }
+            });
+            let accent = match prof.agent_kind {
+                AgentKind::HumanTrier => "#fb923c",
+                AgentKind::ArtifactProducer => "#e879f9",
+                AgentKind::Specialist => "#14b8a6",
+            };
+            let privileges = runtime
+                .prompt_overrides()
+                .resolve_privileges(&entity_id, &prof.privileges);
+
+            entities.push(AgentEntityDescriptorDto {
+                entity_id: entity_id.clone(),
+                display_name: prof.name.clone(),
+                category: category.to_string(),
+                role_id: role_id.to_string(),
+                building_id: entity_id,
+                project_id: if prof.is_global() {
+                    None
+                } else {
+                    Some(prof.project_id.as_str().to_string())
+                },
+                backing_project_id: prof.backing_project_id.clone(),
+                custom_profile_id: Some(prof.id.clone()),
+                icon_glyph: glyph,
+                accent_color: accent.to_string(),
+                description: prof.description.clone(),
+                model_slot: None,
+                effective_model: prof.model.clone(),
+                harness: prof
+                    .harness
+                    .map(|h| h.as_str().to_string())
+                    .or_else(|| Some("harness-core".to_string())),
+                privileges,
+                capabilities: vec![prof.agent_kind.as_str().to_string(), prof.id.clone()],
+                tools: prof.allowed_tools.clone(),
+                skills: prof.skills.clone(),
+                process_contexts: prof.process_contexts.clone(),
+                prompt_ids: vec![prompt_id],
+                has_prompt_override: has_ov,
+                prompt_pinned_by_operator: pinned,
+                live_status: status_from_stats(stats, prof.enabled),
+                recent_runs: stats.map(|s| s.runs).unwrap_or(0),
+                recent_errors: stats.map(|s| s.errors).unwrap_or(0),
+                avg_cache_hit_pct: cache_pct_from_stats(stats),
+                total_recent_tokens: stats.map(|s| s.total_tokens).unwrap_or(0),
+                last_active_at: stats.and_then(|s| s.last_active),
+                removable: prof.origin != AgentOrigin::Builtin,
+            });
+        }
+    }
+
+    AgentDirectoryDto {
+        entities,
+        generated_at: now,
+    }
+}
+
+fn status_from_stats(stats: Option<&SpanStats>, enabled: bool) -> String {
+    if !enabled {
+        return "disabled".to_string();
+    }
+    let Some(s) = stats else {
+        return "idle".to_string();
+    };
+    if s.running {
+        "running".to_string()
+    } else if s.errors > 0 && s.errors * 3 >= s.runs.max(1) {
+        "error".to_string()
+    } else {
+        "idle".to_string()
+    }
+}
+
+fn cache_pct_from_stats(stats: Option<&SpanStats>) -> f64 {
+    let Some(s) = stats else {
+        return 0.0;
+    };
+    if s.total_input == 0 {
+        return 0.0;
+    }
+    ((s.total_cached as f64 / s.total_input as f64) * 1000.0).round() / 10.0
+}
+
+/// Normalize an entity target alias (`"ops"` -> `"system_ops"`, `"eff"` -> `"efficiency_architect"`,
+/// `"pm:foo"` -> `"project_manager:foo"`, etc.).
+pub fn resolve_entity_alias<'a>(
+    raw: &str,
+    directory: &'a AgentDirectoryDto,
+) -> Option<&'a AgentEntityDescriptorDto> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "ops" | "lane_ops" | "system-ops" | "system_ops" => "system_ops".to_string(),
+        "eff" | "efficiency" | "perf" | "efficiency-architect" | "efficiency_architect" => {
+            "efficiency_architect".to_string()
+        }
+        "quota" | "quota-strategist" | "quota_strategist" => "quota_strategist".to_string(),
+        "goals" | "goal-director" | "goal_director" => "goal_director".to_string(),
+        "inbox" | "inbox-steward" | "inbox_steward" => "inbox_steward".to_string(),
+        "trier" | "human-trier" | "human_trier" => "human_trier".to_string(),
+        "cat" | "belt" | "router" | "categorizer" => "categorizer".to_string(),
+        _ => {
+            if let Some(pid) = lower.strip_prefix("pm:").or_else(|| lower.strip_prefix("project:"))
+            {
+                format!("project_manager:{}", pid.trim())
+            } else {
+                lower.clone()
+            }
+        }
+    };
+
+    directory
+        .entities
+        .iter()
+        .find(|e| e.entity_id.eq_ignore_ascii_case(&canonical))
+        .or_else(|| {
+            directory.entities.iter().find(|e| {
+                e.building_id.eq_ignore_ascii_case(trimmed)
+                    || e.custom_profile_id
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
+            })
+        })
+}
+
+/// Hybrid capability-to-entity selector used when `target_entity_id` is omitted.
+///
+/// Tries System One / Decisions API (Gemini Decisions or TypeSafe Jev) when configured on the
+/// Categorizer slot or credentials, falling back deterministically to zero-LLM directory scoring.
+async fn select_target_by_capability<'a>(
+    runtime: &AnvilRuntime,
+    directory: &'a AgentDirectoryDto,
+    from_entity_id: &str,
+    visited: &HashSet<String>,
+    query: &str,
+    project_id: Option<&str>,
+) -> Option<(&'a AgentEntityDescriptorDto, &'static str, String)> {
+    let candidates: Vec<&AgentEntityDescriptorDto> = directory
+        .entities
+        .iter()
+        .filter(|e| {
+            !e.entity_id.eq_ignore_ascii_case(from_entity_id)
+                && !visited.contains(&e.entity_id.to_ascii_lowercase())
+                && e.live_status != "disabled"
+                && e.category != "builder" // builders are driven by PMs, not directly messaged
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Path 1: Fast System One / Decisions API routing when configured.
+    if let Some(slot_model) = runtime.effective_building_model_name(SLOT_CATEGORIZER)
+        && let Some(backend) = anvil_categorizer::parse_decisions_backend(&slot_model)
+        && let Some((chosen_id, score_note)) =
+            try_decisions_agent_pick(&backend, &candidates, query, project_id).await
+        && let Some(ent) = candidates
+            .iter()
+            .copied()
+            .find(|e| e.entity_id.eq_ignore_ascii_case(&chosen_id))
+    {
+        return Some((ent, "decisions_api", score_note));
+    }
+
+    // Path 2: Fast deterministic 0-LLM capability & keyword scoring across the live Directory.
+    let q = query.to_ascii_lowercase();
+    let mut best: Option<(&AgentEntityDescriptorDto, i32, String)> = None;
+
+    for ent in &candidates {
+        let mut score = 0i32;
+        let mut hits: Vec<&str> = Vec::new();
+
+        for cap in &ent.capabilities {
+            let c = cap.to_ascii_lowercase();
+            let norm = c.replace('_', " ");
+            if q.contains(&c) || q.contains(&norm) {
+                score += 18;
+                hits.push(cap.as_str());
+            }
+        }
+        if ent.entity_id == "efficiency_architect"
+            && (q.contains("token")
+                || q.contains("cache")
+                || q.contains("bloat")
+                || q.contains("prompt")
+                || q.contains("efficien")
+                || q.contains("slow")
+                || q.contains("self-improv")
+                || q.contains("self improv")
+                || q.contains("misalign")
+                || q.contains("perf")
+                || q.contains("error spike")
+                || q.contains("glaring"))
+        {
+            score += 30;
+            hits.push("efficiency/prompt/self-improve signal");
+        }
+        if ent.entity_id == "system_ops"
+            && (q.contains("node")
+                || q.contains("peer")
+                || q.contains("mesh")
+                || q.contains("disk")
+                || q.contains("browser")
+                || q.contains("oauth")
+                || q.contains("login")
+                || q.contains("daemon")
+                || q.contains("error")
+                || q.contains("crash")
+                || q.contains("schedule"))
+        {
+            score += 26;
+            hits.push("ops/infra/error signal");
+        }
+        if ent.entity_id == "quota_strategist"
+            && (q.contains("quota")
+                || q.contains("burn")
+                || q.contains("reset")
+                || q.contains("model")
+                || q.contains("429")
+                || q.contains("rate limit"))
+        {
+            score += 28;
+            hits.push("quota/model signal");
+        }
+        if ent.entity_id == "goal_director"
+            && (q.contains("goal") || q.contains("milestone") || q.contains("evergreen"))
+        {
+            score += 25;
+            hits.push("goal signal");
+        }
+        if ent.entity_id == "human_trier"
+            && (q.contains("qa") || q.contains("test ui") || q.contains("visual bug"))
+        {
+            score += 24;
+            hits.push("qa signal");
+        }
+        if let Some(pid) = project_id
+            && ent.entity_id.eq_ignore_ascii_case(&format!("project_manager:{pid}"))
+        {
+            score += 12;
+            hits.push("project_id match");
+        }
+
+        if score > 0 && best.as_ref().is_none_or(|(_, bs, _)| score > *bs) {
+            let reason = if hits.is_empty() {
+                format!("Matched `{}` directory descriptor", ent.entity_id)
+            } else {
+                format!("Directory matched `{}` via {}", ent.entity_id, hits.join(", "))
+            };
+            best = Some((*ent, score, reason));
+        }
+    }
+
+    best.map(|(ent, _, reason)| (ent, "heuristic_directory", reason))
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|e| e.entity_id == "system_ops")
+                .or_else(|| candidates.first().copied())
+                .map(|ent| {
+                    (
+                        ent,
+                        "heuristic_directory",
+                        format!("Defaulted to `{}` for general inter-agent inquiry", ent.entity_id),
+                    )
+                })
+        })
+}
+
+/// Optional ultra-fast System One / Decisions API pick across the live candidate directory.
+async fn try_decisions_agent_pick(
+    backend: &anvil_categorizer::DecisionsBackend,
+    candidates: &[&AgentEntityDescriptorDto],
+    query: &str,
+    project_id: Option<&str>,
+) -> Option<(String, String)> {
+    use anvil_categorizer::DecisionsBackend;
+    // Cap candidate list to top 16 distinct entities to stay ultra-fast.
+    let choices: Vec<String> = candidates
+        .iter()
+        .take(16)
+        .map(|e| e.entity_id.clone())
+        .collect();
+    if choices.len() < 2 {
+        return None;
+    }
+    let directory_summary: String = candidates
+        .iter()
+        .take(16)
+        .map(|e| format!("- `{}` ({}): {}", e.entity_id, e.display_name, e.description))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let context = format!(
+        "Anvil Agents Live Directory:\n{directory_summary}\n\nProject context: {}\nInter-agent query: {}",
+        project_id.unwrap_or("cluster"),
+        query.trim()
+    );
+
+    let (url, gemini_key, bearer_key, body) = match backend {
+        DecisionsBackend::GeminiDecisions { model } => {
+            let key = anvil_cli_runtime::read_secret_or_env("GEMINI_API_KEY")
+                .or_else(|| anvil_cli_runtime::read_secret_or_env("GOOGLE_API_KEY"))?;
+            let url = anvil_cli_runtime::read_secret_or_env("GEMINI_DECISIONS_URL")
+                .unwrap_or_else(|| {
+                    "https://generativelanguage.googleapis.com/v1beta/decisions".to_string()
+                });
+            let body = json!({
+                "model": model,
+                "input": context,
+                "questions": [{
+                    "id": "target_entity",
+                    "prompt": "Which single Anvil agent entity is best suited to handle this inter-agent request?",
+                    "choice": { "options": choices }
+                }]
+            });
+            (url, Some(key), None::<String>, body)
+        }
+        DecisionsBackend::TypeSafeJev { model } => {
+            let key = anvil_cli_runtime::read_secret_or_env("TYPESAFE_API_KEY")?;
+            let url = anvil_cli_runtime::read_secret_or_env("TYPESAFE_SYSTEMONE_URL")
+                .unwrap_or_else(|| "https://api.typesafe.ai/v1/systemone".to_string());
+            let body = json!({
+                "model": model,
+                "state": {
+                    "directory": directory_summary,
+                    "project_id": project_id.unwrap_or("cluster"),
+                    "query": query.trim(),
+                },
+                "questions": [{
+                    "id": "target_entity",
+                    "prompt": "Which single Anvil agent entity is best suited to handle this inter-agent request?",
+                    "type": "choice",
+                    "options": choices
+                }]
+            });
+            (url, None::<String>, Some(key), body)
+        }
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+        .ok()?;
+    let mut req = client.post(&url).json(&body);
+    if let Some(k) = gemini_key {
+        req = req.header("x-goog-api-key", k);
+    }
+    if let Some(k) = bearer_key {
+        req = req.bearer_auth(k);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: serde_json::Value = resp.json().await.ok()?;
+    // Parse either Gemini Decisions or TypeSafe Jev answer shape cleanly.
+    let picked = val
+        .get("answers")
+        .or_else(|| val.get("results"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|first| {
+            first
+                .get("choice")
+                .and_then(|c| c.get("selected").or_else(|| c.get("value")).or(Some(c)))
+                .or_else(|| first.get("value"))
+                .or_else(|| first.get("answer"))
+                .and_then(|s| s.as_str())
+        })?;
+    if choices.iter().any(|c| c.eq_ignore_ascii_case(picked)) {
+        Some((
+            picked.to_string(),
+            format!(
+                "System One ({}) selected `{picked}` from {} directory entities",
+                backend.display_name(),
+                choices.len()
+            ),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Route an inter-agent message through the central Switchboard, enforcing loop/hop-depth
+/// protection, privilege verification, and live target execution.
+pub async fn route_inter_agent_message(
+    runtime: &AnvilRuntime,
+    req: InterAgentRouteRequestDto,
+) -> InterAgentMessageDto {
+    let now = Utc::now();
+    let msg_id = format!("iam-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let from_id = req.from_entity_id.trim().to_string();
+    let from_is_operator = from_id.eq_ignore_ascii_case("operator") || from_id.is_empty();
+
+    let directory = build_agent_directory(runtime).await;
+
+    // 1. Hop-depth hard cap.
+    if req.hop_depth >= MAX_INTER_AGENT_HOPS {
+        let entry = InterAgentMessageDto {
+            msg_id,
+            from_entity_id: from_id,
+            to_entity_id: req
+                .target_entity_id
+                .clone()
+                .unwrap_or_else(|| "auto".to_string()),
+            routing_mode: "blocked".to_string(),
+            routing_reason: format!(
+                "Loop guard blocked inter-agent hop_depth={} (max={MAX_INTER_AGENT_HOPS})",
+                req.hop_depth
+            ),
+            subject: req.subject,
+            payload: req.message,
+            project_id: req.project_id,
+            response_summary: Some("Blocked by inter-agent hop depth limit.".to_string()),
+            hop_depth: req.hop_depth,
+            status: "blocked_loop".to_string(),
+            metadata: None,
+            created_at: now,
+            completed_at: Some(Utc::now()),
+        };
+        record_inter_agent_message(runtime, &entry);
+        return entry;
+    }
+
+    // 2. Privilege check for non-operator senders.
+    if !from_is_operator {
+        let sender_has_priv = directory
+            .entities
+            .iter()
+            .find(|e| e.entity_id.eq_ignore_ascii_case(&from_id))
+            .is_some_and(|e| e.privileges.contains(&AgentPrivilege::RouteInterAgentComms));
+        if !sender_has_priv {
+            let entry = InterAgentMessageDto {
+                msg_id,
+                from_entity_id: from_id.clone(),
+                to_entity_id: req
+                    .target_entity_id
+                    .clone()
+                    .unwrap_or_else(|| "auto".to_string()),
+                routing_mode: "blocked".to_string(),
+                routing_reason: format!(
+                    "Sender `{from_id}` lacks `{}` privilege.",
+                    AgentPrivilege::RouteInterAgentComms.as_str()
+                ),
+                subject: req.subject,
+                payload: req.message,
+                project_id: req.project_id,
+                response_summary: Some("Blocked: missing route_inter_agent_comms privilege.".into()),
+                hop_depth: req.hop_depth,
+                status: "blocked_privilege".to_string(),
+                metadata: None,
+                created_at: now,
+                completed_at: Some(Utc::now()),
+            };
+            record_inter_agent_message(runtime, &entry);
+            return entry;
+        }
+    }
+
+    let mut visited: HashSet<String> = req
+        .visited_chain
+        .iter()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .collect();
+    if !from_id.is_empty() {
+        visited.insert(from_id.to_ascii_lowercase());
+    }
+
+    // 3. Resolve target (direct 0-LLM OR hybrid capability router).
+    let (target_entity, routing_mode, routing_reason) =
+        if let Some(ref explicit) = req.target_entity_id
+            && !explicit.trim().is_empty()
+            && !explicit.trim().eq_ignore_ascii_case("auto")
+        {
+            match resolve_entity_alias(explicit, &directory) {
+                Some(ent) => (
+                    ent,
+                    "direct",
+                    format!("Direct 0-LLM directory route to `{}`", ent.entity_id),
+                ),
+                None => {
+                    let entry = InterAgentMessageDto {
+                        msg_id,
+                        from_entity_id: from_id,
+                        to_entity_id: explicit.clone(),
+                        routing_mode: "direct".to_string(),
+                        routing_reason: format!(
+                            "Target entity `{explicit}` not found in live Agent Directory."
+                        ),
+                        subject: req.subject,
+                        payload: req.message,
+                        project_id: req.project_id,
+                        response_summary: Some(format!(
+                            "Target entity `{explicit}` does not exist."
+                        )),
+                        hop_depth: req.hop_depth,
+                        status: "failed".to_string(),
+                        metadata: None,
+                        created_at: now,
+                        completed_at: Some(Utc::now()),
+                    };
+                    record_inter_agent_message(runtime, &entry);
+                    return entry;
+                }
+            }
+        } else {
+            let query_text = format!(
+                "{} {}",
+                req.capability_query.as_deref().unwrap_or(""),
+                req.subject
+            );
+            let full_query = format!("{query_text} {}", req.message);
+            match select_target_by_capability(
+                runtime,
+                &directory,
+                &from_id,
+                &visited,
+                &full_query,
+                req.project_id.as_deref(),
+            )
+            .await
+            {
+                Some(found) => found,
+                None => {
+                    let entry = InterAgentMessageDto {
+                        msg_id,
+                        from_entity_id: from_id,
+                        to_entity_id: "none".to_string(),
+                        routing_mode: "heuristic_directory".to_string(),
+                        routing_reason: "No eligible non-visited target entities available.".into(),
+                        subject: req.subject,
+                        payload: req.message,
+                        project_id: req.project_id,
+                        response_summary: Some("No eligible target entity found.".into()),
+                        hop_depth: req.hop_depth,
+                        status: "failed".to_string(),
+                        metadata: None,
+                        created_at: now,
+                        completed_at: Some(Utc::now()),
+                    };
+                    record_inter_agent_message(runtime, &entry);
+                    return entry;
+                }
+            }
+        };
+
+    // 4. Deterministic cycle prevention (`A -> B -> A`).
+    if visited.contains(&target_entity.entity_id.to_ascii_lowercase()) {
+        let entry = InterAgentMessageDto {
+            msg_id,
+            from_entity_id: from_id,
+            to_entity_id: target_entity.entity_id.clone(),
+            routing_mode: routing_mode.to_string(),
+            routing_reason: format!(
+                "Cycle guard blocked re-entering `{}` (visited: {:?})",
+                target_entity.entity_id, req.visited_chain
+            ),
+            subject: req.subject,
+            payload: req.message,
+            project_id: req.project_id,
+            response_summary: Some("Blocked cycle in inter-agent message chain.".into()),
+            hop_depth: req.hop_depth,
+            status: "blocked_loop".to_string(),
+            metadata: None,
+            created_at: now,
+            completed_at: Some(Utc::now()),
+        };
+        record_inter_agent_message(runtime, &entry);
+        return entry;
+    }
+
+    let mut next_chain = req.visited_chain.clone();
+    if !from_id.is_empty() && !next_chain.iter().any(|v| v.eq_ignore_ascii_case(&from_id)) {
+        next_chain.push(from_id.clone());
+    }
+    next_chain.push(target_entity.entity_id.clone());
+
+    // 5. Execute delivery against the resolved target entity!
+    let target_id = target_entity.entity_id.clone();
+    let (status, response_summary) = dispatch_to_target_entity(
+        runtime,
+        target_entity,
+        &from_id,
+        &req.subject,
+        &req.message,
+        req.project_id.as_deref(),
+        req.hop_depth.saturating_add(1),
+        next_chain,
+        req.wait_for_reply,
+    )
+    .await;
+
+    let entry = InterAgentMessageDto {
+        msg_id,
+        from_entity_id: from_id,
+        to_entity_id: target_id,
+        routing_mode: routing_mode.to_string(),
+        routing_reason,
+        subject: req.subject,
+        payload: req.message,
+        project_id: req.project_id,
+        response_summary: Some(response_summary),
+        hop_depth: req.hop_depth,
+        status,
+        metadata: None,
+        created_at: now,
+        completed_at: Some(Utc::now()),
+    };
+    record_inter_agent_message(runtime, &entry);
+    entry
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_to_target_entity(
+    runtime: &AnvilRuntime,
+    target: &AgentEntityDescriptorDto,
+    from_id: &str,
+    subject: &str,
+    message: &str,
+    project_id: Option<&str>,
+    next_hop: u8,
+    visited_chain: Vec<String>,
+    wait_for_reply: bool,
+) -> (String, String) {
+    let tid = target.entity_id.as_str();
+    let directive = format!(
+        "[Inter-Agent Switchboard message from `{from_id}` | subject: {subject} | hop={next_hop}]\n{message}"
+    );
+
+    if tid == "efficiency_architect" {
+        let req = EfficiencyArchitectRequest {
+            call_id: format!("eff-iam-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            directive,
+            project_id: project_id.map(str::to_string),
+            error_context: Some(message.to_string()),
+            hop_depth: next_hop,
+            visited_chain,
+        };
+        if !wait_for_reply {
+            let rt = runtime.clone();
+            tokio::spawn(async move {
+                let _ = rt.invoke_efficiency_architect(req).await;
+            });
+            return (
+                "delivered".to_string(),
+                "Dispatched asynchronously to Efficiency Architect.".to_string(),
+            );
+        }
+        return match runtime.invoke_efficiency_architect(req).await {
+            Ok(out) => ("answered".to_string(), out.summary),
+            Err(err) => (
+                "delivered".to_string(),
+                format!("Queued for Efficiency Architect (live model unavailable: {err})"),
+            ),
+        };
+    }
+
+    if tid == "system_ops" {
+        if let Some(ops) = runtime.resolve_system_ops_agent() {
+            let global_context = runtime.build_live_global_context().await;
+            let ops_req = SystemOpsRequest {
+                call_id: format!("ops-iam-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                burst_id: anvil_messages::BurstId::generate(),
+                project_id: project_id.map(str::to_string),
+                topic: format!("inter_agent:{from_id}"),
+                directive,
+                history_tail: Vec::new(),
+                global_context,
+            };
+            if !wait_for_reply {
+                tokio::spawn(async move {
+                    let _ = ops.handle(ops_req, None).await;
+                });
+                return (
+                    "delivered".to_string(),
+                    "Dispatched asynchronously to System Ops.".to_string(),
+                );
+            }
+            return match ops.handle(ops_req, None).await {
+                Ok(out) => ("answered".to_string(), out.content),
+                Err(err) => ("failed".to_string(), format!("System Ops consult failed: {err}")),
+            };
+        }
+        return (
+            "delivered".to_string(),
+            "Recorded for System Ops (live LLM offline).".to_string(),
+        );
+    }
+
+    if tid == "quota_strategist" {
+        if let Some(qs) = runtime.resolve_quota_strategist_agent() {
+            let global_context = runtime.build_live_global_context().await;
+            let qs_req = QuotaStrategistRequest {
+                call_id: format!("qs-iam-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                burst_id: anvil_messages::BurstId::generate(),
+                topic: format!("inter_agent:{from_id}"),
+                directive,
+                history_tail: Vec::new(),
+                global_context,
+            };
+            if !wait_for_reply {
+                tokio::spawn(async move {
+                    let _ = qs.handle(qs_req, None).await;
+                });
+                return (
+                    "delivered".to_string(),
+                    "Dispatched asynchronously to Quota Strategist.".to_string(),
+                );
+            }
+            return match qs.handle(qs_req, None).await {
+                Ok(out) => ("answered".to_string(), out.content),
+                Err(err) => (
+                    "failed".to_string(),
+                    format!("Quota Strategist consult failed: {err}"),
+                ),
+            };
+        }
+        return (
+            "delivered".to_string(),
+            "Recorded for Quota Strategist (live LLM offline).".to_string(),
+        );
+    }
+
+    if tid == "goal_director" {
+        if let Some(gd) = runtime.resolve_goal_director_agent() {
+            let global_context = runtime.build_live_global_context().await;
+            let gd_req = GoalDirectorRequest {
+                call_id: format!("gd-iam-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                burst_id: anvil_messages::BurstId::generate(),
+                topic: format!("inter_agent:{from_id}"),
+                directive,
+                history_tail: Vec::new(),
+                global_context,
+            };
+            if !wait_for_reply {
+                tokio::spawn(async move {
+                    let _ = gd.handle(gd_req, None).await;
+                });
+                return (
+                    "delivered".to_string(),
+                    "Dispatched asynchronously to Goal Director.".to_string(),
+                );
+            }
+            return match gd.handle(gd_req, None).await {
+                Ok(out) => ("answered".to_string(), out.content),
+                Err(err) => (
+                    "failed".to_string(),
+                    format!("Goal Director consult failed: {err}"),
+                ),
+            };
+        }
+        return (
+            "delivered".to_string(),
+            "Recorded for Goal Director (live LLM offline).".to_string(),
+        );
+    }
+
+    if let Some(pid_str) = tid.strip_prefix("project_manager:") {
+        let pid = ProjectId::new(pid_str);
+        let signal_id = format!("sig-iam-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let packet = ProjectSignalPacket::new(
+            signal_id.clone(),
+            pid.clone(),
+            ProjectSignalSourceKind::Agent,
+            format!("router:{from_id}"),
+            format!("Inter-Agent ({from_id})"),
+            format!("inter_agent_router:{subject}"),
+            format!("Subject: {subject}\n\n{message}"),
+        );
+        runtime.dock_project_signal(packet);
+        return (
+            "delivered".to_string(),
+            format!(
+                "Docked signal `{signal_id}` at Project Manager `{pid_str}` and woke PM floor."
+            ),
+        );
+    }
+
+    if let Some(profile_id) = target.custom_profile_id.as_deref() {
+        let wake_pid = project_id
+            .map(ProjectId::new)
+            .or_else(|| target.backing_project_id.as_deref().map(ProjectId::new))
+            .unwrap_or_else(|| ProjectId::new("anvil-agents"));
+        runtime.wake_agent_profile(
+            wake_pid.clone(),
+            profile_id.to_string(),
+            format!("inter_agent:{from_id}:{subject}"),
+            Some(directive),
+        );
+        return (
+            "delivered".to_string(),
+            format!(
+                "Woke Agent Hall entity `{profile_id}` on project `{}`.",
+                wake_pid.as_str()
+            ),
+        );
+    }
+
+    (
+        "delivered".to_string(),
+        format!("Logged inter-agent message for `{tid}`."),
+    )
+}
+
+pub fn record_inter_agent_message(runtime: &AnvilRuntime, msg: &InterAgentMessageDto) {
+    let _g = comms_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = load_inter_agent_messages_locked(runtime);
+    list.insert(0, msg.clone());
+    list.truncate(MAX_RETAINED_COMMS);
+    if let Ok(json) = serde_json::to_string(&list) {
+        let _ = runtime
+            .store()
+            .set_meta(META_INTER_AGENT_COMMS_JSON, &json);
+    }
+}
+
+pub fn list_inter_agent_messages(
+    runtime: &AnvilRuntime,
+    entity_id: Option<&str>,
+    limit: usize,
+) -> Vec<InterAgentMessageDto> {
+    let _g = comms_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let list = load_inter_agent_messages_locked(runtime);
+    let max_n = limit.clamp(1, MAX_RETAINED_COMMS);
+    match entity_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(filter) => list
+            .into_iter()
+            .filter(|m| {
+                m.from_entity_id.eq_ignore_ascii_case(filter)
+                    || m.to_entity_id.eq_ignore_ascii_case(filter)
+            })
+            .take(max_n)
+            .collect(),
+        None => list.into_iter().take(max_n).collect(),
+    }
+}
+
+fn load_inter_agent_messages_locked(runtime: &AnvilRuntime) -> Vec<InterAgentMessageDto> {
+    runtime
+        .store()
+        .get_meta(META_INTER_AGENT_COMMS_JSON)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<InterAgentMessageDto>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Forge a brand-new reusable custom agent entity (`AgentProfile`) from the Game Menu, Chat, or a
+/// privileged agent. Enforces anti-escalation so autonomous agents cannot self-grant
+/// `MutateAgentPrompts` or `DispatchSelfImprovement`.
+pub async fn create_custom_entity(
+    runtime: &AnvilRuntime,
+    actor: SettingActor,
+    req: CreateCustomEntityRequestDto,
+) -> Result<(AgentEntityDescriptorDto, Vec<String>), String> {
+    let name = req.name.trim();
+    if name.len() < 2 {
+        return Err("Custom entity `name` must be at least 2 characters.".to_string());
+    }
+    let instructions = req.job_instructions.trim();
+    if instructions.len() < 20 {
+        return Err("Custom entity `job_instructions` must be at least 20 characters.".to_string());
+    }
+
+    let is_op = actor.is_operator();
+    if !is_op {
+        let actor_id = match &actor {
+            SettingActor::Agent { factory_id, .. } => factory_id.as_str(),
+            _ => "",
+        };
+        if !runtime.prompt_overrides().has_privilege(
+            actor_id,
+            &[],
+            AgentPrivilege::ForgeCustomEntities,
+        ) {
+            return Err(format!(
+                "PRIVILEGE DENIED: `{actor_id}` lacks `{}` privilege to forge new entities.",
+                AgentPrivilege::ForgeCustomEntities.as_str()
+            ));
+        }
+    }
+
+    let raw_id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name);
+    let slug: String = raw_id
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() {
+        return Err("Could not derive a valid slug ID from entity name.".to_string());
+    }
+
+    let kind = req
+        .agent_kind
+        .as_deref()
+        .and_then(AgentKind::parse_loose)
+        .unwrap_or(AgentKind::Specialist);
+
+    let mut warnings = Vec::new();
+    let mut granted_privs: Vec<AgentPrivilege> = Vec::new();
+    for p in req.privileges {
+        if !is_op
+            && matches!(
+                p,
+                AgentPrivilege::MutateAgentPrompts
+                    | AgentPrivilege::DispatchSelfImprovement
+                    | AgentPrivilege::ForgeCustomEntities
+            )
+        {
+            warnings.push(format!(
+                "Stripped high-trust privilege `{}` from agent-created entity (operator must grant explicitly).",
+                p.as_str()
+            ));
+            continue;
+        }
+        if !granted_privs.contains(&p) {
+            granted_privs.push(p);
+        }
+    }
+    // Always allow inter-agent comms on forged entities when requested or by default.
+    if granted_privs.is_empty() {
+        granted_privs.push(AgentPrivilege::RouteInterAgentComms);
+    }
+
+    let mut profile = AgentProfile::new_global(
+        slug.clone(),
+        name.to_string(),
+        req.description.trim().to_string(),
+        instructions.to_string(),
+    )
+    .with_privileges(granted_privs.iter().map(|p| p.as_str()))
+    .with_icon_glyph(req.icon_glyph.as_deref().unwrap_or("CST"));
+    profile.agent_kind = kind;
+    profile.origin = if is_op {
+        AgentOrigin::Operator
+    } else {
+        AgentOrigin::ProjectManager
+    };
+    profile.backing_project_id = req
+        .backing_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    profile.bound_projects = req
+        .bound_projects
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    profile.harness = req.harness.as_deref().and_then(HarnessKind::parse_loose);
+    profile.model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    profile.skills = req.skills;
+    profile.process_contexts = req.process_contexts;
+    profile.allowed_tools = req.allowed_tools;
+    profile.target_url = req.target_url;
+    profile.launch_hint = req.launch_hint;
+
+    let saved = runtime
+        .registry()
+        .upsert_agent_profile(profile)
+        .await
+        .map_err(|e| format!("failed persisting custom entity `{slug}`: {e}"))?;
+
+    let autonomy = AutonomyEngine::new(Arc::clone(runtime.store()));
+    let forge_ev = ChangeEvidence {
+        rationale: format!("Forged custom entity `{}` ({})", saved.name, saved.id),
+        telemetry_evidence: None,
+        proof_id: None,
+        approval_grant_id: None,
+    };
+    let _ = autonomy.record_change(
+        SettingAddress::new(
+            "entity.custom_forge",
+            SettingScope::AgentProfile {
+                profile_id: saved.id.clone(),
+            },
+        ),
+        actor,
+        if is_op {
+            AutonomyTier::Tier0Free
+        } else {
+            AutonomyTier::Tier1Bounded
+        },
+        json!(null),
+        json!({
+            "entity_id": format!("agent_hall:{}", saved.id),
+            "name": saved.name,
+            "kind": saved.agent_kind.as_str(),
+            "backing_project_id": saved.backing_project_id,
+            "privileges": saved.privileges,
+        }),
+        format!("Forged custom entity `{}` ({})", saved.name, saved.id),
+        &forge_ev,
+        Utc::now(),
+    );
+
+    let dir = build_agent_directory(runtime).await;
+    let entity_id = format!("agent_hall:{}", saved.id);
+    let descriptor = dir
+        .entities
+        .into_iter()
+        .find(|e| e.entity_id == entity_id)
+        .ok_or_else(|| format!("Forged entity `{entity_id}` missing from directory"))?;
+    Ok((descriptor, warnings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{AnvilRuntimeConfig, AnvilRuntimeOverrides};
+
+    async fn test_runtime() -> AnvilRuntime {
+        let cfg = AnvilRuntimeConfig {
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        };
+        AnvilRuntime::start_with_overrides(cfg, AnvilRuntimeOverrides::default())
+            .await
+            .expect("start test runtime")
+    }
+
+    #[tokio::test]
+    async fn directory_exposes_efficiency_architect_and_hybrid_router_enforces_guards() {
+        let rt = test_runtime().await;
+        let dir = build_agent_directory(&rt).await;
+
+        let eff = dir
+            .entities
+            .iter()
+            .find(|e| e.entity_id == "efficiency_architect")
+            .expect("efficiency_architect present in live directory");
+        assert_eq!(eff.backing_project_id.as_deref(), Some("anvil-agents"));
+        assert!(eff.privileges.contains(&AgentPrivilege::MutateAgentPrompts));
+        assert!(eff.privileges.contains(&AgentPrivilege::DispatchSelfImprovement));
+        assert!(eff.privileges.contains(&AgentPrivilege::RouteInterAgentComms));
+        assert!(eff.privileges.contains(&AgentPrivilege::ForgeCustomEntities));
+
+        // Alias resolution works cleanly with zero LLM calls.
+        assert_eq!(
+            resolve_entity_alias("eff", &dir).map(|e| e.entity_id.as_str()),
+            Some("efficiency_architect")
+        );
+        assert_eq!(
+            resolve_entity_alias("ops", &dir).map(|e| e.entity_id.as_str()),
+            Some("system_ops")
+        );
+
+        // Capability auto-routing picks efficiency_architect on token/prompt efficiency inquiries.
+        let routed = route_inter_agent_message(
+            &rt,
+            InterAgentRouteRequestDto {
+                from_entity_id: "operator".into(),
+                target_entity_id: None,
+                capability_query: Some("diagnose token cache bloat and prompt misalignment".into()),
+                subject: "Cache hit regression".into(),
+                message: "Cache hit dropped to 12% and prompt context is bloated.".into(),
+                project_id: None,
+                hop_depth: 0,
+                visited_chain: vec![],
+                wait_for_reply: false,
+            },
+        )
+        .await;
+        assert_eq!(routed.to_entity_id, "efficiency_architect");
+        assert_eq!(routed.routing_mode, "heuristic_directory");
+        assert_eq!(routed.status, "delivered");
+
+        // Hop-depth cap blocks runaway loops cleanly.
+        let blocked_hop = route_inter_agent_message(
+            &rt,
+            InterAgentRouteRequestDto {
+                from_entity_id: "system_ops".into(),
+                target_entity_id: Some("efficiency_architect".into()),
+                capability_query: None,
+                subject: "Loop test".into(),
+                message: "Should be blocked by hop cap".into(),
+                project_id: None,
+                hop_depth: MAX_INTER_AGENT_HOPS,
+                visited_chain: vec!["a".into(), "b".into(), "c".into()],
+                wait_for_reply: false,
+            },
+        )
+        .await;
+        assert_eq!(blocked_hop.status, "blocked_loop");
+
+        // Cycle detection blocks A -> B -> A.
+        let blocked_cycle = route_inter_agent_message(
+            &rt,
+            InterAgentRouteRequestDto {
+                from_entity_id: "efficiency_architect".into(),
+                target_entity_id: Some("system_ops".into()),
+                capability_query: None,
+                subject: "Cycle test".into(),
+                message: "Should block returning to system_ops".into(),
+                project_id: None,
+                hop_depth: 1,
+                visited_chain: vec!["system_ops".into()],
+                wait_for_reply: false,
+            },
+        )
+        .await;
+        assert_eq!(blocked_cycle.status, "blocked_loop");
+
+        // Comms log persists and filters by entity_id.
+        let eff_comms = list_inter_agent_messages(&rt, Some("efficiency_architect"), 20);
+        assert!(eff_comms.len() >= 3);
+    }
+
+    #[tokio::test]
+    async fn custom_entity_forge_enforces_anti_escalation_and_updates_directory() {
+        let rt = test_runtime().await;
+
+        // 1. Agent-forged entity has high-trust privileges stripped automatically.
+        let (agent_forged, warnings) = create_custom_entity(
+            &rt,
+            SettingActor::agent("efficiency_architect", "efficiency_architect"),
+            CreateCustomEntityRequestDto {
+                id: None,
+                name: "Latency Sentinel".into(),
+                description: "Watches builder turnaround times and flags stalls.".into(),
+                agent_kind: Some("specialist".into()),
+                job_instructions: "Audit recent builder spans and flag latency anomalies cleanly."
+                    .into(),
+                icon_glyph: Some("LAT".into()),
+                backing_project_id: Some("anvil-agents".into()),
+                bound_projects: vec![],
+                harness: None,
+                model: Some("openai-codex/gpt-6.3-astra".into()),
+                skills: vec![],
+                process_contexts: vec![],
+                allowed_tools: vec![],
+                privileges: vec![
+                    AgentPrivilege::MutateAgentPrompts,
+                    AgentPrivilege::DispatchSelfImprovement,
+                    AgentPrivilege::RouteInterAgentComms,
+                ],
+                target_url: None,
+                launch_hint: None,
+            },
+        )
+        .await
+        .expect("efficiency_architect has ForgeCustomEntities privilege");
+        assert_eq!(agent_forged.entity_id, "agent_hall:latency-sentinel");
+        assert_eq!(agent_forged.icon_glyph, "LAT");
+        assert!(!agent_forged.privileges.contains(&AgentPrivilege::MutateAgentPrompts));
+        assert!(!agent_forged.privileges.contains(&AgentPrivilege::DispatchSelfImprovement));
+        assert!(agent_forged.privileges.contains(&AgentPrivilege::RouteInterAgentComms));
+        assert_eq!(warnings.len(), 2);
+
+        // 2. Operator CAN grant high-trust privileges directly when forging an entity.
+        let (op_forged, op_warnings) = create_custom_entity(
+            &rt,
+            SettingActor::operator("operator", "studio"),
+            CreateCustomEntityRequestDto {
+                id: Some("prompt-auditor".into()),
+                name: "Prompt Auditor".into(),
+                description: "Operator-authorized prompt tuner.".into(),
+                agent_kind: Some("specialist".into()),
+                job_instructions: "Review misaligned system prompts and tune wording carefully."
+                    .into(),
+                icon_glyph: Some("AUD".into()),
+                backing_project_id: Some("anvil-agents".into()),
+                bound_projects: vec![],
+                harness: None,
+                model: None,
+                skills: vec![],
+                process_contexts: vec![],
+                allowed_tools: vec![],
+                privileges: vec![
+                    AgentPrivilege::MutateAgentPrompts,
+                    AgentPrivilege::RouteInterAgentComms,
+                ],
+                target_url: None,
+                launch_hint: None,
+            },
+        )
+        .await
+        .expect("operator forge succeeds");
+        assert!(op_warnings.is_empty());
+        assert!(op_forged.privileges.contains(&AgentPrivilege::MutateAgentPrompts));
+    }
+}

@@ -69,6 +69,7 @@ pub enum HarnessFactoryId {
     SystemOps,
     GoalDirector,
     QuotaStrategist,
+    EfficiencyArchitect,
     HumanTrier,
     InboxSteward,
     ProjectManager,
@@ -91,6 +92,7 @@ impl HarnessFactoryId {
             Self::SystemOps => "system_ops",
             Self::GoalDirector => "goal_director",
             Self::QuotaStrategist => "quota_strategist",
+            Self::EfficiencyArchitect => "efficiency_architect",
             Self::HumanTrier => "human_trier",
             Self::InboxSteward => "inbox_steward",
             Self::ProjectManager => "project_manager",
@@ -106,6 +108,7 @@ impl HarnessFactoryId {
             "system_ops" => Some(Self::SystemOps),
             "goal_director" => Some(Self::GoalDirector),
             "quota_strategist" => Some(Self::QuotaStrategist),
+            "efficiency_architect" => Some(Self::EfficiencyArchitect),
             "human_trier" => Some(Self::HumanTrier),
             "inbox_steward" => Some(Self::InboxSteward),
             "project_manager" => Some(Self::ProjectManager),
@@ -122,6 +125,7 @@ impl HarnessFactoryId {
             Self::SystemOps => "System Ops & Cluster AI",
             Self::GoalDirector => "Goal Director AI",
             Self::QuotaStrategist => "Quota Strategist AI",
+            Self::EfficiencyArchitect => "Efficiency Architect AI (Perf & Self-Improve)",
             Self::HumanTrier => "Human Trier AI (QA Tester)",
             Self::InboxSteward => "Inbox Steward AI (Attention Curator)",
             Self::ProjectManager => "Project Manager AI",
@@ -138,6 +142,7 @@ impl HarnessFactoryId {
             Self::SystemOps => SystemOpsTool::CATALOG,
             Self::GoalDirector => GoalDirectorTool::CATALOG,
             Self::QuotaStrategist => QuotaStrategistTool::CATALOG,
+            Self::EfficiencyArchitect => EfficiencyArchitectTool::CATALOG,
             Self::HumanTrier => HumanTrierTool::CATALOG,
             Self::InboxSteward => InboxStewardTool::CATALOG,
             Self::ProjectManager => ProjectManagerTool::CATALOG,
@@ -154,6 +159,7 @@ impl HarnessFactoryId {
             Self::SystemOps => "SystemOpsTool",
             Self::GoalDirector => "GoalDirectorTool",
             Self::QuotaStrategist => "QuotaStrategistTool",
+            Self::EfficiencyArchitect => "EfficiencyArchitectTool",
             Self::HumanTrier => "HumanTrierTool",
             Self::InboxSteward => "InboxStewardTool",
             Self::ProjectManager => "ProjectManagerTool",
@@ -948,7 +954,7 @@ pub enum SystemOpsTool {
         desc = "Read-only: inspect live CPU %, 1m/5m/15m load averages, RAM, swap, disk usage, and active builder counts across the local node and all online cluster peers."
     )]
     InspectNodeResources,
-    // Row 4 — Global Scheduler Management
+    // Row 4 — Global Scheduler, Inter-Agent Router & Privileged Prompt Control
     #[tool(
         name = "manage_schedules",
         label = "sched",
@@ -960,6 +966,39 @@ pub enum SystemOpsTool {
         desc = "List, create/update, toggle, manually fire, or delete durable Global Scheduler tasks — including wildcard `*` (All Projects) recurring timers with optional project exclusions."
     )]
     ManageSchedules,
+    #[tool(
+        name = "list_agent_directory",
+        label = "adir",
+        group = Inspect,
+        target = ClusterMesh,
+        row = 4,
+        col = 1,
+        mutates_stack = false,
+        desc = "Inspect the live Agent Entity Directory (all control-plane buildings, Efficiency Architect, PMs, builders, Agent Hall & custom entities with privileges and live telemetry)."
+    )]
+    ListAgentDirectory,
+    #[tool(
+        name = "route_agent_message",
+        label = "route",
+        group = Routing,
+        target = ClusterMesh,
+        row = 4,
+        col = 2,
+        mutates_stack = false,
+        desc = "Send a message or diagnostic handoff through the central hybrid Inter-Agent Router (e.g. consult `efficiency_architect`, `quota_strategist`, or auto-route by capability)."
+    )]
+    RouteAgentMessage,
+    #[tool(
+        name = "patch_agent_prompt",
+        label = "pmpt",
+        group = Config,
+        target = RuntimeConfig,
+        row = 4,
+        col = 3,
+        mutates_stack = true,
+        desc = "Privileged (`mutate_agent_prompts`): hot-patch another agent's system prompt under AutonomyEngine bounds (evidence + cooldown + reversible history; operator-pinned prompts stage for approval)."
+    )]
+    PatchAgentPrompt,
 }
 
 /// Authoritative tool catalog for the Goal Director AI (`goal_director`).
@@ -1427,6 +1466,94 @@ pub enum InboxStewardTool {
     AutoApproveReviewWork,
 }
 
+/// Canonical capability catalog for the dedicated **Efficiency Architect AI** (`efficiency_architect`,
+/// backed by `anvil-agents`), owning fleet-wide token/cache/latency diagnostics, privileged
+/// hot-prompt patching under `AutonomyEngine`, self-improvement work docking onto `anvil-agents`,
+/// inter-agent Switchboard collaboration with System Ops, and custom entity creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, AnvilToolCatalog)]
+pub enum EfficiencyArchitectTool {
+    // Row 0 — Fleet Telemetry, Context & Directory Diagnostics (4 cols)
+    #[tool(
+        name = "inspect_fleet_efficiency",
+        label = "effcy",
+        group = Inspect,
+        target = ClusterMesh,
+        row = 0,
+        col = 0,
+        mutates_stack = false,
+        desc = "Inspect fleet-wide token burn, cache-hit percentages, recent errors, slow spans, active prompt overrides, and recent inter-agent traffic across all entities."
+    )]
+    InspectFleetEfficiency,
+    #[tool(
+        name = "inspect_agent_context",
+        label = "ctxin",
+        group = Context,
+        target = RuntimeConfig,
+        row = 0,
+        col = 1,
+        mutates_stack = false,
+        desc = "Inspect the exact pre-execution context composition, token breakdown, included/excluded items, and active system prompts for any building/role/project."
+    )]
+    InspectAgentContext,
+    #[tool(
+        name = "list_agent_directory",
+        label = "adir",
+        group = Inspect,
+        target = ClusterMesh,
+        row = 0,
+        col = 2,
+        mutates_stack = false,
+        desc = "Read the live Agent Entity Directory (every control-plane building, PM, builder, Agent Hall profile, and custom entity with capabilities, privileges, and status)."
+    )]
+    ListAgentDirectory,
+    #[tool(
+        name = "route_agent_message",
+        label = "route",
+        group = Routing,
+        target = ClusterMesh,
+        row = 0,
+        col = 3,
+        mutates_stack = false,
+        desc = "Send a message or diagnostic consultation through the central hybrid Inter-Agent Router (direct by entity_id or auto-routed by capability_query) to collaborate with System Ops or any other entity."
+    )]
+    RouteAgentMessage,
+
+    // Row 1 — Privileged Prompt Hot-Patching, Self-Improvement & Entity Forge (3 cols)
+    #[tool(
+        name = "patch_agent_prompt",
+        label = "pmpt",
+        group = Config,
+        target = RuntimeConfig,
+        row = 1,
+        col = 0,
+        mutates_stack = true,
+        desc = "Privileged (`mutate_agent_prompts`): hot-patch another agent's system prompt under AutonomyEngine bounds (evidence + cooldown + reversible history; operator-pinned prompts stage for human approval)."
+    )]
+    PatchAgentPrompt,
+    #[tool(
+        name = "dock_anvil_self_improvement",
+        label = "imprv",
+        group = Stack,
+        target = TodoStack,
+        row = 1,
+        col = 1,
+        mutates_stack = true,
+        desc = "Privileged (`dispatch_self_improvement`): dock a verified self-improvement packet onto the backing `anvil-agents` Project Manager stack when a glaring code/harness bug or inefficiency requires a code fix."
+    )]
+    DockAnvilSelfImprovement,
+    #[tool(
+        name = "create_custom_entity",
+        label = "forge",
+        group = Control,
+        target = SpecialistAgent,
+        row = 1,
+        col = 2,
+        mutates_stack = true,
+        desc = "Privileged (`forge_custom_entities`): create a new reusable custom Agent Hall entity with scoped instructions, tools, model, and backing project (cannot self-grant privileged mutation flags)."
+    )]
+    CreateCustomEntity,
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1507,15 +1634,15 @@ mod tests {
     }
 
     #[test]
-    fn system_ops_catalog_has_seventeen_real_tools_and_valid_slots() {
+    fn system_ops_catalog_has_twenty_real_tools_and_valid_slots() {
         assert_eq!(SystemOpsTool::ALL.len(), SystemOpsTool::CATALOG.len());
-        assert_eq!(SystemOpsTool::ALL.len(), 17);
+        assert_eq!(SystemOpsTool::ALL.len(), 20);
         assert_catalog_well_formed(SystemOpsTool::CATALOG);
         assert_eq!(
             HarnessFactoryId::parse("system_ops"),
             Some(HarnessFactoryId::SystemOps)
         );
-        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 17);
+        assert_eq!(HarnessFactoryId::SystemOps.catalog().len(), 20);
         for tool in SystemOpsTool::ALL {
             assert_eq!(tool.kind(), CapabilityKind::Tool);
             assert_eq!(SystemOpsTool::from_name(tool.name()), Some(*tool));
@@ -1528,7 +1655,34 @@ mod tests {
         assert!(SystemOpsTool::SyncPathBetweenNodes.mutates_stack());
         assert!(SystemOpsTool::ManageComposableContexts.mutates_stack());
         assert!(SystemOpsTool::ManageSchedules.mutates_stack());
+        assert!(SystemOpsTool::PatchAgentPrompt.mutates_stack());
+        assert!(!SystemOpsTool::ListAgentDirectory.mutates_stack());
+        assert!(!SystemOpsTool::RouteAgentMessage.mutates_stack());
         assert!(!SystemOpsTool::InspectClusterNodes.mutates_stack());
+    }
+
+    #[test]
+    fn efficiency_architect_catalog_has_seven_real_tools_and_valid_slots() {
+        assert_eq!(
+            EfficiencyArchitectTool::ALL.len(),
+            EfficiencyArchitectTool::CATALOG.len()
+        );
+        assert_eq!(EfficiencyArchitectTool::ALL.len(), 7);
+        assert_catalog_well_formed(EfficiencyArchitectTool::CATALOG);
+        assert_eq!(
+            HarnessFactoryId::parse("efficiency_architect"),
+            Some(HarnessFactoryId::EfficiencyArchitect)
+        );
+        assert_eq!(HarnessFactoryId::EfficiencyArchitect.catalog().len(), 7);
+        for tool in EfficiencyArchitectTool::ALL {
+            assert_eq!(tool.kind(), CapabilityKind::Tool);
+            assert_eq!(EfficiencyArchitectTool::from_name(tool.name()), Some(*tool));
+        }
+        assert!(EfficiencyArchitectTool::PatchAgentPrompt.mutates_stack());
+        assert!(EfficiencyArchitectTool::DockAnvilSelfImprovement.mutates_stack());
+        assert!(EfficiencyArchitectTool::CreateCustomEntity.mutates_stack());
+        assert!(!EfficiencyArchitectTool::InspectFleetEfficiency.mutates_stack());
+        assert!(!EfficiencyArchitectTool::RouteAgentMessage.mutates_stack());
     }
 
     #[test]

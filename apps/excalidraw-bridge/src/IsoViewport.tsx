@@ -307,6 +307,7 @@ interface IsoViewportProps {
   onClearTraceHighlight?: () => void;
   onInspectBuilding?: (nodeId: string, primId: string, inspect: InspectInfo) => void;
   onInspectBuildingContext?: (nodeId: string, primId: string, inspect: InspectInfo) => void;
+  onOpenAgentCockpit?: (nodeId: string) => void;
   onOpenIntervention?: (nodeId: string, inspect?: InspectInfo) => void;
   onOpenCapacity?: () => void;
   replayNonce?: number;
@@ -399,6 +400,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       onClearTraceHighlight,
       onInspectBuilding,
       onInspectBuildingContext,
+      onOpenAgentCockpit,
       onOpenIntervention,
       onOpenCapacity,
       replayNonce = 0,
@@ -4636,7 +4638,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                 })()}
               </div>
             )}
-            {pinnedNodeId && (onInspectBuilding || onInspectBuildingContext || onOpenIntervention || onOpenCapacity || onFocusOnlyProject || onToggleProjectHidden) && (() => {
+            {pinnedNodeId && (onInspectBuilding || onInspectBuildingContext || onOpenAgentCockpit || onOpenIntervention || onOpenCapacity || onFocusOnlyProject || onToggleProjectHidden) && (() => {
               const allProjs = scene?.all_projects ?? [];
               const pinnedProject =
                 allProjs.length > 1
@@ -4656,6 +4658,16 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                 hiddenCount === allProjs.length - 1;
               return (
               <div className="pinned-workbench-actions">
+                {onOpenAgentCockpit && (
+                  <button
+                    type="button"
+                    className="iso-tooltip-btn fd-iso-cockpit-trigger"
+                    onClick={() => onOpenAgentCockpit(pinnedNodeId)}
+                    title="Open Forge Deck Agent Game Menu (Loadout, Live Context, Hot-Configurable Prompts, Switchboard & Efficiency Architect)"
+                  >
+                    ⚡ Agent Game Menu
+                  </button>
+                )}
                 {onInspectBuilding && (
                   <button
                     type="button"

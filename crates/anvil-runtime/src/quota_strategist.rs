@@ -4143,7 +4143,10 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
         let active_model = self.models.resolve_slot(SLOT_QUOTA_STRATEGIST);
         let fallback_name = active_model.name().trim().to_string();
         let mut builder = Harness::builder(active_model)
-            .system_prompt(QUOTA_STRATEGIST_SYSTEM_PROMPT.to_string())
+            .system_prompt(
+                self.runtime
+                    .resolve_live_prompt("quota_strategist", QUOTA_STRATEGIST_SYSTEM_PROMPT),
+            )
             .hook(cached_hook)
             .hook(hook)
             .max_turns(QUOTA_STRATEGIST_MAX_TURNS)

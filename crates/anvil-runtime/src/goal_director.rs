@@ -373,7 +373,10 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
         let cached_hook = anvil_categorizer::CachedTokensHook::new("anvil:building:goal_director");
         let cached_counter = cached_hook.counter();
         let mut builder = Harness::builder(active_model)
-            .system_prompt(GOAL_DIRECTOR_SYSTEM_PROMPT.to_string())
+            .system_prompt(
+                self.runtime
+                    .resolve_live_prompt("goal_director", GOAL_DIRECTOR_SYSTEM_PROMPT),
+            )
             .hook(cached_hook)
             .hook(hook)
             .max_turns(GOAL_DIRECTOR_MAX_TURNS)

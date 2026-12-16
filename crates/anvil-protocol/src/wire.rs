@@ -14,6 +14,10 @@ use crate::chat::{
     QuestionAnswerDto, QuestionPromptDto, ReplyContextDto,
 };
 use crate::cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
+use crate::entities::{
+    AgentDirectoryDto, AgentPrivilege, CreateCustomEntityRequestDto, InterAgentRouteRequestDto,
+    PromptOverrideDto,
+};
 use crate::events::{DaemonEventEnvelope, WorkspaceHostStatus};
 use crate::goals::{
     DailyUsageAnalyticsDto, GlobalGoalDto, GoalDirectorConfigDto, GoalDirectorOverviewDto,
@@ -1092,6 +1096,64 @@ pub enum ClientRequest {
     RollbackPeerUpdate {
         request: ClusterUpdateRollbackRequest,
     },
+
+    // --- Unified Agent Entity Directory, Hot Prompt Overrides, Inter-Agent Router & Efficiency Architect ---
+    /// Enumerate every live agent entity (control-plane buildings, Efficiency Architect, PMs,
+    /// builders, Agent Hall profiles, and custom entities) with loadout, privileges & live telemetry.
+    ListAgentDirectory,
+    /// List all active hot-reloadable system prompt overrides.
+    ListPromptOverrides,
+    /// Inspect revision history for one `prompt_id`.
+    GetPromptHistory {
+        prompt_id: String,
+    },
+    /// Save or hot-apply a live override for `prompt_id` (immediate effect on next LLM turn).
+    UpsertPromptOverride {
+        prompt_id: String,
+        override_text: String,
+        #[serde(default)]
+        pinned_by_operator: Option<bool>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        rationale: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<String>,
+    },
+    /// Revert a live system prompt override back to its canonical built-in Rust prompt (or a prior version).
+    RevertPromptOverride {
+        prompt_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        rationale: String,
+    },
+    /// Route a message between agents (or from the operator) via the central hybrid Inter-Agent Router.
+    RouteInterAgentMessage {
+        request: InterAgentRouteRequestDto,
+    },
+    /// List recent inter-agent messages routed through the Switchboard (optionally filtered to one entity).
+    ListInterAgentMessages {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entity_id: Option<String>,
+        #[serde(default = "default_span_limit")]
+        limit: usize,
+    },
+    /// Summon the Efficiency Architect (backed by `anvil-agents`) to diagnose token/cache/error/prompt issues.
+    InvokeEfficiencyArchitect {
+        directive: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_context: Option<String>,
+    },
+    /// Forge a brand-new reusable custom agent entity.
+    CreateCustomEntity {
+        request: CreateCustomEntityRequestDto,
+    },
+    /// Update explicit privilege grants for any agent entity (operator-only).
+    UpdateEntityPrivileges {
+        entity_id: String,
+        privileges: Vec<AgentPrivilege>,
+    },
 }
 
 fn default_timeline_limit() -> usize {
@@ -1256,6 +1318,8 @@ pub enum ClientResponsePayload {
     ClusterUpdatePolicy(ClusterUpdatePolicy),
     ClusterUpdateRollout(ClusterUpdateRolloutResponse),
     ClusterUpdateRollback(ClusterUpdateRollbackResponse),
+    AgentDirectory(AgentDirectoryDto),
+    PromptOverrides(Vec<PromptOverrideDto>),
 }
 
 /// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.

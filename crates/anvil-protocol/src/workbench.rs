@@ -92,6 +92,24 @@ pub struct SystemPromptCatalogEntryDto {
     pub prompt_text: String,
     pub chars: usize,
     pub estimated_tokens: u64,
+    /// `true` when a live hot-reloadable override is currently active over the canonical Rust prompt.
+    #[serde(default)]
+    pub is_overridden: bool,
+    /// Monotonic override version (0 when running the canonical built-in Rust prompt).
+    #[serde(default)]
+    pub override_version: u32,
+    /// When `true`, autonomous privileged agents cannot modify this prompt without human approval.
+    #[serde(default)]
+    pub pinned_by_operator: bool,
+    /// Verbatim canonical Rust baseline text whenever `is_overridden == true` (for live diff & revert).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_updated_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_updated_at: Option<DateTime<Utc>>,
 }
 
 /// Complete, zero-omission catalog of every system prompt & prompt template in Anvil Agents.

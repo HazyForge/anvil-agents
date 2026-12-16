@@ -259,6 +259,7 @@ pub struct AnvilRuntime {
     outbound_batch_config: OutboundBatchConfig,
     ai_components: ResolvedAiComponents,
     daemon_store: Arc<DaemonStore>,
+    prompt_overrides: crate::prompt_overrides::PromptOverrideManager,
     profiles: Arc<ProfileCatalogStore>,
     core: Arc<std::sync::RwLock<RuntimeCore>>,
     lifecycle_lock: Arc<Mutex<()>>,
@@ -499,6 +500,12 @@ impl AnvilRuntime {
             .map(InboxStewardConfigDto::clamped)
             .unwrap_or_default();
 
+        let live_prompt_registry = anvil_categorizer::LivePromptRegistry::new();
+        let prompt_overrides = crate::prompt_overrides::PromptOverrideManager::new(
+            Arc::clone(&daemon_store),
+            live_prompt_registry.clone(),
+        );
+
         // Resolve live LLM components or injected test overrides once (reused across fast resets).
         let ai_components = resolve_ai_components(
             config.enable_live_llm,
@@ -514,6 +521,7 @@ impl AnvilRuntime {
             Arc::clone(&history),
             workers.clone(),
             persisted_building_models.clone(),
+            live_prompt_registry,
         );
         let llm_status = ai_components.llm_status.clone();
         let building_models_fallback = Arc::new(std::sync::RwLock::new(persisted_building_models));
@@ -601,6 +609,7 @@ impl AnvilRuntime {
             outbound_batch_config: config.outbound_batch_config,
             ai_components: ai_components.clone(),
             daemon_store,
+            prompt_overrides,
             profiles,
             core: Arc::new(std::sync::RwLock::new(core)),
             lifecycle_lock: Arc::new(Mutex::new(())),
@@ -2642,6 +2651,10 @@ impl AnvilRuntime {
             MessageIngress::spawn(Arc::clone(&history), burst_config.clone())
                 .map_err(|e| RuntimeError::Internal(format!("respawn ingress: {e}")))?;
 
+        self.prompt_overrides.hydrate_live_registry();
+
+        self.prompt_overrides.hydrate_live_registry();
+
         let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
             self,
             &self.identity.node_id,
@@ -4084,9 +4097,267 @@ impl AnvilRuntime {
         clamped
     }
 
+    /// Durable live system prompt override & entity privilege governance manager.
+    pub fn prompt_overrides(&self) -> &crate::prompt_overrides::PromptOverrideManager {
+        &self.prompt_overrides
+    }
+
+    /// Resolve a system prompt ID against active hot-reloaded overrides, falling back cleanly
+    /// to `canonical_default` when no override is active.
+    pub fn resolve_live_prompt(&self, prompt_id: &str, canonical_default: &str) -> String {
+        self.prompt_overrides
+            .live_registry()
+            .resolve(prompt_id, canonical_default)
+    }
+
+    /// Build a live [`GlobalProjectContext`] enriched with current cluster nodes and cached quota summary.
+    pub(crate) async fn build_live_global_context(&self) -> anvil_projects::GlobalProjectContext {
+        let mut global_context = self
+            .registry()
+            .global_context()
+            .await
+            .unwrap_or_default();
+        global_context.nodes = self.cluster_node_summaries().await;
+        global_context.quota_summary = self.cached_quota_summary_line().await;
+        global_context
+    }
+
+    /// Dock a [`ProjectSignalPacket`] at a project's PM Docking Pad, emit the live visual
+    /// `ProjectSignalEmitted` event, and wake the PM floor cleanly.
+    pub fn dock_project_signal(&self, packet: anvil_projects::ProjectSignalPacket) {
+        let _ = self.emit_event(DaemonEvent::ProjectSignalEmitted {
+            signal_id: packet.signal_id.clone(),
+            project_id: packet.project_id.as_str().to_string(),
+            source_kind: packet.source_kind.as_str().to_string(),
+            source_id: packet.source_id.clone(),
+            source_label: packet.source_label.clone(),
+            trigger_reason: packet.trigger_reason.clone(),
+            summary: packet.summary.chars().take(240).collect(),
+            completed_work_ids: packet.completed_work_ids.clone(),
+            proposed_work_titles: packet
+                .proposed_work_items
+                .iter()
+                .map(|w| w.title.clone())
+                .collect(),
+        });
+        let pid = packet.project_id.clone();
+        let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+            project_id: pid,
+            signal: Box::new(packet),
+        });
+    }
+
+    /// Wake a specific Agent Hall profile (built-in or custom forged) cleanly.
+    pub fn wake_agent_profile(
+        &self,
+        project_id: ProjectId,
+        profile_id: String,
+        reason: String,
+        directive: Option<String>,
+    ) {
+        let wake_id = format!(
+            "wake-iam-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let _ = self.agent_wake_tx().send(AgentWakeRequest {
+            wake_id,
+            source_kind: "inter_agent_router".to_string(),
+            source_id: profile_id.clone(),
+            source_label: format!("Agent Hall · {profile_id}"),
+            project_id,
+            profile_id,
+            trigger_reason: reason,
+            context_prompt: directive.unwrap_or_default(),
+            completed_work_ids: Vec::new(),
+            required_harness: None,
+            required_model: None,
+            skills: Vec::new(),
+            target_url: None,
+            launch_hint: None,
+            target_node: None,
+        });
+    }
+
+    /// Admit a structured operator question/approval prompt into the Execution Inbox and emit live update events.
+    pub fn create_operator_question_prompt(
+        &self,
+        source: QuestionPromptSource,
+        title: String,
+        summary: Option<String>,
+        project_id: Option<String>,
+        questions: Vec<StructuredQuestionDto>,
+    ) -> Result<QuestionPromptDto> {
+        let now = Utc::now();
+        let prompt_id = format!(
+            "qp-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        let candidate = QuestionPromptDto {
+            prompt_id,
+            source,
+            project_id,
+            harness: None,
+            destination: Some("local_chat".to_string()),
+            worker_id: None,
+            thread_id: None,
+            topic_key: None,
+            fingerprint: None,
+            superseded_by: None,
+            title,
+            summary,
+            questions,
+            status: QuestionPromptStatus::Pending,
+            answers: Vec::new(),
+            resolved_by: None,
+            created_at: now,
+            resolved_at: None,
+        };
+        let cooldown_h = self.inbox_steward.config().topic_reask_cooldown_hours;
+        match crate::inbox_ingress::admit_question_prompt(
+            &self.daemon_store,
+            candidate,
+            cooldown_h,
+            now,
+        )? {
+            crate::inbox_ingress::QuestionAdmissionResult::AdmittedNew(dto)
+            | crate::inbox_ingress::QuestionAdmissionResult::UpdatedExisting(dto) => {
+                let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                    destination: dto
+                        .destination
+                        .clone()
+                        .unwrap_or_else(|| "local_chat".to_string()),
+                    prompt: dto.clone(),
+                });
+                Ok(dto)
+            }
+            crate::inbox_ingress::QuestionAdmissionResult::AlreadyResolved { prompt, .. } => {
+                Ok(prompt)
+            }
+        }
+    }
+
+    /// Look up the canonical baseline text for `prompt_id` (built-in constant or Agent Hall profile).
+    pub(crate) async fn canonical_prompt_baseline(&self, prompt_id: &str) -> String {
+        let trimmed = prompt_id.trim();
+        if let Some(entry) = workbench::all_builtin_system_prompts()
+            .into_iter()
+            .find(|e| e.id == trimmed)
+        {
+            return entry.prompt_text;
+        }
+        if let Some(prof_id) = trimmed.strip_prefix("agent_profile:")
+            && let Ok(profiles) = self.registry().list_all_agent_profiles().await
+            && let Some(prof) = profiles.into_iter().find(|p| p.id == prof_id)
+        {
+            return prof.job_instructions;
+        }
+        String::new()
+    }
+
+    /// Apply a privileged autonomous agent prompt patch under `AutonomyEngine` guardrails.
+    /// When the target prompt is operator-pinned (`pinned_by_operator=true`) or self-modifying,
+    /// stages a Tier-2 human approval card in the Execution Inbox automatically!
+    pub async fn apply_agent_prompt_patch(
+        &self,
+        actor_entity_id: &str,
+        prompt_id: &str,
+        override_text: &str,
+        rationale: String,
+        evidence: Option<String>,
+    ) -> anvil_protocol::PromptMutationOutcomeDto {
+        let has_priv = self.prompt_overrides.has_privilege(
+            actor_entity_id,
+            &[],
+            anvil_protocol::AgentPrivilege::MutateAgentPrompts,
+        );
+        let baseline = self.canonical_prompt_baseline(prompt_id).await;
+        let actor = anvil_protocol::SettingActor::agent(actor_entity_id, actor_entity_id);
+        let mut outcome = self.prompt_overrides.upsert_override(
+            actor,
+            has_priv,
+            prompt_id,
+            override_text,
+            &baseline,
+            None,
+            rationale.clone(),
+            evidence.clone(),
+            Utc::now(),
+        );
+        if outcome.status == "approval_required" {
+            let preview: String = override_text.trim().chars().take(280).collect();
+            let q = StructuredQuestionDto {
+                id: "approve_prompt_patch".to_string(),
+                header: Some("Prompt Patch Approval".to_string()),
+                question: format!(
+                    "`{actor_entity_id}` requested patching protected prompt `{prompt_id}`.\nRationale: {rationale}\nPreview: {preview}…"
+                ),
+                options: vec![
+                    QuestionOptionDto {
+                        label: "Review in Agent Game Menu (Recommended)".to_string(),
+                        description: Some(
+                            "Open the Agent Game Menu -> Prompts tab to inspect diff, unpin, or apply manually."
+                                .to_string(),
+                        ),
+                        recommended: true,
+                    },
+                    QuestionOptionDto {
+                        label: "Keep Operator Pin (Reject)".to_string(),
+                        description: Some("Keep the current operator-pinned prompt unchanged.".to_string()),
+                        recommended: false,
+                    },
+                ],
+                multi_select: false,
+                allow_other: true,
+                is_secret: false,
+            };
+            if let Ok(qp) = self.create_operator_question_prompt(
+                QuestionPromptSource::AnvilAgent,
+                format!("Prompt Approval Requested: `{prompt_id}`"),
+                Some(format!(
+                    "`{actor_entity_id}` proposed patching `{prompt_id}` ({}): {}",
+                    outcome.message,
+                    evidence.as_deref().unwrap_or("no extra evidence")
+                )),
+                None,
+                vec![q],
+            ) {
+                outcome.question_prompt_id = Some(qp.prompt_id);
+            }
+        }
+        outcome
+    }
+
+    /// Invoke the dedicated **Efficiency Architect AI** (`efficiency_architect`, backed by `anvil-agents`).
+    pub async fn invoke_efficiency_architect(
+        &self,
+        req: crate::efficiency_architect::EfficiencyArchitectRequest,
+    ) -> anvil_categorizer::Result<crate::efficiency_architect::EfficiencyArchitectOutput> {
+        if !self.enable_live_llm {
+            return Err(anvil_categorizer::CategorizerError::NotConfigured(
+                "Live LLM is disabled on this runtime.".to_string(),
+            ));
+        }
+        let Some(model) = self
+            .ai_components
+            .shared_model
+            .clone()
+            .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
+        else {
+            return Err(anvil_categorizer::CategorizerError::NotConfigured(
+                "No live model configured for Efficiency Architect.".to_string(),
+            ));
+        };
+        let mut agent =
+            crate::efficiency_architect::HarnessEfficiencyArchitectAgent::new(model, self.clone());
+        if let Some(ref bm) = self.ai_components.building_models {
+            agent = agent.with_building_models(bm.clone());
+        }
+        agent.run(req, None).await
+    }
+
     /// Canonical `SystemOpsAgent` resolver shared by the chat pipeline, PM ops bridge,
-    /// and the deterministic telemetry threshold watcher.
-    fn resolve_system_ops_agent(&self) -> Option<Arc<dyn SystemOpsAgent>> {
+    /// inter-agent router, and the deterministic telemetry threshold watcher.
+    pub(crate) fn resolve_system_ops_agent(&self) -> Option<Arc<dyn SystemOpsAgent>> {
         self.ai_components.system_ops.clone().or_else(|| {
             if self.enable_live_llm {
                 self.ai_components
@@ -4602,8 +4873,8 @@ impl AnvilRuntime {
         }
     }
 
-    /// Canonical `GoalDirectorAgent` resolver shared by the chat pipeline.
-    fn resolve_goal_director_agent(&self) -> Option<Arc<dyn GoalDirectorAgent>> {
+    /// Canonical `GoalDirectorAgent` resolver shared by the chat pipeline & inter-agent router.
+    pub(crate) fn resolve_goal_director_agent(&self) -> Option<Arc<dyn GoalDirectorAgent>> {
         self.ai_components.goal_director.clone().or_else(|| {
             self.resolve_live_goal_director_harness()
                 .map(|a| a as Arc<dyn GoalDirectorAgent>)
@@ -4629,8 +4900,8 @@ impl AnvilRuntime {
             })
     }
 
-    /// Canonical `QuotaStrategistAgent` resolver shared by the chat pipeline and autonomous quota sweep loop.
-    fn resolve_quota_strategist_agent(&self) -> Option<Arc<dyn QuotaStrategistAgent>> {
+    /// Canonical `QuotaStrategistAgent` resolver shared by the chat pipeline, router & autonomous quota sweep loop.
+    pub(crate) fn resolve_quota_strategist_agent(&self) -> Option<Arc<dyn QuotaStrategistAgent>> {
         self.ai_components.quota_strategist.clone().or_else(|| {
             self.resolve_live_quota_strategist_harness()
                 .map(|a| a as Arc<dyn QuotaStrategistAgent>)
@@ -9780,7 +10051,17 @@ impl AnvilRuntime {
             | ClientRequest::DisconnectSession { .. }
             | ClientRequest::RegisterNotificationHook { .. }
             | ClientRequest::ListNotificationHooks
-            | ClientRequest::RemoveNotificationHook { .. }) => {
+            | ClientRequest::RemoveNotificationHook { .. }
+            | ClientRequest::ListAgentDirectory
+            | ClientRequest::ListPromptOverrides
+            | ClientRequest::GetPromptHistory { .. }
+            | ClientRequest::UpsertPromptOverride { .. }
+            | ClientRequest::RevertPromptOverride { .. }
+            | ClientRequest::RouteInterAgentMessage { .. }
+            | ClientRequest::ListInterAgentMessages { .. }
+            | ClientRequest::InvokeEfficiencyArchitect { .. }
+            | ClientRequest::CreateCustomEntity { .. }
+            | ClientRequest::UpdateEntityPrivileges { .. }) => {
                 Box::pin(self.dispatch_agents_contexts_admin_request(
                     req_id,
                     req,
@@ -13283,6 +13564,173 @@ impl AnvilRuntime {
                     Err(err) => DaemonWireFrame::err(
                         req_id,
                         WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::ListAgentDirectory => {
+                let dir = crate::agent_router::build_agent_directory(self).await;
+                DaemonWireFrame::ok(req_id, ClientResponsePayload::AgentDirectory(dir))
+            }
+            ClientRequest::ListPromptOverrides => {
+                let overrides = self.prompt_overrides.list_active();
+                DaemonWireFrame::ok(req_id, ClientResponsePayload::PromptOverrides(overrides))
+            }
+            ClientRequest::GetPromptHistory { prompt_id } => {
+                let history = self.prompt_overrides.history_for(&prompt_id);
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(
+                        serde_json::to_value(history).unwrap_or_else(|_| json!([])),
+                    ),
+                )
+            }
+            ClientRequest::UpsertPromptOverride {
+                prompt_id,
+                override_text,
+                pinned_by_operator,
+                rationale,
+                evidence,
+            } => {
+                let baseline = self.canonical_prompt_baseline(&prompt_id).await;
+                let outcome = self.prompt_overrides.upsert_override(
+                    anvil_protocol::SettingActor::operator("operator", "studio"),
+                    true,
+                    &prompt_id,
+                    &override_text,
+                    &baseline,
+                    pinned_by_operator,
+                    rationale,
+                    evidence,
+                    Utc::now(),
+                );
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(
+                        serde_json::to_value(outcome).unwrap_or_else(|_| json!({})),
+                    ),
+                )
+            }
+            ClientRequest::RevertPromptOverride {
+                prompt_id,
+                to_version,
+                rationale,
+            } => {
+                let outcome = self.prompt_overrides.revert_override(
+                    anvil_protocol::SettingActor::operator("operator", "studio"),
+                    &prompt_id,
+                    to_version,
+                    rationale,
+                    Utc::now(),
+                );
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(
+                        serde_json::to_value(outcome).unwrap_or_else(|_| json!({})),
+                    ),
+                )
+            }
+            ClientRequest::RouteInterAgentMessage { request } => {
+                let msg = crate::agent_router::route_inter_agent_message(self, request).await;
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(
+                        serde_json::to_value(msg).unwrap_or_else(|_| json!({})),
+                    ),
+                )
+            }
+            ClientRequest::ListInterAgentMessages { entity_id, limit } => {
+                let lim = limit.clamp(1, 200);
+                let list = crate::agent_router::list_inter_agent_messages(
+                    self,
+                    entity_id.as_deref(),
+                    lim,
+                );
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(
+                        serde_json::to_value(list).unwrap_or_else(|_| json!([])),
+                    ),
+                )
+            }
+            ClientRequest::InvokeEfficiencyArchitect {
+                directive,
+                project_id,
+                error_context,
+            } => {
+                let call_id = format!(
+                    "eff-op-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..10]
+                );
+                let req = crate::efficiency_architect::EfficiencyArchitectRequest {
+                    call_id,
+                    directive,
+                    project_id,
+                    error_context,
+                    hop_depth: 0,
+                    visited_chain: vec!["operator".to_string()],
+                };
+                match self.invoke_efficiency_architect(req).await {
+                    Ok(out) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "ok": true,
+                            "summary": out.summary,
+                            "model": out.model,
+                            "input_tokens": out.input_tokens,
+                            "output_tokens": out.output_tokens,
+                            "cached_input_tokens": out.cached_input_tokens,
+                            "tool_calls_executed": out.tool_calls_executed,
+                        })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::CreateCustomEntity { request } => {
+                match crate::agent_router::create_custom_entity(
+                    self,
+                    anvil_protocol::SettingActor::operator("operator", "studio"),
+                    request,
+                )
+                .await
+                {
+                    Ok((entity, warnings)) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "ok": true,
+                            "entity": entity,
+                            "warnings": warnings,
+                        })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err),
+                    ),
+                }
+            }
+            ClientRequest::UpdateEntityPrivileges {
+                entity_id,
+                privileges,
+            } => {
+                match self.prompt_overrides.set_entity_privileges(
+                    anvil_protocol::SettingActor::operator("operator", "studio"),
+                    &entity_id,
+                    privileges,
+                    Utc::now(),
+                ) {
+                    Ok(updated) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "ok": true,
+                            "entity_id": entity_id,
+                            "privileges": updated,
+                        })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err),
                     ),
                 }
             }
@@ -19943,6 +20391,7 @@ fn build_pipeline_on_existing_bus(
                         let mut org = HarnessProjectOrganizer::new(model)
                             .with_workers(workers)
                             .with_history(Arc::clone(&history))
+                            .with_prompt_registry(runtime.prompt_overrides().live_registry())
                             .with_builder_questions(Arc::clone(&pm_builder_q_bridge))
                             .with_artifacts(Arc::clone(&pm_artifact_bridge))
                             .with_artifact_producer(Arc::clone(&pm_producer_bridge))
@@ -20066,6 +20515,7 @@ fn resolve_ai_components(
     history: Arc<dyn HistoryStore>,
     _workers: WorkerRegistry,
     initial_building_models: BTreeMap<String, String>,
+    prompt_registry: anvil_categorizer::LivePromptRegistry,
 ) -> ResolvedAiComponents {
     if !enable_live_llm {
         return ResolvedAiComponents {
@@ -20096,12 +20546,17 @@ fn resolve_ai_components(
             let bm = BuildingModelRegistry::new(model.clone(), status.model.clone());
             bm.replace_all(initial_building_models);
             let cat = cat_ov.unwrap_or_else(|| {
-                Arc::new(HarnessCategorizer::new(model.clone()).with_building_models(bm.clone()))
+                Arc::new(
+                    HarnessCategorizer::new(model.clone())
+                        .with_building_models(bm.clone())
+                        .with_prompt_registry(prompt_registry.clone()),
+                )
             });
             let resp = resp_ov.unwrap_or_else(|| {
                 Arc::new(
                     HarnessResponder::new(model.clone())
                         .with_building_models(bm.clone())
+                        .with_prompt_registry(prompt_registry.clone())
                         .with_history(Arc::clone(&history)),
                 )
             });
@@ -20109,7 +20564,11 @@ fn resolve_ai_components(
                 let comp_model = build_outbound_instant_model()
                     .map(|(m, _)| m)
                     .unwrap_or_else(|_| model.clone());
-                Arc::new(HarnessOutboundComposer::new(comp_model).with_building_models(bm.clone()))
+                Arc::new(
+                    HarnessOutboundComposer::new(comp_model)
+                        .with_building_models(bm.clone())
+                        .with_prompt_registry(prompt_registry.clone()),
+                )
             });
             let disc = disc_ov.or_else(|| {
                 LocalHomeDiscoverySource::from_home().ok().map(|src| {
@@ -20118,7 +20577,8 @@ fn resolve_ai_components(
                             model.clone(),
                             Arc::new(src) as Arc<dyn ProjectDiscoverySource>,
                         )
-                        .with_building_models(bm.clone()),
+                        .with_building_models(bm.clone())
+                        .with_prompt_registry(prompt_registry.clone()),
                     ) as Arc<dyn ProjectDiscoverer>
                 })
             });
@@ -20438,7 +20898,11 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::AssessCheckpointRecovery { .. }
         | ClientRequest::ListInterventions { .. }
         | ClientRequest::GetClusterCapacityReport { .. }
-        | ClientRequest::GetClusterUpdateStatus => AuthScope::View,
+        | ClientRequest::GetClusterUpdateStatus
+        | ClientRequest::ListAgentDirectory
+        | ClientRequest::ListPromptOverrides
+        | ClientRequest::GetPromptHistory { .. }
+        | ClientRequest::ListInterAgentMessages { .. } => AuthScope::View,
 
         // Interactive execution operations
         ClientRequest::SendMessage { .. }
@@ -20490,7 +20954,9 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::SetArtifactRetention { .. }
         | ClientRequest::DeleteProjectArtifact { .. }
         | ClientRequest::PurgeExpiredArtifacts { .. }
-        | ClientRequest::SubmitArtifactFeedback { .. } => AuthScope::Execute,
+        | ClientRequest::SubmitArtifactFeedback { .. }
+        | ClientRequest::RouteInterAgentMessage { .. }
+        | ClientRequest::InvokeEfficiencyArchitect { .. } => AuthScope::Execute,
 
         // Privileged administrative operations
         ClientRequest::ConnectPeer { .. }
@@ -20539,7 +21005,11 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::BranchFromHistory { .. }
         | ClientRequest::UpdateClusterUpdatePolicy { .. }
         | ClientRequest::TriggerClusterUpdateRollout { .. }
-        | ClientRequest::RollbackPeerUpdate { .. } => AuthScope::Admin,
+        | ClientRequest::RollbackPeerUpdate { .. }
+        | ClientRequest::UpsertPromptOverride { .. }
+        | ClientRequest::RevertPromptOverride { .. }
+        | ClientRequest::CreateCustomEntity { .. }
+        | ClientRequest::UpdateEntityPrivileges { .. } => AuthScope::Admin,
     }
 }
 
@@ -20648,6 +21118,16 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::ResumeFromCheckpoint { .. }
             | ClientRequest::ExecuteIntervention { .. }
             | ClientRequest::BranchFromHistory { .. }
+            | ClientRequest::ListAgentDirectory
+            | ClientRequest::ListPromptOverrides
+            | ClientRequest::GetPromptHistory { .. }
+            | ClientRequest::UpsertPromptOverride { .. }
+            | ClientRequest::RevertPromptOverride { .. }
+            | ClientRequest::RouteInterAgentMessage { .. }
+            | ClientRequest::ListInterAgentMessages { .. }
+            | ClientRequest::InvokeEfficiencyArchitect { .. }
+            | ClientRequest::CreateCustomEntity { .. }
+            | ClientRequest::UpdateEntityPrivileges { .. }
     )
 }
 
@@ -21004,6 +21484,24 @@ impl RuntimeProjectSystemOpsBridge {
             history_tail,
             global_context,
         };
+
+        // Sidecar collaboration: when an error/failure packet escalates from a PM to System Ops,
+        // also notify Efficiency Architect (15m per-project cooldown) so it can inspect context/prompt
+        // alignment or dock a self-improvement fix onto `anvil-agents` in parallel!
+        let topic_low = req.topic.to_ascii_lowercase();
+        if topic_low.contains("error")
+            || topic_low.contains("fail")
+            || topic_low.contains("crash")
+            || topic_low.contains("timeout")
+            || topic_low.contains("stall")
+        {
+            crate::efficiency_architect::maybe_notify_efficiency_architect_on_error(
+                &runtime,
+                "system_ops",
+                Some(req.project_id.to_string()),
+                format!("[PM->OPS error escalation: {}] {}", req.topic, req.directive),
+            );
+        }
 
         match ops_agent.handle(ops_req, Some(&events)).await {
             Ok(out) => {

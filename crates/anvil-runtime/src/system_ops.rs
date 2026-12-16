@@ -56,8 +56,12 @@ Rules:
 3. The moment you hit a sign-in page, OAuth consent screen, MFA/2FA prompt, or CAPTCHA that requires the human user, IMMEDIATELY call `request_browser_handoff` with a clear `title`, `reason`, and any `oauth_url`/`callback_port`, then stop and report that Live Browser Handoff is open.
 4. Keep your final summary crisp: report observed URL/title, exact actions taken, verified outcome, or the opened handoff session ID.";
 
-pub(crate) fn format_browser_subagent_system_prompt(node_label: &str, backend: &str) -> String {
-    BROWSER_SUBAGENT_SYSTEM_PROMPT_TEMPLATE
+pub(crate) fn format_browser_subagent_system_prompt(
+    template: &str,
+    node_label: &str,
+    backend: &str,
+) -> String {
+    template
         .replace("{node_label}", node_label)
         .replace("{backend}", backend)
 }
@@ -2877,6 +2881,139 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             )) as Arc<dyn Tool>
         };
 
+        // 18. list_agent_directory
+        let t_list_directory = {
+            let rt = self.runtime.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    SystemOpsTool::ListAgentDirectory.name(),
+                    SystemOpsTool::ListAgentDirectory.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": false
+                    }),
+                ),
+                move |_args: Value, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let dir = crate::agent_router::build_agent_directory(&rt).await;
+                        let compact: Vec<Value> = dir
+                            .entities
+                            .into_iter()
+                            .map(|e| {
+                                json!({
+                                    "entity_id": e.entity_id,
+                                    "name": e.display_name,
+                                    "category": e.category,
+                                    "model": e.effective_model,
+                                    "backing_project_id": e.backing_project_id,
+                                    "privileges": e.privileges,
+                                    "status": e.live_status,
+                                    "recent_errors": e.recent_errors,
+                                })
+                            })
+                            .collect();
+                        Ok(ToolOutput::text(
+                            serde_json::to_string_pretty(&compact).unwrap_or_else(|_| "[]".into()),
+                        ))
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 19. route_agent_message (collaborate with Efficiency Architect, Quota Strategist, PMs, etc.)
+        let t_route_agent_msg = {
+            let rt = self.runtime.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    SystemOpsTool::RouteAgentMessage.name(),
+                    SystemOpsTool::RouteAgentMessage.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "target_entity_id": { "type": ["string", "null"], "description": "Explicit target entity ID (e.g. 'efficiency_architect', 'quota_strategist', 'project_manager:anvil-agents') or null to auto-route via capability." },
+                            "capability_query": { "type": ["string", "null"], "description": "Capability/problem description when auto-routing." },
+                            "subject": { "type": "string", "description": "Short subject line." },
+                            "message": { "type": "string", "description": "Concrete message or error report to send." },
+                            "project_id": { "type": ["string", "null"], "description": "Optional project ID context." },
+                            "wait_for_reply": { "type": "boolean", "description": "Wait for immediate reply (default true)." }
+                        },
+                        "required": ["subject", "message"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let req = anvil_protocol::InterAgentRouteRequestDto {
+                            from_entity_id: "system_ops".to_string(),
+                            target_entity_id: args["target_entity_id"].as_str().map(str::to_string),
+                            capability_query: args["capability_query"].as_str().map(str::to_string),
+                            subject: args["subject"].as_str().unwrap_or("System Ops Consult").to_string(),
+                            message: args["message"].as_str().unwrap_or("").to_string(),
+                            project_id: args["project_id"].as_str().map(str::to_string),
+                            hop_depth: 0,
+                            visited_chain: vec!["system_ops".to_string()],
+                            wait_for_reply: args["wait_for_reply"].as_bool().unwrap_or(true),
+                        };
+                        let res = crate::agent_router::route_inter_agent_message(&rt, req).await;
+                        Ok(ToolOutput::text(
+                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()),
+                        ))
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 20. patch_agent_prompt (privileged via MutateAgentPrompts + AutonomyEngine)
+        let t_patch_prompt = {
+            let rt = self.runtime.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    SystemOpsTool::PatchAgentPrompt.name(),
+                    SystemOpsTool::PatchAgentPrompt.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "prompt_id": { "type": "string", "description": "Target prompt ID (e.g. 'categorizer', 'project_manager', 'outbound_composer')." },
+                            "override_text": { "type": "string", "description": "Full updated system prompt text (>= 40 chars)." },
+                            "rationale": { "type": "string", "description": "Concrete reason (>= 16 chars)." },
+                            "evidence": { "type": "string", "description": "Observed telemetry or adverse-action proof (>= 20 chars)." }
+                        },
+                        "required": ["prompt_id", "override_text", "rationale", "evidence"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let prompt_id = args["prompt_id"].as_str().unwrap_or("");
+                        let override_text = args["override_text"].as_str().unwrap_or("");
+                        let rationale = args["rationale"].as_str().unwrap_or("").to_string();
+                        let evidence = args["evidence"].as_str().map(str::to_string);
+                        let outcome = rt
+                            .apply_agent_prompt_patch(
+                                "system_ops",
+                                prompt_id,
+                                override_text,
+                                rationale,
+                                evidence,
+                            )
+                            .await;
+                        if outcome.status == "rejected" {
+                            Ok(ToolOutput::error(outcome.message))
+                        } else {
+                            Ok(ToolOutput::text(
+                                serde_json::to_string_pretty(&outcome)
+                                    .unwrap_or_else(|_| "{}".into()),
+                            ))
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
         vec![
             t_inspect_nodes,
             t_discover_mesh,
@@ -2895,6 +3032,9 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
             t_inspect_quotas,
             t_inspect_resources,
             t_manage_schedules,
+            t_list_directory,
+            t_route_agent_msg,
+            t_patch_prompt,
         ]
     }
 }
@@ -3042,7 +3182,10 @@ pub(crate) async fn run_hybrid_browser_cua<M: Model + Clone + 'static>(
     let cua_tool_count = cua_tools.len();
     let browseros_tool_count = browseros_client.as_ref().map(|c| c.tools().len()).unwrap_or(0);
 
+    let browser_template =
+        rt.resolve_live_prompt("browser_ops", BROWSER_SUBAGENT_SYSTEM_PROMPT_TEMPLATE);
     let system_prompt = format_browser_subagent_system_prompt(
+        &browser_template,
         &resolved_node_label,
         active_backend.as_str(),
     );
@@ -3536,13 +3679,13 @@ impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
             None,
         )
         .await;
+        let base_ops_prompt = self
+            .runtime
+            .resolve_live_prompt("system_ops", SYSTEM_OPS_SYSTEM_PROMPT);
         let ops_system_prompt = if ops_composed.prompt_markdown.is_empty() {
-            SYSTEM_OPS_SYSTEM_PROMPT.to_string()
+            base_ops_prompt
         } else {
-            format!(
-                "{SYSTEM_OPS_SYSTEM_PROMPT}\n\n{}",
-                ops_composed.prompt_markdown
-            )
+            format!("{base_ops_prompt}\n\n{}", ops_composed.prompt_markdown)
         };
 
         let active_model = self.models.resolve_slot(SLOT_SYSTEM_OPS);

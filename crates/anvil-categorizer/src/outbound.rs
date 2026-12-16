@@ -63,6 +63,7 @@ use crate::model_factory::{
     BuildingModelRegistry, SLOT_OUTBOUND_COMPOSER, SlotModelResolver,
 };
 use crate::ports::SpeakerOutput;
+use crate::prompt_registry::LivePromptRegistry;
 use crate::strip_markdown_json_fence;
 use crate::types::strict_openai_schema;
 
@@ -1722,6 +1723,7 @@ pub trait OutboundComposer: Send + Sync {
 /// Real LLM-backed [`OutboundComposer`] built on bare [`harness::Harness`] + [`JsonSchemaHook`].
 pub struct HarnessOutboundComposer<M: Model + Clone + 'static> {
     models: SlotModelResolver<M>,
+    prompt_registry: Option<LivePromptRegistry>,
     schema: serde_json::Value,
 }
 
@@ -1729,6 +1731,7 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
     pub fn new(model: M) -> Self {
         Self {
             models: SlotModelResolver::new(model),
+            prompt_registry: None,
             schema: strict_openai_schema::<StrictOutboundCompose>(),
         }
     }
@@ -1736,6 +1739,18 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
     pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
         self.models.set_registry(registry);
         self
+    }
+
+    pub fn with_prompt_registry(mut self, registry: LivePromptRegistry) -> Self {
+        self.prompt_registry = Some(registry);
+        self
+    }
+
+    fn active_system_prompt(&self) -> String {
+        match &self.prompt_registry {
+            Some(reg) => reg.resolve("outbound_composer", OUTBOUND_COMPOSER_PROMPT),
+            None => OUTBOUND_COMPOSER_PROMPT.to_string(),
+        }
     }
 
     fn active_model(&self) -> crate::model_factory::DynamicModel {
@@ -1773,7 +1788,7 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
             crate::providers::CachedTokensHook::new("anvil:building:outbound_composer");
         let cached_counter = cached_hook.counter();
         let mut builder = Harness::builder(active_model)
-            .system_prompt(OUTBOUND_COMPOSER_PROMPT)
+            .system_prompt(self.active_system_prompt())
             .hook(cached_hook)
             .hook(JsonSchemaHook::new(
                 "anvil_outbound_compose",

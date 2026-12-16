@@ -1897,6 +1897,7 @@ impl AnvilRuntime {
             "lookback" | "lane_unsure" | "unsure" | "clarify" => "lookback",
             "goal_director" => "goal_director",
             "quota_strategist" => "quota_strategist",
+            "efficiency_architect" | "efficiency" | "eff" => "efficiency_architect",
             "outbound_composer" | "outbound_bus" | "outbound" => "outbound_composer",
             "inbox_steward" | "inbox_curator" | "inbox" => "inbox_steward",
             _ => "project_manager",
@@ -1904,7 +1905,7 @@ impl AnvilRuntime {
         let role_enum = match canonical_role {
             "builder" | "builder_master" => CompositionRole::Builder,
             "specialist" => CompositionRole::Specialist,
-            "system_ops" | "browser_ops" => CompositionRole::SystemOps,
+            "system_ops" | "browser_ops" | "efficiency_architect" => CompositionRole::SystemOps,
             "readonly_pm" => CompositionRole::ReadOnlyPm,
             "human_trier" => CompositionRole::HumanTrier,
             "artifact_producer" => CompositionRole::ArtifactProducer,
@@ -2287,11 +2288,21 @@ impl AnvilRuntime {
             }
         }
 
+        let active_overrides: std::collections::HashMap<String, anvil_protocol::PromptOverrideDto> =
+            self.prompt_overrides()
+                .list_active()
+                .into_iter()
+                .map(|o| (o.prompt_id.clone(), o))
+                .collect();
+
         for entry in builtin_prompts_for_role(canonical_role, effective_harness_kind) {
+            let live_override = active_overrides.get(&entry.id);
             let content = if entry.id == "builder_stack_contract" {
                 live_builder_contract
                     .clone()
                     .unwrap_or_else(|| entry.prompt_text.clone())
+            } else if let Some(ov) = live_override {
+                ov.override_text.clone()
             } else {
                 entry.prompt_text.clone()
             };
@@ -2301,11 +2312,26 @@ impl AnvilRuntime {
             active_instructions.push(ContextSelectionItemDto {
                 id: format!("sys:{}", entry.id),
                 category: "instructions".to_string(),
-                title: entry.title.clone(),
+                title: if let Some(ov) = live_override {
+                    format!("{} [LIVE v{}]", entry.title, ov.version)
+                } else {
+                    entry.title.clone()
+                },
                 source: format!("{} ({})", entry.source_crate, entry.source_symbol),
                 chars,
                 estimated_tokens: estimate_tokens(chars),
-                selection_reason: if is_sub {
+                selection_reason: if let Some(ov) = live_override {
+                    format!(
+                        "Hot-reloaded live prompt override v{}{} — {}",
+                        ov.version,
+                        if ov.pinned_by_operator {
+                            " (operator-pinned)"
+                        } else {
+                            ""
+                        },
+                        ov.rationale
+                    )
+                } else if is_sub {
                     format!(
                         "Companion sub-agent system prompt invoked by `{canonical_role}` — {}",
                         entry.summary
@@ -2318,14 +2344,18 @@ impl AnvilRuntime {
                 },
                 preview: Some(truncate_preview(&content, 240)),
                 full_content: Some(content),
-                origin_kind: Some(if is_sub {
+                origin_kind: Some(if live_override.is_some() {
+                    "live_prompt_override".to_string()
+                } else if is_sub {
                     "sub_agent_prompt".to_string()
                 } else if is_contract {
                     "harness_contract".to_string()
                 } else {
                     "built_in_prompt".to_string()
                 }),
-                origin_label: Some(if is_sub {
+                origin_label: Some(if let Some(ov) = live_override {
+                    format!("Live Prompt Override (v{})", ov.version)
+                } else if is_sub {
                     "Built-in Sub-Agent Prompt".to_string()
                 } else if is_contract {
                     "Harness Contract Template".to_string()
@@ -3238,6 +3268,13 @@ impl AnvilRuntime {
                 prompt_text: spec.directive.to_string(),
                 chars,
                 estimated_tokens: estimate_tokens(chars),
+                is_overridden: false,
+                override_version: 0,
+                pinned_by_operator: false,
+                canonical_baseline: None,
+                override_rationale: None,
+                override_updated_by: None,
+                override_updated_at: None,
             });
         }
 
@@ -3275,6 +3312,13 @@ impl AnvilRuntime {
                     prompt_text: text,
                     chars,
                     estimated_tokens: estimate_tokens(chars),
+                    is_overridden: false,
+                    override_version: 0,
+                    pinned_by_operator: false,
+                    canonical_baseline: None,
+                    override_rationale: None,
+                    override_updated_by: None,
+                    override_updated_at: None,
                 });
             }
         }
@@ -3308,7 +3352,48 @@ impl AnvilRuntime {
                 prompt_text: kb_text,
                 chars,
                 estimated_tokens: estimate_tokens(chars),
+                is_overridden: false,
+                override_version: 0,
+                pinned_by_operator: false,
+                canonical_baseline: None,
+                override_rationale: None,
+                override_updated_by: None,
+                override_updated_at: None,
             });
+        }
+
+        // Overlay live hot-reloaded prompt overrides so the Game Menu & System Prompts Inspector
+        // immediately surface exact live text, canonical baseline diff, version, pin, and actor.
+        let active_overrides: std::collections::HashMap<String, anvil_protocol::PromptOverrideDto> =
+            self.prompt_overrides()
+                .list_active()
+                .into_iter()
+                .map(|o| (o.prompt_id.clone(), o))
+                .collect();
+        for entry in &mut entries {
+            if let Some(ov) = active_overrides.get(&entry.id) {
+                let baseline = std::mem::replace(&mut entry.prompt_text, ov.override_text.clone());
+                entry.canonical_baseline = Some(baseline);
+                entry.chars = entry.prompt_text.chars().count();
+                entry.estimated_tokens = estimate_tokens(entry.chars);
+                entry.is_overridden = true;
+                entry.override_version = ov.version;
+                entry.pinned_by_operator = ov.pinned_by_operator;
+                entry.override_rationale = Some(ov.rationale.clone());
+                entry.override_updated_by = Some(match &ov.updated_by {
+                    anvil_protocol::SettingActor::Operator { principal, surface } => {
+                        format!("operator:{principal} ({surface})")
+                    }
+                    anvil_protocol::SettingActor::Agent { factory_id, .. } => {
+                        format!("agent:{factory_id}")
+                    }
+                    anvil_protocol::SettingActor::AutomatedWatcher { watcher_id } => {
+                        format!("watcher:{watcher_id}")
+                    }
+                    anvil_protocol::SettingActor::SystemMigration => "system".to_string(),
+                });
+                entry.override_updated_at = Some(ov.updated_at);
+            }
         }
 
         let total_prompts = entries.len();
@@ -8440,6 +8525,13 @@ fn make_catalog_entry(
         prompt_text,
         chars,
         estimated_tokens: estimate_tokens(chars),
+        is_overridden: false,
+        override_version: 0,
+        pinned_by_operator: false,
+        canonical_baseline: None,
+        override_rationale: None,
+        override_updated_by: None,
+        override_updated_at: None,
     }
 }
 
@@ -8816,6 +8908,20 @@ pub(crate) fn all_builtin_system_prompts() -> Vec<SystemPromptCatalogEntryDto> {
             "Event-driven attention curator collapsing duplicate prompts, auto-resolving sibling questions, bundling repetitive items, and enforcing Inbox Laws.",
             crate::inbox_steward::INBOX_STEWARD_SYSTEM_PROMPT,
         ),
+        make_catalog_entry(
+            "efficiency_architect",
+            "efficiency_architect",
+            "Efficiency Architect AI",
+            "efficiency_architect",
+            "Efficiency Architect System Prompt",
+            "core_system_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/efficiency_architect.rs",
+            "EFFICIENCY_ARCHITECT_SYSTEM_PROMPT",
+            "system_prompt (live-overridable fleet performance, prompt alignment & anvil-agents self-improvement)",
+            "Audits token/cache efficiency, patches misaligned agent prompts under AutonomyEngine bounds, collaborates with System Ops on errors, and docks code fixes onto `anvil-agents`.",
+            crate::efficiency_architect::EFFICIENCY_ARCHITECT_SYSTEM_PROMPT,
+        ),
     ]
 }
 
@@ -8853,6 +8959,7 @@ fn builtin_prompts_for_role(
             "probe_control_plane",
         ],
         "inbox_steward" => &["inbox_steward"],
+        "efficiency_architect" => &["efficiency_architect"],
         _ => &["project_manager"],
     };
     wanted_ids
@@ -9228,6 +9335,7 @@ mod prompt_transparency_tests {
             "probe_builder_audit",
             "probe_control_plane",
             "inbox_steward",
+            "efficiency_architect",
         ];
         assert_eq!(
             entries.len(),
@@ -9302,6 +9410,10 @@ mod prompt_transparency_tests {
         assert_eq!(
             find("inbox_steward"),
             crate::inbox_steward::INBOX_STEWARD_SYSTEM_PROMPT
+        );
+        assert_eq!(
+            find("efficiency_architect"),
+            crate::efficiency_architect::EFFICIENCY_ARCHITECT_SYSTEM_PROMPT
         );
     }
 }

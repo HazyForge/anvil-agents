@@ -1817,10 +1817,13 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             None => "Human Trier".to_string(),
         };
 
+        let base_trier_prompt = self
+            .runtime
+            .resolve_live_prompt("human_trier", HUMAN_TRIER_SYSTEM_PROMPT);
         let mut system_prompt = if composed.prompt_markdown.is_empty() {
-            HUMAN_TRIER_SYSTEM_PROMPT.to_string()
+            base_trier_prompt
         } else {
-            format!("{HUMAN_TRIER_SYSTEM_PROMPT}\n\n{}", composed.prompt_markdown)
+            format!("{base_trier_prompt}\n\n{}", composed.prompt_markdown)
         };
         if let Some(persona_instr) = req
             .persona_instructions

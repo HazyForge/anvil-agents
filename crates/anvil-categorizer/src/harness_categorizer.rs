@@ -15,6 +15,7 @@ use crate::error::{CategorizerError, Result};
 use crate::model_factory::{BuildingModelRegistry, SLOT_CATEGORIZER, SlotModelResolver};
 use crate::ports::BurstCategorizer;
 use crate::prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
+use crate::prompt_registry::LivePromptRegistry;
 use crate::providers::CachedTokensHook;
 use crate::strip_markdown_json_fence;
 use crate::types::{CategorizerEvent, CutBurst, StrictCutBurst, strict_openai_schema};
@@ -23,6 +24,7 @@ use crate::types::{CategorizerEvent, CutBurst, StrictCutBurst, strict_openai_sch
 /// with strict `schemars` JSON Schema enforcement via [`JsonSchemaHook`].
 pub struct HarnessCategorizer<M: Model + Clone + 'static> {
     models: SlotModelResolver<M>,
+    prompt_registry: Option<LivePromptRegistry>,
     schema: serde_json::Value,
     system_prompt: String,
 }
@@ -31,6 +33,7 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
     pub fn new(model: M) -> Self {
         Self {
             models: SlotModelResolver::new(model),
+            prompt_registry: None,
             schema: strict_openai_schema::<StrictCutBurst>(),
             system_prompt: CATEGORIZER_SYSTEM_PROMPT.to_string(),
         }
@@ -39,6 +42,18 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
     pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
         self.models.set_registry(registry);
         self
+    }
+
+    pub fn with_prompt_registry(mut self, registry: LivePromptRegistry) -> Self {
+        self.prompt_registry = Some(registry);
+        self
+    }
+
+    fn active_system_prompt(&self) -> String {
+        match &self.prompt_registry {
+            Some(reg) => reg.resolve("categorizer", &self.system_prompt),
+            None => self.system_prompt.clone(),
+        }
     }
 
     pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
@@ -149,7 +164,7 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
         let cached_hook = CachedTokensHook::new("anvil:building:categorizer");
         let cached_counter = cached_hook.counter();
         let mut builder = Harness::builder(active_model)
-            .system_prompt(&self.system_prompt)
+            .system_prompt(self.active_system_prompt())
             .hook(cached_hook)
             .hook(JsonSchemaHook::new(
                 CategorizerCapability::JsonSchemaGuard.name(),

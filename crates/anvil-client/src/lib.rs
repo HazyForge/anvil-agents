@@ -95,7 +95,9 @@ pub fn request_http_timeout(req: &ClientRequest) -> Option<Duration> {
         }
         ClientRequest::GetClusterDoctor => Some(Duration::from_secs(35)),
         ClientRequest::TriggerGoalDirectorSweep { .. }
-        | ClientRequest::SyncProjectWorkspace { .. } => Some(Duration::from_secs(90)),
+        | ClientRequest::SyncProjectWorkspace { .. }
+        | ClientRequest::RouteInterAgentMessage { .. } => Some(Duration::from_secs(90)),
+        ClientRequest::InvokeEfficiencyArchitect { .. } => Some(Duration::from_secs(120)),
         ClientRequest::CaptureBrowserHandoffFrame { .. }
         | ClientRequest::DispatchBrowserHandoffInput { .. }
         | ClientRequest::RelayBrowserOAuthCallback { .. } => Some(Duration::from_secs(60)),
@@ -2278,6 +2280,176 @@ impl DaemonClient {
                 ClientResponsePayload::ClusterUpdateRollback(res) => Ok(res),
                 other => Err(other),
             },
+        )
+        .await
+    }
+
+    // --- Agent Directory, Live Prompt Overrides, Inter-Agent Router & Entity Forge ---
+
+    pub async fn list_agent_directory(&self) -> Result<anvil_protocol::AgentDirectoryDto, String> {
+        self.call_expect(
+            ClientRequest::ListAgentDirectory,
+            None,
+            "list_agent_directory",
+            true,
+            |p| match p {
+                ClientResponsePayload::AgentDirectory(dir) => Ok(dir),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn list_prompt_overrides(
+        &self,
+    ) -> Result<Vec<anvil_protocol::PromptOverrideDto>, String> {
+        self.call_expect(
+            ClientRequest::ListPromptOverrides,
+            None,
+            "list_prompt_overrides",
+            true,
+            |p| match p {
+                ClientResponsePayload::PromptOverrides(list) => Ok(list),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn get_prompt_history(
+        &self,
+        prompt_id: &str,
+    ) -> Result<Vec<anvil_protocol::PromptOverrideRevisionDto>, String> {
+        let val = self
+            .call_json(
+                ClientRequest::GetPromptHistory {
+                    prompt_id: prompt_id.to_string(),
+                },
+                "get_prompt_history",
+                true,
+            )
+            .await?;
+        serde_json::from_value(val).map_err(|e| format!("decode prompt history: {e}"))
+    }
+
+    pub async fn upsert_prompt_override(
+        &self,
+        prompt_id: &str,
+        override_text: String,
+        pinned_by_operator: Option<bool>,
+        rationale: Option<String>,
+        evidence: Option<String>,
+    ) -> Result<anvil_protocol::PromptMutationOutcomeDto, String> {
+        let val = self
+            .call_json(
+                ClientRequest::UpsertPromptOverride {
+                    prompt_id: prompt_id.to_string(),
+                    override_text,
+                    pinned_by_operator,
+                    rationale: rationale.unwrap_or_default(),
+                    evidence,
+                },
+                "upsert_prompt_override",
+                true,
+            )
+            .await?;
+        serde_json::from_value(val).map_err(|e| format!("decode prompt override outcome: {e}"))
+    }
+
+    pub async fn revert_prompt_override(
+        &self,
+        prompt_id: &str,
+        to_version: Option<u32>,
+        rationale: Option<String>,
+    ) -> Result<anvil_protocol::PromptMutationOutcomeDto, String> {
+        let val = self
+            .call_json(
+                ClientRequest::RevertPromptOverride {
+                    prompt_id: prompt_id.to_string(),
+                    to_version,
+                    rationale: rationale.unwrap_or_default(),
+                },
+                "revert_prompt_override",
+                true,
+            )
+            .await?;
+        serde_json::from_value(val).map_err(|e| format!("decode prompt revert outcome: {e}"))
+    }
+
+    pub async fn route_inter_agent_message(
+        &self,
+        request: anvil_protocol::InterAgentRouteRequestDto,
+    ) -> Result<anvil_protocol::InterAgentMessageDto, String> {
+        let val = self
+            .call_json(
+                ClientRequest::RouteInterAgentMessage { request },
+                "route_inter_agent_message",
+                true,
+            )
+            .await?;
+        serde_json::from_value(val).map_err(|e| format!("decode inter-agent message: {e}"))
+    }
+
+    pub async fn list_inter_agent_messages(
+        &self,
+        entity_id: Option<String>,
+        limit: Option<usize>,
+    ) -> Result<Vec<anvil_protocol::InterAgentMessageDto>, String> {
+        let val = self
+            .call_json(
+                ClientRequest::ListInterAgentMessages {
+                    entity_id,
+                    limit: limit.unwrap_or(50),
+                },
+                "list_inter_agent_messages",
+                true,
+            )
+            .await?;
+        serde_json::from_value(val).map_err(|e| format!("decode inter-agent messages: {e}"))
+    }
+
+    pub async fn invoke_efficiency_architect(
+        &self,
+        directive: String,
+        project_id: Option<String>,
+        error_context: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        self.call_json(
+            ClientRequest::InvokeEfficiencyArchitect {
+                directive,
+                project_id,
+                error_context,
+            },
+            "invoke_efficiency_architect",
+            true,
+        )
+        .await
+    }
+
+    pub async fn create_custom_entity(
+        &self,
+        request: anvil_protocol::CreateCustomEntityRequestDto,
+    ) -> Result<serde_json::Value, String> {
+        self.call_json(
+            ClientRequest::CreateCustomEntity { request },
+            "create_custom_entity",
+            true,
+        )
+        .await
+    }
+
+    pub async fn update_entity_privileges(
+        &self,
+        entity_id: &str,
+        privileges: Vec<anvil_protocol::AgentPrivilege>,
+    ) -> Result<serde_json::Value, String> {
+        self.call_json(
+            ClientRequest::UpdateEntityPrivileges {
+                entity_id: entity_id.to_string(),
+                privileges,
+            },
+            "update_entity_privileges",
+            true,
         )
         .await
     }

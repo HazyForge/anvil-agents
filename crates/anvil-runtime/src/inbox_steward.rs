@@ -952,10 +952,12 @@ async fn run_steward_harness(
             .collect(),
     );
 
+    let base_steward_prompt =
+        runtime.resolve_live_prompt("inbox_steward", INBOX_STEWARD_SYSTEM_PROMPT);
     let system_prompt = if composed_laws_markdown.trim().is_empty() {
-        INBOX_STEWARD_SYSTEM_PROMPT.to_string()
+        base_steward_prompt
     } else {
-        format!("{INBOX_STEWARD_SYSTEM_PROMPT}\n\n{composed_laws_markdown}")
+        format!("{base_steward_prompt}\n\n{composed_laws_markdown}")
     };
 
     let recorded_tools_hook = Arc::clone(&recorded_tools);

@@ -2427,6 +2427,13 @@ export interface SystemPromptCatalogEntryDto {
   prompt_text: string;
   chars: number;
   estimated_tokens: number;
+  is_overridden?: boolean;
+  override_version?: number;
+  pinned_by_operator?: boolean;
+  canonical_baseline?: string | null;
+  override_rationale?: string | null;
+  override_updated_by?: string | null;
+  override_updated_at?: string | null;
 }
 
 export interface SystemPromptCatalogDto {
@@ -3237,4 +3244,152 @@ export interface ClusterUpdateRollbackResponseDto {
   node_id: string;
   status: string;
   detail: string;
+}
+
+// --- Agent Game-Menu Cockpit, Live Prompt Overrides, Inter-Agent Router & Entity Forge ---
+
+export type AgentPrivilege =
+  | "mutate_agent_prompts"
+  | "dispatch_self_improvement"
+  | "route_inter_agent_comms"
+  | "forge_custom_entities";
+
+export type SettingActorDto =
+  | { kind: "operator"; principal: string; surface: string }
+  | { kind: "agent"; factory_id: string; agent_role: string; run_id?: string | null }
+  | { kind: "automated_watcher"; watcher_id: string }
+  | { kind: "system_migration" };
+
+export interface PromptOverrideDto {
+  prompt_id: string;
+  override_text: string;
+  baseline_hash: string;
+  version: number;
+  pinned_by_operator: boolean;
+  updated_by: SettingActorDto;
+  rationale: string;
+  evidence?: string | null;
+  updated_at: string;
+}
+
+export interface PromptOverrideRevisionDto {
+  revision_id: string;
+  prompt_id: string;
+  version: number;
+  prompt_text?: string | null;
+  pinned_by_operator: boolean;
+  actor: SettingActorDto;
+  rationale: string;
+  evidence?: string | null;
+  created_at: string;
+}
+
+export interface PromptMutationOutcomeDto {
+  status: "applied" | "reverted" | "approval_required" | "rejected" | string;
+  prompt_id: string;
+  message: string;
+  active_override?: PromptOverrideDto | null;
+  question_prompt_id?: string | null;
+  change_id?: string | null;
+}
+
+export interface AgentEntityDescriptorDto {
+  entity_id: string;
+  display_name: string;
+  category:
+    | "efficiency_architect"
+    | "control_plane"
+    | "project_manager"
+    | "builder"
+    | "agent_hall"
+    | "custom"
+    | string;
+  role_id: string;
+  building_id: string;
+  project_id?: string | null;
+  backing_project_id?: string | null;
+  custom_profile_id?: string | null;
+  icon_glyph: string;
+  accent_color: string;
+  description: string;
+  model_slot?: string | null;
+  effective_model?: string | null;
+  harness?: string | null;
+  privileges: AgentPrivilege[];
+  capabilities: string[];
+  tools: string[];
+  skills: string[];
+  process_contexts: string[];
+  prompt_ids: string[];
+  has_prompt_override: boolean;
+  prompt_pinned_by_operator: boolean;
+  live_status: "idle" | "running" | "error" | "disabled" | string;
+  recent_runs: number;
+  recent_errors: number;
+  avg_cache_hit_pct: number;
+  total_recent_tokens: number;
+  last_active_at?: string | null;
+  removable: boolean;
+}
+
+export interface AgentDirectoryDto {
+  entities: AgentEntityDescriptorDto[];
+  generated_at: string;
+}
+
+export interface InterAgentRouteRequestDto {
+  from_entity_id: string;
+  target_entity_id?: string | null;
+  capability_query?: string | null;
+  subject: string;
+  message: string;
+  project_id?: string | null;
+  hop_depth?: number;
+  visited_chain?: string[];
+  wait_for_reply?: boolean;
+}
+
+export interface InterAgentMessageDto {
+  msg_id: string;
+  from_entity_id: string;
+  to_entity_id: string;
+  routing_mode: "direct" | "decisions_api" | "heuristic_directory" | "blocked" | string;
+  routing_reason: string;
+  subject: string;
+  payload: string;
+  project_id?: string | null;
+  response_summary?: string | null;
+  hop_depth: number;
+  status: "answered" | "delivered" | "failed" | "blocked_loop" | "blocked_privilege" | string;
+  created_at: string;
+  completed_at?: string | null;
+}
+
+export interface CreateCustomEntityRequestDto {
+  id?: string | null;
+  name: string;
+  description: string;
+  agent_kind?: "specialist" | "human_trier" | "artifact_producer" | string | null;
+  job_instructions: string;
+  icon_glyph?: string | null;
+  backing_project_id?: string | null;
+  bound_projects?: string[];
+  harness?: string | null;
+  model?: string | null;
+  skills?: string[];
+  process_contexts?: string[];
+  allowed_tools?: string[];
+  privileges?: AgentPrivilege[];
+  target_url?: string | null;
+  launch_hint?: string | null;
+}
+
+export interface EfficiencyArchitectResultDto {
+  ok: boolean;
+  summary: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  tool_calls_executed: number;
 }

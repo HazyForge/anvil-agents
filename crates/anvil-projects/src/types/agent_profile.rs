@@ -664,6 +664,13 @@ pub struct AgentProfile {
     /// `google-ai-ultra/gemini-3.5-flash-lite`, `gpt-6-luna`; falls back to harness default or PM model when `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Explicit high-trust privilege slugs granted to this entity (e.g. `"route_inter_agent_comms"`,
+    /// `"mutate_agent_prompts"`, `"dispatch_self_improvement"`, `"forge_custom_entities"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub privileges: Vec<String>,
+    /// Optional short tactical badge/glyph rendered on the Forge Deck Game Menu (e.g. `"EFF"`, `"AUD"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_glyph: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "Utc::now")]
@@ -725,10 +732,27 @@ impl AgentProfile {
             triggers: vec![AgentTrigger::Manual],
             harness: None,
             model: None,
+            privileges: Vec::new(),
+            icon_glyph: None,
             enabled: true,
             created_at: now,
             updated_at: now,
         }
+    }
+
+    pub fn with_privileges(mut self, privileges: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.privileges = privileges
+            .into_iter()
+            .map(|p| p.into().trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_icon_glyph(mut self, glyph: impl Into<String>) -> Self {
+        let g = glyph.into().trim().to_string();
+        self.icon_glyph = if g.is_empty() { None } else { Some(g) };
+        self
     }
 
     /// Create a shared global reusable read-only Specialist Agent hosted on the Global Agent Hall.

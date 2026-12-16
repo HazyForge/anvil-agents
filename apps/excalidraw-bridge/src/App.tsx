@@ -65,6 +65,7 @@ import { ExecutionInboxView } from "./ExecutionInboxView";
 import { WorkItemsView } from "./WorkItemsView";
 import { ClusterCapacityView } from "./ClusterCapacityView";
 import { ContextTransparencyView } from "./ContextTransparencyView";
+import { AgentCockpitModal, type CockpitTab } from "./AgentCockpitModal";
 import { TimeTravelView } from "./TimeTravelView";
 import { EventArchivesModal } from "./EventArchivesModal";
 import { FloatingWindow } from "./FloatingWindow";
@@ -2236,6 +2237,23 @@ export default function App() {
   const [archiveSearchSubmitted, setArchiveSearchSubmitted] = useState<string | null>(null);
   const [tokenPopoverOpen, setTokenPopoverOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [agentCockpit, setAgentCockpit] = useState<{
+    open: boolean;
+    entityId: string | null;
+    tab: CockpitTab;
+    forgeMode: boolean;
+  }>({
+    open: false,
+    entityId: null,
+    tab: "loadout",
+    forgeMode: false,
+  });
+  const openAgentCockpit = useCallback(
+    (entityId: string | null = null, tab: CockpitTab = "loadout", forgeMode = false) => {
+      setAgentCockpit({ open: true, entityId, tab, forgeMode });
+    },
+    []
+  );
   const [doctorModalOpen, setDoctorModalOpen] = useState(false);
   const [doctorReport, setDoctorReport] = useState<ClusterDoctorReport | null>(null);
   const [doctorLoading, setDoctorLoading] = useState(false);
@@ -5513,6 +5531,33 @@ export default function App() {
 
     const navItems: CommandPaletteItem[] = [
       {
+        id: "nav:agent-cockpit",
+        group: "Navigation",
+        label: "Agent Game Menu (Forge Deck)",
+        subtitle: "Inspect unit loadout, live context, hot-configurable prompts, privileges & Switchboard",
+        badge: "DECK",
+        keywords: ["agent", "game menu", "cockpit", "prompts", "context", "privileges", "router"],
+        onSelect: () => openAgentCockpit(null, "loadout", false),
+      },
+      {
+        id: "nav:efficiency-architect",
+        group: "Navigation",
+        label: "Summon Efficiency Architect",
+        subtitle: "Performance, prompt alignment & self-improvement architect backed by anvil-agents",
+        badge: "EFF",
+        keywords: ["efficiency", "architect", "performance", "cache", "bloat", "self improve"],
+        onSelect: () => openAgentCockpit("efficiency_architect", "telemetry", false),
+      },
+      {
+        id: "nav:forge-entity",
+        group: "Navigation",
+        label: "Forge New Agent Entity",
+        subtitle: "Create a custom reusable specialist, QA trier, or producer entity live",
+        badge: "+NEW",
+        keywords: ["forge", "create", "new agent", "custom entity", "specialist"],
+        onSelect: () => openAgentCockpit(null, "loadout", true),
+      },
+      {
         id: "nav:chat",
         group: "Navigation",
         label: "Chat",
@@ -6654,6 +6699,16 @@ export default function App() {
           <div className="live-iso-hud-group">
             {!showcaseMode && (
               <button
+                type="button"
+                className={`pill-btn fd-topbar-deck-btn ${agentCockpit.open ? "active" : ""}`}
+                onClick={() => openAgentCockpit(null, "loadout", false)}
+                title="Open Forge Deck Agent Game Menu (Inspect Context, Hot-Edit Prompts, Inter-Agent Router, Efficiency Architect & Forge Entities)"
+              >
+                ⚡ Agent Deck
+              </button>
+            )}
+            {!showcaseMode && (
+              <button
                 ref={cmdPaletteBtnRef}
                 type="button"
                 className={`pill-btn cmd-topbar-btn ${commandPaletteOpen ? "active" : ""}`}
@@ -6888,6 +6943,16 @@ export default function App() {
           >
             Σ {formatCompactTokens(telemetry?.run_tokens?.total.total_tokens ?? 0)}
           </button>
+          {!showcaseMode && (
+            <button
+              type="button"
+              className={`pill-btn fd-topbar-deck-btn ${agentCockpit.open ? "active" : ""}`}
+              onClick={() => openAgentCockpit(null, "loadout", false)}
+              title="Open Forge Deck Agent Game Menu (Inspect Context, Hot-Edit Prompts, Inter-Agent Router, Efficiency Architect & Forge Entities)"
+            >
+              ⚡ Agent Deck
+            </button>
+          )}
           {!showcaseMode && (
             <button
               ref={cmdPaletteBtnRef}
@@ -7157,6 +7222,11 @@ export default function App() {
               onInspectBuildingContext={(nodeId, _primId, inspect) => {
                 if (!showcaseMode) {
                   openBuildingDebugger(nodeId, "context", inspect);
+                }
+              }}
+              onOpenAgentCockpit={(nodeId) => {
+                if (!showcaseMode) {
+                  openAgentCockpit(nodeId, "loadout", false);
                 }
               }}
               onOpenIntervention={(nodeId, inspect) => {
@@ -11275,6 +11345,14 @@ export default function App() {
         shortcutHint={commandShortcutLabel}
         onClose={() => setCommandPaletteOpen(false)}
         fallbackFocusRef={cmdPaletteBtnRef}
+      />
+      <AgentCockpitModal
+        open={agentCockpit.open}
+        initialEntityId={agentCockpit.entityId}
+        initialTab={agentCockpit.tab}
+        initialForgeMode={agentCockpit.forgeMode}
+        projectIds={globalContext.projects.map((p) => p.project.id)}
+        onClose={() => setAgentCockpit((cur) => ({ ...cur, open: false }))}
       />
       <ClusterDoctorModal
         open={doctorModalOpen}

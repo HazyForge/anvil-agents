@@ -15,6 +15,7 @@ pub mod pipeline;
 pub mod ports;
 pub mod project_organizer;
 pub mod prompt;
+pub mod prompt_registry;
 pub mod providers;
 pub mod quota_strategist;
 pub mod responder;
@@ -59,10 +60,10 @@ pub use human_trier::{
 };
 pub use model_factory::{
     BuildingModelRegistry, DEFAULT_MODEL, DynamicModel, LlmProviderStatus, SLOT_CATEGORIZER,
-    SLOT_GOAL_DIRECTOR, SLOT_HUMAN_TRIER, SLOT_INBOX_STEWARD, SLOT_LANE_Q, SLOT_LANE_UNSURE,
-    SLOT_OUTBOUND_COMPOSER, SLOT_PROJECT_MANAGER, SLOT_QUOTA_STRATEGIST, SLOT_SYSTEM_OPS,
-    SlotModelResolver, build_direct_single_provider_model, build_live_openai_model,
-    build_live_openai_model_with_override, build_outbound_instant_model,
+    SLOT_EFFICIENCY_ARCHITECT, SLOT_GOAL_DIRECTOR, SLOT_HUMAN_TRIER, SLOT_INBOX_STEWARD,
+    SLOT_LANE_Q, SLOT_LANE_UNSURE, SLOT_OUTBOUND_COMPOSER, SLOT_PROJECT_MANAGER,
+    SLOT_QUOTA_STRATEGIST, SLOT_SYSTEM_OPS, SlotModelResolver, build_direct_single_provider_model,
+    build_live_openai_model, build_live_openai_model_with_override, build_outbound_instant_model,
     normalize_building_model_slot, project_manager_slot,
 };
 pub use outbound::{
@@ -87,6 +88,7 @@ pub use project_organizer::{
     ProjectStackOrganizer,
 };
 pub use prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
+pub use prompt_registry::LivePromptRegistry;
 pub use responder::{
     CLARIFY_PROMPT, GENERAL_ANSWER_PROMPT, HarnessResponder, PROJECT_QUESTION_PROMPT,
     format_archive_search_hits, parse_clarification_response,

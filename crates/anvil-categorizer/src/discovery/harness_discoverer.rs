@@ -16,6 +16,7 @@ use crate::discovery::ports::{
 };
 use crate::error::{CategorizerError, Result};
 use crate::model_factory::{BuildingModelRegistry, SLOT_CATEGORIZER, SlotModelResolver};
+use crate::prompt_registry::LivePromptRegistry;
 use crate::providers::CachedTokensHook;
 use crate::strip_markdown_json_fence;
 use crate::types::{CategorizerEvent, strict_openai_schema};
@@ -61,6 +62,7 @@ pub struct StrictDiscoveryOutput {
 /// source-independent [`ProjectDiscoverySource`].
 pub struct HarnessProjectDiscoverer<M: Model + Clone + 'static> {
     models: SlotModelResolver<M>,
+    prompt_registry: Option<LivePromptRegistry>,
     source: Arc<dyn ProjectDiscoverySource>,
     schema: Value,
     max_turns: usize,
@@ -70,6 +72,7 @@ impl<M: Model + Clone + 'static> HarnessProjectDiscoverer<M> {
     pub fn new(model: M, source: Arc<dyn ProjectDiscoverySource>) -> Self {
         Self {
             models: SlotModelResolver::new(model),
+            prompt_registry: None,
             source,
             schema: strict_openai_schema::<StrictDiscoveryOutput>(),
             max_turns: DEFAULT_DISCOVERY_MAX_TURNS,
@@ -78,6 +81,11 @@ impl<M: Model + Clone + 'static> HarnessProjectDiscoverer<M> {
 
     pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
         self.models.set_registry(registry);
+        self
+    }
+
+    pub fn with_prompt_registry(mut self, registry: LivePromptRegistry) -> Self {
+        self.prompt_registry = Some(registry);
         self
     }
 
@@ -233,8 +241,12 @@ impl<M: Model + Clone + 'static> ProjectDiscoverer for HarnessProjectDiscoverer<
         let active_model_name = active_model.name().trim().to_string();
         let cached_hook = CachedTokensHook::new("anvil:building:discovery");
         let cached_counter = cached_hook.counter();
+        let disc_sys = match &self.prompt_registry {
+            Some(reg) => reg.resolve("discovery", DISCOVERY_SYSTEM_PROMPT),
+            None => DISCOVERY_SYSTEM_PROMPT.to_string(),
+        };
         let mut builder = Harness::builder(active_model)
-            .system_prompt(DISCOVERY_SYSTEM_PROMPT)
+            .system_prompt(disc_sys)
             .hook(cached_hook)
             .hook(JsonSchemaHook::new(
                 "project_discovery_result",

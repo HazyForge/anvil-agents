@@ -1972,6 +1972,14 @@ pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
                 notes: "Runs frequent autonomous sweeps; prefers non-Codex balanced/frontier models (pi/gemini-4-neon, pi/gemini-4-hydrogen, agy/claude-sonnet-5-5-high).".to_string(),
             },
             SlotIntelligencePolicyDto {
+                slot_key: "efficiency_architect".to_string(),
+                label: "Efficiency Architect Building".to_string(),
+                min_intelligence_tier: ModelIntelligenceTier::FrontierHigh,
+                autonomous_lateral_swap_allowed: true,
+                downgrade_requires_operator_approval: true,
+                notes: "Diagnoses fleet-wide prompt misalignment, token/cache waste, and Anvil self-improvement fixes; requires frontier_high+.".to_string(),
+            },
+            SlotIntelligencePolicyDto {
                 slot_key: "goal_director".to_string(),
                 label: "Goal Director Building".to_string(),
                 min_intelligence_tier: ModelIntelligenceTier::Balanced,

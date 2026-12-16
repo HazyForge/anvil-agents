@@ -37,6 +37,7 @@ pub const SLOT_LANE_UNSURE: &str = "lane_unsure";
 pub const SLOT_SYSTEM_OPS: &str = "system_ops";
 pub const SLOT_GOAL_DIRECTOR: &str = "goal_director";
 pub const SLOT_QUOTA_STRATEGIST: &str = "quota_strategist";
+pub const SLOT_EFFICIENCY_ARCHITECT: &str = "efficiency_architect";
 pub const SLOT_HUMAN_TRIER: &str = "human_trier";
 pub const SLOT_INBOX_STEWARD: &str = "inbox_steward";
 pub const SLOT_PROJECT_MANAGER: &str = "project_manager";

@@ -16,6 +16,7 @@ use crate::model_factory::{
 };
 use crate::outbound::{QuestionOptionWidget, StructuredQuestionWidget};
 use crate::ports::{ResponseSpeaker, SpeakerOutput};
+use crate::prompt_registry::LivePromptRegistry;
 use crate::types::CategorizerEvent;
 
 pub const GENERAL_ANSWER_PROMPT: &str = r#"You are Anvil Agents' General AI (`Q` lane) answering both general conceptual questions and cross-project workspace questions.
@@ -261,6 +262,7 @@ pub fn format_archive_search_hits(query: &str, hits: &[ChatArchiveSearchHit]) ->
 /// Real LLM-backed outbound chat responder built on bare [`harness::Harness`].
 pub struct HarnessResponder<M: Model + Clone + 'static> {
     models: SlotModelResolver<M>,
+    prompt_registry: Option<LivePromptRegistry>,
     history: Option<Arc<dyn HistoryStore>>,
 }
 
@@ -268,6 +270,7 @@ impl<M: Model + Clone + 'static> HarnessResponder<M> {
     pub fn new(model: M) -> Self {
         Self {
             models: SlotModelResolver::new(model),
+            prompt_registry: None,
             history: None,
         }
     }
@@ -275,6 +278,18 @@ impl<M: Model + Clone + 'static> HarnessResponder<M> {
     pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
         self.models.set_registry(registry);
         self
+    }
+
+    pub fn with_prompt_registry(mut self, registry: LivePromptRegistry) -> Self {
+        self.prompt_registry = Some(registry);
+        self
+    }
+
+    fn resolve_prompt(&self, prompt_id: &str, canonical: &str) -> String {
+        match &self.prompt_registry {
+            Some(reg) => reg.resolve(prompt_id, canonical),
+            None => canonical.to_string(),
+        }
     }
 
     /// Attach the durable [`HistoryStore`] so `General Q` and `Lookback ?` gain the `"chat-archive"`
@@ -429,9 +444,10 @@ impl<M: Model + Clone + 'static> ResponseSpeaker for HarnessResponder<M> {
                 s,
             )
         });
+        let sys = self.resolve_prompt("general_q", GENERAL_ANSWER_PROMPT);
         self.run_prompt(
             SLOT_LANE_Q,
-            GENERAL_ANSWER_PROMPT,
+            &sys,
             prompt,
             hook_meta,
             active_dest,
@@ -452,7 +468,8 @@ impl<M: Model + Clone + 'static> ResponseSpeaker for HarnessResponder<M> {
         prompt.push_str("## User Question\n");
         prompt.push_str(question);
         let pm_slot = project_manager_slot(project_id);
-        self.run_prompt(&pm_slot, PROJECT_QUESTION_PROMPT, prompt, None, None, false)
+        let sys = self.resolve_prompt("project_question", PROJECT_QUESTION_PROMPT);
+        self.run_prompt(&pm_slot, &sys, prompt, None, None, false)
             .await
     }
 
@@ -525,9 +542,10 @@ impl<M: Model + Clone + 'static> ResponseSpeaker for HarnessResponder<M> {
                 s,
             )
         });
+        let sys = self.resolve_prompt("lookback", CLARIFY_PROMPT);
         self.run_prompt(
             SLOT_LANE_UNSURE,
-            CLARIFY_PROMPT,
+            &sys,
             prompt,
             hook_meta,
             active_dest,

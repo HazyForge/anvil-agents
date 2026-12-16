@@ -475,7 +475,8 @@ pub async fn run_artifact_producer_once(
     )
     .await;
 
-    let mut sys_prompt = ARTIFACT_PRODUCER_SYSTEM_PROMPT.to_string();
+    let mut sys_prompt =
+        runtime.resolve_live_prompt("artifact_producer", ARTIFACT_PRODUCER_SYSTEM_PROMPT);
     if !profile.job_instructions.trim().is_empty() {
         sys_prompt.push_str(&format!(
             "\n\n## Active Producer Profile: {} (`{}`)\n{}\n",

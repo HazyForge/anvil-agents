@@ -5,11 +5,13 @@
 //! device pairing/auth, notification hooks, pluggable `MeshNetworkAdapter`, and symmetric
 //! peer `LeadershipController`) with zero HTTP/UI/simulation coupling.
 
+pub mod agent_router;
 pub mod artifact_producer;
 pub mod artifacts;
 pub mod autonomy;
 pub mod browser;
 pub mod capabilities;
+pub mod efficiency_architect;
 pub mod error;
 pub mod event_log;
 pub mod goal_director;
@@ -22,6 +24,7 @@ pub mod mesh;
 pub mod notifications;
 pub mod ops_code;
 pub mod profiles;
+pub mod prompt_overrides;
 pub mod quota_strategist;
 pub mod readiness;
 pub mod runtime;
@@ -29,6 +32,10 @@ pub mod system_ops;
 pub mod telemetry;
 pub mod worktree_hygiene;
 
+pub use agent_router::{
+    MAX_INTER_AGENT_HOPS, build_agent_directory, create_custom_entity, list_inter_agent_messages,
+    record_inter_agent_message, resolve_entity_alias, route_inter_agent_message,
+};
 pub use artifact_producer::{
     dispatch_artifact_feedback, render_artifact_user_feedback_markdown,
     render_backing_debrief_markdown, render_client_delivery_markdown, run_artifact_producer_once,
@@ -48,6 +55,10 @@ pub use capabilities::{
     detect_local_browseros_neo, detect_local_cua_driver_binary, detect_local_xvfb_binary,
     detect_physical_host_fingerprint, normalize_capability_tag, probe_local_platform,
     probe_local_toolchains,
+};
+pub use efficiency_architect::{
+    EfficiencyArchitectOutput, EfficiencyArchitectRequest, HarnessEfficiencyArchitectAgent,
+    maybe_notify_efficiency_architect_on_error,
 };
 pub use error::{Result, RuntimeError};
 pub use event_log::{DaemonStore, infer_provider_from_harness_or_model};
@@ -83,6 +94,7 @@ pub use profiles::{
     ProfileCatalogStore, StoredRuntimeSnapshot, build_empty_snapshot,
     build_seeded_fixtures_snapshot, summarize_snapshot,
 };
+pub use prompt_overrides::{PromptOverrideManager, default_privileges_for_builtin_entity};
 pub use readiness::{
     LockedCrate, VerifiedCacheSyncSummary, WorkspaceReadinessReport, check_cargo_index_yanked,
     inspect_workspace_readiness, parse_cargo_lock_packages, prepare_verified_cargo_crate_cache,

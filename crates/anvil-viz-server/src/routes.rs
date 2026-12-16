@@ -343,6 +343,17 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/debug/building/{building_id}", get(inspect_building_execution_api))
         .route("/api/context/composition", get(inspect_context_composition_api))
         .route("/api/context/system-prompts", get(list_system_prompts_api))
+        // Agent Game-Menu Cockpit, Live Prompt Overrides, Inter-Agent Router, Efficiency Architect & Entity Forge
+        .route("/api/agents/directory", get(list_agent_directory_api))
+        .route("/api/prompts/overrides", get(list_prompt_overrides_api))
+        .route("/api/prompts/{id}/history", get(get_prompt_history_api))
+        .route("/api/prompts/{id}/override", post(upsert_prompt_override_api))
+        .route("/api/prompts/{id}/revert", post(revert_prompt_override_api))
+        .route("/api/agents/comms", get(list_inter_agent_messages_api))
+        .route("/api/agents/route", post(route_inter_agent_message_api))
+        .route("/api/agents/efficiency/invoke", post(invoke_efficiency_architect_api))
+        .route("/api/agents/entities", post(create_custom_entity_api))
+        .route("/api/agents/entities/{id}/privileges", post(update_entity_privileges_api))
         .route("/api/traces/messages", get(list_message_traces_api))
         .route("/api/traces/messages/{message_id}", get(get_message_trace_api))
         .route("/api/inbox", get(get_execution_inbox_api))
@@ -4230,6 +4241,202 @@ async fn rollback_peer_update_api(
     };
     match cli.rollback_peer_update(req).await {
         Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertPromptOverrideBody {
+    override_text: String,
+    #[serde(default)]
+    pinned_by_operator: Option<bool>,
+    #[serde(default)]
+    rationale: Option<String>,
+    #[serde(default)]
+    evidence: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RevertPromptOverrideBody {
+    #[serde(default)]
+    to_version: Option<u32>,
+    #[serde(default)]
+    rationale: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InterAgentCommsQuery {
+    #[serde(default)]
+    entity_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InvokeEfficiencyArchitectBody {
+    directive: String,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    error_context: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateEntityPrivilegesBody {
+    privileges: Vec<anvil_protocol::AgentPrivilege>,
+}
+
+async fn list_agent_directory_api(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.list_agent_directory().await {
+        Ok(directory) => (StatusCode::OK, Json(json!({ "ok": true, "directory": directory }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn list_prompt_overrides_api(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.list_prompt_overrides().await {
+        Ok(overrides) => (StatusCode::OK, Json(json!({ "ok": true, "overrides": overrides }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn get_prompt_history_api(
+    State(bridge): State<LiveBridge>,
+    Path(prompt_id): Path<String>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.get_prompt_history(&prompt_id).await {
+        Ok(history) => (StatusCode::OK, Json(json!({ "ok": true, "history": history }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn upsert_prompt_override_api(
+    State(bridge): State<LiveBridge>,
+    Path(prompt_id): Path<String>,
+    Json(body): Json<UpsertPromptOverrideBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .upsert_prompt_override(
+            &prompt_id,
+            body.override_text,
+            body.pinned_by_operator,
+            body.rationale,
+            body.evidence,
+        )
+        .await
+    {
+        Ok(outcome) => (StatusCode::OK, Json(json!({ "ok": true, "outcome": outcome }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn revert_prompt_override_api(
+    State(bridge): State<LiveBridge>,
+    Path(prompt_id): Path<String>,
+    Json(body): Json<RevertPromptOverrideBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .revert_prompt_override(&prompt_id, body.to_version, body.rationale)
+        .await
+    {
+        Ok(outcome) => (StatusCode::OK, Json(json!({ "ok": true, "outcome": outcome }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn list_inter_agent_messages_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<InterAgentCommsQuery>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.list_inter_agent_messages(q.entity_id, q.limit).await {
+        Ok(messages) => (StatusCode::OK, Json(json!({ "ok": true, "messages": messages }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn route_inter_agent_message_api(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<anvil_protocol::InterAgentRouteRequestDto>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.route_inter_agent_message(req).await {
+        Ok(message) => (StatusCode::OK, Json(json!({ "ok": true, "message": message }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn invoke_efficiency_architect_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<InvokeEfficiencyArchitectBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .invoke_efficiency_architect(body.directive, body.project_id, body.error_context)
+        .await
+    {
+        Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn create_custom_entity_api(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<anvil_protocol::CreateCustomEntityRequestDto>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.create_custom_entity(req).await {
+        Ok(result) => (StatusCode::OK, Json(result)),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn update_entity_privileges_api(
+    State(bridge): State<LiveBridge>,
+    Path(entity_id): Path<String>,
+    Json(body): Json<UpdateEntityPrivilegesBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .update_entity_privileges(&entity_id, body.privileges)
+        .await
+    {
+        Ok(result) => (StatusCode::OK, Json(result)),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
     }
 }
