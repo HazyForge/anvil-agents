@@ -16,27 +16,31 @@
 //!    placed on high-intelligence slots (coding builders, Project Managers, System Ops) without
 //!    explicit operator sign-off via `ask_operator_model_decision`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anvil_categorizer::{
-    BuildingModelRegistry, CachedTokensHook, CategorizerError, CategorizerEvent,
-    DecisionsRouteOutcome, DynamicModel, QuotaStrategistAgent, QuotaStrategistOutput,
-    QuotaStrategistRequest, Result as CategorizerResult, SLOT_CATEGORIZER, SLOT_GOAL_DIRECTOR,
-    SLOT_HUMAN_TRIER, SLOT_INBOX_STEWARD, SLOT_LANE_Q, SLOT_LANE_UNSURE, SLOT_OUTBOUND_COMPOSER,
+    AvailableProviderInfo, BuildingModelRegistry, CachedTokensHook, CategorizerError,
+    CategorizerEvent, DecisionsRouteOutcome, DynamicModel, ExhaustionSeverity,
+    ProviderExhaustionRecord, QuotaStrategistAgent, QuotaStrategistOutput, QuotaStrategistRequest,
+    Result as CategorizerResult, SLOT_CATEGORIZER, SLOT_GOAL_DIRECTOR, SLOT_HUMAN_TRIER,
+    SLOT_INBOX_STEWARD, SLOT_LANE_Q, SLOT_LANE_UNSURE, SLOT_OUTBOUND_COMPOSER,
     SLOT_PROJECT_MANAGER, SLOT_QUOTA_STRATEGIST, SLOT_SYSTEM_OPS, StrictCutBurst,
     build_direct_single_provider_model, detect_available_building_providers,
-    normalize_building_model_slot, parse_decisions_backend, strict_openai_schema,
+    get_provider_quota_exhausted, list_exhausted_provider_pools, normalize_building_model_slot,
+    parse_decisions_backend, pool_for_harness_and_model, pool_for_model_spec, strict_openai_schema,
     try_route_burst_with_decisions,
 };
 use anvil_messages::{BurstId, FlushReason, MessageBurst, MessageId, Sender, StoredMessage};
 use anvil_projects::{HarnessKind, ProjectId};
 use anvil_protocol::{
-    GoalDirectorConfigDto, ModelExpertiseChangeRecordDto, ModelExpertiseEntryDto,
-    ModelExpertiseKbDto, ModelIntelligenceTier, ModelProofKind, ModelProofRecordDto,
-    ProjectQuotaAbsorption, ProjectQuotaProfileDto, QuestionOptionDto, QuotaDispatchMode,
-    QuotaEntropyPosture, QuotaPacingMode, infer_model_intelligence_tier, normalize_proof_role,
+    DailyUsageAnalyticsDto, GoalDirectorConfigDto, ModelExpertiseChangeRecordDto,
+    ModelExpertiseEntryDto, ModelExpertiseKbDto, ModelIntelligenceTier, ModelProofKind,
+    ModelProofRecordDto, ProjectQuotaAbsorption, ProjectQuotaProfileDto, QuestionOptionDto,
+    QuotaDispatchMode, QuotaEntropyPosture, QuotaPacingMode, SubscriptionQuotasSnapshot,
+    canonical_proof_model_key, infer_model_intelligence_tier, normalize_proof_role,
 };
 use anvil_tools::{CapabilityKind, HarnessFactoryId, QuotaStrategistTool};
 use async_trait::async_trait;
@@ -80,18 +84,17 @@ Core Principles:
      3. ONLY promote a model AFTER its proof passes (`passed == true`, `score_percent >= 85` for frontier slots / `>= 80` for others). If a probe fails, record why in your KB (`update_model_expertise_kb`) and DO NOT promote that broken/weak model!
    - **OPERATOR INTELLIGENCE PHILOSOPHY:** The operator strongly prefers **the best frontier models at extra high (`xhigh`)** where intelligence matters — especially **Coding Builders (`project_builder:*`)**, **Project Managers (`project_manager`)**, and **System Ops (`system_ops`)**.
    - **NEVER blindly introduce weak/dumb models** (like `gpt-6-luna`, `gemini-3.5-flash-lite`, or weak local models) into coding builders, Project Managers, or System Ops! Even with a passing smoke probe, the runtime hard-blocks downgrades below each slot's intelligence floor unless `operator_approved=true`.
-   - When conserving an over-burning pool (e.g. `openai-codex` burning faster than its weekly runway), ALWAYS prove & prefer **lateral cross-provider frontier swaps** onto healthy/expiring pools first:
-     * Coding builders: swap `codex`/`master` → `pi` + `google-ai-ultra/gemini-4-neon` (or `google-ai-ultra/gemini-4-neon:xhigh`), `agy` + `gemini-4-neon-xhigh`, or `agy` + `claude-opus-5-5-high` (`antigravity-3p` separate weekly pool!).
-     * Project Managers & System Ops: swap Codex → `pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-neon:xhigh`, `agy/claude-opus-5-5-high`, or `agy/claude-sonnet-5-5-high`.
-     * Control-plane strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`): `pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-hydrogen`, or `agy/claude-sonnet-5-5-high`.
-     * Router & lightweight curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`): ideal for System One zero-output-token primitives (`decisions/gemini-decision-1` when `GEMINI_API_KEY` is configured, `jev/jev-latest` when `TYPESAFE_API_KEY` is configured) on `categorizer`, or fast lean `pi/google-ai-ultra/gemini-4-hydrogen` / `agy/claude-sonnet-5-5-low`.
+   - When rotating off an exhausted, burst-limited, or over-burning pool (e.g. `google-ai-ultra-external` at 429 or `openai-codex` burning faster than its weekly runway), ALWAYS prove & prefer **lateral cross-provider frontier swaps** onto healthy/expiring pools (`google-ai-ultra`, `anthropic-claude`, `antigravity-3p`, or `openai-codex` when healthy):
+     * Coding builders: rotate across `agy` + `gemini-4-neon-xhigh` (`google-ai-ultra`), `claude` + `claude-opus-5-5` (`anthropic-claude`), `agy` + `claude-opus-5-5-high` (`antigravity-3p`), `codex` + `gpt-6.3-astra:xhigh` (`openai-codex`), or `pi` + `google-ai-ultra/gemini-4-neon` (ONLY when `google-ai-ultra-external` is NOT exhausted!).
+     * Project Managers & System Ops: rotate across `claude-cli/opus` (`anthropic-claude`), `agy/gemini-4-neon-xhigh` (`google-ai-ultra`), `agy/claude-opus-5-5-high` (`antigravity-3p`), or cached `codex/gpt-6.3-astra:xhigh`.
+     * Control-plane strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`): `claude-cli/opus`, `agy/gemini-4-neon-xhigh`, `agy/claude-sonnet-5-5-high`, or `claude-cli/sonnet`.
+     * Router & lightweight curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`): ideal for System One zero-output-token primitives (`decisions/gemini-decision-1` when `GEMINI_API_KEY` is configured, `jev/jev-latest` when `TYPESAFE_API_KEY` is configured) on `categorizer`, or fast lean `claude-cli/sonnet`, `agy/gemini-4-hydrogen-medium`, or `agy/claude-sonnet-5-5-low`.
    - Whenever protecting a burning pool would require **lowering intelligence below a slot's floor** or involves a judgment call on a flagship project builder, run `prove_model_for_role(compare_against_model=...)` FIRST so you have real numbers, then call **`ask_operator_model_decision`** citing your exact benchmark/shadow proof!
-2. **PROACTIVE OVER-BURN CONSERVATION (`recommended_intensity == "conserve"`):**
-   - On EVERY sweep, inspect `pace_insights` for ANY weekly window with `recommended_intensity == "conserve"` (burning far above its sustainable weekly runway with >24h left and projected to hit 0% early!).
-   - When `conserve` fires on a pool (e.g. `openai-codex`):
-     1. Call `inspect_fleet_models`, `read_model_expertise_kb`, and `harvest_production_model_proofs` to see every building, builder, and Agent Hall profile drawing from that over-burning pool plus live verified proofs.
-     2. For any control-plane building or heavy builder still on the conserving pool, verify the target non-overburning model has a fresh passing proof (running `prove_model_for_role` if needed!), then migrate laterally while preserving intelligence floors!
-     3. Record any newly observed operational insight (probe results, token burn, caching, reliability) into your Model Expertise KB via `update_model_expertise_kb` so your expertise compounds over time.
+2. **CONTINUOUS MULTI-POOL FLEET ROTATION & EXHAUSTION / OVER-BURN PROTECTION:**
+   - On EVERY sweep, inspect `fleet_rotation_status` and `pace_insights` across ALL 5 subscription pools (`google-ai-ultra`, `anthropic-claude`, `antigravity-3p`, `openai-codex`, `google-ai-ultra-external`).
+   - **NEVER assign or leave any slot on an `exhausted`, `burst_limited`, `brake`, or `conserve` pool!** The runtime blocks promoting onto exhausted pools and pre-flight rescues stranded slots before your turn starts.
+   - **Actively balance across ALL healthy expiring (`hot_sprint`: `maximum`/`heavy`) pools** — if one expiring pool has abundant unused headroom (e.g. `anthropic-claude` at 85%+ with `cram`/`heavy` and 0 slots) while all slots pile onto one pool, prove (`prove_model_for_role` / `harvest_production_model_proofs`) and rotate idle buildings, builders, or specialists onto the under-utilized expiring pool while keeping frontier intelligence on `project_manager`, `system_ops`, and `project_builder`!
+   - Record any newly observed operational insight (probe results, 429 exhaustion, token burn, caching, reliability) into your Model Expertise KB via `update_model_expertise_kb` so your expertise compounds over time.
 3. **SMART BOUNDED AUTONOMY FOR RAMP & BURN CONFIG (`update_quota_strategy` — DO NOT ALWAYS WAIT FOR CONFIRMATION!):**
    - We want real work to keep getting done smoothly without blocking on the operator for routine pacing adjustments.
    - You have **proactive bounded autonomy** to slow down OR tune up the ramp and token-burning config via `update_quota_strategy` **WITHOUT waiting for operator confirmation** whenever live telemetry evidence warrants it — **PROVIDED** you pass concrete `evidence` (exact observed burn velocity, 5h burst guard %, remaining %, projected landing %, or failure/waste telemetry) + `rationale`, and stay inside Tier-1 autonomous guardrails:
@@ -114,11 +117,11 @@ Core Principles:
 5. **5-HOUR (`5h`) WINDOWS ARE STRICTLY LOW-HEADROOM GUARDRAILS — NEVER CONSUMPTION TARGETS:**
    - NEVER pass a `5h` / `five_hour` `window_id` to `stage_quota_dispatch`. Skip any provider whose 5h guard is `< reserve_floor_percent`.
 6. **ACCURATE POOL -> HARNESS/MODEL PINNING:**
-   - **`google-ai-ultra` (Antigravity Gemini)** -> `required_harness="agy"`: `gemini-4-neon-xhigh` (`maximum`/`heavy`), `gemini-4-neon-high` or `gemini-4-hydrogen-medium` (`moderate`/`light`).
+   - **`google-ai-ultra` (Antigravity Gemini)** -> `required_harness="agy"`: `gemini-4-neon-xhigh` (`maximum`/`heavy`), `gemini-4-neon-high` or `gemini-4-hydrogen-medium` (`moderate`/`light`). Control-plane buildings: `agy/gemini-4-neon-xhigh`, `agy/gemini-4-hydrogen-medium`.
+   - **`anthropic-claude` (Claude Subscription)** -> `required_harness="claude"`: `claude-opus-5-5` (`maximum`/`heavy`) or `claude-sonnet-5-5` (`moderate`). Control-plane buildings: `claude-cli/opus` (frontier) or `claude-cli/sonnet` (router/lightweight).
    - **`antigravity-3p` (Antigravity Claude & GPT separate weekly pool)** -> `required_harness="agy"`: `claude-opus-5-5-high` (`maximum`/`heavy`), `claude-sonnet-5-5-high` / `claude-sonnet-5-5-low` (`moderate`/`light`).
-   - **`google-ai-ultra-external` (monthly external-harness pool)** -> `required_harness="pi"`, `google-ai-ultra/gemini-4-neon` (heavy) or `google-ai-ultra/gemini-4-hydrogen` (light).
    - **`openai-codex`** -> `required_harness="codex"`, `gpt-6.3-astra:xhigh` (heavy) or `gpt-6.3-astra` (moderate).
-   - **`anthropic-claude`** -> `required_harness="claude"`, `claude-opus-5-5` (heavy) or `claude-sonnet-5-5` (moderate).
+   - **`google-ai-ultra-external` (monthly external-harness pool — ONLY when NOT exhausted/429!)** -> `required_harness="pi"`, `google-ai-ultra/gemini-4-neon` (heavy) or `google-ai-ultra/gemini-4-hydrogen` (light).
 7. **PARALLELISM & QUOTA-AGNOSTIC DOWNSTREAM AGENTS:**
    - NEVER defer the entire cluster just because one project has an active coding wave (`active_builders > 0`)! Idle sibling projects (`coding_idle == true`) and read-only research specialists (`research_specialist_eligible == true`, e.g. `world-economy-web-research`) run immediately in parallel!
    - NEVER mention quota percentages, burn velocity, or reset math inside `stage_quota_dispatch.prompt`!
@@ -268,6 +271,654 @@ fn enforce_proof_gate(
     Err(format!(
         "PROOF GATE BLOCKED: Cannot promote `{proposed_model_spec}` onto `{target_label}` without fresh empirical proof for role `{role}` (minimum score {min_score}%). Prove it FIRST by calling `prove_model_for_role(model_id=\"{proposed_model_spec}\", target_role=\"{role}\", compare_against_model=...)` or `harvest_production_model_proofs()`, or obtain explicit operator approval via `ask_operator_model_decision`."
     ))
+}
+
+/// Hard runtime Pool-Health Gate: prevents Quota Strategist from promoting any building, coding
+/// builder, or Agent Hall profile onto a currently exhausted / 429-capped subscription pool even if
+/// stale historical proofs from before exhaustion still exist in `model_expertise_kb.proofs`.
+fn enforce_pool_health_gate(
+    target_label: &str,
+    proposed_model_spec: &str,
+    quotas: &SubscriptionQuotasSnapshot,
+    exhausted_latches: &[ProviderExhaustionRecord],
+    operator_approved: bool,
+) -> std::result::Result<(), String> {
+    if operator_approved {
+        return Ok(());
+    }
+    let Some(pool) = pool_for_model_spec(proposed_model_spec) else {
+        return Ok(());
+    };
+    if let Some(rec) = exhausted_latches
+        .iter()
+        .find(|r| r.pool.eq_ignore_ascii_case(pool) && r.severity == ExhaustionSeverity::HardQuota)
+    {
+        return Err(format!(
+            "POOL EXHAUSTED BLOCKED: Cannot assign `{proposed_model_spec}` onto `{target_label}` because quota pool `{pool}` is currently hard-exhausted (HTTP 429 observed: {}). Pick a healthy or expiring pool instead (`google-ai-ultra`, `anthropic-claude`, `antigravity-3p`, or `openai-codex`).",
+            rec.reason
+        ));
+    }
+    if let Some(sub) = quotas
+        .subscriptions
+        .iter()
+        .find(|s| s.provider.eq_ignore_ascii_case(pool))
+    {
+        let metered_depleted = sub.windows.iter().any(|w| {
+            w.metered && !w.is_short_burst_window() && w.remaining_percent <= 1.0
+        });
+        let all_models_unavailable =
+            !sub.model_availability.is_empty() && sub.model_availability.values().all(|ok| !*ok);
+        if sub.status == "unconfigured" || metered_depleted || all_models_unavailable {
+            let reason = sub
+                .error
+                .as_deref()
+                .or(sub.pool_note.as_deref())
+                .unwrap_or("0% remaining or unavailable");
+            return Err(format!(
+                "POOL EXHAUSTED BLOCKED: Cannot assign `{proposed_model_spec}` onto `{target_label}` because quota pool `{pool}` is currently unavailable/exhausted ({reason}). Pick a healthy or expiring pool instead."
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Multi-Pool Quota Rotation Engine (Deterministic Pre-Flight Rescue & Balance)
+// ============================================================================
+
+const SUBSCRIPTION_POOLS: &[&str] = &[
+    "google-ai-ultra",
+    "anthropic-claude",
+    "antigravity-3p",
+    "openai-codex",
+    "google-ai-ultra-external",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoolRotationHealth {
+    Unconfigured,
+    Exhausted,
+    BurstLimited,
+    Conserve,
+    Calm,
+    Surplus,
+    HotSprint,
+}
+
+impl PoolRotationHealth {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::Exhausted => "exhausted",
+            Self::BurstLimited => "burst_limited",
+            Self::Conserve => "conserve",
+            Self::Calm => "calm",
+            Self::Surplus => "surplus",
+            Self::HotSprint => "hot_sprint",
+        }
+    }
+
+    fn must_evacuate(self) -> bool {
+        matches!(self, Self::Exhausted | Self::BurstLimited | Self::Conserve)
+    }
+
+    fn avoid_new_work(self) -> bool {
+        matches!(
+            self,
+            Self::Unconfigured | Self::Exhausted | Self::BurstLimited | Self::Conserve
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PoolRotationEntry {
+    pool: &'static str,
+    configured: bool,
+    health: PoolRotationHealth,
+    rotation_score: i32,
+    remaining_percent: Option<f64>,
+    burst_5h_percent: Option<f64>,
+    reset_after_hours: Option<f64>,
+    intensity: String,
+    urgency_band: String,
+    required_burn_per_hour: Option<f64>,
+    recent_burn_per_hour: Option<f64>,
+    note: Option<String>,
+}
+
+impl PoolRotationEntry {
+    fn is_final_sprint(&self) -> bool {
+        self.health == PoolRotationHealth::HotSprint
+            && (self.urgency_band == "final_sprint"
+                || self.intensity == "maximum"
+                || self.reset_after_hours.is_some_and(|h| h <= 12.0))
+    }
+
+    fn to_json(&self, building_count: usize, builder_count: usize, agent_count: usize) -> Value {
+        json!({
+            "pool": self.pool,
+            "configured": self.configured,
+            "health": self.health.as_str(),
+            "score": self.rotation_score,
+            "rem_pct": self.remaining_percent,
+            "burst_5h_pct": self.burst_5h_percent,
+            "reset_hrs": self.reset_after_hours,
+            "intensity": self.intensity,
+            "band": self.urgency_band,
+            "req_per_hr": self.required_burn_per_hour,
+            "recent_per_hr": self.recent_burn_per_hour,
+            "slots": {
+                "buildings": building_count,
+                "builders": builder_count,
+                "agents": agent_count,
+            },
+            "note": self.note,
+        })
+    }
+}
+
+fn provider_configured_for_pool(pool: &str, providers: &[AvailableProviderInfo]) -> bool {
+    let want_prefix = match pool {
+        "google-ai-ultra" | "antigravity-3p" => "agy/",
+        "anthropic-claude" => "claude-cli/",
+        "openai-codex" => "codex/",
+        "google-ai-ultra-external" => "pi/",
+        _ => return false,
+    };
+    providers
+        .iter()
+        .any(|p| p.provider_prefix == want_prefix && p.configured)
+}
+
+/// Evaluate live quota health, burst guards, exhaustion latches, and pacing urgency across all 5
+/// subscription pools to produce a ranked deterministic rotation table.
+fn build_pool_rotation_table(
+    quotas: &SubscriptionQuotasSnapshot,
+    analytics: &DailyUsageAnalyticsDto,
+    cfg: &GoalDirectorConfigDto,
+    providers: &[AvailableProviderInfo],
+    exhausted_latches: &[ProviderExhaustionRecord],
+) -> Vec<PoolRotationEntry> {
+    let mut table = Vec::with_capacity(SUBSCRIPTION_POOLS.len());
+    for &pool in SUBSCRIPTION_POOLS {
+        let configured = provider_configured_for_pool(pool, providers);
+        let sub = quotas
+            .subscriptions
+            .iter()
+            .find(|s| s.provider.eq_ignore_ascii_case(pool));
+        let insight = analytics
+            .pace_insights
+            .iter()
+            .find(|p| p.provider.eq_ignore_ascii_case(pool) && p.window_kind != "short_burst");
+        let latch = exhausted_latches
+            .iter()
+            .find(|r| r.pool.eq_ignore_ascii_case(pool));
+
+        if !configured && sub.is_none_or(|s| s.status == "unconfigured") {
+            table.push(PoolRotationEntry {
+                pool,
+                configured: false,
+                health: PoolRotationHealth::Unconfigured,
+                rotation_score: -2000,
+                remaining_percent: None,
+                burst_5h_percent: None,
+                reset_after_hours: None,
+                intensity: "unconfigured".into(),
+                urgency_band: "unconfigured".into(),
+                required_burn_per_hour: None,
+                recent_burn_per_hour: None,
+                note: Some("not signed in locally".into()),
+            });
+            continue;
+        }
+
+        let primary_window = sub.and_then(|s| {
+            s.windows
+                .iter()
+                .find(|w| w.is_weekly_reset_window())
+                .or_else(|| s.windows.iter().find(|w| !w.is_short_burst_window()))
+                .or_else(|| s.windows.first())
+        });
+        let burst_window = sub.and_then(|s| s.windows.iter().find(|w| w.is_short_burst_window()));
+
+        let remaining_percent = insight
+            .map(|p| p.remaining_percent)
+            .or_else(|| primary_window.filter(|w| w.metered).map(|w| w.remaining_percent));
+        let burst_5h_percent = insight
+            .and_then(|p| p.burst_guard_remaining_percent)
+            .or_else(|| burst_window.filter(|w| w.metered).map(|w| w.remaining_percent));
+        let reset_after_hours = insight
+            .and_then(|p| p.reset_after_secs)
+            .or_else(|| primary_window.and_then(|w| w.reset_after_secs))
+            .map(|s| ((s as f64 / 3600.0) * 10.0).round() / 10.0);
+
+        let hard_latched = latch.is_some_and(|r| r.severity == ExhaustionSeverity::HardQuota);
+        let transient_latched =
+            latch.is_some_and(|r| r.severity == ExhaustionSeverity::TransientRateLimit);
+        let metered_zero = primary_window.is_some_and(|w| w.metered && w.remaining_percent <= 1.0);
+        let all_models_down = sub.is_some_and(|s| {
+            !s.model_availability.is_empty() && s.model_availability.values().all(|ok| !*ok)
+        });
+        let burst_low = burst_5h_percent.is_some_and(|b| b < cfg.reserve_floor_percent);
+
+        let intensity = insight
+            .map(|p| p.recommended_intensity.clone())
+            .unwrap_or_else(|| {
+                if hard_latched || metered_zero || all_models_down {
+                    "exhausted".into()
+                } else {
+                    "idle".into()
+                }
+            });
+        let urgency_band = insight
+            .map(|p| p.urgency_band.clone())
+            .unwrap_or_else(|| "calm".into());
+        let req_hr = insight.and_then(|p| p.required_burn_per_hour_percent);
+        let rec_hr = insight.and_then(|p| p.recent_burn_per_hour_percent);
+
+        let (health, score, note) = if hard_latched || metered_zero || all_models_down {
+            let reason = latch
+                .map(|r| r.reason.clone())
+                .or_else(|| sub.and_then(|s| s.error.clone()))
+                .unwrap_or_else(|| "quota exhausted (0% left)".into());
+            (PoolRotationHealth::Exhausted, -1000, Some(reason))
+        } else if transient_latched || burst_low {
+            let reason = if let Some(b) = burst_5h_percent {
+                format!("5h burst guard low ({b:.1}% < floor {:.1}%)", cfg.reserve_floor_percent)
+            } else {
+                latch
+                    .map(|r| format!("transient 429 cooldown: {}", r.reason))
+                    .unwrap_or_else(|| "short-window rate limited".into())
+            };
+            (PoolRotationHealth::BurstLimited, -500, Some(reason))
+        } else if intensity == "conserve"
+            || intensity == "brake"
+            || remaining_percent.is_some_and(|r| r <= cfg.final_reserve_floor_percent)
+        {
+            (
+                PoolRotationHealth::Conserve,
+                -200,
+                Some(format!(
+                    "pool in `{intensity}` posture (rem={:.1}%)",
+                    remaining_percent.unwrap_or(0.0)
+                )),
+            )
+        } else if matches!(intensity.as_str(), "maximum" | "heavy" | "moderate") {
+            let urgency = insight.map(|p| p.urgency_score).unwrap_or(0.5);
+            let rem = remaining_percent.unwrap_or(50.0);
+            let mut sc = 1000
+                + (urgency * 500.0).round() as i32
+                + (req_hr.unwrap_or(0.0) * 20.0).round() as i32
+                + (rem * 3.0).round() as i32;
+            if let (Some(need), Some(actual)) = (req_hr, rec_hr)
+                && need > 0.25
+                && actual < need * 0.5
+            {
+                sc += 150;
+            }
+            (PoolRotationHealth::HotSprint, sc, None)
+        } else if remaining_percent.is_none() {
+            // Unmetered healthy pool (e.g. `google-ai-ultra-external` when NOT 429-latched):
+            // healthy secondary surplus pool ranked below expiring `HotSprint` pools.
+            (
+                PoolRotationHealth::Surplus,
+                520,
+                Some("unmetered monthly pool (healthy)".into()),
+            )
+        } else {
+            let rem = remaining_percent.unwrap_or(0.0);
+            if rem >= 50.0 {
+                (PoolRotationHealth::Surplus, 400 + (rem * 3.0).round() as i32, None)
+            } else {
+                (PoolRotationHealth::Calm, 100 + (rem * 2.0).round() as i32, None)
+            }
+        };
+
+        table.push(PoolRotationEntry {
+            pool,
+            configured: configured || sub.is_some_and(|s| s.status == "ok"),
+            health,
+            rotation_score: score,
+            remaining_percent,
+            burst_5h_percent,
+            reset_after_hours,
+            intensity,
+            urgency_band,
+            required_burn_per_hour: req_hr,
+            recent_burn_per_hour: rec_hr,
+            note,
+        });
+    }
+    table.sort_by(|a, b| b.rotation_score.cmp(&a.rotation_score));
+    table
+}
+
+fn canonical_building_model_for_pool(pool: &str, slot: &str) -> Option<&'static str> {
+    let role = normalize_proof_role(slot);
+    let is_frontier = matches!(role.as_str(), "project_manager" | "system_ops");
+    let is_strategist = matches!(
+        role.as_str(),
+        "quota_strategist" | "goal_director" | "human_trier" | "lane_q"
+    );
+    match pool {
+        "anthropic-claude" => {
+            if is_frontier || matches!(role.as_str(), "quota_strategist" | "goal_director" | "human_trier") {
+                Some("claude-cli/opus")
+            } else {
+                Some("claude-cli/sonnet")
+            }
+        }
+        "google-ai-ultra" => {
+            if is_frontier || is_strategist {
+                Some("agy/gemini-4-neon-xhigh")
+            } else {
+                Some("agy/gemini-4-hydrogen-medium")
+            }
+        }
+        "antigravity-3p" => {
+            if is_frontier {
+                Some("agy/claude-opus-5-5-high")
+            } else if is_strategist {
+                Some("agy/claude-sonnet-5-5-high")
+            } else {
+                Some("agy/claude-sonnet-5-5-low")
+            }
+        }
+        "openai-codex" => {
+            if is_frontier {
+                Some("codex/gpt-6.3-astra:xhigh")
+            } else {
+                Some("codex/gpt-6.3-astra")
+            }
+        }
+        "google-ai-ultra-external" => {
+            if is_frontier {
+                Some("pi/google-ai-ultra/gemini-4-neon:xhigh")
+            } else if is_strategist {
+                Some("pi/google-ai-ultra/gemini-4-neon")
+            } else {
+                Some("pi/google-ai-ultra/gemini-4-hydrogen")
+            }
+        }
+        _ => None,
+    }
+}
+
+fn canonical_builder_for_pool(pool: &str) -> Option<(&'static str, &'static str)> {
+    match pool {
+        "google-ai-ultra" => Some(("agy", "gemini-4-neon-xhigh")),
+        "anthropic-claude" => Some(("claude", "claude-opus-5-5")),
+        "antigravity-3p" => Some(("agy", "claude-opus-5-5-high")),
+        "openai-codex" => Some(("codex", "gpt-6.3-astra:xhigh")),
+        "google-ai-ultra-external" => Some(("pi", "google-ai-ultra/gemini-4-neon")),
+        _ => None,
+    }
+}
+
+fn canonical_agent_profile_for_pool(pool: &str) -> Option<(&'static str, &'static str)> {
+    match pool {
+        "google-ai-ultra" => Some(("agy", "gemini-4-neon-xhigh")),
+        "anthropic-claude" => Some(("claude", "claude-opus-5-5")),
+        "antigravity-3p" => Some(("agy", "claude-opus-5-5-high")),
+        "openai-codex" => Some(("codex", "gpt-6.3-astra:xhigh")),
+        "google-ai-ultra-external" => Some(("pi", "google-ai-ultra/gemini-4-neon")),
+        _ => None,
+    }
+}
+
+/// Check if `model_id` has a recent failing `ProductionTelemetry` proof for `role` with no newer
+/// passing production telemetry proof superseding it.
+fn has_recent_prod_reliability_failure(
+    kb: &ModelExpertiseKbDto,
+    model_id: &str,
+    role: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    let want_model = canonical_proof_model_key(model_id);
+    let want_role = normalize_proof_role(role);
+    let latest_prod = kb
+        .proofs
+        .iter()
+        .filter(|p| {
+            p.proof_kind == ModelProofKind::ProductionTelemetry
+                && canonical_proof_model_key(&p.model_id) == want_model
+                && normalize_proof_role(&p.target_role) == want_role
+                && p.expires_at.is_none_or(|exp| exp > now)
+        })
+        .max_by_key(|p| p.verified_at);
+    latest_prod.is_some_and(|p| !p.passed && p.score_percent < 70)
+}
+
+#[derive(Debug, Clone)]
+struct SelectedRotationCandidate {
+    pool: &'static str,
+    harness: Option<&'static str>,
+    model_spec: String,
+    model_for_target: String,
+    proof_id: Option<String>,
+    proof_summary: Option<String>,
+    effective_score: i32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_best_building_candidate(
+    slot: &str,
+    exclude_pool: Option<&str>,
+    table: &[PoolRotationEntry],
+    kb: &ModelExpertiseKbDto,
+    pool_counts: &BTreeMap<String, usize>,
+    require_proof: bool,
+    now: DateTime<Utc>,
+) -> Option<SelectedRotationCandidate> {
+    let role = normalize_proof_role(slot);
+    let min_score: u8 = match role.as_str() {
+        "project_manager" | "system_ops" => 85,
+        _ => 80,
+    };
+    let mut best: Option<SelectedRotationCandidate> = None;
+    for entry in table {
+        if !entry.configured || entry.health.avoid_new_work() {
+            continue;
+        }
+        if exclude_pool.is_some_and(|ex| ex.eq_ignore_ascii_case(entry.pool)) {
+            continue;
+        }
+        let Some(model_spec) = canonical_building_model_for_pool(entry.pool, slot) else {
+            continue;
+        };
+        if enforce_intelligence_floor(kb, slot, &format!("building:{slot}"), model_spec, false)
+            .is_err()
+        {
+            continue;
+        }
+        let valid_proof = kb.find_valid_proof(model_spec, &role, min_score, now);
+        if require_proof && valid_proof.is_none() {
+            continue;
+        }
+        let mut eff_score = entry.rotation_score;
+        if valid_proof.is_some() {
+            eff_score += 500;
+        }
+        if has_recent_prod_reliability_failure(kb, model_spec, &role, now) {
+            eff_score -= 550;
+        }
+        let assigned = pool_counts.get(entry.pool).copied().unwrap_or(0) as i32;
+        eff_score -= assigned * 110;
+
+        let cand = SelectedRotationCandidate {
+            pool: entry.pool,
+            harness: None,
+            model_spec: model_spec.to_string(),
+            model_for_target: model_spec.to_string(),
+            proof_id: valid_proof.map(|p| p.id.clone()),
+            proof_summary: valid_proof.map(|p| p.evidence_summary.clone()),
+            effective_score: eff_score,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|b| cand.effective_score > b.effective_score)
+        {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_best_builder_candidate(
+    project_id: &str,
+    exclude_pool: Option<&str>,
+    table: &[PoolRotationEntry],
+    kb: &ModelExpertiseKbDto,
+    pool_counts: &BTreeMap<String, usize>,
+    require_proof: bool,
+    now: DateTime<Utc>,
+) -> Option<SelectedRotationCandidate> {
+    let mut best: Option<SelectedRotationCandidate> = None;
+    for entry in table {
+        if !entry.configured || entry.health.avoid_new_work() {
+            continue;
+        }
+        if exclude_pool.is_some_and(|ex| ex.eq_ignore_ascii_case(entry.pool)) {
+            continue;
+        }
+        let Some((harness, model)) = canonical_builder_for_pool(entry.pool) else {
+            continue;
+        };
+        let combined = format!("{harness}/{model}");
+        if enforce_intelligence_floor(
+            kb,
+            "project_builder",
+            &format!("project_builder:{project_id}"),
+            &combined,
+            false,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let valid_proof = kb.find_valid_proof(&combined, "project_builder", 85, now);
+        if require_proof && valid_proof.is_none() {
+            continue;
+        }
+        let mut eff_score = entry.rotation_score;
+        if valid_proof.is_some() {
+            eff_score += 500;
+        }
+        if has_recent_prod_reliability_failure(kb, &combined, "project_builder", now) {
+            eff_score -= 550;
+        }
+        let assigned = pool_counts.get(entry.pool).copied().unwrap_or(0) as i32;
+        eff_score -= assigned * 150;
+
+        let cand = SelectedRotationCandidate {
+            pool: entry.pool,
+            harness: Some(harness),
+            model_spec: combined,
+            model_for_target: model.to_string(),
+            proof_id: valid_proof.map(|p| p.id.clone()),
+            proof_summary: valid_proof.map(|p| p.evidence_summary.clone()),
+            effective_score: eff_score,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|b| cand.effective_score > b.effective_score)
+        {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_best_agent_profile_candidate(
+    profile_id: &str,
+    agent_kind: anvil_projects::AgentKind,
+    exclude_pool: Option<&str>,
+    table: &[PoolRotationEntry],
+    kb: &ModelExpertiseKbDto,
+    pool_counts: &BTreeMap<String, usize>,
+    now: DateTime<Utc>,
+) -> Option<SelectedRotationCandidate> {
+    let slot_key = match agent_kind {
+        anvil_projects::AgentKind::HumanTrier => SLOT_HUMAN_TRIER,
+        _ => "quota_strategist",
+    };
+    let proof_role = match agent_kind {
+        anvil_projects::AgentKind::HumanTrier => SLOT_HUMAN_TRIER,
+        _ => "agent_profile",
+    };
+    let mut best: Option<SelectedRotationCandidate> = None;
+    for entry in table {
+        if !entry.configured || entry.health.avoid_new_work() {
+            continue;
+        }
+        if exclude_pool.is_some_and(|ex| ex.eq_ignore_ascii_case(entry.pool)) {
+            continue;
+        }
+        let Some((harness, model)) = canonical_agent_profile_for_pool(entry.pool) else {
+            continue;
+        };
+        let combined = format!("{harness}/{model}");
+        if enforce_intelligence_floor(
+            kb,
+            slot_key,
+            &format!("agent_profile:{profile_id}"),
+            &combined,
+            false,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let valid_proof = kb
+            .find_valid_proof(&combined, proof_role, 80, now)
+            .or_else(|| kb.find_valid_proof(&combined, "project_builder", 85, now));
+        let mut eff_score = entry.rotation_score;
+        if valid_proof.is_some() {
+            eff_score += 400;
+        }
+        let assigned = pool_counts.get(entry.pool).copied().unwrap_or(0) as i32;
+        eff_score -= assigned * 200;
+
+        let cand = SelectedRotationCandidate {
+            pool: entry.pool,
+            harness: Some(harness),
+            model_spec: combined,
+            model_for_target: model.to_string(),
+            proof_id: valid_proof.map(|p| p.id.clone()),
+            proof_summary: valid_proof.map(|p| p.evidence_summary.clone()),
+            effective_score: eff_score,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|b| cand.effective_score > b.effective_score)
+        {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+fn slot_rotated_recently(
+    kb: &ModelExpertiseKbDto,
+    target_kind: &str,
+    target_id: &str,
+    cooldown_mins: i64,
+    now: DateTime<Utc>,
+) -> bool {
+    kb.recent_changes.iter().any(|c| {
+        c.target_kind == target_kind
+            && c.target_id.eq_ignore_ascii_case(target_id)
+            && now.signed_duration_since(c.changed_at) < ChronoDuration::minutes(cooldown_mins)
+    })
+}
+
+#[derive(Debug, Clone)]
+struct FleetRotationReport {
+    pool_summary: Vec<Value>,
+    actions_taken: Vec<String>,
+    needs_attention: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1664,7 +2315,66 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             .collect();
 
                         let providers = detect_available_building_providers();
+                        let quotas = rt.inspect_subscription_quotas(false).await;
+                        let analytics = rt.daily_usage_analytics(3, Some(&quotas)).await;
+                        let cfg = rt.goal_director_config();
+                        let exhausted_latches = list_exhausted_provider_pools();
+                        let table = build_pool_rotation_table(
+                            &quotas,
+                            &analytics,
+                            &cfg,
+                            &providers,
+                            &exhausted_latches,
+                        );
+                        let mut b_counts: BTreeMap<String, usize> = BTreeMap::new();
+                        for slot in CANONICAL_BUILDING_SLOTS {
+                            if let Some(eff) = rt.effective_building_model_name(slot)
+                                && let Some(p) = pool_for_model_spec(&eff)
+                            {
+                                *b_counts.entry(p.to_string()).or_default() += 1;
+                            }
+                        }
+                        for (slot, m) in &overrides {
+                            if !CANONICAL_BUILDING_SLOTS.contains(&slot.as_str())
+                                && let Some(p) = pool_for_model_spec(m)
+                            {
+                                *b_counts.entry(p.to_string()).or_default() += 1;
+                            }
+                        }
+                        let mut p_counts: BTreeMap<String, usize> = BTreeMap::new();
+                        for p in &projects {
+                            if let Some(pool) = pool_for_harness_and_model(
+                                &p.preferred_harness,
+                                (!p.preferred_model.trim().is_empty())
+                                    .then_some(p.preferred_model.as_str()),
+                            ) {
+                                *p_counts.entry(pool.to_string()).or_default() += 1;
+                            }
+                        }
+                        let mut a_counts: BTreeMap<String, usize> = BTreeMap::new();
+                        for a in &profiles {
+                            if !a.enabled {
+                                continue;
+                            }
+                            if let Some(h) = a.harness
+                                && let Some(pool) =
+                                    pool_for_harness_and_model(h.as_str(), a.model.as_deref())
+                            {
+                                *a_counts.entry(pool.to_string()).or_default() += 1;
+                            }
+                        }
+                        let pool_rotation_status: Vec<Value> = table
+                            .iter()
+                            .map(|e| {
+                                e.to_json(
+                                    b_counts.get(e.pool).copied().unwrap_or(0),
+                                    p_counts.get(e.pool).copied().unwrap_or(0),
+                                    a_counts.get(e.pool).copied().unwrap_or(0),
+                                )
+                            })
+                            .collect();
                         let payload = json!({
+                            "pool_rotation_status": pool_rotation_status,
                             "buildings": buildings,
                             "project_builders": project_builders,
                             "agent_profiles": agent_profiles,
@@ -1764,6 +2474,15 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         let entropy_posture = str_arg("entropy_posture")
                             .as_deref()
                             .and_then(QuotaEntropyPosture::parse_loose);
+
+                        if let Some(rec) = get_provider_quota_exhausted(&provider)
+                            && rec.severity == ExhaustionSeverity::HardQuota
+                        {
+                            return Ok(ToolOutput::error(format!(
+                                "POOL EXHAUSTED BLOCKED: Cannot stage quota dispatch onto `{provider}` because it is currently hard-exhausted (HTTP 429 observed: {}). Target a healthy/expiring pool instead (`google-ai-ultra`, `anthropic-claude`, `antigravity-3p`, or `openai-codex`).",
+                                rec.reason
+                            )));
+                        }
 
                         match rt
                             .stage_quota_dispatch(
@@ -2572,6 +3291,17 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         let kb = rt.model_expertise_kb();
                         let mut authorized_proof: Option<(String, String)> = None;
                         if let Some(m) = model {
+                            let quotas = rt.inspect_subscription_quotas(false).await;
+                            let exhausted_latches = list_exhausted_provider_pools();
+                            if let Err(pool_err) = enforce_pool_health_gate(
+                                &format!("building:{slot}"),
+                                m,
+                                &quotas,
+                                &exhausted_latches,
+                                operator_approved,
+                            ) {
+                                return Ok(ToolOutput::error(pool_err));
+                            }
                             if let Err(guard_err) = enforce_intelligence_floor(
                                 &kb,
                                 &slot,
@@ -2705,6 +3435,17 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
 
                         let kb = rt.model_expertise_kb();
                         let combined_spec = format!("{harness}/{model}");
+                        let quotas = rt.inspect_subscription_quotas(false).await;
+                        let exhausted_latches = list_exhausted_provider_pools();
+                        if let Err(pool_err) = enforce_pool_health_gate(
+                            &format!("project_builder:{project_id}"),
+                            &combined_spec,
+                            &quotas,
+                            &exhausted_latches,
+                            operator_approved,
+                        ) {
+                            return Ok(ToolOutput::error(pool_err));
+                        }
                         if let Err(guard_err) = enforce_intelligence_floor(
                             &kb,
                             "project_builder",
@@ -2869,6 +3610,21 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         let mut authorized_proof: Option<(String, String)> = None;
                         if let Some(ref m) = profile.model {
                             let kb = rt.model_expertise_kb();
+                            let model_for_proof = match profile.harness {
+                                Some(h) if !m.contains('/') => format!("{}/{m}", h.as_str()),
+                                _ => m.clone(),
+                            };
+                            let quotas = rt.inspect_subscription_quotas(false).await;
+                            let exhausted_latches = list_exhausted_provider_pools();
+                            if let Err(pool_err) = enforce_pool_health_gate(
+                                &format!("agent_profile:{}", profile.id),
+                                &model_for_proof,
+                                &quotas,
+                                &exhausted_latches,
+                                operator_approved,
+                            ) {
+                                return Ok(ToolOutput::error(pool_err));
+                            }
                             let slot_key = match profile.agent_kind {
                                 anvil_projects::AgentKind::HumanTrier => SLOT_HUMAN_TRIER,
                                 _ => "quota_strategist",
@@ -2885,10 +3641,6 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             let proof_role = match profile.agent_kind {
                                 anvil_projects::AgentKind::HumanTrier => SLOT_HUMAN_TRIER,
                                 _ => "agent_profile",
-                            };
-                            let model_for_proof = match profile.harness {
-                                Some(h) if !m.contains('/') => format!("{}/{m}", h.as_str()),
-                                _ => m.clone(),
                             };
                             match enforce_proof_gate(
                                 &kb,
@@ -3143,7 +3895,525 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
         })
     }
 
-    /// Execute a compact, high-signal autonomous quota-pacing & over-burn conservation sweep.
+    /// Deterministic pre-flight fleet quota rotation reconciler executed BEFORE every sweep (and
+    /// in `rescue_only` mode before interactive chat turns):
+    ///
+    /// 1. **Immediate Evacuation (ALWAYS):** Evacuates `quota_strategist`, all other control-plane
+    ///    buildings, idle coding builders, and Agent Hall profiles off any `exhausted` (429 / 0%),
+    ///    `burst_limited` (low 5h guard), or `conserve` pool onto the highest-ranked healthy pool
+    ///    while strictly preserving every slot's intelligence floor and preferring proved models.
+    /// 2. **Proactive Multi-Pool Surplus Rebalancing (when `!rescue_only`):** When a healthy
+    ///    `hot_sprint` (`maximum`/`heavy`) pool has zero buildings or zero coding builders drawing
+    ///    from it, gradually rebalances up to 2 proved idle builders + 2 proved buildings onto it
+    ///    (respecting a 120-minute anti-thrash cooldown and never interrupting active work or
+    ///    draining a `final_sprint` pool below 2 builders).
+    async fn reconcile_fleet_quota_rotation(&self, rescue_only: bool) -> FleetRotationReport {
+        let now = Utc::now();
+        let cfg = self.runtime.goal_director_config();
+        let quotas = self.runtime.inspect_subscription_quotas(false).await;
+        let analytics = self.runtime.daily_usage_analytics(3, Some(&quotas)).await;
+        let providers = detect_available_building_providers();
+        let exhausted_latches = list_exhausted_provider_pools();
+        let table = build_pool_rotation_table(
+            &quotas,
+            &analytics,
+            &cfg,
+            &providers,
+            &exhausted_latches,
+        );
+        let pool_health_map: BTreeMap<&'static str, &PoolRotationEntry> =
+            table.iter().map(|e| (e.pool, e)).collect();
+
+        let mut kb = self.runtime.model_expertise_kb();
+        let mut actions_taken: Vec<String> = Vec::new();
+
+        // Build ordered building list with `quota_strategist` FIRST so this agent always rescues
+        // itself before `run_prompt()` invokes its model!
+        let overrides = self.runtime.building_models_snapshot();
+        let mut building_slots: Vec<String> = Vec::new();
+        building_slots.push(SLOT_QUOTA_STRATEGIST.to_string());
+        for &slot in CANONICAL_BUILDING_SLOTS {
+            if slot != SLOT_QUOTA_STRATEGIST {
+                building_slots.push(slot.to_string());
+            }
+        }
+        for slot in overrides.keys() {
+            if !building_slots.iter().any(|s| s == slot) {
+                building_slots.push(slot.clone());
+            }
+        }
+
+        let mut building_pool_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut building_effective: Vec<(String, String, Option<&'static str>)> = Vec::new();
+        for slot in &building_slots {
+            let eff = self
+                .runtime
+                .effective_building_model_name(slot)
+                .unwrap_or_default();
+            let pool = pool_for_model_spec(&eff);
+            if let Some(p) = pool {
+                *building_pool_counts.entry(p.to_string()).or_default() += 1;
+            }
+            building_effective.push((slot.clone(), eff, pool));
+        }
+
+        // Phase 1a: Evacuate control-plane buildings off Exhausted / BurstLimited / Conserve pools.
+        for (slot, prev_model, cur_pool_opt) in &mut building_effective {
+            let Some(cur_pool) = *cur_pool_opt else {
+                continue;
+            };
+            let Some(cur_entry) = pool_health_map.get(cur_pool) else {
+                continue;
+            };
+            if !cur_entry.health.must_evacuate() {
+                continue;
+            }
+            if let Some(cand) = select_best_building_candidate(
+                slot,
+                Some(cur_pool),
+                &table,
+                &kb,
+                &building_pool_counts,
+                false,
+                now,
+            ) && self
+                .runtime
+                .set_building_model(slot, Some(&cand.model_spec))
+                .is_ok()
+            {
+                if let Some(cnt) = building_pool_counts.get_mut(cur_pool) {
+                    *cnt = cnt.saturating_sub(1);
+                }
+                *building_pool_counts.entry(cand.pool.to_string()).or_default() += 1;
+                let rationale = format!(
+                    "Auto-evacuated building `{slot}` off {} pool `{cur_pool}` ({}) onto healthy `{}` ({})",
+                    cur_entry.health.as_str(),
+                    cur_entry.note.as_deref().unwrap_or("depleted/conserving"),
+                    cand.pool,
+                    cand.model_spec
+                );
+                let rec = ModelExpertiseChangeRecordDto {
+                    id: format!("mc-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                    target_kind: "building".to_string(),
+                    target_id: slot.clone(),
+                    previous_model: (!prev_model.is_empty()).then(|| prev_model.clone()),
+                    new_model: cand.model_spec.clone(),
+                    previous_harness: None,
+                    new_harness: None,
+                    rationale: rationale.clone(),
+                    operator_approved: false,
+                    proof_id: cand
+                        .proof_id
+                        .clone()
+                        .or_else(|| Some(format!("auto_rescue:{cur_pool}"))),
+                    proof_summary: cand
+                        .proof_summary
+                        .clone()
+                        .or_else(|| cur_entry.note.clone()),
+                    changed_at: now,
+                };
+                self.runtime.record_model_expertise_change(rec.clone());
+                kb.recent_changes.insert(0, rec);
+                *prev_model = cand.model_spec.clone();
+                *cur_pool_opt = Some(cand.pool);
+                actions_taken.push(rationale);
+            }
+        }
+
+        // Phase 1b: Evacuate enabled Agent Hall profiles off Exhausted / BurstLimited / Conserve pools.
+        let profiles = self
+            .runtime
+            .registry()
+            .list_all_agent_profiles()
+            .await
+            .unwrap_or_default();
+        let mut agent_pool_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for a in &profiles {
+            if !a.enabled {
+                continue;
+            }
+            if let Some(h) = a.harness
+                && let Some(pool) = pool_for_harness_and_model(h.as_str(), a.model.as_deref())
+            {
+                *agent_pool_counts.entry(pool.to_string()).or_default() += 1;
+            }
+        }
+        for mut prof in profiles {
+            if !prof.enabled {
+                continue;
+            }
+            let Some(h) = prof.harness else {
+                continue;
+            };
+            let Some(cur_pool) = pool_for_harness_and_model(h.as_str(), prof.model.as_deref())
+            else {
+                continue;
+            };
+            let Some(cur_entry) = pool_health_map.get(cur_pool) else {
+                continue;
+            };
+            if !cur_entry.health.must_evacuate() {
+                continue;
+            }
+            if let Some(cand) = select_best_agent_profile_candidate(
+                &prof.id,
+                prof.agent_kind,
+                Some(cur_pool),
+                &table,
+                &kb,
+                &agent_pool_counts,
+                now,
+            ) && let Some(new_harness_str) = cand.harness
+                && let Some(new_harness) = HarnessKind::parse_loose(new_harness_str)
+            {
+                let prev_harness = Some(h.as_str().to_string());
+                let prev_model = prof.model.clone();
+                prof.harness = Some(new_harness);
+                prof.model = Some(cand.model_for_target.clone());
+                prof.updated_at = now;
+                if let Ok(saved) = self.runtime.registry().upsert_agent_profile(prof).await {
+                    if let Some(cnt) = agent_pool_counts.get_mut(cur_pool) {
+                        *cnt = cnt.saturating_sub(1);
+                    }
+                    *agent_pool_counts.entry(cand.pool.to_string()).or_default() += 1;
+                    let rationale = format!(
+                        "Auto-evacuated Agent Hall profile `{}` off {} pool `{cur_pool}` onto `{}` ({}/{})",
+                        saved.id,
+                        cur_entry.health.as_str(),
+                        cand.pool,
+                        new_harness_str,
+                        cand.model_for_target
+                    );
+                    let rec = ModelExpertiseChangeRecordDto {
+                        id: format!("mc-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                        target_kind: "agent_profile".to_string(),
+                        target_id: saved.id.clone(),
+                        previous_model: prev_model,
+                        new_model: cand.model_for_target.clone(),
+                        previous_harness: prev_harness,
+                        new_harness: Some(new_harness_str.to_string()),
+                        rationale: rationale.clone(),
+                        operator_approved: false,
+                        proof_id: cand
+                            .proof_id
+                            .clone()
+                            .or_else(|| Some(format!("auto_rescue:{cur_pool}"))),
+                        proof_summary: cand
+                            .proof_summary
+                            .clone()
+                            .or_else(|| cur_entry.note.clone()),
+                        changed_at: now,
+                    };
+                    self.runtime.record_model_expertise_change(rec.clone());
+                    kb.recent_changes.insert(0, rec);
+                    actions_taken.push(rationale);
+                }
+            }
+        }
+
+        // Phase 1c: Evacuate idle project coding builders off Exhausted / BurstLimited / Conserve pools.
+        let projects = self.runtime.list_project_overviews().await.unwrap_or_default();
+        let mut builder_pool_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for p in &projects {
+            if let Some(pool) = pool_for_harness_and_model(
+                &p.preferred_harness,
+                (!p.preferred_model.trim().is_empty()).then_some(p.preferred_model.as_str()),
+            ) {
+                *builder_pool_counts.entry(pool.to_string()).or_default() += 1;
+            }
+        }
+        let mut evacuated_projects: Vec<String> = Vec::new();
+        for p in &projects {
+            if p.active_work_title.is_some() {
+                continue;
+            }
+            let Some(cur_pool) = pool_for_harness_and_model(
+                &p.preferred_harness,
+                (!p.preferred_model.trim().is_empty()).then_some(p.preferred_model.as_str()),
+            ) else {
+                continue;
+            };
+            let Some(cur_entry) = pool_health_map.get(cur_pool) else {
+                continue;
+            };
+            if !cur_entry.health.must_evacuate() {
+                continue;
+            }
+            if let Some(cand) = select_best_builder_candidate(
+                &p.project_id,
+                Some(cur_pool),
+                &table,
+                &kb,
+                &builder_pool_counts,
+                false,
+                now,
+            ) && let Some(new_harness) = cand.harness
+                && let Ok((overview, prev_harness, prev_model)) = self
+                    .runtime
+                    .set_project_builder_harness_direct(
+                        &p.project_id,
+                        new_harness,
+                        Some(&cand.model_for_target),
+                    )
+                    .await
+            {
+                if let Some(cnt) = builder_pool_counts.get_mut(cur_pool) {
+                    *cnt = cnt.saturating_sub(1);
+                }
+                *builder_pool_counts.entry(cand.pool.to_string()).or_default() += 1;
+                evacuated_projects.push(p.project_id.clone());
+                let rationale = format!(
+                    "Auto-evacuated project builder `{}` off {} pool `{cur_pool}` onto `{}` ({}/{})",
+                    overview.project_id,
+                    cur_entry.health.as_str(),
+                    cand.pool,
+                    new_harness,
+                    cand.model_for_target
+                );
+                let rec = ModelExpertiseChangeRecordDto {
+                    id: format!("mc-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                    target_kind: "project_builder".to_string(),
+                    target_id: overview.project_id.clone(),
+                    previous_model: prev_model,
+                    new_model: cand.model_for_target.clone(),
+                    previous_harness: (!prev_harness.is_empty()).then_some(prev_harness),
+                    new_harness: Some(overview.preferred_harness.clone()),
+                    rationale: rationale.clone(),
+                    operator_approved: false,
+                    proof_id: cand
+                        .proof_id
+                        .clone()
+                        .or_else(|| Some(format!("auto_rescue:{cur_pool}"))),
+                    proof_summary: cand
+                        .proof_summary
+                        .clone()
+                        .or_else(|| cur_entry.note.clone()),
+                    changed_at: now,
+                };
+                self.runtime.record_model_expertise_change(rec.clone());
+                kb.recent_changes.insert(0, rec);
+                actions_taken.push(rationale);
+            }
+        }
+
+        // Phase 2 (Autonomous sweeps only): Proactive multi-pool surplus rebalancing!
+        // When a healthy `HotSprint` (`maximum`/`heavy`) pool with abundant headroom (>25% left)
+        // has ZERO coding builders OR ZERO buildings assigned, gradually move up to 2 proved idle
+        // slots onto it (strictly requiring a fresh passing proof + 120m anti-thrash cooldown!).
+        if !rescue_only {
+            let unserved_hot_builder_pools: Vec<&PoolRotationEntry> = table
+                .iter()
+                .filter(|e| {
+                    e.configured
+                        && e.health == PoolRotationHealth::HotSprint
+                        && matches!(e.intensity.as_str(), "maximum" | "heavy")
+                        && e.remaining_percent.unwrap_or(0.0) > 25.0
+                        && builder_pool_counts.get(e.pool).copied().unwrap_or(0) == 0
+                })
+                .collect();
+
+            if !unserved_hot_builder_pools.is_empty() {
+                let mut rebalanced_builders = 0usize;
+                for p in &projects {
+                    if rebalanced_builders >= 2 {
+                        break;
+                    }
+                    if p.active_work_title.is_some()
+                        || p.queued_count > 0
+                        || p.builder_paused
+                        || evacuated_projects.contains(&p.project_id)
+                        || slot_rotated_recently(&kb, "project_builder", &p.project_id, 120, now)
+                    {
+                        continue;
+                    }
+                    let Some(cur_pool) = pool_for_harness_and_model(
+                        &p.preferred_harness,
+                        (!p.preferred_model.trim().is_empty())
+                            .then_some(p.preferred_model.as_str()),
+                    ) else {
+                        continue;
+                    };
+                    let cur_count = builder_pool_counts.get(cur_pool).copied().unwrap_or(0);
+                    let cur_is_final_sprint = pool_health_map
+                        .get(cur_pool)
+                        .is_some_and(|e| e.is_final_sprint());
+                    let is_unlimited =
+                        cfg.profile_for_project(&p.project_id).absorption == ProjectQuotaAbsorption::Unlimited;
+                    // Keep `unlimited` flagship projects (e.g. `world-economy`) on a `final_sprint`
+                    // pool and never drain any `final_sprint` pool below 2 builders.
+                    if cur_is_final_sprint && (is_unlimited || cur_count <= 2) {
+                        continue;
+                    }
+                    // Pick an unserved `HotSprint` target pool that ALREADY has a fresh passing proof!
+                    let hot_only: Vec<PoolRotationEntry> = unserved_hot_builder_pools
+                        .iter()
+                        .copied()
+                        .cloned()
+                        .collect();
+                    if let Some(cand) = select_best_builder_candidate(
+                        &p.project_id,
+                        Some(cur_pool),
+                        &hot_only,
+                        &kb,
+                        &builder_pool_counts,
+                        true,
+                        now,
+                    ) && let Some(new_harness) = cand.harness
+                        && let Ok((overview, prev_harness, prev_model)) = self
+                            .runtime
+                            .set_project_builder_harness_direct(
+                                &p.project_id,
+                                new_harness,
+                                Some(&cand.model_for_target),
+                            )
+                            .await
+                    {
+                        if let Some(cnt) = builder_pool_counts.get_mut(cur_pool) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                        *builder_pool_counts.entry(cand.pool.to_string()).or_default() += 1;
+                        rebalanced_builders += 1;
+                        let target_meta = pool_health_map.get(cand.pool);
+                        let rationale = format!(
+                            "Proactively rotated idle builder `{}` from `{cur_pool}` onto under-utilized expiring pool `{}` ({}/{}, rem={:.1}%, intensity={})",
+                            overview.project_id,
+                            cand.pool,
+                            new_harness,
+                            cand.model_for_target,
+                            target_meta.and_then(|e| e.remaining_percent).unwrap_or(0.0),
+                            target_meta.map(|e| e.intensity.as_str()).unwrap_or("heavy"),
+                        );
+                        let rec = ModelExpertiseChangeRecordDto {
+                            id: format!("mc-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                            target_kind: "project_builder".to_string(),
+                            target_id: overview.project_id.clone(),
+                            previous_model: prev_model,
+                            new_model: cand.model_for_target.clone(),
+                            previous_harness: (!prev_harness.is_empty()).then_some(prev_harness),
+                            new_harness: Some(overview.preferred_harness.clone()),
+                            rationale: rationale.clone(),
+                            operator_approved: false,
+                            proof_id: cand.proof_id.clone(),
+                            proof_summary: cand.proof_summary.clone(),
+                            changed_at: now,
+                        };
+                        self.runtime.record_model_expertise_change(rec.clone());
+                        kb.recent_changes.insert(0, rec);
+                        actions_taken.push(rationale);
+                    }
+                }
+            }
+
+            // Rebalance up to 2 proved control-plane buildings if a healthy `HotSprint` pool has
+            // zero buildings assigned and another pool is `Calm` or over-concentrated (>=4 slots).
+            let unserved_hot_building_pools: Vec<PoolRotationEntry> = table
+                .iter()
+                .filter(|e| {
+                    e.configured
+                        && e.health == PoolRotationHealth::HotSprint
+                        && matches!(e.intensity.as_str(), "maximum" | "heavy")
+                        && e.remaining_percent.unwrap_or(0.0) > 25.0
+                        && building_pool_counts.get(e.pool).copied().unwrap_or(0) == 0
+                })
+                .cloned()
+                .collect();
+            if !unserved_hot_building_pools.is_empty() {
+                let mut rebalanced_buildings = 0usize;
+                for (slot, prev_model, cur_pool_opt) in &mut building_effective {
+                    if rebalanced_buildings >= 2 {
+                        break;
+                    }
+                    if slot_rotated_recently(&kb, "building", slot, 120, now) {
+                        continue;
+                    }
+                    let Some(cur_pool) = *cur_pool_opt else {
+                        continue;
+                    };
+                    let cur_count = building_pool_counts.get(cur_pool).copied().unwrap_or(0);
+                    let cur_is_calm = pool_health_map
+                        .get(cur_pool)
+                        .is_some_and(|e| e.health == PoolRotationHealth::Calm);
+                    if !cur_is_calm && cur_count < 4 {
+                        continue;
+                    }
+                    if let Some(cand) = select_best_building_candidate(
+                        slot,
+                        Some(cur_pool),
+                        &unserved_hot_building_pools,
+                        &kb,
+                        &building_pool_counts,
+                        true,
+                        now,
+                    ) && self
+                        .runtime
+                        .set_building_model(slot, Some(&cand.model_spec))
+                        .is_ok()
+                    {
+                        if let Some(cnt) = building_pool_counts.get_mut(cur_pool) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                        *building_pool_counts.entry(cand.pool.to_string()).or_default() += 1;
+                        rebalanced_buildings += 1;
+                        let rationale = format!(
+                            "Proactively rotated building `{slot}` from `{cur_pool}` onto under-utilized expiring pool `{}` ({})",
+                            cand.pool, cand.model_spec
+                        );
+                        let rec = ModelExpertiseChangeRecordDto {
+                            id: format!("mc-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                            target_kind: "building".to_string(),
+                            target_id: slot.clone(),
+                            previous_model: (!prev_model.is_empty()).then(|| prev_model.clone()),
+                            new_model: cand.model_spec.clone(),
+                            previous_harness: None,
+                            new_harness: None,
+                            rationale: rationale.clone(),
+                            operator_approved: false,
+                            proof_id: cand.proof_id.clone(),
+                            proof_summary: cand.proof_summary.clone(),
+                            changed_at: now,
+                        };
+                        self.runtime.record_model_expertise_change(rec.clone());
+                        kb.recent_changes.insert(0, rec);
+                        *prev_model = cand.model_spec.clone();
+                        *cur_pool_opt = Some(cand.pool);
+                        actions_taken.push(rationale);
+                    }
+                }
+            }
+        }
+
+        let needs_attention = !actions_taken.is_empty()
+            || table.iter().any(|e| {
+                (e.health.must_evacuate()
+                    && (building_pool_counts.get(e.pool).copied().unwrap_or(0) > 0
+                        || builder_pool_counts.get(e.pool).copied().unwrap_or(0) > 0
+                        || agent_pool_counts.get(e.pool).copied().unwrap_or(0) > 0))
+                    || (e.health == PoolRotationHealth::HotSprint
+                        && matches!(e.intensity.as_str(), "maximum" | "heavy")
+                        && e.remaining_percent.unwrap_or(0.0) > 25.0
+                        && building_pool_counts.get(e.pool).copied().unwrap_or(0) == 0
+                        && builder_pool_counts.get(e.pool).copied().unwrap_or(0) == 0)
+            });
+
+        let pool_summary: Vec<Value> = table
+            .iter()
+            .map(|e| {
+                e.to_json(
+                    building_pool_counts.get(e.pool).copied().unwrap_or(0),
+                    builder_pool_counts.get(e.pool).copied().unwrap_or(0),
+                    agent_pool_counts.get(e.pool).copied().unwrap_or(0),
+                )
+            })
+            .collect();
+
+        FleetRotationReport {
+            pool_summary,
+            actions_taken,
+            needs_attention,
+        }
+    }
+
+    /// Execute a compact, high-signal autonomous quota-pacing & multi-pool fleet rotation sweep.
     pub async fn run_autonomous_sweep(
         &self,
         call_id: String,
@@ -3151,6 +4421,11 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
         force: bool,
         events: Option<&broadcast::Sender<CategorizerEvent>>,
     ) -> CategorizerResult<QuotaStrategistOutput> {
+        // Pre-flight rescue & multi-pool reconciliation BEFORE invoking `run_prompt()` so an
+        // exhausted provider (like HTTP 429 on `pi`) NEVER deadlocks Quota Strategist or strands
+        // buildings/builders/specialists!
+        let rotation_report = self.reconcile_fleet_quota_rotation(false).await;
+
         let overview = self.runtime.goal_director_overview(3).await;
         let eff_concurrency = self
             .runtime
@@ -3185,24 +4460,38 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             })
             .collect();
 
+        let preflight_block = if rotation_report.actions_taken.is_empty() {
+            "None (no stranded slots required emergency evacuation).".to_string()
+        } else {
+            rotation_report
+                .actions_taken
+                .iter()
+                .map(|a| format!("- {a}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
         let prompt = format!(
             "## Autonomous Quota Strategist Sweep\n\
-             Trigger: `{reason}` (force={force}) | idle={} ({}s, active_builders={}) | overburn_conserve_alert={has_conserve_alert}\n\
+             Trigger: `{reason}` (force={force}) | idle={} ({}s, active_builders={}) | overburn_conserve_alert={has_conserve_alert} | fleet_rotation_attention={}\n\
              Policy: enabled={}, mode=`{}`, ramp={:.2}x, cram={}h, floor={:.1}%->{:.1}% @ {}h, daily={:?}, entropy=`{}`, veto={}s, slots={}/{} (in_flight={}), cadence={}s\n\n\
+             ### Fleet Quota Pool Health & Slot Distribution\n{}\n\n\
+             ### Pre-Flight Auto-Rotations Just Applied\n{}\n\n\
              ### Live Pace Insights\n{}\n\n\
              ### Today's Top Model Usage\n{}\n\n\
              ### Project Priority Ranks\n{}\n\n\
              ### Active Global Goals\n{}\n\n\
              ### Recent Dispatches (last 8)\n{}\n\n\
              Actions:\n\
-             1. If `overburn_conserve_alert == true` (any weekly pool has `intensity=\"conserve\"`): call `inspect_fleet_models`, `read_model_expertise_kb`, and `harvest_production_model_proofs` FIRST. Remember **PROVE BEFORE PROMOTE**: NEVER update any building, coding builder, or agent profile without a fresh passing empirical proof for `(model_id, target_role)` (run `prove_model_for_role` first if not yet proved!). Only move slots that are actually still on the conserving pool, keep frontier intelligence on `project_manager`/`system_ops`/`project_builder`, and call `ask_operator_model_decision` with your benchmark proof numbers if an intelligence trade-off needs operator approval!\n\
+             1. **Continuous Multi-Pool Fleet Rotation & Proof Hygiene:** Review `Fleet Quota Pool Health & Slot Distribution` on EVERY sweep! If `fleet_rotation_attention == true`, `overburn_conserve_alert == true`, any pool is `exhausted`/`burst_limited`/`conserve`, OR any healthy expiring `hot_sprint` (`maximum`/`heavy`) pool still has under-utilized slot capacity: call `inspect_fleet_models`, `read_model_expertise_kb`, and `harvest_production_model_proofs`. Remember **PROVE BEFORE PROMOTE**: NEVER assign any unproved model without running `prove_model_for_role` first, NEVER assign onto an `exhausted`/`conserve`/`burst_limited` pool, keep frontier intelligence (`frontier_high`/`frontier_xhigh`) on `project_manager`/`system_ops`/`project_builder`, and record any newly discovered exhaustion/reliability lessons into your KB via `update_model_expertise_kb`.\n\
              2. **Smart Ramp & Burn Config Tuning:** If live telemetry proves the ramp is too hot/spiky (repeated `throttle`/5h-guard pressure or over-burn velocity) OR chronically lagging behind target landing, you may autonomously adjust `ramp_speed_multiplier`, `cram_window_hours`, reserve floors, `entropy_ceiling`, or `max_concurrent_goal_runs` via `update_quota_strategy` within Tier-1 bounded steps (passing concrete `evidence` + `rationale`) WITHOUT blocking on confirmation. Only call `ask_operator_model_decision` for Tier-2 structural changes (pausing autopilot, changing `pacing_mode`, going outside Tier-1 bands, or downgrading an `unlimited` project).\n\
-             3. For expiring weekly pools (`intensity` in `maximum`/`heavy`/`moderate`): call `inspect_projects_and_agents` and fill open parallel slots ({} open of {}) across distinct eligible tracks (`specialist_run`, `qa_pass`, `pm_review_brief`) — escalating to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-5-high`) on `maximum`/`heavy`! Never stage burn work onto `conserve` or `brake` pools.\n\
+             3. **Parallel Multi-Pool Expiring Quota Dispatch:** For ALL healthy expiring weekly pools (`intensity` in `maximum`/`heavy`/`moderate` with healthy 5h guard — e.g. BOTH `google-ai-ultra` AND `anthropic-claude` when both are in `final_sprint`/`cram`): call `inspect_projects_and_agents` and fill open parallel slots ({} open of {}) across distinct eligible tracks (`specialist_run`, `qa_pass`, `pm_review_brief`), escalating to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-5`, `claude-opus-5-5-high`) on `maximum`/`heavy`! Never stage burn work onto `exhausted`, `conserve`, or `brake` pools.\n\
              4. If no dispatch or fleet model move is warranted, call `update_quota_strategy(defer_next_check_secs=..., decision_summary=...)`.\n\
-             5. Finish with a crisp 2-3 sentence summary.",
+             5. Finish with a crisp 2-3 sentence summary (mentioning any pre-flight auto-rotations or dispatches).",
             overview.cluster_idle,
             overview.idle_secs,
             overview.active_builders_count,
+            rotation_report.needs_attention,
             overview.config.enabled,
             overview.config.pacing_mode.as_str(),
             overview.config.ramp_speed_multiplier,
@@ -3217,6 +4506,8 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             eff_concurrency,
             active_in_flight,
             adaptive_cadence,
+            serde_json::to_string(&rotation_report.pool_summary).unwrap_or_else(|_| "[]".into()),
+            preflight_block,
             serde_json::to_string(&compact_pace_insights(&overview.analytics.pace_insights))
                 .unwrap_or_else(|_| "[]".into()),
             serde_json::to_string(&compact_today_model_usage(&overview.analytics.model_daily))
@@ -3253,6 +4544,10 @@ impl<M: Model + Clone + 'static> QuotaStrategistAgent for HarnessQuotaStrategist
         req: QuotaStrategistRequest,
         events: Option<&broadcast::Sender<CategorizerEvent>>,
     ) -> CategorizerResult<QuotaStrategistOutput> {
+        // Always rescue exhausted slots before running interactive chat turns too so Quota
+        // Strategist never deadlocks when the operator talks to it directly!
+        let _ = self.reconcile_fleet_quota_rotation(true).await;
+
         let mut prompt = String::new();
         prompt.push_str("## Live Projects & Cluster Overview\n");
         prompt.push_str(&req.global_context.render_for_prompt());
@@ -3643,5 +4938,374 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn pool_health_gate_blocks_exhausted_pools_and_rotation_evacuates_reliably() {
+        use anvil_protocol::{ProviderPaceInsightDto, QuotaWindowDto, SubscriptionQuotaDto};
+
+        let now = Utc::now();
+        let mut kb = default_model_expertise_kb(now);
+        // Simulate real prod proofs: claude-cli/opus passed PM & System Ops, agy failed PM prod,
+        // and claude/claude-opus-5-5 passed project_builder.
+        kb.record_proof(ModelProofRecordDto {
+            id: "prf-claude-pm".into(),
+            model_id: "claude-cli/opus".into(),
+            target_role: "project_manager".into(),
+            proof_kind: ModelProofKind::ProductionTelemetry,
+            passed: true,
+            score_percent: 94,
+            checks_passed: 30,
+            checks_total: 32,
+            latency_ms: 4200,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            compared_against_model: None,
+            evidence_summary: "94% prod reliability".into(),
+            verified_at: now,
+            expires_at: Some(now + ChronoDuration::days(14)),
+        });
+        kb.record_proof(ModelProofRecordDto {
+            id: "prf-agy-pm-fail".into(),
+            model_id: "agy/gemini-4-neon-xhigh".into(),
+            target_role: "project_manager".into(),
+            proof_kind: ModelProofKind::ProductionTelemetry,
+            passed: false,
+            score_percent: 14,
+            checks_passed: 2,
+            checks_total: 14,
+            latency_ms: 18000,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            compared_against_model: None,
+            evidence_summary: "14% prod reliability".into(),
+            verified_at: now,
+            expires_at: Some(now + ChronoDuration::days(14)),
+        });
+        kb.record_proof(ModelProofRecordDto {
+            id: "prf-claude-builder".into(),
+            model_id: "claude/claude-opus-5-5".into(),
+            target_role: "project_builder".into(),
+            proof_kind: ModelProofKind::ProductionTelemetry,
+            passed: true,
+            score_percent: 100,
+            checks_passed: 12,
+            checks_total: 12,
+            latency_ms: 9000,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            compared_against_model: None,
+            evidence_summary: "100% prod reliability".into(),
+            verified_at: now,
+            expires_at: Some(now + ChronoDuration::days(14)),
+        });
+
+        let quotas = SubscriptionQuotasSnapshot {
+            subscriptions: vec![
+                SubscriptionQuotaDto {
+                    provider: "google-ai-ultra".into(),
+                    display_name: "Antigravity Gemini".into(),
+                    harnesses: vec!["agy".into()],
+                    plan: None,
+                    account: None,
+                    source_node: "ubuntu-wsl".into(),
+                    status: "ok".into(),
+                    windows: vec![
+                        QuotaWindowDto {
+                            id: "gemini-weekly".into(),
+                            label: "Weekly".into(),
+                            window: "weekly".into(),
+                            remaining_percent: 44.0,
+                            used_percent: 56.0,
+                            metered: true,
+                            resets_at: None,
+                            reset_after_secs: Some(6 * 3600),
+                            limit_dollars: None,
+                            used_dollars: None,
+                            remaining_dollars: None,
+                            note: None,
+                        },
+                        QuotaWindowDto {
+                            id: "gemini-5h".into(),
+                            label: "5h".into(),
+                            window: "5h".into(),
+                            remaining_percent: 98.0,
+                            used_percent: 2.0,
+                            metered: true,
+                            resets_at: None,
+                            reset_after_secs: Some(4 * 3600),
+                            limit_dollars: None,
+                            used_dollars: None,
+                            remaining_dollars: None,
+                            note: None,
+                        },
+                    ],
+                    credits_balance: None,
+                    model_availability: BTreeMap::new(),
+                    pool_note: None,
+                    error: None,
+                    fetched_at: now.to_rfc3339(),
+                },
+                SubscriptionQuotaDto {
+                    provider: "anthropic-claude".into(),
+                    display_name: "Claude".into(),
+                    harnesses: vec!["claude".into()],
+                    plan: None,
+                    account: None,
+                    source_node: "ubuntu-wsl".into(),
+                    status: "ok".into(),
+                    windows: vec![
+                        QuotaWindowDto {
+                            id: "seven_day".into(),
+                            label: "7d".into(),
+                            window: "weekly".into(),
+                            remaining_percent: 89.6,
+                            used_percent: 10.4,
+                            metered: true,
+                            resets_at: None,
+                            reset_after_secs: Some(74 * 3600),
+                            limit_dollars: None,
+                            used_dollars: None,
+                            remaining_dollars: None,
+                            note: None,
+                        },
+                        QuotaWindowDto {
+                            id: "five_hour".into(),
+                            label: "5h".into(),
+                            window: "5h".into(),
+                            remaining_percent: 100.0,
+                            used_percent: 0.0,
+                            metered: true,
+                            resets_at: None,
+                            reset_after_secs: None,
+                            limit_dollars: None,
+                            used_dollars: None,
+                            remaining_dollars: None,
+                            note: None,
+                        },
+                    ],
+                    credits_balance: None,
+                    model_availability: BTreeMap::new(),
+                    pool_note: None,
+                    error: None,
+                    fetched_at: now.to_rfc3339(),
+                },
+                SubscriptionQuotaDto {
+                    provider: "openai-codex".into(),
+                    display_name: "Codex".into(),
+                    harnesses: vec!["codex".into()],
+                    plan: None,
+                    account: None,
+                    source_node: "ubuntu-wsl".into(),
+                    status: "ok".into(),
+                    windows: vec![QuotaWindowDto {
+                        id: "primary".into(),
+                        label: "7d".into(),
+                        window: "weekly".into(),
+                        remaining_percent: 34.0,
+                        used_percent: 66.0,
+                        metered: true,
+                        resets_at: None,
+                        reset_after_secs: Some(123 * 3600),
+                        limit_dollars: None,
+                        used_dollars: None,
+                        remaining_dollars: None,
+                        note: None,
+                    }],
+                    credits_balance: None,
+                    model_availability: BTreeMap::new(),
+                    pool_note: None,
+                    error: None,
+                    fetched_at: now.to_rfc3339(),
+                },
+            ],
+            fetched_at: now.to_rfc3339(),
+            cached: false,
+        };
+
+        let latches = vec![ProviderExhaustionRecord {
+            pool: "google-ai-ultra-external".into(),
+            severity: ExhaustionSeverity::HardQuota,
+            reason: "429 You've reached your monthly Google AI Ultra allowance in third-party apps.".into(),
+            observed_at_epoch_secs: now.timestamp().max(0) as u64,
+            cooldown_until_epoch_secs: (now.timestamp().max(0) as u64) + 3600,
+        }];
+
+        // Pool health gate MUST block promoting onto hard-exhausted `pi`, even with historical proofs!
+        assert!(
+            enforce_pool_health_gate(
+                "building:quota_strategist",
+                "pi/google-ai-ultra/gemini-4-neon",
+                &quotas,
+                &latches,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            enforce_pool_health_gate(
+                "building:quota_strategist",
+                "claude-cli/opus",
+                &quotas,
+                &latches,
+                false
+            )
+            .is_ok()
+        );
+
+        let analytics = DailyUsageAnalyticsDto {
+            days: 3,
+            provider_daily: Vec::new(),
+            model_daily: Vec::new(),
+            pace_insights: vec![
+                ProviderPaceInsightDto {
+                    provider: "google-ai-ultra".into(),
+                    display_name: "Antigravity Gemini".into(),
+                    harnesses: vec!["agy".into()],
+                    window_id: "gemini-weekly".into(),
+                    window_label: "Weekly".into(),
+                    window_kind: "weekly".into(),
+                    metered: true,
+                    remaining_percent: 44.0,
+                    used_percent: 56.0,
+                    reset_after_secs: Some(6 * 3600),
+                    resets_at: None,
+                    time_remaining_ratio: Some(0.04),
+                    pacing_mode: QuotaPacingMode::ResetRatioRamp,
+                    effective_reserve_floor_percent: 5.0,
+                    daily_target_percent: None,
+                    today_burn_percent: 12.0,
+                    avg_daily_burn_percent_7d: 8.0,
+                    remaining_to_time_ratio: Some(3.5),
+                    urgency_score: 0.95,
+                    urgency_band: "final_sprint".into(),
+                    recommended_entropy: QuotaEntropyPosture::Liberal,
+                    projected_unspent_at_reset_percent: Some(30.0),
+                    above_reserve_floor: true,
+                    landing_target_percent: Some(5.0),
+                    landing_runway_hours: Some(4.5),
+                    required_burn_per_hour_percent: Some(8.5),
+                    recent_burn_per_hour_percent: Some(0.8),
+                    burn_velocity_ratio: Some(0.1),
+                    projected_remaining_at_landing_percent: Some(40.0),
+                    burst_guard_remaining_percent: Some(98.0),
+                    recommended_intensity: "maximum".into(),
+                },
+                ProviderPaceInsightDto {
+                    provider: "anthropic-claude".into(),
+                    display_name: "Claude".into(),
+                    harnesses: vec!["claude".into()],
+                    window_id: "seven_day".into(),
+                    window_label: "7d".into(),
+                    window_kind: "weekly".into(),
+                    metered: true,
+                    remaining_percent: 89.6,
+                    used_percent: 10.4,
+                    reset_after_secs: Some(74 * 3600),
+                    resets_at: None,
+                    time_remaining_ratio: Some(0.44),
+                    pacing_mode: QuotaPacingMode::ResetRatioRamp,
+                    effective_reserve_floor_percent: 20.0,
+                    daily_target_percent: None,
+                    today_burn_percent: 0.0,
+                    avg_daily_burn_percent_7d: 2.0,
+                    remaining_to_time_ratio: Some(2.1),
+                    urgency_score: 0.72,
+                    urgency_band: "cram".into(),
+                    recommended_entropy: QuotaEntropyPosture::Liberal,
+                    projected_unspent_at_reset_percent: Some(80.0),
+                    above_reserve_floor: true,
+                    landing_target_percent: Some(5.0),
+                    landing_runway_hours: Some(72.0),
+                    required_burn_per_hour_percent: Some(1.14),
+                    recent_burn_per_hour_percent: Some(0.0),
+                    burn_velocity_ratio: Some(0.0),
+                    projected_remaining_at_landing_percent: Some(89.6),
+                    burst_guard_remaining_percent: Some(100.0),
+                    recommended_intensity: "heavy".into(),
+                },
+            ],
+            generated_at: now,
+        };
+
+        let providers = vec![
+            AvailableProviderInfo {
+                provider_prefix: "agy/".into(),
+                quota_pool: "google-ai-ultra / antigravity-3p".into(),
+                configured: true,
+                source: "agy".into(),
+                example_models: vec![],
+            },
+            AvailableProviderInfo {
+                provider_prefix: "claude-cli/".into(),
+                quota_pool: "anthropic-claude".into(),
+                configured: true,
+                source: "claude".into(),
+                example_models: vec![],
+            },
+            AvailableProviderInfo {
+                provider_prefix: "codex/".into(),
+                quota_pool: "openai-codex".into(),
+                configured: true,
+                source: "codex".into(),
+                example_models: vec![],
+            },
+            AvailableProviderInfo {
+                provider_prefix: "pi/".into(),
+                quota_pool: "google-ai-ultra-external".into(),
+                configured: true,
+                source: "pi".into(),
+                example_models: vec![],
+            },
+        ];
+
+        let cfg = GoalDirectorConfigDto::default();
+        let table = build_pool_rotation_table(&quotas, &analytics, &cfg, &providers, &latches);
+        let pi_row = table
+            .iter()
+            .find(|e| e.pool == "google-ai-ultra-external")
+            .unwrap();
+        assert_eq!(pi_row.health, PoolRotationHealth::Exhausted);
+        assert!(pi_row.health.must_evacuate());
+
+        let gemini_row = table.iter().find(|e| e.pool == "google-ai-ultra").unwrap();
+        assert_eq!(gemini_row.health, PoolRotationHealth::HotSprint);
+        let claude_row = table.iter().find(|e| e.pool == "anthropic-claude").unwrap();
+        assert_eq!(claude_row.health, PoolRotationHealth::HotSprint);
+
+        // Evacuating `project_manager` off exhausted `pi` MUST pick proved `claude-cli/opus`
+        // (and NOT pick low-reliability 14%-prod `agy/gemini-4-neon-xhigh`!).
+        let pm_cand = select_best_building_candidate(
+            SLOT_PROJECT_MANAGER,
+            Some("google-ai-ultra-external"),
+            &table,
+            &kb,
+            &BTreeMap::new(),
+            false,
+            now,
+        )
+        .expect("must find healthy replacement for project_manager");
+        assert_eq!(pm_cand.pool, "anthropic-claude");
+        assert_eq!(pm_cand.model_spec, "claude-cli/opus");
+
+        // Proactively rebalancing an idle coding builder onto unserved `anthropic-claude` MUST pick
+        // proved `claude/claude-opus-5-5`!
+        let claude_only = vec![claude_row.clone()];
+        let builder_cand = select_best_builder_candidate(
+            "scout",
+            Some("google-ai-ultra"),
+            &claude_only,
+            &kb,
+            &BTreeMap::new(),
+            true,
+            now,
+        )
+        .expect("must find proved claude builder candidate");
+        assert_eq!(builder_cand.pool, "anthropic-claude");
+        assert_eq!(builder_cand.harness, Some("claude"));
+        assert_eq!(builder_cand.model_for_target, "claude-opus-5-5");
     }
 }

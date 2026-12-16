@@ -27,9 +27,13 @@ pub use decisions_router::{
 };
 pub use providers::{
     AgyCliModel, AnthropicHttpModel, AvailableProviderInfo, CachedTokensHook,
-    CachingOpenAiResponsesModel, ClaudeCliModel, GeminiHttpModel, META_CACHED_INPUT_TOKENS,
-    META_PROMPT_CACHE_KEY, PiCliModel, detect_available_building_providers,
-    response_cached_input_tokens, split_model_reasoning_effort,
+    CachingOpenAiResponsesModel, ClaudeCliModel, ExhaustionSeverity, GeminiHttpModel,
+    META_CACHED_INPUT_TOKENS, META_PROMPT_CACHE_KEY, PiCliModel, ProviderExhaustionRecord,
+    classify_quota_exhaustion_error, clear_provider_quota_exhausted,
+    detect_available_building_providers, format_and_record_provider_error,
+    get_provider_quota_exhausted, list_exhausted_provider_pools, pool_for_harness_and_model,
+    pool_for_model_spec, record_provider_quota_exhausted, response_cached_input_tokens,
+    split_model_reasoning_effort,
 };
 
 pub use discovery::{

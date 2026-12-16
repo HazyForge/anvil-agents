@@ -131,7 +131,46 @@ pub async fn probe_local_subscription_quotas(source_node: &str) -> Vec<Subscript
     }
     out.push(codex);
     out.push(claude);
+    let now = Utc::now();
+    for sub in &mut out {
+        if sub.status == "ok"
+            && let Some(rec) = anvil_categorizer::get_provider_quota_exhausted(&sub.provider)
+            && rec.severity == anvil_categorizer::ExhaustionSeverity::HardQuota
+        {
+            apply_observed_exhaustion_to_subscription(sub, &rec, now);
+        }
+    }
     out
+}
+
+/// Overlay a hard-quota 429 observation (e.g. Google AI Ultra external monthly allowance cap) onto
+/// a subscription quota card so telemetry, pacing insights, Studio UI, and dispatch gates accurately
+/// see `0.0% remaining` instead of stale/unmetered `100.0%`.
+pub(crate) fn apply_observed_exhaustion_to_subscription(
+    sub: &mut SubscriptionQuotaDto,
+    rec: &anvil_categorizer::ProviderExhaustionRecord,
+    now: DateTime<Utc>,
+) {
+    let now_secs = now.timestamp().max(0) as u64;
+    let cooldown_mins = (rec.remaining_cooldown_secs_at(now_secs) / 60).max(1);
+    let note_prefix = format!(
+        "EXHAUSTED (HTTP 429 observed; re-probe cooldown ~{cooldown_mins}m): {}",
+        rec.reason
+    );
+    let single_window = sub.windows.len() == 1;
+    for w in &mut sub.windows {
+        if !w.is_short_burst_window() || single_window {
+            w.metered = true;
+            w.remaining_percent = 0.0;
+            w.used_percent = 100.0;
+            w.note = Some(note_prefix.clone());
+        }
+    }
+    for available in sub.model_availability.values_mut() {
+        *available = false;
+    }
+    sub.error = Some(format!("HTTP 429 observed: {}", rec.reason));
+    sub.pool_note = Some(note_prefix);
 }
 
 fn provider_sort_rank(provider: &str) -> u8 {
@@ -182,7 +221,33 @@ pub fn merge_cluster_subscription_quotas(raw: Vec<SubscriptionQuotaDto>) -> Vec<
                     .unwrap_or_default();
                 let replace = match by_account.get(&acct_key) {
                     None => true,
-                    Some(prev) => entry.windows.len() > prev.windows.len(),
+                    Some(prev) => {
+                        let entry_metered = entry.windows.iter().any(|w| w.metered);
+                        let prev_metered = prev.windows.iter().any(|w| w.metered);
+                        let entry_min_rem = entry
+                            .windows
+                            .iter()
+                            .map(|w| w.remaining_percent)
+                            .fold(f64::INFINITY, f64::min);
+                        let prev_min_rem = prev
+                            .windows
+                            .iter()
+                            .map(|w| w.remaining_percent)
+                            .fold(f64::INFINITY, f64::min);
+                        let entry_exhausted =
+                            entry_metered && entry_min_rem <= 0.1 && entry.error.is_some();
+                        let prev_exhausted =
+                            prev_metered && prev_min_rem <= 0.1 && prev.error.is_some();
+                        if entry_exhausted != prev_exhausted {
+                            entry_exhausted
+                        } else if entry_metered != prev_metered {
+                            entry_metered
+                        } else if entry.windows.len() != prev.windows.len() {
+                            entry.windows.len() > prev.windows.len()
+                        } else {
+                            entry_min_rem < prev_min_rem
+                        }
+                    }
                 };
                 if replace {
                     by_account.insert(acct_key, entry);
@@ -2234,6 +2299,35 @@ mod tests {
             build_google_ai_ultra_external_quota(Some(r#"{}"#), None, false, None, "archlinux", now);
         assert_eq!(ext_unconf.provider, "google-ai-ultra-external");
         assert_eq!(ext_unconf.status, "unconfigured");
+
+        // Observed 429 hard-quota exhaustion MUST turn unmetered 100% into metered 0% AND win
+        // cluster merge over a sibling peer still reporting unmetered 100%!
+        let mut ext_exhausted = ext.clone();
+        let rec = anvil_categorizer::ProviderExhaustionRecord {
+            pool: "google-ai-ultra-external".into(),
+            severity: anvil_categorizer::ExhaustionSeverity::HardQuota,
+            reason: "429 You've reached your monthly Google AI Ultra allowance in third-party apps.".into(),
+            observed_at_epoch_secs: now.timestamp().max(0) as u64,
+            cooldown_until_epoch_secs: (now.timestamp().max(0) as u64) + 3600,
+        };
+        apply_observed_exhaustion_to_subscription(&mut ext_exhausted, &rec, now);
+        assert_eq!(ext_exhausted.status, "ok");
+        assert!(ext_exhausted.windows[0].metered);
+        assert_eq!(ext_exhausted.windows[0].remaining_percent, 0.0);
+        assert_eq!(ext_exhausted.windows[0].used_percent, 100.0);
+        assert_eq!(
+            ext_exhausted
+                .model_availability
+                .get("google-ai-ultra/gemini-4-neon"),
+            Some(&false)
+        );
+        let mut peer_unmetered = ext.clone();
+        peer_unmetered.source_node = "archlinux".into();
+        let merged = merge_cluster_subscription_quotas(vec![peer_unmetered, ext_exhausted]);
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].windows[0].metered);
+        assert_eq!(merged[0].windows[0].remaining_percent, 0.0);
+        assert_eq!(merged[0].source_node, "ubuntu-wsl");
 
         let codex_val: Value = serde_json::json!({
             "email": "user@example.com",

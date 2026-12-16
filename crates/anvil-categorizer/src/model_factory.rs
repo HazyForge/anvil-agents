@@ -494,7 +494,7 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
     let route = classify_model_override(Some(model_spec));
     match route {
         ProviderModelRoute::Pi(spec) => {
-            let m = PiCliModel::new(&spec)?;
+            let m = PiCliModel::new(&spec)?.with_bypass_exhaustion_latch();
             Ok((DynamicModel::from_model(m), "google-ai-ultra-external".into()))
         }
         ProviderModelRoute::Agy(spec) => {
@@ -508,11 +508,11 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
             } else {
                 "google-ai-ultra"
             };
-            let m = AgyCliModel::new(&spec)?;
+            let m = AgyCliModel::new(&spec)?.with_bypass_exhaustion_latch();
             Ok((DynamicModel::from_model(m), pool.into()))
         }
         ProviderModelRoute::ClaudeCli(spec) => {
-            let m = ClaudeCliModel::new(&spec)?;
+            let m = ClaudeCliModel::new(&spec)?.with_bypass_exhaustion_latch();
             Ok((DynamicModel::from_model(m), "anthropic-claude".into()))
         }
         ProviderModelRoute::GeminiHttp(spec) => {
@@ -523,7 +523,7 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
                         "GEMINI_API_KEY not configured in ~/.config/anvil-agents/secrets.env or env".into(),
                     )
                 })?;
-            let m = GeminiHttpModel::new(api_key, &spec)?;
+            let m = GeminiHttpModel::new(api_key, &spec)?.with_bypass_exhaustion_latch();
             Ok((DynamicModel::from_model(m), "google-gemini-api".into()))
         }
         ProviderModelRoute::AnthropicHttp(spec) => {
@@ -534,7 +534,7 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
                     )
                 },
             )?;
-            let m = AnthropicHttpModel::new(api_key, &spec)?;
+            let m = AnthropicHttpModel::new(api_key, &spec)?.with_bypass_exhaustion_latch();
             Ok((DynamicModel::from_model(m), "anthropic-api".into()))
         }
         ProviderModelRoute::Codex(model_name) => {
@@ -555,7 +555,8 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
                 model_name,
                 ep,
                 Some("anvil:probe:codex".into()),
-            )?;
+            )?
+            .with_bypass_exhaustion_latch();
             Ok((DynamicModel::from_model(m), "openai-codex".into()))
         }
         ProviderModelRoute::OpenAiApiKey(model_name) => {
@@ -568,7 +569,8 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
                 model_name,
                 ep,
                 Some("anvil:probe:openai".into()),
-            )?;
+            )?
+            .with_bypass_exhaustion_latch();
             Ok((DynamicModel::from_model(m), "openai-api".into()))
         }
         ProviderModelRoute::Local(model_name) => {
@@ -673,14 +675,52 @@ pub fn build_live_openai_model_with_override(
         }
         ProviderModelRoute::SystemOneFallback => {
             // When Decisions API / Jev escalates a multi-intent or ambiguous message, prefer a
-            // fast non-Codex generative tier (`pi` Hydrogen) if available before falling back.
-            if PiCliModel::new("pi/google-ai-ultra/gemini-4-hydrogen").is_ok() {
+            // healthy fast non-Codex generative tier (`pi` Hydrogen if not exhausted, else `agy`
+            // Hydrogen, else `claude-cli/sonnet`) before falling back to Codex.
+            let pi_exhausted =
+                crate::providers::get_provider_quota_exhausted("google-ai-ultra-external").is_some();
+            if !pi_exhausted && PiCliModel::new("pi/google-ai-ultra/gemini-4-hydrogen").is_ok() {
                 Some(build_pi_cli_tier("pi/google-ai-ultra/gemini-4-hydrogen"))
+            } else if AgyCliModel::new("agy/gemini-4-hydrogen-medium").is_ok() {
+                Some(build_agy_cli_tier("agy/gemini-4-hydrogen-medium"))
+            } else if ClaudeCliModel::new("claude-cli/sonnet").is_ok() {
+                Some(build_claude_cli_tier("claude-cli/sonnet"))
             } else {
                 None
             }
         }
         _ => None,
+    };
+
+    let primary_is_lightweight = match &route {
+        ProviderModelRoute::SystemOneFallback => true,
+        ProviderModelRoute::Pi(s)
+        | ProviderModelRoute::Agy(s)
+        | ProviderModelRoute::ClaudeCli(s)
+        | ProviderModelRoute::GeminiHttp(s)
+        | ProviderModelRoute::AnthropicHttp(s)
+        | ProviderModelRoute::Codex(s)
+        | ProviderModelRoute::OpenAiApiKey(s) => is_lightweight_model_spec(s),
+        ProviderModelRoute::DefaultChain(Some(s)) => is_lightweight_model_spec(s),
+        _ => false,
+    };
+    let primary_pool_label: Option<&'static str> = match &route {
+        ProviderModelRoute::Pi(s)
+        | ProviderModelRoute::Agy(s)
+        | ProviderModelRoute::ClaudeCli(s)
+        | ProviderModelRoute::GeminiHttp(s)
+        | ProviderModelRoute::AnthropicHttp(s) => crate::providers::pool_for_model_spec(s),
+        ProviderModelRoute::SystemOneFallback => primary_external_tier
+            .as_ref()
+            .and_then(|(_, _, m, _)| crate::providers::pool_for_model_spec(m)),
+        ProviderModelRoute::Codex(_) => Some("openai-codex"),
+        ProviderModelRoute::OpenAiApiKey(_) => Some("openai-api"),
+        _ => None,
+    };
+    let cross_provider_fallbacks = if primary_external_tier.is_some() {
+        build_cross_provider_fallback_tiers(primary_pool_label, primary_is_lightweight)
+    } else {
+        Vec::new()
     };
 
     let codex_auth_path = read_setting("CODEX_AUTH_FILE", secrets_path.as_deref())
@@ -747,6 +787,10 @@ pub fn build_live_openai_model_with_override(
     if let Some(ext) = primary_external_tier {
         tiers.push(ext);
     }
+    // Insert healthy cross-provider subscription fallback tiers (`agy` Gemini, `claude-cli`,
+    // `agy` 3P Claude) BEFORE Codex OAuth so an exhausted `pi` or `agy` pool seamlessly fails over
+    // onto abundant non-Codex subscription pools without burning Codex!
+    tiers.extend(cross_provider_fallbacks);
     if prefer_local_override {
         if let Some(t) = local_tier {
             tiers.push(t);
@@ -874,6 +918,87 @@ fn build_claude_cli_tier(spec: &str) -> (FallbackTier, String, String, String) {
         display,
         "~/.claude/.credentials.json".to_string(),
     )
+}
+
+fn is_lightweight_model_spec(spec: &str) -> bool {
+    let lower = spec.trim().to_ascii_lowercase();
+    if lower.contains("xhigh") || lower.contains("opus") || lower.contains("neon") {
+        return false;
+    }
+    lower.contains("hydrogen")
+        || lower.contains("flash")
+        || lower.contains("lite")
+        || lower.contains("luna")
+        || lower.contains("mini")
+        || lower.contains("haiku")
+        || lower.contains("-low")
+        || lower.contains(":low")
+        || lower.ends_with("/sonnet")
+        || lower == "sonnet"
+}
+
+/// Build ordered cross-provider subscription fallback tiers so any exhausted control-plane
+/// provider (`pi`, `agy`, `claude-cli`) fails over smoothly onto healthy signed-in subscription
+/// pools BEFORE falling back to Codex OAuth / API keys.
+fn build_cross_provider_fallback_tiers(
+    exclude_pool: Option<&str>,
+    lightweight: bool,
+) -> Vec<(FallbackTier, String, String, String)> {
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+    let has_agy = crate::providers::resolve_cli_binary("ANVIL_AGY_BIN", "agy").is_some();
+    let has_claude = crate::providers::resolve_cli_binary("ANVIL_CLAUDE_BIN", "claude").is_some()
+        && home
+            .as_ref()
+            .is_some_and(|h| h.join(".claude/.credentials.json").is_file());
+    let has_pi = crate::providers::resolve_cli_binary("ANVIL_PI_BIN", "pi").is_some()
+        && home
+            .as_ref()
+            .is_some_and(|h| h.join(".pi/agent/auth.json").is_file());
+
+    let mut candidates: Vec<(&'static str, bool, (FallbackTier, String, String, String))> =
+        Vec::new();
+
+    if has_agy && exclude_pool != Some("google-ai-ultra") {
+        let model = if lightweight {
+            "agy/gemini-4-hydrogen-medium"
+        } else {
+            "agy/gemini-4-neon-xhigh"
+        };
+        let exhausted = crate::providers::get_provider_quota_exhausted("google-ai-ultra").is_some();
+        candidates.push(("google-ai-ultra", exhausted, build_agy_cli_tier(model)));
+    }
+    if has_claude && exclude_pool != Some("anthropic-claude") {
+        let model = if lightweight {
+            "claude-cli/sonnet"
+        } else {
+            "claude-cli/opus"
+        };
+        let exhausted = crate::providers::get_provider_quota_exhausted("anthropic-claude").is_some();
+        candidates.push(("anthropic-claude", exhausted, build_claude_cli_tier(model)));
+    }
+    if has_agy && exclude_pool != Some("antigravity-3p") {
+        let model = if lightweight {
+            "agy/claude-sonnet-5-5-low"
+        } else {
+            "agy/claude-opus-5-5-high"
+        };
+        let exhausted = crate::providers::get_provider_quota_exhausted("antigravity-3p").is_some();
+        candidates.push(("antigravity-3p", exhausted, build_agy_cli_tier(model)));
+    }
+    if has_pi && exclude_pool != Some("google-ai-ultra-external") {
+        let model = if lightweight {
+            "pi/google-ai-ultra/gemini-4-hydrogen"
+        } else {
+            "pi/google-ai-ultra/gemini-4-neon"
+        };
+        let exhausted =
+            crate::providers::get_provider_quota_exhausted("google-ai-ultra-external").is_some();
+        candidates.push(("google-ai-ultra-external", exhausted, build_pi_cli_tier(model)));
+    }
+
+    // Prefer non-exhausted pools first while preserving intelligence/provider order within each group.
+    candidates.sort_by_key(|(_, exhausted, _)| *exhausted);
+    candidates.into_iter().map(|(_, _, tier)| tier).collect()
 }
 
 fn build_gemini_http_tier(
@@ -1272,5 +1397,18 @@ mod tests {
         );
         reg.set_override(SLOT_CATEGORIZER, Some(""));
         assert_eq!(reg.effective_model_name(SLOT_CATEGORIZER), "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn lightweight_model_classifier_distinguishes_router_from_frontier_models() {
+        assert!(is_lightweight_model_spec("pi/google-ai-ultra/gemini-4-hydrogen"));
+        assert!(is_lightweight_model_spec("agy/gemini-4-hydrogen-medium"));
+        assert!(is_lightweight_model_spec("agy/claude-sonnet-5-5-low"));
+        assert!(is_lightweight_model_spec("claude-cli/sonnet"));
+        assert!(!is_lightweight_model_spec("pi/google-ai-ultra/gemini-4-neon"));
+        assert!(!is_lightweight_model_spec("pi/google-ai-ultra/gemini-4-neon:xhigh"));
+        assert!(!is_lightweight_model_spec("agy/gemini-4-neon-xhigh"));
+        assert!(!is_lightweight_model_spec("agy/claude-opus-5-5-high"));
+        assert!(!is_lightweight_model_spec("claude-cli/opus"));
     }
 }

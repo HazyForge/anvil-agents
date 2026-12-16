@@ -18,9 +18,10 @@
 //! - `anthropic/<model>` -> [`AnthropicHttpModel`] (`ANTHROPIC_API_KEY`, ephemeral prompt caching)
 //! - `local/<model>` / `ollama/<model>` -> local Ollama OpenAI-compatible Chat Completions
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -58,6 +59,411 @@ const DEFAULT_ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messa
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(150);
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const TRANSIENT_RATE_LIMIT_COOLDOWN_SECS: u64 = 120;
+const HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS: u64 = 6 * 3600;
+
+// ============================================================================
+// 0. Shared Persisted Provider Quota Exhaustion Latch & 429 Failover Normalization
+// ============================================================================
+
+/// Severity of an observed provider quota/rate-limit failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExhaustionSeverity {
+    /// Short burst / transient rate limit (429/overload; short 2-minute cooldown).
+    TransientRateLimit,
+    /// Hard weekly or monthly allowance exhaustion (e.g. Google AI Ultra external monthly cap;
+    /// 6-hour cooldown unless cleared early by a successful call or probe).
+    HardQuota,
+}
+
+impl ExhaustionSeverity {
+    pub fn cooldown_secs(self) -> u64 {
+        match self {
+            Self::TransientRateLimit => TRANSIENT_RATE_LIMIT_COOLDOWN_SECS,
+            Self::HardQuota => HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS,
+        }
+    }
+}
+
+/// Persisted observation that a provider quota pool returned a rate-limit or allowance-exhausted error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderExhaustionRecord {
+    pub pool: String,
+    pub severity: ExhaustionSeverity,
+    pub reason: String,
+    pub observed_at_epoch_secs: u64,
+    pub cooldown_until_epoch_secs: u64,
+}
+
+impl ProviderExhaustionRecord {
+    pub fn is_active_at(&self, now_epoch_secs: u64) -> bool {
+        now_epoch_secs < self.cooldown_until_epoch_secs
+    }
+
+    pub fn remaining_cooldown_secs_at(&self, now_epoch_secs: u64) -> u64 {
+        self.cooldown_until_epoch_secs.saturating_sub(now_epoch_secs)
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Classify whether a provider error message indicates quota exhaustion or rate limiting.
+pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeverity> {
+    let lower = message.to_ascii_lowercase();
+    const HARD_QUOTA_PATTERNS: &[&str] = &[
+        "reached your monthly",
+        "monthly allowance",
+        "allowance in third-party",
+        "switch to a gemini api key",
+        "insufficient_quota",
+        "quota exceeded",
+        "quota_exceeded",
+        "usage limit",
+        "out of quota",
+        "exhausted your",
+        "credit balance",
+        "billing hard limit",
+        "monthly limit",
+        "weekly limit",
+        "exceeded your current quota",
+    ];
+    if HARD_QUOTA_PATTERNS.iter().any(|pat| lower.contains(pat)) {
+        return Some(ExhaustionSeverity::HardQuota);
+    }
+    const TRANSIENT_PATTERNS: &[&str] = &[
+        "http 429",
+        "status 429",
+        "code 429",
+        "error: 429",
+        ": 429",
+        " 429 ",
+        "429 too many",
+        "too many requests",
+        "rate limit",
+        "rate_limit",
+        "resource_exhausted",
+        "overloaded_error",
+        "overloaded",
+    ];
+    if lower.starts_with("429 ")
+        || lower == "429"
+        || TRANSIENT_PATTERNS.iter().any(|pat| lower.contains(pat))
+    {
+        return Some(ExhaustionSeverity::TransientRateLimit);
+    }
+    None
+}
+
+/// Map a control-plane or builder model spec to its canonical subscription quota pool name.
+pub fn pool_for_model_spec(raw_spec: &str) -> Option<&'static str> {
+    let lower = raw_spec.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.starts_with("pi/") || lower.starts_with("google-ai-ultra/") {
+        if lower.contains("openai-codex") {
+            return Some("openai-codex");
+        }
+        return Some("google-ai-ultra-external");
+    }
+    if lower.starts_with("agy/") {
+        if lower.contains("claude")
+            || lower.contains("opus")
+            || lower.contains("sonnet")
+            || lower.contains("gpt-")
+        {
+            return Some("antigravity-3p");
+        }
+        return Some("google-ai-ultra");
+    }
+    if lower.starts_with("claude-cli/") || lower.starts_with("claude/") {
+        return Some("anthropic-claude");
+    }
+    if lower.starts_with("codex/") || lower.starts_with("master/") {
+        return Some("openai-codex");
+    }
+    if lower.starts_with("openai/") {
+        return Some("openai-api");
+    }
+    if lower.starts_with("gemini/") || lower.starts_with("decisions/") {
+        return Some("google-gemini-api");
+    }
+    if lower.starts_with("anthropic/") {
+        return Some("anthropic-api");
+    }
+    if lower.starts_with("jev/") {
+        return Some("typesafe-jev");
+    }
+    if lower.starts_with("local/") || lower.starts_with("ollama/") {
+        return Some("local-llm");
+    }
+    if lower.starts_with("gpt-") || lower.starts_with("o1") || lower.starts_with("o3") || lower.starts_with("o4") {
+        return Some("openai-codex");
+    }
+    if lower.starts_with("claude-") || lower == "opus" || lower == "sonnet" || lower == "haiku" {
+        return Some("anthropic-claude");
+    }
+    if lower.starts_with("gemini-") {
+        return Some("google-ai-ultra");
+    }
+    None
+}
+
+/// Map an Agent Hall / project builder `(harness, model)` pair to its canonical quota pool name.
+pub fn pool_for_harness_and_model(harness: &str, model: Option<&str>) -> Option<&'static str> {
+    let h = harness.trim().to_ascii_lowercase();
+    let m_lower = model.unwrap_or("").trim().to_ascii_lowercase();
+    match h.as_str() {
+        "pi" => {
+            if m_lower.contains("openai-codex") {
+                Some("openai-codex")
+            } else {
+                Some("google-ai-ultra-external")
+            }
+        }
+        "agy" => {
+            if m_lower.contains("claude")
+                || m_lower.contains("opus")
+                || m_lower.contains("sonnet")
+                || m_lower.contains("gpt-")
+            {
+                Some("antigravity-3p")
+            } else {
+                Some("google-ai-ultra")
+            }
+        }
+        "claude" | "claude-cli" => Some("anthropic-claude"),
+        "codex" | "master" => Some("openai-codex"),
+        _ => model.and_then(pool_for_model_spec),
+    }
+}
+
+fn default_provider_exhaustion_path() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("ANVIL_PROVIDER_EXHAUSTION_FILE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(data_dir) = std::env::var("ANVIL_DATA_DIR") {
+        let trimmed = data_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("provider-exhaustion.json"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(PathBuf::from)
+        .map(|h| h.join(".local/share/anvil-agentd/provider-exhaustion.json"))
+}
+
+struct ExhaustionStoreState {
+    path: Option<PathBuf>,
+    last_mtime: Option<SystemTime>,
+    records: BTreeMap<String, ProviderExhaustionRecord>,
+}
+
+fn exhaustion_store() -> &'static StdMutex<ExhaustionStoreState> {
+    static STORE: OnceLock<StdMutex<ExhaustionStoreState>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        StdMutex::new(ExhaustionStoreState {
+            path: None,
+            last_mtime: None,
+            records: BTreeMap::new(),
+        })
+    })
+}
+
+fn read_exhaustion_file(path: &Path) -> BTreeMap<String, ProviderExhaustionRecord> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<BTreeMap<String, ProviderExhaustionRecord>>(&raw).unwrap_or_default()
+}
+
+fn write_exhaustion_file(path: &Path, records: &BTreeMap<String, ProviderExhaustionRecord>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec_pretty(records)
+        && std::fs::write(&tmp, bytes).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn sync_exhaustion_state_from_disk(state: &mut ExhaustionStoreState, target_path: Option<PathBuf>) {
+    if state.path != target_path {
+        state.path = target_path.clone();
+        state.last_mtime = None;
+        state.records.clear();
+    }
+    if let Some(ref p) = state.path {
+        let disk_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if disk_mtime != state.last_mtime {
+            state.records = read_exhaustion_file(p);
+            state.last_mtime = disk_mtime;
+        }
+    }
+}
+
+/// Record an observed quota exhaustion or rate limit for `pool` (persisted across restarts).
+pub fn record_provider_quota_exhausted(
+    pool: &str,
+    reason: &str,
+    severity: ExhaustionSeverity,
+) {
+    record_provider_quota_exhausted_at(
+        default_provider_exhaustion_path().as_deref(),
+        pool,
+        reason,
+        severity,
+        now_epoch_secs(),
+    );
+}
+
+pub fn record_provider_quota_exhausted_at(
+    path: Option<&Path>,
+    pool: &str,
+    reason: &str,
+    severity: ExhaustionSeverity,
+    now_secs: u64,
+) {
+    let key = pool.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let clean_reason: String = reason
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(260)
+        .collect();
+    let rec = ProviderExhaustionRecord {
+        pool: key.clone(),
+        severity,
+        reason: clean_reason,
+        observed_at_epoch_secs: now_secs,
+        cooldown_until_epoch_secs: now_secs.saturating_add(severity.cooldown_secs()),
+    };
+    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
+    guard.records.retain(|_, r| r.is_active_at(now_secs));
+    guard.records.insert(key, rec);
+    if let Some(ref p) = guard.path {
+        write_exhaustion_file(p, &guard.records);
+        guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    }
+}
+
+/// Clear any active quota exhaustion latch for `pool` (called automatically when a live request succeeds).
+pub fn clear_provider_quota_exhausted(pool: &str) {
+    clear_provider_quota_exhausted_at(default_provider_exhaustion_path().as_deref(), pool);
+}
+
+pub fn clear_provider_quota_exhausted_at(path: Option<&Path>, pool: &str) {
+    let key = pool.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
+    if guard.records.remove(&key).is_some()
+        && let Some(ref p) = guard.path
+    {
+        write_exhaustion_file(p, &guard.records);
+        guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    }
+}
+
+/// Look up an active (unexpired) exhaustion record for `pool`.
+pub fn get_provider_quota_exhausted(pool: &str) -> Option<ProviderExhaustionRecord> {
+    get_provider_quota_exhausted_at(
+        default_provider_exhaustion_path().as_deref(),
+        pool,
+        now_epoch_secs(),
+    )
+}
+
+pub fn get_provider_quota_exhausted_at(
+    path: Option<&Path>,
+    pool: &str,
+    now_secs: u64,
+) -> Option<ProviderExhaustionRecord> {
+    let key = pool.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
+    guard
+        .records
+        .get(&key)
+        .filter(|r| r.is_active_at(now_secs))
+        .cloned()
+}
+
+/// Return all currently active (unexpired) provider exhaustion records.
+pub fn list_exhausted_provider_pools() -> Vec<ProviderExhaustionRecord> {
+    list_exhausted_provider_pools_at(
+        default_provider_exhaustion_path().as_deref(),
+        now_epoch_secs(),
+    )
+}
+
+pub fn list_exhausted_provider_pools_at(
+    path: Option<&Path>,
+    now_secs: u64,
+) -> Vec<ProviderExhaustionRecord> {
+    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
+    guard
+        .records
+        .values()
+        .filter(|r| r.is_active_at(now_secs))
+        .cloned()
+        .collect()
+}
+
+/// Normalize a provider error so `harness_core::fallback::FallbackModel` ALWAYS triggers failover
+/// on HTTP 429 / quota / allowance errors, and latch the affected quota pool immediately.
+pub fn format_and_record_provider_error(
+    pool: &str,
+    context: &str,
+    detail: &str,
+) -> HarnessError {
+    if let Some(sev) = classify_quota_exhaustion_error(detail) {
+        record_provider_quota_exhausted(pool, detail, sev);
+        return HarnessError::Model(format!("HTTP 429 quota exceeded ({context}): {detail}"));
+    }
+    HarnessError::Model(format!("{context}: {detail}"))
+}
+
+fn check_provider_not_exhausted(
+    pool: &str,
+    respect_latch: bool,
+    context: &str,
+) -> HarnessResult<()> {
+    if !respect_latch {
+        return Ok(());
+    }
+    if let Some(rec) = get_provider_quota_exhausted(pool) {
+        let left_secs = rec.remaining_cooldown_secs_at(now_epoch_secs());
+        return Err(HarnessError::Model(format!(
+            "HTTP 429 quota exceeded (cached {pool} cooldown, {left_secs}s left; {context}): {}",
+            rec.reason
+        )));
+    }
+    Ok(())
+}
 
 /// Read `cached_input_tokens` attached to an assistant [`Message`], returning `0` if absent.
 pub fn response_cached_input_tokens(message: &Message) -> u64 {
@@ -570,11 +976,13 @@ pub struct CachingOpenAiResponsesModel {
     client: Client,
     endpoint: String,
     auth: CachingOpenAiAuth,
+    pool: &'static str,
     display_model: String,
     wire_model: String,
     reasoning_effort: Option<String>,
     default_cache_key: Option<String>,
     stream: bool,
+    respect_exhaustion_latch: bool,
 }
 
 impl CachingOpenAiResponsesModel {
@@ -592,11 +1000,13 @@ impl CachingOpenAiResponsesModel {
             client,
             endpoint: endpoint.unwrap_or_else(|| DEFAULT_CODEX_OAUTH_RESPONSES_URL.to_string()),
             auth: CachingOpenAiAuth::OAuthFile(oauth),
+            pool: "openai-codex",
             display_model,
             wire_model,
             reasoning_effort,
             default_cache_key,
             stream: true,
+            respect_exhaustion_latch: true,
         })
     }
 
@@ -613,12 +1023,20 @@ impl CachingOpenAiResponsesModel {
             client,
             endpoint: endpoint.unwrap_or_else(|| DEFAULT_OPENAI_RESPONSES_URL.to_string()),
             auth: CachingOpenAiAuth::ApiKey(api_key.into()),
+            pool: "openai-api",
             display_model,
             wire_model,
             reasoning_effort,
             default_cache_key,
             stream: false,
+            respect_exhaustion_latch: true,
         })
+    }
+
+    /// Bypass cached exhaustion cooldown (used only by explicit live diagnostic probes).
+    pub fn with_bypass_exhaustion_latch(mut self) -> Self {
+        self.respect_exhaustion_latch = false;
+        self
     }
 
     fn build_request_body(&self, request: &ModelRequest) -> Value {
@@ -797,6 +1215,11 @@ impl Model for CachingOpenAiResponsesModel {
         request: ModelRequest,
         _ctx: &RunContext,
     ) -> HarnessResult<ModelResponse> {
+        check_provider_not_exhausted(
+            self.pool,
+            self.respect_exhaustion_latch,
+            &format!("OpenAI ({})", self.display_model),
+        )?;
         let body = self.build_request_body(&request);
         let (mut status, mut content_type, mut bytes) = self.send_once(&body, false).await?;
 
@@ -809,9 +1232,20 @@ impl Model for CachingOpenAiResponsesModel {
         }
         if !status.is_success() {
             let snippet = sanitize_error_snippet(&bytes);
+            let combined = format!("HTTP {}: {snippet}", status.as_u16());
+            if status == StatusCode::TOO_MANY_REQUESTS
+                || classify_quota_exhaustion_error(&combined).is_some()
+            {
+                let sev = classify_quota_exhaustion_error(&combined)
+                    .unwrap_or(ExhaustionSeverity::TransientRateLimit);
+                record_provider_quota_exhausted(self.pool, &combined, sev);
+                return Err(HarnessError::Model(format!(
+                    "HTTP 429 quota exceeded (OpenAI {}): {combined}",
+                    self.display_model
+                )));
+            }
             return Err(HarnessError::Model(format!(
-                "OpenAI returned HTTP {}: {snippet}",
-                status.as_u16()
+                "OpenAI returned {combined}"
             )));
         }
 
@@ -819,12 +1253,22 @@ impl Model for CachingOpenAiResponsesModel {
             || bytes.starts_with(b"event:")
             || bytes.starts_with(b"data:")
         {
-            parse_openai_sse_completed(&bytes)?
+            match parse_openai_sse_completed(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(format_and_record_provider_error(
+                        self.pool,
+                        &format!("OpenAI stream ({})", self.display_model),
+                        &e.to_string(),
+                    ));
+                }
+            }
         } else {
             serde_json::from_slice(&bytes).map_err(|e| {
                 HarnessError::Model(format!("OpenAI response was not valid JSON: {e}"))
             })?
         };
+        clear_provider_quota_exhausted(self.pool);
 
         let returned_model = parsed
             .get("model")
@@ -1377,7 +1821,9 @@ pub struct PiCliModel {
     display_name: String,
     /// Exact `--model` argument passed to `pi` (e.g. `"google-ai-ultra/gemini-4-neon:xhigh"`).
     pi_model_arg: String,
+    pool: &'static str,
     timeout: Duration,
+    respect_exhaustion_latch: bool,
 }
 
 impl PiCliModel {
@@ -1399,12 +1845,20 @@ impl PiCliModel {
         } else {
             format!("pi/{pi_model_arg}")
         };
+        let pool = pool_for_model_spec(&display_name).unwrap_or("google-ai-ultra-external");
         Ok(Self {
             pi_bin,
             display_name,
             pi_model_arg,
+            pool,
             timeout: DEFAULT_CLI_TIMEOUT,
+            respect_exhaustion_latch: true,
         })
+    }
+
+    pub fn with_bypass_exhaustion_latch(mut self) -> Self {
+        self.respect_exhaustion_latch = false;
+        self
     }
 }
 
@@ -1419,6 +1873,11 @@ impl Model for PiCliModel {
         request: ModelRequest,
         _ctx: &RunContext,
     ) -> HarnessResult<ModelResponse> {
+        check_provider_not_exhausted(
+            self.pool,
+            self.respect_exhaustion_latch,
+            &format!("pi CLI ({})", self.pi_model_arg),
+        )?;
         let sys_prompt = render_cli_system_prompt(&request);
         let user_prompt = render_cli_conversation_prompt(&request, false);
 
@@ -1455,19 +1914,22 @@ impl Model for PiCliModel {
         if !output.status.success() && text.trim().is_empty() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let detail = err_msg.unwrap_or_else(|| stderr.trim().chars().take(260).collect());
-            return Err(HarnessError::Model(format!(
-                "pi CLI ({}) exited with {}: {}",
-                self.pi_model_arg, output.status, detail
-            )));
+            return Err(format_and_record_provider_error(
+                self.pool,
+                &format!("pi CLI ({}) exited with {}", self.pi_model_arg, output.status),
+                &detail,
+            ));
         }
         if let Some(err) = err_msg
             && text.trim().is_empty()
         {
-            return Err(HarnessError::Model(format!(
-                "pi CLI ({}) error: {err}",
-                self.pi_model_arg
-            )));
+            return Err(format_and_record_provider_error(
+                self.pool,
+                &format!("pi CLI ({}) error", self.pi_model_arg),
+                &err,
+            ));
         }
+        clear_provider_quota_exhausted(self.pool);
         Ok(parse_cli_model_response(
             &text,
             &request.tools,
@@ -1583,7 +2045,9 @@ pub struct AgyCliModel {
     agy_bin: PathBuf,
     display_name: String,
     agy_model: String,
+    pool: &'static str,
     timeout: Duration,
+    respect_exhaustion_latch: bool,
 }
 
 impl AgyCliModel {
@@ -1602,12 +2066,21 @@ impl AgyCliModel {
         if agy_model.is_empty() {
             return Err(HarnessError::Config("agy model spec cannot be empty".into()));
         }
+        let display_name = format!("agy/{agy_model}");
+        let pool = pool_for_model_spec(&display_name).unwrap_or("google-ai-ultra");
         Ok(Self {
             agy_bin,
-            display_name: format!("agy/{agy_model}"),
+            display_name,
             agy_model,
+            pool,
             timeout: DEFAULT_CLI_TIMEOUT,
+            respect_exhaustion_latch: true,
         })
+    }
+
+    pub fn with_bypass_exhaustion_latch(mut self) -> Self {
+        self.respect_exhaustion_latch = false;
+        self
     }
 }
 
@@ -1622,6 +2095,11 @@ impl Model for AgyCliModel {
         request: ModelRequest,
         _ctx: &RunContext,
     ) -> HarnessResult<ModelResponse> {
+        check_provider_not_exhausted(
+            self.pool,
+            self.respect_exhaustion_latch,
+            &format!("agy CLI ({})", self.agy_model),
+        )?;
         let prompt = render_cli_conversation_prompt(&request, true);
         let schema_opt: Option<String> = if !request.tools.is_empty() {
             Some(tool_envelope_json_schema().to_string())
@@ -1660,6 +2138,7 @@ impl Model for AgyCliModel {
                 .map_err(|e| HarnessError::Model(format!("failed spawning agy CLI: {e}")))?;
             parse_agy_cli_output(
                 &output,
+                self.pool,
                 &self.agy_model,
                 &self.display_name,
                 &request.tools,
@@ -1686,6 +2165,7 @@ impl Model for AgyCliModel {
                 .map_err(|e| HarnessError::Model(format!("agy CLI wait failed: {e}")))?;
             parse_agy_cli_output(
                 &output,
+                self.pool,
                 &self.agy_model,
                 &self.display_name,
                 &request.tools,
@@ -1697,6 +2177,7 @@ impl Model for AgyCliModel {
 
 fn parse_agy_cli_output(
     output: &std::process::Output,
+    pool: &str,
     agy_model: &str,
     display_name: &str,
     tools: &[ToolSpec],
@@ -1704,17 +2185,24 @@ fn parse_agy_cli_output(
 ) -> HarnessResult<ModelResponse> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let parsed = extract_json_object_from_text(&stdout).ok_or_else(|| {
-        HarnessError::Model(format!(
-            "agy CLI ({agy_model}) returned non-JSON output (status {}): {}",
-            output.status,
-            if !stderr.trim().is_empty() {
+    let parsed = match extract_json_object_from_text(&stdout) {
+        Some(v) => v,
+        None => {
+            let detail = if !stderr.trim().is_empty() {
                 stderr.trim().chars().take(240).collect::<String>()
             } else {
                 stdout.trim().chars().take(240).collect::<String>()
-            }
-        ))
-    })?;
+            };
+            return Err(format_and_record_provider_error(
+                pool,
+                &format!(
+                    "agy CLI ({agy_model}) returned non-JSON output (status {})",
+                    output.status
+                ),
+                &detail,
+            ));
+        }
+    };
     if parsed
         .get("status")
         .and_then(Value::as_str)
@@ -1725,8 +2213,13 @@ fn parse_agy_cli_output(
             .or_else(|| parsed.get("message"))
             .and_then(Value::as_str)
             .unwrap_or("agy CLI failed");
-        return Err(HarnessError::Model(format!("agy CLI ({agy_model}): {err}")));
+        return Err(format_and_record_provider_error(
+            pool,
+            &format!("agy CLI ({agy_model})"),
+            err,
+        ));
     }
+    clear_provider_quota_exhausted(pool);
     let response_text = parsed
         .get("response")
         .and_then(Value::as_str)
@@ -1773,6 +2266,7 @@ pub struct ClaudeCliModel {
     display_name: String,
     claude_model: String,
     timeout: Duration,
+    respect_exhaustion_latch: bool,
 }
 
 impl ClaudeCliModel {
@@ -1796,7 +2290,13 @@ impl ClaudeCliModel {
             display_name: format!("claude-cli/{claude_model}"),
             claude_model,
             timeout: DEFAULT_CLI_TIMEOUT,
+            respect_exhaustion_latch: true,
         })
+    }
+
+    pub fn with_bypass_exhaustion_latch(mut self) -> Self {
+        self.respect_exhaustion_latch = false;
+        self
     }
 }
 
@@ -1811,6 +2311,11 @@ impl Model for ClaudeCliModel {
         request: ModelRequest,
         _ctx: &RunContext,
     ) -> HarnessResult<ModelResponse> {
+        check_provider_not_exhausted(
+            "anthropic-claude",
+            self.respect_exhaustion_latch,
+            &format!("claude CLI ({})", self.claude_model),
+        )?;
         let sys_prompt = render_cli_system_prompt(&request);
         let user_prompt = render_cli_conversation_prompt(&request, false);
 
@@ -1850,24 +2355,34 @@ impl Model for ClaudeCliModel {
             .map_err(|e| HarnessError::Model(format!("claude CLI wait failed: {e}")))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let parsed = extract_json_object_from_text(&stdout).ok_or_else(|| {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            HarnessError::Model(format!(
-                "claude CLI ({}) non-JSON response: {}",
-                self.claude_model,
-                stderr.trim().chars().take(240).collect::<String>()
-            ))
-        })?;
+        let parsed = match extract_json_object_from_text(&stdout) {
+            Some(v) => v,
+            None => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let detail = if !stderr.trim().is_empty() {
+                    stderr.trim().chars().take(240).collect::<String>()
+                } else {
+                    stdout.trim().chars().take(240).collect::<String>()
+                };
+                return Err(format_and_record_provider_error(
+                    "anthropic-claude",
+                    &format!("claude CLI ({}) non-JSON response", self.claude_model),
+                    &detail,
+                ));
+            }
+        };
         if parsed.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
             let err = parsed
                 .get("result")
                 .and_then(Value::as_str)
                 .unwrap_or("claude CLI error");
-            return Err(HarnessError::Model(format!(
-                "claude CLI ({}): {err}",
-                self.claude_model
-            )));
+            return Err(format_and_record_provider_error(
+                "anthropic-claude",
+                &format!("claude CLI ({})", self.claude_model),
+                err,
+            ));
         }
+        clear_provider_quota_exhausted("anthropic-claude");
         let result_text = parsed
             .get("result")
             .and_then(Value::as_str)
@@ -1920,6 +2435,7 @@ pub struct GeminiHttpModel {
     base_url: String,
     display_name: String,
     wire_model: String,
+    respect_exhaustion_latch: bool,
 }
 
 impl GeminiHttpModel {
@@ -1941,7 +2457,13 @@ impl GeminiHttpModel {
             base_url,
             display_name: format!("gemini/{wire_model}"),
             wire_model,
+            respect_exhaustion_latch: true,
         })
+    }
+
+    pub fn with_bypass_exhaustion_latch(mut self) -> Self {
+        self.respect_exhaustion_latch = false;
+        self
     }
 }
 
@@ -1956,6 +2478,11 @@ impl Model for GeminiHttpModel {
         request: ModelRequest,
         _ctx: &RunContext,
     ) -> HarnessResult<ModelResponse> {
+        check_provider_not_exhausted(
+            "google-gemini-api",
+            self.respect_exhaustion_latch,
+            &format!("Gemini API ({})", self.wire_model),
+        )?;
         let mut contents: Vec<Value> = Vec::new();
         for msg in &request.messages {
             match msg.role {
@@ -2058,12 +2585,14 @@ impl Model for GeminiHttpModel {
             .await
             .map_err(|e| HarnessError::Model(format!("Gemini response read failed: {e}")))?;
         if !status.is_success() {
-            return Err(HarnessError::Model(format!(
-                "Gemini API returned HTTP {}: {}",
-                status.as_u16(),
-                sanitize_error_snippet(&bytes)
-            )));
+            let detail = format!("HTTP {}: {}", status.as_u16(), sanitize_error_snippet(&bytes));
+            return Err(format_and_record_provider_error(
+                "google-gemini-api",
+                &format!("Gemini API ({})", self.wire_model),
+                &detail,
+            ));
         }
+        clear_provider_quota_exhausted("google-gemini-api");
         let parsed: Value = serde_json::from_slice(&bytes)
             .map_err(|e| HarnessError::Model(format!("Gemini invalid JSON: {e}")))?;
 
@@ -2172,6 +2701,7 @@ pub struct AnthropicHttpModel {
     endpoint: String,
     display_name: String,
     wire_model: String,
+    respect_exhaustion_latch: bool,
 }
 
 impl AnthropicHttpModel {
@@ -2195,7 +2725,13 @@ impl AnthropicHttpModel {
             endpoint,
             display_name: format!("anthropic/{wire_model}"),
             wire_model,
+            respect_exhaustion_latch: true,
         })
+    }
+
+    pub fn with_bypass_exhaustion_latch(mut self) -> Self {
+        self.respect_exhaustion_latch = false;
+        self
     }
 }
 
@@ -2210,6 +2746,11 @@ impl Model for AnthropicHttpModel {
         request: ModelRequest,
         _ctx: &RunContext,
     ) -> HarnessResult<ModelResponse> {
+        check_provider_not_exhausted(
+            "anthropic-api",
+            self.respect_exhaustion_latch,
+            &format!("Anthropic API ({})", self.wire_model),
+        )?;
         let mut messages: Vec<Value> = Vec::new();
         for msg in &request.messages {
             match msg.role {
@@ -2305,12 +2846,14 @@ impl Model for AnthropicHttpModel {
             .await
             .map_err(|e| HarnessError::Model(format!("Anthropic response read failed: {e}")))?;
         if !status.is_success() {
-            return Err(HarnessError::Model(format!(
-                "Anthropic API returned HTTP {}: {}",
-                status.as_u16(),
-                sanitize_error_snippet(&bytes)
-            )));
+            let detail = format!("HTTP {}: {}", status.as_u16(), sanitize_error_snippet(&bytes));
+            return Err(format_and_record_provider_error(
+                "anthropic-api",
+                &format!("Anthropic API ({})", self.wire_model),
+                &detail,
+            ));
         }
+        clear_provider_quota_exhausted("anthropic-api");
         let parsed: Value = serde_json::from_slice(&bytes)
             .map_err(|e| HarnessError::Model(format!("Anthropic invalid JSON: {e}")))?;
 
@@ -2573,5 +3116,154 @@ mod tests {
         let (usage, cached) = extract_openai_usage(&v);
         assert_eq!(usage.unwrap().input_tokens, 12000);
         assert_eq!(cached, 9600);
+    }
+
+    #[test]
+    fn quota_exhaustion_classifier_detects_google_ultra_429_and_normalizes_for_fallback() {
+        let real_pi_429 = "429 You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key (https://aistudio.google.com/apikey) or wait for it to reset. Learn more: https://ai.dev/connect";
+        assert_eq!(
+            classify_quota_exhaustion_error(real_pi_429),
+            Some(ExhaustionSeverity::HardQuota)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("HTTP 429 Too Many Requests"),
+            Some(ExhaustionSeverity::TransientRateLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("model returned invalid JSON"),
+            None
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-exhaustion-latch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let latch_file = dir.join("provider-exhaustion.json");
+        let _ = std::fs::remove_file(&latch_file);
+
+        let t0 = 1_800_000_000u64;
+        record_provider_quota_exhausted_at(
+            Some(&latch_file),
+            "google-ai-ultra-external",
+            real_pi_429,
+            ExhaustionSeverity::HardQuota,
+            t0,
+        );
+        let rec = get_provider_quota_exhausted_at(Some(&latch_file), "google-ai-ultra-external", t0 + 60)
+            .expect("active hard-quota latch must persist and be readable");
+        assert_eq!(rec.severity, ExhaustionSeverity::HardQuota);
+        assert!(rec.reason.contains("monthly Google AI Ultra allowance"));
+        assert!(
+            get_provider_quota_exhausted_at(
+                Some(&latch_file),
+                "google-ai-ultra-external",
+                t0 + HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS + 5
+            )
+            .is_none(),
+            "latch must expire cleanly after cooldown"
+        );
+
+        clear_provider_quota_exhausted_at(Some(&latch_file), "google-ai-ultra-external");
+        assert!(
+            get_provider_quota_exhausted_at(Some(&latch_file), "google-ai-ultra-external", t0 + 60)
+                .is_none(),
+            "successful call must clear exhaustion latch"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_mapping_identifies_all_five_subscription_pools() {
+        assert_eq!(
+            pool_for_model_spec("pi/google-ai-ultra/gemini-4-neon"),
+            Some("google-ai-ultra-external")
+        );
+        assert_eq!(
+            pool_for_model_spec("agy/gemini-4-neon-xhigh"),
+            Some("google-ai-ultra")
+        );
+        assert_eq!(
+            pool_for_model_spec("agy/claude-opus-5-5-high"),
+            Some("antigravity-3p")
+        );
+        assert_eq!(
+            pool_for_model_spec("claude-cli/opus"),
+            Some("anthropic-claude")
+        );
+        assert_eq!(
+            pool_for_model_spec("codex/gpt-6.3-astra:xhigh"),
+            Some("openai-codex")
+        );
+        assert_eq!(
+            pool_for_harness_and_model("pi", Some("google-ai-ultra/gemini-4-neon")),
+            Some("google-ai-ultra-external")
+        );
+        assert_eq!(
+            pool_for_harness_and_model("agy", Some("claude-sonnet-5-5-high")),
+            Some("antigravity-3p")
+        );
+        assert_eq!(
+            pool_for_harness_and_model("agy", Some("gemini-4-neon-xhigh")),
+            Some("google-ai-ultra")
+        );
+        assert_eq!(
+            pool_for_harness_and_model("claude", Some("claude-opus-5-5")),
+            Some("anthropic-claude")
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_model_fails_over_on_normalized_cli_429_error() {
+        use harness::prelude::{FallbackModel, FallbackTier};
+
+        struct ExhaustedPiMock;
+        #[async_trait]
+        impl Model for ExhaustedPiMock {
+            fn name(&self) -> &str {
+                "pi/google-ai-ultra/gemini-4-neon"
+            }
+            async fn complete(
+                &self,
+                _request: ModelRequest,
+                _ctx: &RunContext,
+            ) -> HarnessResult<ModelResponse> {
+                // Exact error normalized by `format_and_record_provider_error` for Google Ultra 429
+                Err(HarnessError::Model(
+                    "HTTP 429 quota exceeded (pi CLI (google-ai-ultra/gemini-4-neon) error): 429 You've reached your monthly Google AI Ultra allowance in third-party apps."
+                        .into(),
+                ))
+            }
+        }
+
+        struct HealthyAgyMock;
+        #[async_trait]
+        impl Model for HealthyAgyMock {
+            fn name(&self) -> &str {
+                "agy/gemini-4-neon-xhigh"
+            }
+            async fn complete(
+                &self,
+                _request: ModelRequest,
+                _ctx: &RunContext,
+            ) -> HarnessResult<ModelResponse> {
+                Ok(ModelResponse::text("rescued by agy"))
+            }
+        }
+
+        let fb = FallbackModel::new(vec![
+            FallbackTier::new("pi-cli", Arc::new(ExhaustedPiMock)),
+            FallbackTier::new("agy-cli", Arc::new(HealthyAgyMock)),
+        ])
+        .unwrap();
+        let harness = harness::prelude::Harness::builder(fb)
+            .max_turns(1)
+            .build()
+            .unwrap();
+        let out = harness
+            .run("ping")
+            .await
+            .expect("FallbackModel MUST fail over immediately from normalized 429 error");
+        assert_eq!(out.final_message.content, "rescued by agy");
     }
 }
