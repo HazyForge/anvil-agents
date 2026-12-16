@@ -3881,7 +3881,26 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         }}
         onWheel={handleWheel}
       >
-        <canvas ref={canvasRef} className="iso-canvas" />
+        <canvas
+          ref={canvasRef}
+          className="iso-canvas"
+          tabIndex={0}
+          role="region"
+          aria-label="Anvil 3D Factory Canvas"
+          onKeyDown={(e) => {
+            if (e.metaKey || e.ctrlKey || e.altKey) return;
+            if (e.key === "+" || e.key === "=") {
+              e.preventDefault();
+              zoomBy(1.18);
+            } else if (e.key === "-") {
+              e.preventDefault();
+              zoomBy(0.85);
+            } else if (e.key === "0") {
+              e.preventDefault();
+              fitView();
+            }
+          }}
+        />
 
         {traceHighlight && (
           <div
@@ -3915,14 +3934,14 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           onWheel={(e) => e.stopPropagation()}
         >
           <div className="zoom-pill">
-            <button onClick={() => zoomBy(0.85)} title="Zoom out">
+            <button type="button" onClick={() => zoomBy(0.85)} title="Zoom out" aria-label="Zoom out">
               −
             </button>
             <span>{zoomPct}%</span>
-            <button onClick={() => zoomBy(1.18)} title="Zoom in">
+            <button type="button" onClick={() => zoomBy(1.18)} title="Zoom in" aria-label="Zoom in">
               +
             </button>
-            <button onClick={fitView} title="Fit scene">
+            <button type="button" onClick={fitView} title="Fit scene" aria-label="Fit scene">
               Fit
             </button>
           </div>

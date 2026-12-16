@@ -1,4 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  getFocusableElements,
+  getNextTrappedFocusTarget,
+  isElementFocusable,
+  resolveFocusRestoreTarget,
+} from "./studioA11y";
 import type {
   ClusterDoctorReport,
   DoctorCheckDto,
@@ -28,6 +34,7 @@ export interface CommandPaletteProps {
   items: CommandPaletteItem[];
   shortcutHint: string;
   onClose: () => void;
+  fallbackFocusRef?: React.RefObject<HTMLElement | null>;
 }
 
 const GROUP_ORDER: CommandPaletteGroup[] = [
@@ -100,21 +107,51 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   items,
   shortcutHint,
   onClose,
+  fallbackFocusRef,
 }) => {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const skipRestoreOnCloseRef = useRef(false);
 
-  useEffect(() => {
-    if (!open) return;
-    setQuery("");
-    setActiveIndex(0);
-    const raf = window.requestAnimationFrame(() => {
+  useLayoutEffect(() => {
+    let raf = 0;
+    if (open && !wasOpenRef.current) {
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      previousFocusRef.current =
+        active && !cardRef.current?.contains(active) ? active : null;
+      skipRestoreOnCloseRef.current = false;
+      setQuery("");
+      setActiveIndex(0);
       inputRef.current?.focus();
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [open]);
+      raf = window.requestAnimationFrame(() => {
+        if (inputRef.current && document.activeElement !== inputRef.current) {
+          inputRef.current.focus();
+        }
+      });
+    } else if (!open && wasOpenRef.current) {
+      const shouldRestore = !skipRestoreOnCloseRef.current;
+      skipRestoreOnCloseRef.current = false;
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (shouldRestore) {
+        const target = resolveFocusRestoreTarget(
+          prev,
+          fallbackFocusRef?.current ?? null,
+          isElementFocusable
+        );
+        target?.focus();
+      }
+    }
+    wasOpenRef.current = open;
+    return () => {
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [open, fallbackFocusRef]);
 
   const { flatItems, groupedSections } = useMemo(() => {
     const trimmed = query.trim();
@@ -179,9 +216,24 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        e.stopPropagation();
+        const card = cardRef.current;
+        if (!card) return;
+        const focusables = getFocusableElements(card);
+        const next = getNextTrappedFocusTarget(focusables, document.activeElement, e.shiftKey);
+        if (next) {
+          next.focus();
+        } else {
+          card.focus();
+        }
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
+        skipRestoreOnCloseRef.current = false;
         onClose();
         return;
       }
@@ -189,7 +241,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         e.preventDefault();
         e.stopPropagation();
         if (flatItems.length > 0) {
-          setActiveIndex((prev) => (prev + 1) % flatItems.length);
+          const nextIdx = (activeIndex + 1) % flatItems.length;
+          setActiveIndex(nextIdx);
+          if (document.activeElement !== inputRef.current) {
+            itemRefs.current[nextIdx]?.focus();
+          }
         }
         return;
       }
@@ -197,7 +253,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         e.preventDefault();
         e.stopPropagation();
         if (flatItems.length > 0) {
-          setActiveIndex((prev) => (prev - 1 + flatItems.length) % flatItems.length);
+          const nextIdx = (activeIndex - 1 + flatItems.length) % flatItems.length;
+          setActiveIndex(nextIdx);
+          if (document.activeElement !== inputRef.current) {
+            itemRefs.current[nextIdx]?.focus();
+          }
         }
         return;
       }
@@ -207,6 +267,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         e.preventDefault();
         e.stopPropagation();
         if (!chosen.disabled) {
+          skipRestoreOnCloseRef.current = true;
           onClose();
           chosen.onSelect();
         }
@@ -219,8 +280,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   if (!open) return null;
 
   return (
-    <div className="cmd-palette-backdrop" onClick={onClose}>
+    <div
+      className="cmd-palette-backdrop"
+      onClick={() => {
+        skipRestoreOnCloseRef.current = false;
+        onClose();
+      }}
+    >
       <div
+        ref={cardRef}
+        tabIndex={-1}
         className="cmd-palette-card"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
@@ -270,9 +339,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                       className={`cmd-palette-item ${isActive ? "active" : ""} ${
                         item.disabled ? "disabled" : ""
                       }`}
+                      onFocus={() => setActiveIndex(flatIdx)}
                       onMouseEnter={() => setActiveIndex(flatIdx)}
                       onClick={() => {
                         if (item.disabled) return;
+                        skipRestoreOnCloseRef.current = true;
                         onClose();
                         item.onSelect();
                       }}

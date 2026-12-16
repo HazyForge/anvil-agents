@@ -1863,6 +1863,8 @@ export default function App() {
   );
   const [adminMenuOpen, setAdminMenuOpen] = useState(false);
   const adminMenuRef = useRef<HTMLDivElement | null>(null);
+  const adminButtonRef = useRef<HTMLButtonElement | null>(null);
+  const cmdPaletteBtnRef = useRef<HTMLButtonElement | null>(null);
   const [devToolsModalOpen, setDevToolsModalOpen] = useState(false);
   const [automationSubTab, setAutomationSubTab] = useState<"schedules" | "goals" | "agents">(
     initialLayoutPrefs.automationSubTab === "schedules"
@@ -2211,7 +2213,7 @@ export default function App() {
     [connectedToRustServer, showcaseMode]
   );
 
-  // Close Admin dropdown on outside pointerdown or Escape key (ANV-17)
+  // Close Admin disclosure on outside pointerdown or Escape key (ANV-17)
   useEffect(() => {
     if (!adminMenuOpen) return;
     const onPointerDown = (ev: PointerEvent) => {
@@ -2220,13 +2222,18 @@ export default function App() {
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setAdminMenuOpen(false);
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setAdminMenuOpen(false);
+        adminButtonRef.current?.focus();
+      }
     };
     window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [adminMenuOpen]);
 
@@ -3470,6 +3477,7 @@ export default function App() {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        setAdminMenuOpen(false);
         setCommandPaletteOpen((open) => !open);
       } else if (
         (e.metaKey || e.ctrlKey) &&
@@ -6103,9 +6111,14 @@ export default function App() {
           <div className="live-iso-hud-group">
             {!showcaseMode && (
               <button
+                ref={cmdPaletteBtnRef}
+                type="button"
                 className={`pill-btn cmd-topbar-btn ${commandPaletteOpen ? "active" : ""}`}
                 onClick={() => setCommandPaletteOpen(true)}
                 title={`Open Studio Command Palette (${commandShortcutLabel})`}
+                aria-label={`Open Studio Command Palette (${commandShortcutLabel})`}
+                aria-haspopup="dialog"
+                aria-expanded={commandPaletteOpen}
               >
                 <span>Commands</span>
                 <kbd className="cmd-topbar-kbd">{commandShortcutLabel}</kbd>
@@ -6334,12 +6347,17 @@ export default function App() {
           </button>
           {!showcaseMode && (
             <button
+              ref={cmdPaletteBtnRef}
+              type="button"
               className={`pill-btn cmd-topbar-btn ${commandPaletteOpen ? "active" : ""}`}
               onClick={() => {
                 setAdminMenuOpen(false);
                 setCommandPaletteOpen(true);
               }}
               title={`Open Studio Command Palette (${commandShortcutLabel})`}
+              aria-label={`Open Studio Command Palette (${commandShortcutLabel})`}
+              aria-haspopup="dialog"
+              aria-expanded={commandPaletteOpen}
             >
               <kbd className="cmd-topbar-kbd">{commandShortcutLabel}</kbd>
             </button>
@@ -6347,9 +6365,12 @@ export default function App() {
           {!showcaseMode && (
             <div className="admin-menu-wrap" ref={adminMenuRef}>
               <button
+                ref={adminButtonRef}
                 type="button"
                 className={`pill-btn ${adminMenuOpen ? "active" : ""}`}
                 onClick={() => setAdminMenuOpen((v) => !v)}
+                aria-expanded={adminMenuOpen}
+                aria-controls="studio-admin-panel"
                 title="Administrative tools, canvas settings, devices, profiles, and export"
               >
                 Admin ▾
@@ -6359,6 +6380,9 @@ export default function App() {
               </button>
               {adminMenuOpen && (
                 <div
+                  id="studio-admin-panel"
+                  role="region"
+                  aria-label="Admin tools"
                   className="admin-dropdown"
                   onClick={() => setAdminMenuOpen(false)}
                 >
@@ -6929,31 +6953,39 @@ export default function App() {
             <div className="timeline-top-row">
               <div className="timeline-transport">
                 <button
+                  type="button"
                   onClick={() => scrubTo(0)}
                   disabled={timelineCursor <= 0}
                   title="Jump to start (step 0)"
+                  aria-label="Jump to start (step 0)"
                 >
                   ⏮
                 </button>
                 <button
+                  type="button"
                   onClick={stepBack}
                   disabled={timelineCursor <= 0}
                   title="Step back 1 event (←)"
+                  aria-label="Step back 1 event"
                 >
                   ◀
                 </button>
                 <button
+                  type="button"
                   className={isPlaying && playbackSpeed !== "step" ? "active" : ""}
                   onClick={togglePlayPause}
                   disabled={timelineEvents.length === 0}
                   title="Play / Pause step playback (P)"
+                  aria-label="Play or pause step playback"
                 >
                   {isPlaying && playbackSpeed !== "step" && bufferedAhead > 0 ? "⏸" : "▶"}
                 </button>
                 <button
+                  type="button"
                   onClick={stepForward}
                   disabled={timelineCursor >= timelineEvents.length}
                   title="Step forward 1 event (→)"
+                  aria-label="Step forward 1 event"
                 >
                   ▶|
                 </button>
@@ -7240,14 +7272,24 @@ export default function App() {
                   value={displayCursor}
                   onChange={(e) => scrubToDisplayIndex(Number(e.target.value))}
                   aria-label="Scrub event timeline"
+                  aria-valuemin={0}
+                  aria-valuemax={displayTimeline.length}
+                  aria-valuenow={displayCursor}
+                  aria-valuetext={
+                    currentStepInfo
+                      ? `Step ${displayCursor} of ${displayTimeline.length}: ${currentStepInfo.badge}${currentStepInfo.detail ? ` — ${currentStepInfo.detail}` : ""}`
+                      : `Timeline start, 0 of ${displayTimeline.length}`
+                  }
                 />
-                <div className="timeline-ticks">
+                <div className="timeline-ticks" aria-hidden="true">
                   {sampledTicks.map(({ item, displayIdx }) => {
                     const isCurrent = displayIdx === displayCursor;
                     const isFuture = displayIdx > displayCursor;
                     return (
                       <button
                         key={`tick-${item.key}`}
+                        type="button"
+                        tabIndex={-1}
                         className={`timeline-tick ${isCurrent ? "current" : ""} ${isFuture ? "future" : ""}`}
                         style={{ background: item.color }}
                         title={
@@ -11011,6 +11053,7 @@ export default function App() {
         items={commandPaletteItems}
         shortcutHint={commandShortcutLabel}
         onClose={() => setCommandPaletteOpen(false)}
+        fallbackFocusRef={cmdPaletteBtnRef}
       />
       <ClusterDoctorModal
         open={doctorModalOpen}
