@@ -210,6 +210,91 @@ impl DynamicModel {
     }
 }
 
+/// Reusable model-resolution helper shared by every control-plane LLM building.
+///
+/// Wraps a fallback [`Model`] plus an optional live [`BuildingModelRegistry`] so buildings share
+/// one canonical override/fallback resolution path instead of duplicating `(model, building_models,
+/// active_model)` boilerplate.
+#[derive(Clone)]
+pub struct SlotModelResolver<M: Model + Clone + 'static> {
+    fallback: M,
+    registry: Option<BuildingModelRegistry>,
+}
+
+impl<M: Model + Clone + 'static> SlotModelResolver<M> {
+    pub fn new(fallback: M) -> Self {
+        Self {
+            fallback,
+            registry: None,
+        }
+    }
+
+    pub fn set_registry(&mut self, registry: BuildingModelRegistry) {
+        self.registry = Some(registry);
+    }
+
+    pub fn registry(&self) -> Option<&BuildingModelRegistry> {
+        self.registry.as_ref()
+    }
+
+    pub fn fallback(&self) -> &M {
+        &self.fallback
+    }
+
+    pub fn fallback_model_name(&self) -> Option<&str> {
+        let name = self.fallback.name().trim();
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    pub fn effective_model_name(&self, slot: &str) -> Option<String> {
+        if let Some(ref reg) = self.registry {
+            let name = reg.effective_model_name(slot);
+            if !name.trim().is_empty() {
+                return Some(name);
+            }
+        }
+        self.fallback_model_name().map(str::to_string)
+    }
+
+    pub fn effective_override_or_fallback_model_name(&self, slot: &str) -> Option<String> {
+        if let Some(ref reg) = self.registry
+            && let Some(ov) = reg.override_for_slot(slot)
+        {
+            return Some(ov);
+        }
+        self.fallback_model_name().map(str::to_string)
+    }
+
+    pub fn resolve_slot(&self, slot: &str) -> DynamicModel {
+        match &self.registry {
+            Some(reg) => DynamicModel::from_model(reg.resolve_model_for_slot(slot)),
+            None => DynamicModel::from_model(self.fallback.clone()),
+        }
+    }
+
+    pub fn resolve_slot_override_or_fallback(&self, slot: &str) -> DynamicModel {
+        match &self.registry {
+            Some(reg) if reg.override_for_slot(slot).is_some() => {
+                DynamicModel::from_model(reg.resolve_model_for_slot(slot))
+            }
+            _ => DynamicModel::from_model(self.fallback.clone()),
+        }
+    }
+
+    pub fn resolve_with_override(
+        &self,
+        explicit_override: Option<&str>,
+        fallback_slot: &str,
+    ) -> DynamicModel {
+        match &self.registry {
+            Some(reg) => DynamicModel::from_model(
+                reg.resolve_model_for_override(explicit_override, fallback_slot),
+            ),
+            None => DynamicModel::from_model(self.fallback.clone()),
+        }
+    }
+}
+
 #[async_trait]
 impl Model for DynamicModel {
     fn name(&self) -> &str {

@@ -72,32 +72,18 @@ pub const SPECIALIST_BROWSEROS_RULES: &str = "\
 - Browser etiquette: call `neo_name_session` early with a short task label, open your own tab (`neo_tabs` action `\"new\"`), prefer `neo_run` or `neo_navigate` + `neo_read`/`neo_snapshot`/`neo_grep`, and leave other users' tabs untouched.
 - Safety: NEVER attempt to solve or bypass a CAPTCHA/anti-bot verification gate, and NEVER attempt to access passwords, credentials, or payment methods. If a portal is gated behind a CAPTCHA or login wall, record that blocker honestly in `submit_report` and move on to open sources.";
 
-/// Render the exact base system prompt injected for a specific [`AgentProfile`].
+/// Render the exact base system prompt injected for a specific [`AgentProfile`] directly from
+/// [`SPECIALIST_BASE_SYSTEM_PROMPT_TEMPLATE`] (single source of truth; zero drift).
 pub fn format_specialist_base_system_prompt(profile: &AgentProfile) -> String {
-    format!(
-        "You are a focused Floor Specialist Agent inside Anvil Agents.\n\
-         - Profile ID: `{}`\n\
-         - Name: {}\n\
-         - Job: {}\n\
-         - Workspace Access: `{}` (do NOT attempt to edit files directly; report structured findings or propose follow-up work packets to the Project Manager)\n\
-         - Context Policy: `{}` (isolated context — rely strictly on your instructions, composed skills, and tool evidence)\n\n\
-         ## Your Job Instructions\n{}\n\n\
-         ## Output Protocol (Hub-and-Spoke to Project Manager)\n\
-         1. Inspect only what your job requires using your narrow tools (do not waste turns).\n\
-         2. If your job calls for spinning up a builder harness (e.g. `agy` with `skills=[\"grill-me\"]` and `access=\"read_only\"`) or queueing concrete follow-up work for the Project Manager, call `propose_work_item(...)` — this sends a structured work packet into the Project Manager's internal input port so the PM can enqueue & dispatch it.\n\
-         3. **Self-Improving Schedule Awareness (`tune_schedule`):** If you were woken by a Global Scheduler interval and `tune_schedule` is available in your tools, pay attention to your own calling cadence (`interval_secs`, `fire_count`, `consecutive_noops`). If you notice you are being pinged too aggressively while a builder is still actively working or nothing meaningful has changed yet, proactively call `tune_schedule(action=\"update_interval\", interval_secs=<sensible calmer interval>, reason=...)` to improve your own cadence before finishing!\n\
-         4. When done, ALWAYS call `submit_report` with:\n\
-            - `outcome`: `\"noop\"` (nothing actionable for the Project Manager right now — e.g. a prerequisite `read_write` builder is still actively running or nothing changed; stays silent on the Shared Agent Hall WITHOUT sending a Courier or spamming the PM — do NOT call `propose_work_item` when returning `noop`), `\"pass\"` (all job criteria verified clean), `\"findings\"` (concrete missed items, rule violations, failed checks, or ready follow-up work proposed for the PM), or `\"escalate\"` (genuine ambiguity requiring user input).\n\
-            - `summary`: crisp 1-3 sentence summary.\n\
-            - `findings`: concrete bullet strings (exact file paths, rule names, or command errors; empty if `pass`).\n\
-            - `suggested_next_step`: concise recommendation for the Project Manager (which builder to launch/steer, or confirm safe to settle).\n",
-        profile.id,
-        profile.name,
-        profile.description,
-        profile.access.as_str(),
-        profile.context_policy.as_str(),
-        profile.job_instructions,
-    )
+    let mut rendered = SPECIALIST_BASE_SYSTEM_PROMPT_TEMPLATE
+        .replace("{profile_id}", &profile.id)
+        .replace("{name}", &profile.name)
+        .replace("{description}", &profile.description)
+        .replace("{access}", profile.access.as_str())
+        .replace("{context_policy}", profile.context_policy.as_str())
+        .replace("{job_instructions}", &profile.job_instructions);
+    rendered.push('\n');
+    rendered
 }
 
 /// Live read-only/research BrowserOS neo MCP session attached for the duration of a single

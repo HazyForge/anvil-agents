@@ -10,13 +10,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anvil_categorizer::{
-    BuildingModelRegistry, CategorizerError, CategorizerEvent, DynamicModel, GoalDirectorAgent,
-    GoalDirectorOutput, GoalDirectorRequest, Result as CategorizerResult, SLOT_GOAL_DIRECTOR,
+    BuildingModelRegistry, CategorizerError, CategorizerEvent, FactoryToolCapabilityHook,
+    GoalDirectorAgent, GoalDirectorOutput, GoalDirectorRequest, Result as CategorizerResult,
+    SLOT_GOAL_DIRECTOR, SlotModelResolver,
 };
 use anvil_protocol::{
     GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode, GoalProgressNoteDto,
 };
-use anvil_tools::{CapabilityKind, GoalDirectorTool, HarnessFactoryId};
+use anvil_tools::{GoalDirectorTool, HarnessFactoryId};
 use async_trait::async_trait;
 use chrono::Utc;
 use harness::openai::response_model;
@@ -43,92 +44,23 @@ Your focused mission:
 4. Use `update_global_goal_status` to pause, resume, mark achieved, archive, or append reflection notes, and `delete_global_goal` to remove obsolete goals.
 5. Keep responses concise, concrete, and grounded in exact tool results."#;
 
-/// Real [`harness::Hook`] observing every `GoalDirectorTool` call so Iso Studio's
-/// `ftool_deck_goal_director` Tool Board lights up 1-to-1 with live runtime tool calls.
-struct GoalDirectorCapabilityHook {
-    call_id: String,
-    events: Option<broadcast::Sender<CategorizerEvent>>,
-    tool_calls_executed: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl Hook for GoalDirectorCapabilityHook {
-    fn name(&self) -> &str {
-        "anvil-goal-director-capability-hook"
-    }
-
-    async fn before_tool(
-        &self,
-        call: &mut ToolCall,
-        _ctx: &RunContext,
-    ) -> harness::Result<ToolHookAction> {
-        if let Some(ref tx) = self.events {
-            let clipped: String = call.arguments.to_string().chars().take(120).collect();
-            let _ = tx.send(CategorizerEvent::FactoryCapabilityStarted {
-                factory_id: HarnessFactoryId::GoalDirector.as_str().to_string(),
-                call_id: self.call_id.clone(),
-                invocation_id: call.id.clone(),
-                capability_name: call.name.clone(),
-                capability_kind: match CapabilityKind::Tool {
-                    CapabilityKind::Tool => "tool".to_string(),
-                    CapabilityKind::Hook => "hook".to_string(),
-                    CapabilityKind::Contract => "contract".to_string(),
-                },
-                arguments_summary: clipped,
-            });
-        }
-        Ok(ToolHookAction::Continue)
-    }
-
-    async fn after_tool(
-        &self,
-        call: &ToolCall,
-        output: &mut ToolOutput,
-        _ctx: &RunContext,
-    ) -> harness::Result<HookAction> {
-        self.tool_calls_executed.fetch_add(1, Ordering::SeqCst);
-        if let Some(ref tx) = self.events {
-            let clipped: String = output.content.chars().take(140).collect();
-            let _ = tx.send(CategorizerEvent::FactoryCapabilityCompleted {
-                factory_id: HarnessFactoryId::GoalDirector.as_str().to_string(),
-                call_id: self.call_id.clone(),
-                invocation_id: call.id.clone(),
-                capability_name: call.name.clone(),
-                capability_kind: "tool".to_string(),
-                success: !output.is_error,
-                result_summary: clipped,
-            });
-        }
-        Ok(HookAction::Continue)
-    }
-}
-
 /// Real tool-calling Goal Director agent built directly on bare [`harness::Harness`].
 pub struct HarnessGoalDirectorAgent<M: Model + Clone + 'static> {
-    model: M,
-    building_models: Option<BuildingModelRegistry>,
+    models: SlotModelResolver<M>,
     runtime: AnvilRuntime,
 }
 
 impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
     pub fn new(model: M, runtime: AnvilRuntime) -> Self {
         Self {
-            model,
-            building_models: None,
+            models: SlotModelResolver::new(model),
             runtime,
         }
     }
 
     pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
-        self.building_models = Some(registry);
+        self.models.set_registry(registry);
         self
-    }
-
-    fn active_model(&self) -> DynamicModel {
-        match &self.building_models {
-            Some(reg) => DynamicModel::from_model(reg.resolve_model_for_slot(SLOT_GOAL_DIRECTOR)),
-            None => DynamicModel::from_model(self.model.clone()),
-        }
     }
 
     fn build_tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -428,13 +360,15 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
         events: Option<&broadcast::Sender<CategorizerEvent>>,
     ) -> CategorizerResult<GoalDirectorOutput> {
         let tool_calls_executed = Arc::new(AtomicUsize::new(0));
-        let hook = GoalDirectorCapabilityHook {
+        let hook = FactoryToolCapabilityHook::new(
+            "anvil-goal-director-capability-hook",
+            HarnessFactoryId::GoalDirector.as_str(),
             call_id,
-            events: events.cloned(),
-            tool_calls_executed: Arc::clone(&tool_calls_executed),
-        };
+            events.cloned(),
+        )
+        .with_counter(Arc::clone(&tool_calls_executed));
 
-        let active_model = self.active_model();
+        let active_model = self.models.resolve_slot(SLOT_GOAL_DIRECTOR);
         let fallback_name = active_model.name().trim().to_string();
         let cached_hook = anvil_categorizer::CachedTokensHook::new("anvil:building:goal_director");
         let cached_counter = cached_hook.counter();
@@ -473,17 +407,11 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
 #[async_trait]
 impl<M: Model + Clone + 'static> GoalDirectorAgent for HarnessGoalDirectorAgent<M> {
     fn model_name(&self) -> Option<&str> {
-        Some(self.model.name())
+        self.models.fallback_model_name()
     }
 
     fn resolved_model_name(&self) -> Option<String> {
-        if let Some(ref reg) = self.building_models {
-            let name = reg.effective_model_name(SLOT_GOAL_DIRECTOR);
-            if !name.trim().is_empty() {
-                return Some(name);
-            }
-        }
-        self.model_name().map(str::to_string)
+        self.models.effective_model_name(SLOT_GOAL_DIRECTOR)
     }
 
     async fn handle(

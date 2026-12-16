@@ -13,16 +13,16 @@
 //!   back to the target Project Manager's Docking Pad (`DOCK`) / PM Inbox Queue so the Project
 //!   Manager has full context of what the Trier just did and decides whether changes are needed.
 
-use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anvil_categorizer::{
-    BuildingModelRegistry, CategorizerError, CategorizerEvent, DynamicModel, HumanTrierAgent,
-    HumanTrierObservation, HumanTrierOutput, HumanTrierRequest, HumanTrierStepRecord,
-    ProjectFloorTrigger, Result as CategorizerResult, SLOT_HUMAN_TRIER,
+    BuildingModelRegistry, CategorizerError, CategorizerEvent, FactoryToolCapabilityHook,
+    HumanTrierAgent, HumanTrierObservation, HumanTrierOutput, HumanTrierRequest,
+    HumanTrierStepRecord, ProjectFloorTrigger, Result as CategorizerResult, SLOT_HUMAN_TRIER,
+    SlotModelResolver, ToolExecutionObservation,
 };
 use anvil_project_manager::{
     ProjectHumanTrierPort, ProjectHumanTrierReport, ProjectHumanTrierRequest,
@@ -37,7 +37,7 @@ use anvil_protocol::{
     BrowserBackendKind, BrowserHandoffInput, OpsCallerPrincipal, OpsCodeExecRequest,
     OpsCodeLanguage, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
 };
-use anvil_tools::{CapabilityKind, CompositionRole, HumanTrierTool};
+use anvil_tools::{CompositionRole, HumanTrierTool};
 use anvil_workers::EphemeralHarnessRunSpec;
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -92,124 +92,23 @@ struct DeployedFeedbackState {
     summary: String,
 }
 
-/// Live [`harness::Hook`] observing every `HumanTrierTool` call so Iso Studio's
-/// `ftool_deck_human_trier` Tool Board lights up 1-to-1 AND every executed testing step is
-/// automatically captured into the Feedback Packet's chronological activity trace!
-struct HumanTrierCapabilityHook {
-    factory_id: String,
-    call_id: String,
-    events: Option<broadcast::Sender<CategorizerEvent>>,
-    tool_calls_executed: Arc<AtomicUsize>,
-    steps_taken: Arc<StdMutex<Vec<HumanTrierStepRecord>>>,
-    pending_args: Arc<StdMutex<HashMap<String, String>>>,
-}
-
-#[async_trait]
-impl Hook for HumanTrierCapabilityHook {
-    fn name(&self) -> &str {
-        "anvil-human-trier-capability-hook"
-    }
-
-    async fn before_tool(
-        &self,
-        call: &mut ToolCall,
-        _ctx: &RunContext,
-    ) -> harness::Result<ToolHookAction> {
-        let clipped: String = call.arguments.to_string().chars().take(180).collect();
-        if let Ok(mut pending) = self.pending_args.lock() {
-            pending.insert(call.id.clone(), clipped.clone());
-        }
-        if let Some(ref tx) = self.events {
-            let _ = tx.send(CategorizerEvent::FactoryCapabilityStarted {
-                factory_id: self.factory_id.clone(),
-                call_id: self.call_id.clone(),
-                invocation_id: call.id.clone(),
-                capability_name: call.name.clone(),
-                capability_kind: match CapabilityKind::Tool {
-                    CapabilityKind::Tool => "tool".to_string(),
-                    CapabilityKind::Hook => "hook".to_string(),
-                    CapabilityKind::Contract => "contract".to_string(),
-                },
-                arguments_summary: clipped,
-            });
-        }
-        Ok(ToolHookAction::Continue)
-    }
-
-    async fn after_tool(
-        &self,
-        call: &ToolCall,
-        output: &mut ToolOutput,
-        _ctx: &RunContext,
-    ) -> harness::Result<HookAction> {
-        let step_num = self.tool_calls_executed.fetch_add(1, Ordering::SeqCst) + 1;
-        let arg_summary = self
-            .pending_args
-            .lock()
-            .ok()
-            .and_then(|mut m| m.remove(&call.id))
-            .unwrap_or_else(|| call.arguments.to_string().chars().take(180).collect());
-        let outcome_clipped: String = output.content.chars().take(220).collect();
-
-        if call.name != HumanTrierTool::DeployFeedbackPacket.name()
-            && let Ok(mut trace) = self.steps_taken.lock()
-        {
-            trace.push(HumanTrierStepRecord {
-                step: step_num,
-                tool_name: call.name.clone(),
-                action_summary: arg_summary,
-                outcome_summary: outcome_clipped.clone(),
-                success: !output.is_error,
-            });
-        }
-
-        if let Some(ref tx) = self.events {
-            let _ = tx.send(CategorizerEvent::FactoryCapabilityCompleted {
-                factory_id: self.factory_id.clone(),
-                call_id: self.call_id.clone(),
-                invocation_id: call.id.clone(),
-                capability_name: call.name.clone(),
-                capability_kind: "tool".to_string(),
-                success: !output.is_error,
-                result_summary: outcome_clipped.chars().take(140).collect(),
-            });
-        }
-        Ok(HookAction::Continue)
-    }
-}
-
 /// Real tool-calling Human Trier QA agent built directly on bare [`harness::Harness`].
 pub struct HarnessHumanTrierAgent<M: Model + Clone + 'static> {
-    model: M,
-    building_models: Option<BuildingModelRegistry>,
+    models: SlotModelResolver<M>,
     runtime: AnvilRuntime,
 }
 
 impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
     pub fn new(model: M, runtime: AnvilRuntime) -> Self {
         Self {
-            model,
-            building_models: None,
+            models: SlotModelResolver::new(model),
             runtime,
         }
     }
 
     pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
-        self.building_models = Some(registry);
+        self.models.set_registry(registry);
         self
-    }
-
-    fn active_model(&self) -> DynamicModel {
-        self.active_model_for_override(None)
-    }
-
-    fn active_model_for_override(&self, model_override: Option<&str>) -> DynamicModel {
-        match &self.building_models {
-            Some(reg) => DynamicModel::from_model(
-                reg.resolve_model_for_override(model_override, SLOT_HUMAN_TRIER),
-            ),
-            None => DynamicModel::from_model(self.model.clone()),
-        }
     }
 
     /// Execute a black-box Human Trier run through an external worker harness (`claude`, `agy`,
@@ -520,7 +419,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         events: Option<broadcast::Sender<CategorizerEvent>>,
     ) -> Vec<Arc<dyn Tool>> {
         let rt = self.runtime.clone();
-        let active_model = self.active_model();
+        let active_model = self.models.resolve_slot(SLOT_HUMAN_TRIER);
 
         // 1. open_target_app
         let t_open_app = {
@@ -1772,18 +1671,11 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
 #[async_trait]
 impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
     fn model_name(&self) -> Option<&str> {
-        let name = self.model.name().trim();
-        if name.is_empty() { None } else { Some(name) }
+        self.models.fallback_model_name()
     }
 
     fn resolved_model_name(&self) -> Option<String> {
-        if let Some(ref reg) = self.building_models {
-            let name = reg.effective_model_name(SLOT_HUMAN_TRIER);
-            if !name.trim().is_empty() {
-                return Some(name);
-            }
-        }
-        self.model_name().map(str::to_string)
+        self.models.effective_model_name(SLOT_HUMAN_TRIER)
     }
 
     async fn handle(
@@ -2022,16 +1914,32 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             Arc::new(StdMutex::new(None));
         let packet_sent = Arc::new(AtomicBool::new(false));
 
-        let hook = HumanTrierCapabilityHook {
-            factory_id: format!("agent_hall:{active_profile_id}"),
-            call_id: req.call_id.clone(),
-            events: events.cloned(),
-            tool_calls_executed: Arc::clone(&tool_calls_executed),
-            steps_taken: Arc::clone(&steps_taken),
-            pending_args: Arc::new(StdMutex::new(HashMap::new())),
-        };
+        let steps_taken_hook = Arc::clone(&steps_taken);
+        let hook = FactoryToolCapabilityHook::new(
+            "anvil-human-trier-capability-hook",
+            format!("agent_hall:{active_profile_id}"),
+            req.call_id.clone(),
+            events.cloned(),
+        )
+        .with_counter(Arc::clone(&tool_calls_executed))
+        .with_clips(180, 220)
+        .with_after_tool(move |obs: ToolExecutionObservation<'_>| {
+            if obs.tool_name != HumanTrierTool::DeployFeedbackPacket.name()
+                && let Ok(mut trace) = steps_taken_hook.lock()
+            {
+                trace.push(HumanTrierStepRecord {
+                    step: obs.step_num,
+                    tool_name: obs.tool_name.to_string(),
+                    action_summary: obs.args_summary.to_string(),
+                    outcome_summary: obs.output_summary.to_string(),
+                    success: !obs.is_error,
+                });
+            }
+        });
 
-        let active_model = self.active_model_for_override(effective_model_override.as_deref());
+        let active_model = self
+            .models
+            .resolve_with_override(effective_model_override.as_deref(), SLOT_HUMAN_TRIER);
         let fallback_name = effective_model_override
             .clone()
             .unwrap_or_else(|| active_model.name().trim().to_string());

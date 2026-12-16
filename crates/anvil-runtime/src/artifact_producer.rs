@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anvil_categorizer::{
-    BuildingModelRegistry, CategorizerEvent, DynamicModel, ProjectFloorTrigger,
-    SLOT_PROJECT_MANAGER,
+    BuildingModelRegistry, CategorizerEvent, DynamicModel, FactoryToolCapabilityHook,
+    ProjectFloorTrigger, SLOT_PROJECT_MANAGER,
 };
 use anvil_project_manager::{
     ProjectArtifactFeedbackRequest, ProjectArtifactProducerPort, ProjectArtifactProducerReport,
@@ -95,57 +95,6 @@ struct SubmittedProductionState {
     status: String,
     summary: String,
     debrief_delivered: bool,
-}
-
-/// Live [`harness::Hook`] observing every Artifact Producer tool call so its Shared Agent Hall
-/// bay (`agent_hall:<profile_id>`) lights up in Iso Studio with live tool activity.
-struct ArtifactProducerCapabilityHook {
-    factory_id: String,
-    call_id: String,
-    events: broadcast::Sender<CategorizerEvent>,
-}
-
-#[async_trait]
-impl Hook for ArtifactProducerCapabilityHook {
-    fn name(&self) -> &str {
-        "anvil-artifact-producer-capability-hook"
-    }
-
-    async fn before_tool(
-        &self,
-        call: &mut ToolCall,
-        _ctx: &RunContext,
-    ) -> harness::Result<ToolHookAction> {
-        let clipped: String = call.arguments.to_string().chars().take(180).collect();
-        let _ = self.events.send(CategorizerEvent::FactoryCapabilityStarted {
-            factory_id: self.factory_id.clone(),
-            call_id: self.call_id.clone(),
-            invocation_id: call.id.clone(),
-            capability_name: call.name.clone(),
-            capability_kind: "tool".to_string(),
-            arguments_summary: clipped,
-        });
-        Ok(ToolHookAction::Continue)
-    }
-
-    async fn after_tool(
-        &self,
-        call: &ToolCall,
-        output: &mut ToolOutput,
-        _ctx: &RunContext,
-    ) -> harness::Result<HookAction> {
-        let clipped: String = output.content.chars().take(140).collect();
-        let _ = self.events.send(CategorizerEvent::FactoryCapabilityCompleted {
-            factory_id: self.factory_id.clone(),
-            call_id: self.call_id.clone(),
-            invocation_id: call.id.clone(),
-            capability_name: call.name.clone(),
-            capability_kind: "tool".to_string(),
-            success: !output.is_error,
-            result_summary: clipped,
-        });
-        Ok(HookAction::Continue)
-    }
 }
 
 /// Runtime bridge implementing [`ProjectArtifactProducerPort`] for `HarnessProjectOrganizer`.
@@ -561,11 +510,15 @@ pub async fn run_artifact_producer_once(
     let mut builder = Harness::builder(active_model)
         .system_prompt(sys_prompt)
         .hook(cached_hook)
-        .hook(ArtifactProducerCapabilityHook {
-            factory_id: format!("agent_hall:{}", profile.id),
-            call_id: call_id.clone(),
-            events: events.clone(),
-        })
+        .hook(
+            FactoryToolCapabilityHook::new(
+                "anvil-artifact-producer-capability-hook",
+                format!("agent_hall:{}", profile.id),
+                call_id.clone(),
+                Some(events.clone()),
+            )
+            .with_clips(180, 140),
+        )
         .max_turns(ARTIFACT_PRODUCER_MAX_TURNS)
         .parallel_tool_calls(false)
         .tool_timeout(Some(Duration::from_secs(300)));

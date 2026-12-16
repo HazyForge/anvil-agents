@@ -21,6 +21,10 @@ pub mod responder;
 pub mod system_ops;
 pub mod types;
 
+pub use capability_hook::{
+    CapabilitySink, FactoryToolCapabilityHook, MiniFactoryCapabilityHook,
+    ToolExecutionObservation, emit_capability_step,
+};
 pub use decisions_router::{
     DECISIONS_ROUTER_PROMPT_SPEC, DecisionsBackend, DecisionsRouteOutcome,
     build_decisions_request_body, interpret_decisions_response, parse_decisions_backend,
@@ -57,7 +61,7 @@ pub use model_factory::{
     BuildingModelRegistry, DEFAULT_MODEL, DynamicModel, LlmProviderStatus, SLOT_CATEGORIZER,
     SLOT_GOAL_DIRECTOR, SLOT_HUMAN_TRIER, SLOT_INBOX_STEWARD, SLOT_LANE_Q, SLOT_LANE_UNSURE,
     SLOT_OUTBOUND_COMPOSER, SLOT_PROJECT_MANAGER, SLOT_QUOTA_STRATEGIST, SLOT_SYSTEM_OPS,
-    build_direct_single_provider_model, build_live_openai_model,
+    SlotModelResolver, build_direct_single_provider_model, build_live_openai_model,
     build_live_openai_model_with_override, build_outbound_instant_model,
     normalize_building_model_slot, project_manager_slot,
 };
@@ -95,3 +99,19 @@ pub use types::{
     CutClause, PmInboxItemSummary, ProcessedBurst, RouteAction, StrictCutBurst, StrictCutClause,
     StrictSubjectKind, is_placeholder_project_name, strict_openai_schema,
 };
+
+/// Strip optional leading/trailing ```json or ``` markdown fences around a JSON payload.
+pub fn strip_markdown_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```json")
+        && let Some(inner) = rest.strip_suffix("```")
+    {
+        return inner.trim();
+    }
+    if let Some(rest) = trimmed.strip_prefix("```")
+        && let Some(inner) = rest.strip_suffix("```")
+    {
+        return inner.trim();
+    }
+    trimmed
+}

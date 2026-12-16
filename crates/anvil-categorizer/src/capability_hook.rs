@@ -1,4 +1,6 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anvil_tools::{CapabilityKind, HarnessFactoryId, ToolDescriptor};
 use async_trait::async_trait;
@@ -278,5 +280,148 @@ impl Hook for MiniFactoryCapabilityHook {
                 clipped,
             );
         }
+    }
+}
+
+/// Snapshot of a completed tool call delivered to optional [`FactoryToolCapabilityHook`] observers.
+pub struct ToolExecutionObservation<'a> {
+    pub step_num: usize,
+    pub tool_call_id: &'a str,
+    pub tool_name: &'a str,
+    pub args_summary: &'a str,
+    pub output_summary: &'a str,
+    pub is_error: bool,
+}
+
+type AfterToolObserver = Arc<dyn Fn(ToolExecutionObservation<'_>) + Send + Sync>;
+
+/// Reusable [`harness::Hook`] observing every tool call for a control-plane or Agent Hall factory
+/// so Iso Studio's Tool Boards light up 1-to-1 with live runtime tool calls, with optional
+/// execution counter and post-tool observer callback.
+pub struct FactoryToolCapabilityHook {
+    hook_name: String,
+    factory_id: String,
+    call_id: String,
+    events: Option<broadcast::Sender<CategorizerEvent>>,
+    tool_calls_executed: Arc<AtomicUsize>,
+    args_clip: usize,
+    result_clip: usize,
+    pending_args: Mutex<HashMap<String, String>>,
+    on_after_tool: Option<AfterToolObserver>,
+}
+
+impl FactoryToolCapabilityHook {
+    pub fn new(
+        hook_name: impl Into<String>,
+        factory_id: impl Into<String>,
+        call_id: impl Into<String>,
+        events: Option<broadcast::Sender<CategorizerEvent>>,
+    ) -> Self {
+        Self {
+            hook_name: hook_name.into(),
+            factory_id: factory_id.into(),
+            call_id: call_id.into(),
+            events,
+            tool_calls_executed: Arc::new(AtomicUsize::new(0)),
+            args_clip: 120,
+            result_clip: 140,
+            pending_args: Mutex::new(HashMap::new()),
+            on_after_tool: None,
+        }
+    }
+
+    pub fn with_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+        self.tool_calls_executed = counter;
+        self
+    }
+
+    pub fn with_clips(mut self, args_clip: usize, result_clip: usize) -> Self {
+        self.args_clip = args_clip.max(1);
+        self.result_clip = result_clip.max(1);
+        self
+    }
+
+    pub fn with_after_tool<F>(mut self, observer: F) -> Self
+    where
+        F: Fn(ToolExecutionObservation<'_>) + Send + Sync + 'static,
+    {
+        self.on_after_tool = Some(Arc::new(observer));
+        self
+    }
+}
+
+#[async_trait]
+impl Hook for FactoryToolCapabilityHook {
+    fn name(&self) -> &str {
+        &self.hook_name
+    }
+
+    async fn before_tool(
+        &self,
+        call: &mut ToolCall,
+        _ctx: &RunContext,
+    ) -> harness::Result<ToolHookAction> {
+        let clipped_args: String = call.arguments.to_string().chars().take(self.args_clip).collect();
+        if self.on_after_tool.is_some()
+            && let Ok(mut pending) = self.pending_args.lock()
+        {
+            pending.insert(call.id.clone(), clipped_args.clone());
+        }
+        if let Some(ref tx) = self.events {
+            let _ = tx.send(CategorizerEvent::FactoryCapabilityStarted {
+                factory_id: self.factory_id.clone(),
+                call_id: self.call_id.clone(),
+                invocation_id: call.id.clone(),
+                capability_name: call.name.clone(),
+                capability_kind: capability_kind_str(CapabilityKind::Tool).to_string(),
+                arguments_summary: clipped_args,
+            });
+        }
+        Ok(ToolHookAction::Continue)
+    }
+
+    async fn after_tool(
+        &self,
+        call: &ToolCall,
+        output: &mut ToolOutput,
+        _ctx: &RunContext,
+    ) -> harness::Result<HookAction> {
+        let step_num = self.tool_calls_executed.fetch_add(1, Ordering::SeqCst) + 1;
+        let clipped_out: String = output.content.chars().take(self.result_clip).collect();
+        if let Some(ref observer) = self.on_after_tool {
+            let args_summary = self
+                .pending_args
+                .lock()
+                .ok()
+                .and_then(|mut m| m.remove(&call.id))
+                .unwrap_or_else(|| {
+                    call.arguments
+                        .to_string()
+                        .chars()
+                        .take(self.args_clip)
+                        .collect()
+                });
+            observer(ToolExecutionObservation {
+                step_num,
+                tool_call_id: &call.id,
+                tool_name: &call.name,
+                args_summary: &args_summary,
+                output_summary: &clipped_out,
+                is_error: output.is_error,
+            });
+        }
+        if let Some(ref tx) = self.events {
+            let event_summary: String = clipped_out.chars().take(140).collect();
+            let _ = tx.send(CategorizerEvent::FactoryCapabilityCompleted {
+                factory_id: self.factory_id.clone(),
+                call_id: self.call_id.clone(),
+                invocation_id: call.id.clone(),
+                capability_name: call.name.clone(),
+                capability_kind: capability_kind_str(CapabilityKind::Tool).to_string(),
+                success: !output.is_error,
+                result_summary: event_summary,
+            });
+        }
+        Ok(HookAction::Continue)
     }
 }

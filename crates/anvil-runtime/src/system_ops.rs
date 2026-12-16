@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anvil_categorizer::{
-    BuildingModelRegistry, CategorizerError, CategorizerEvent, ClusterContextProvider, DynamicModel,
-    Result as CategorizerResult, SLOT_SYSTEM_OPS, SystemOpsAgent, SystemOpsOutput,
-    SystemOpsRequest,
+    BuildingModelRegistry, CategorizerError, CategorizerEvent, ClusterContextProvider,
+    FactoryToolCapabilityHook, Result as CategorizerResult, SLOT_SYSTEM_OPS, SlotModelResolver,
+    SystemOpsAgent, SystemOpsOutput, SystemOpsRequest,
 };
 use anvil_messages::BurstConfig;
 use anvil_project_manager::{compose_project_contexts, sync_all_projects_stack_contracts};
@@ -28,9 +28,8 @@ use anvil_protocol::{
     PeerOpsWsServerFrame, PeerTelemetryRequest, PeerTelemetryResponse, RemoteMcpToolSpec,
 };
 use anvil_tools::{
-    CapabilityKind, CompositionRole, ContextKind, ContextResponsibility, ContextScope,
-    ContextTarget, HarnessFactoryId, SystemOpsTool, builtin_process_contexts,
-    starter_context_templates,
+    CompositionRole, ContextKind, ContextResponsibility, ContextScope, ContextTarget,
+    HarnessFactoryId, SystemOpsTool, builtin_process_contexts, starter_context_templates,
 };
 use anvil_workers::{describe_harness_isolation, discover_available_skills};
 use async_trait::async_trait;
@@ -376,92 +375,23 @@ impl ClusterContextProvider for RuntimeClusterContextProvider {
     }
 }
 
-/// Real [`harness::Hook`] observing every `SystemOpsTool` execution so Iso Studio's
-/// `ftool_deck_system_ops` Tool Board lights up 1-to-1 with live runtime tool calls.
-struct SystemOpsCapabilityHook {
-    call_id: String,
-    events: Option<broadcast::Sender<CategorizerEvent>>,
-    tool_calls_executed: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl Hook for SystemOpsCapabilityHook {
-    fn name(&self) -> &str {
-        "anvil-system-ops-capability-hook"
-    }
-
-    async fn before_tool(
-        &self,
-        call: &mut ToolCall,
-        _ctx: &RunContext,
-    ) -> harness::Result<ToolHookAction> {
-        if let Some(ref tx) = self.events {
-            let clipped: String = call.arguments.to_string().chars().take(120).collect();
-            let _ = tx.send(CategorizerEvent::FactoryCapabilityStarted {
-                factory_id: HarnessFactoryId::SystemOps.as_str().to_string(),
-                call_id: self.call_id.clone(),
-                invocation_id: call.id.clone(),
-                capability_name: call.name.clone(),
-                capability_kind: match CapabilityKind::Tool {
-                    CapabilityKind::Tool => "tool".to_string(),
-                    CapabilityKind::Hook => "hook".to_string(),
-                    CapabilityKind::Contract => "contract".to_string(),
-                },
-                arguments_summary: clipped,
-            });
-        }
-        Ok(ToolHookAction::Continue)
-    }
-
-    async fn after_tool(
-        &self,
-        call: &ToolCall,
-        output: &mut ToolOutput,
-        _ctx: &RunContext,
-    ) -> harness::Result<HookAction> {
-        self.tool_calls_executed.fetch_add(1, Ordering::SeqCst);
-        if let Some(ref tx) = self.events {
-            let clipped: String = output.content.chars().take(140).collect();
-            let _ = tx.send(CategorizerEvent::FactoryCapabilityCompleted {
-                factory_id: HarnessFactoryId::SystemOps.as_str().to_string(),
-                call_id: self.call_id.clone(),
-                invocation_id: call.id.clone(),
-                capability_name: call.name.clone(),
-                capability_kind: "tool".to_string(),
-                success: !output.is_error,
-                result_summary: clipped,
-            });
-        }
-        Ok(HookAction::Continue)
-    }
-}
-
 /// Real tool-calling System Ops & Cluster agent built directly on bare [`harness::Harness`].
 pub struct HarnessSystemOpsAgent<M: Model + Clone + 'static> {
-    model: M,
-    building_models: Option<BuildingModelRegistry>,
+    models: SlotModelResolver<M>,
     runtime: AnvilRuntime,
 }
 
 impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
     pub fn new(model: M, runtime: AnvilRuntime) -> Self {
         Self {
-            model,
-            building_models: None,
+            models: SlotModelResolver::new(model),
             runtime,
         }
     }
 
     pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
-        self.building_models = Some(registry);
+        self.models.set_registry(registry);
         self
-    }
-
-    fn active_model(&self) -> DynamicModel {
-        match &self.building_models {
-            Some(reg) => DynamicModel::from_model(reg.resolve_model_for_slot(SLOT_SYSTEM_OPS)),
-            None => DynamicModel::from_model(self.model.clone()),
-        }
     }
 
     fn build_tools(&self, default_project_id: Option<String>) -> Vec<Arc<dyn Tool>> {
@@ -1409,7 +1339,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
 
         let t_run_browser_cua = {
             let rt = rt.clone();
-            let model = self.active_model();
+            let model = self.models.resolve_slot(SLOT_SYSTEM_OPS);
             let default_project_id = default_project_id.clone();
             Arc::new(FnTool::new(
                 ToolSpec::new(
@@ -3576,18 +3506,11 @@ async fn dispatch_cdp_tool_input(
 #[async_trait]
 impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
     fn model_name(&self) -> Option<&str> {
-        let name = self.model.name().trim();
-        if name.is_empty() { None } else { Some(name) }
+        self.models.fallback_model_name()
     }
 
     fn resolved_model_name(&self) -> Option<String> {
-        if let Some(ref reg) = self.building_models {
-            let name = reg.effective_model_name(SLOT_SYSTEM_OPS);
-            if !name.trim().is_empty() {
-                return Some(name);
-            }
-        }
-        self.model_name().map(str::to_string)
+        self.models.effective_model_name(SLOT_SYSTEM_OPS)
     }
 
     async fn handle(
@@ -3596,11 +3519,13 @@ impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
         events: Option<&broadcast::Sender<CategorizerEvent>>,
     ) -> CategorizerResult<SystemOpsOutput> {
         let tool_calls_executed = Arc::new(AtomicUsize::new(0));
-        let hook = SystemOpsCapabilityHook {
-            call_id: req.call_id.clone(),
-            events: events.cloned(),
-            tool_calls_executed: Arc::clone(&tool_calls_executed),
-        };
+        let hook = FactoryToolCapabilityHook::new(
+            "anvil-system-ops-capability-hook",
+            HarnessFactoryId::SystemOps.as_str(),
+            req.call_id.clone(),
+            events.cloned(),
+        )
+        .with_counter(Arc::clone(&tool_calls_executed));
 
         let ops_composed = compose_project_contexts(
             &self.runtime.registry(),
@@ -3620,7 +3545,7 @@ impl<M: Model + Clone + 'static> SystemOpsAgent for HarnessSystemOpsAgent<M> {
             )
         };
 
-        let active_model = self.active_model();
+        let active_model = self.models.resolve_slot(SLOT_SYSTEM_OPS);
         let fallback_name = active_model.name().trim().to_string();
         let cached_hook = anvil_categorizer::CachedTokensHook::new("anvil:building:system_ops");
         let cached_counter = cached_hook.counter();

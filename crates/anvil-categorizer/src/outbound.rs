@@ -59,8 +59,11 @@ use uuid::Uuid;
 
 use crate::capability_hook::{CapabilitySink, MiniFactoryCapabilityHook, emit_capability_step};
 use crate::error::{CategorizerError, Result};
-use crate::model_factory::{BuildingModelRegistry, DynamicModel, SLOT_OUTBOUND_COMPOSER};
+use crate::model_factory::{
+    BuildingModelRegistry, SLOT_OUTBOUND_COMPOSER, SlotModelResolver,
+};
 use crate::ports::SpeakerOutput;
+use crate::strip_markdown_json_fence;
 use crate::types::strict_openai_schema;
 
 /// Wording guidance housed exclusively inside the Output Bus AI factory so upstream workers and
@@ -1718,36 +1721,26 @@ pub trait OutboundComposer: Send + Sync {
 
 /// Real LLM-backed [`OutboundComposer`] built on bare [`harness::Harness`] + [`JsonSchemaHook`].
 pub struct HarnessOutboundComposer<M: Model + Clone + 'static> {
-    model: M,
-    building_models: Option<BuildingModelRegistry>,
+    models: SlotModelResolver<M>,
     schema: serde_json::Value,
 }
 
 impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
     pub fn new(model: M) -> Self {
         Self {
-            model,
-            building_models: None,
+            models: SlotModelResolver::new(model),
             schema: strict_openai_schema::<StrictOutboundCompose>(),
         }
     }
 
     pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
-        self.building_models = Some(registry);
+        self.models.set_registry(registry);
         self
     }
 
-    fn active_model(&self) -> DynamicModel {
-        match &self.building_models {
-            Some(reg) => {
-                if reg.override_for_slot(SLOT_OUTBOUND_COMPOSER).is_some() {
-                    DynamicModel::from_model(reg.resolve_model_for_slot(SLOT_OUTBOUND_COMPOSER))
-                } else {
-                    DynamicModel::from_model(self.model.clone())
-                }
-            }
-            None => DynamicModel::from_model(self.model.clone()),
-        }
+    fn active_model(&self) -> crate::model_factory::DynamicModel {
+        self.models
+            .resolve_slot_override_or_fallback(SLOT_OUTBOUND_COMPOSER)
     }
 
     async fn run_structured_compose(
@@ -1830,17 +1823,12 @@ impl<M: Model + Clone + 'static> HarnessOutboundComposer<M> {
 #[async_trait]
 impl<M: Model + Clone + 'static> OutboundComposer for HarnessOutboundComposer<M> {
     fn model_name(&self) -> Option<&str> {
-        let name = self.model.name().trim();
-        if name.is_empty() { None } else { Some(name) }
+        self.models.fallback_model_name()
     }
 
     fn resolved_model_name(&self) -> Option<String> {
-        if let Some(ref reg) = self.building_models
-            && let Some(ov) = reg.override_for_slot(SLOT_OUTBOUND_COMPOSER)
-        {
-            return Some(ov);
-        }
-        self.model_name().map(str::to_string)
+        self.models
+            .effective_override_or_fallback_model_name(SLOT_OUTBOUND_COMPOSER)
     }
 
     async fn compose(
@@ -3624,21 +3612,6 @@ fn scrub_internal_ids(s: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn strip_markdown_json_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```json")
-        && let Some(inner) = rest.strip_suffix("```")
-    {
-        return inner.trim();
-    }
-    if let Some(rest) = trimmed.strip_prefix("```")
-        && let Some(inner) = rest.strip_suffix("```")
-    {
-        return inner.trim();
-    }
-    trimmed
 }
 
 #[cfg(test)]

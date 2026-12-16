@@ -12,7 +12,7 @@ use tokio::sync::broadcast;
 use crate::capability_hook::{CapabilitySink, MiniFactoryCapabilityHook, emit_capability_step};
 use crate::error::Result;
 use crate::model_factory::{
-    BuildingModelRegistry, DynamicModel, SLOT_LANE_Q, SLOT_LANE_UNSURE, project_manager_slot,
+    BuildingModelRegistry, SLOT_LANE_Q, SLOT_LANE_UNSURE, SlotModelResolver, project_manager_slot,
 };
 use crate::outbound::{QuestionOptionWidget, StructuredQuestionWidget};
 use crate::ports::{ResponseSpeaker, SpeakerOutput};
@@ -260,30 +260,21 @@ pub fn format_archive_search_hits(query: &str, hits: &[ChatArchiveSearchHit]) ->
 
 /// Real LLM-backed outbound chat responder built on bare [`harness::Harness`].
 pub struct HarnessResponder<M: Model + Clone + 'static> {
-    model: M,
-    building_models: Option<BuildingModelRegistry>,
+    models: SlotModelResolver<M>,
     history: Option<Arc<dyn HistoryStore>>,
 }
 
 impl<M: Model + Clone + 'static> HarnessResponder<M> {
     pub fn new(model: M) -> Self {
         Self {
-            model,
-            building_models: None,
+            models: SlotModelResolver::new(model),
             history: None,
         }
     }
 
     pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
-        self.building_models = Some(registry);
+        self.models.set_registry(registry);
         self
-    }
-
-    fn active_model_for_slot(&self, slot: &str) -> DynamicModel {
-        match &self.building_models {
-            Some(reg) => DynamicModel::from_model(reg.resolve_model_for_slot(slot)),
-            None => DynamicModel::from_model(self.model.clone()),
-        }
     }
 
     /// Attach the durable [`HistoryStore`] so `General Q` and `Lookback ?` gain the `"chat-archive"`
@@ -303,7 +294,7 @@ impl<M: Model + Clone + 'static> HarnessResponder<M> {
         enable_chat_archive_tool: bool,
     ) -> Result<SpeakerOutput> {
         let attach_archive_tool = enable_chat_archive_tool && self.history.is_some();
-        let active_model = self.active_model_for_slot(slot);
+        let active_model = self.models.resolve_slot(slot);
         let fallback_name = active_model.name().trim().to_string();
         let cached_hook =
             crate::providers::CachedTokensHook::new(format!("anvil:building:{slot}"));
@@ -372,18 +363,11 @@ impl<M: Model + Clone + 'static> HarnessResponder<M> {
 #[async_trait]
 impl<M: Model + Clone + 'static> ResponseSpeaker for HarnessResponder<M> {
     fn model_name(&self) -> Option<&str> {
-        let name = self.model.name().trim();
-        if name.is_empty() { None } else { Some(name) }
+        self.models.fallback_model_name()
     }
 
     fn resolved_model_name(&self, slot: &str) -> Option<String> {
-        if let Some(ref reg) = self.building_models {
-            let name = reg.effective_model_name(slot);
-            if !name.trim().is_empty() {
-                return Some(name);
-            }
-        }
-        self.model_name().map(str::to_string)
+        self.models.effective_model_name(slot)
     }
 
     async fn answer_general(

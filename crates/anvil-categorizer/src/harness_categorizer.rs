@@ -12,17 +12,17 @@ use crate::decisions_router::{
     DecisionsRouteOutcome, parse_decisions_backend, try_route_burst_with_decisions,
 };
 use crate::error::{CategorizerError, Result};
-use crate::model_factory::{BuildingModelRegistry, DynamicModel, SLOT_CATEGORIZER};
+use crate::model_factory::{BuildingModelRegistry, SLOT_CATEGORIZER, SlotModelResolver};
 use crate::ports::BurstCategorizer;
 use crate::prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
 use crate::providers::CachedTokensHook;
+use crate::strip_markdown_json_fence;
 use crate::types::{CategorizerEvent, CutBurst, StrictCutBurst, strict_openai_schema};
 
 /// Real LLM-backed Cutter & Categorizer built directly on bare [`harness::Harness`]
 /// with strict `schemars` JSON Schema enforcement via [`JsonSchemaHook`].
 pub struct HarnessCategorizer<M: Model + Clone + 'static> {
-    model: M,
-    building_models: Option<BuildingModelRegistry>,
+    models: SlotModelResolver<M>,
     schema: serde_json::Value,
     system_prompt: String,
 }
@@ -30,23 +30,15 @@ pub struct HarnessCategorizer<M: Model + Clone + 'static> {
 impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
     pub fn new(model: M) -> Self {
         Self {
-            model,
-            building_models: None,
+            models: SlotModelResolver::new(model),
             schema: strict_openai_schema::<StrictCutBurst>(),
             system_prompt: CATEGORIZER_SYSTEM_PROMPT.to_string(),
         }
     }
 
     pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
-        self.building_models = Some(registry);
+        self.models.set_registry(registry);
         self
-    }
-
-    fn active_model(&self) -> DynamicModel {
-        match &self.building_models {
-            Some(reg) => DynamicModel::from_model(reg.resolve_model_for_slot(SLOT_CATEGORIZER)),
-            None => DynamicModel::from_model(self.model.clone()),
-        }
     }
 
     pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
@@ -89,7 +81,7 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
         // `decisions/gemini-decision-2`, `decisions/gemini-decision-1`, or `jev/jev-latest`,
         // evaluate structured choice/noul judgments in a single pass and escalate seamlessly on
         // multi-intent, path/work-ID, or low-confidence bursts.
-        if let Some(ref reg) = self.building_models
+        if let Some(reg) = self.models.registry()
             && let Some(backend) = parse_decisions_backend(&reg.effective_model_name(SLOT_CATEGORIZER))
         {
             match try_route_burst_with_decisions(&backend, burst, history_tail, global_context).await
@@ -152,7 +144,7 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
             }
         }
 
-        let active_model = self.active_model();
+        let active_model = self.models.resolve_slot(SLOT_CATEGORIZER);
         let active_model_name = active_model.name().to_string();
         let cached_hook = CachedTokensHook::new("anvil:building:categorizer");
         let cached_counter = cached_hook.counter();
@@ -234,18 +226,11 @@ impl<M: Model + Clone + 'static> HarnessCategorizer<M> {
 #[async_trait]
 impl<M: Model + Clone + 'static> BurstCategorizer for HarnessCategorizer<M> {
     fn model_name(&self) -> Option<&str> {
-        let name = self.model.name().trim();
-        if name.is_empty() { None } else { Some(name) }
+        self.models.fallback_model_name()
     }
 
     fn resolved_model_name(&self) -> Option<String> {
-        if let Some(ref reg) = self.building_models {
-            let name = reg.effective_model_name(SLOT_CATEGORIZER);
-            if !name.trim().is_empty() {
-                return Some(name);
-            }
-        }
-        self.model_name().map(str::to_string)
+        self.models.effective_model_name(SLOT_CATEGORIZER)
     }
 
     async fn categorize(
@@ -268,19 +253,4 @@ impl<M: Model + Clone + 'static> BurstCategorizer for HarnessCategorizer<M> {
         self.run_categorize(burst, history_tail, global_context, events)
             .await
     }
-}
-
-fn strip_markdown_json_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```json")
-        && let Some(inner) = rest.strip_suffix("```")
-    {
-        return inner.trim();
-    }
-    if let Some(rest) = trimmed.strip_prefix("```")
-        && let Some(inner) = rest.strip_suffix("```")
-    {
-        return inner.trim();
-    }
-    trimmed
 }

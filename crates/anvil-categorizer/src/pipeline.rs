@@ -1867,6 +1867,17 @@ impl BurstPipeline {
 
                 match discoverer.discover(&req, Some(&self.events)).await {
                     Ok(result) => {
+                        let _ = self.events.send(CategorizerEvent::ContextMeasured {
+                            call_id: call_id.clone(),
+                            lane: "discovery".to_string(),
+                            project_id: None,
+                            cached_input_tokens: result.cached_input_tokens,
+                            uncached_input_tokens: result
+                                .input_tokens
+                                .saturating_sub(result.cached_input_tokens),
+                            context_report_json: None,
+                            latency_json: None,
+                        });
                         let _ = self.events.send(CategorizerEvent::ResponderCompleted {
                             call_id,
                             burst_id: burst_id.clone(),

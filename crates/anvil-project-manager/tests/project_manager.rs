@@ -797,6 +797,197 @@ async fn coordinate_worktrees_enforces_soft_override_anti_habit_guard_and_render
 }
 
 #[tokio::test]
+async fn coordinate_worktrees_set_limit_enforces_bounded_step_reason_and_anti_habit_guard() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("wt-set-limit-guard");
+    registry
+        .register_project(Project::new("wt-set-limit-guard", "Worktree Set Limit Guard"))
+        .await
+        .unwrap();
+    registry
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Tune worktree budget", "Exercise coordinate_worktrees(set_limit)"),
+        )
+        .await
+        .unwrap();
+    // Simulate an active override streak (streak = 1) at default limit 3.
+    registry
+        .set_worktree_override_state(&pid, 1, Some("prior override".into()))
+        .await
+        .unwrap();
+
+    let base = std::env::temp_dir().join(format!("anvil-wt-set-limit-{}", uuid::Uuid::new_v4()));
+    let runtime_dir = base.join("runtime");
+    let repo_dir = base.join("repo");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    registry
+        .bind_workspace(
+            &pid,
+            WorkspaceBinding::on_worker("local", repo_dir.to_string_lossy().to_string())
+                .with_git_verified(true)
+                .with_branch("master"),
+        )
+        .await
+        .unwrap();
+    let workers = WorkerRegistry::with_local_defaults(runtime_dir).await;
+    let outbound = Arc::new(
+        OutboundChatBus::spawn(
+            Arc::new(InMemoryHistoryStore::new()),
+            None,
+            OutboundBatchConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    let mock = MockModel::new();
+    // 1) Raising while override_streak=1 must be rejected by anti-habit guard.
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "sl-1",
+            "coordinate_worktrees",
+            json!({
+                "action": "set_limit",
+                "desired_limit": 4,
+                "reason": "Want another concurrent worktree slot"
+            }),
+        )],
+    ))
+    // 2) Lowering from 3 -> 2 is always allowed even while streak=1.
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "sl-2",
+            "coordinate_worktrees",
+            json!({ "action": "set_limit", "desired_limit": 2 }),
+        )],
+    ))
+    .push_response(ModelResponse::text("Lowered worktree limit to 2."));
+
+    let organizer = HarnessProjectOrganizer::new(mock)
+        .with_workers(workers.clone())
+        .with_outbound(outbound.clone());
+    let (ev_tx, mut ev_rx) = broadcast::channel(32);
+
+    organizer
+        .handle_trigger(
+            ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid.clone(),
+                reason: "set_limit_streak_guard".into(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("floor run ok");
+
+    let mut pass1 = Vec::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            tool_call_id,
+            success,
+            result_summary,
+            ..
+        } = ev
+        {
+            pass1.push((tool_call_id, success, result_summary));
+        }
+    }
+    assert_eq!(pass1.len(), 2);
+    assert!(!pass1[0].1, "sl-1 raise during streak>0 must be refused");
+    assert!(pass1[0].2.contains("Anti-habit soft-limit guard"));
+    assert!(pass1[1].1, "sl-2 lower must succeed: {}", pass1[1].2);
+    assert_eq!(
+        registry.get_project(&pid).await.unwrap().unwrap().properties.desired_worktree_limit,
+        2
+    );
+
+    // Clear streak to 0 and verify +2 jump and missing-reason +1 raise are blocked while +1 with reason succeeds.
+    registry.set_worktree_override_state(&pid, 0, None).await.unwrap();
+    let mock2 = MockModel::new();
+    mock2
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "sl-3",
+                "coordinate_worktrees",
+                json!({
+                    "action": "set_limit",
+                    "desired_limit": 5,
+                    "reason": "Need 3 more parallel branches immediately"
+                }),
+            )],
+        ))
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "sl-4",
+                "coordinate_worktrees",
+                json!({ "action": "set_limit", "desired_limit": 3 }),
+            )],
+        ))
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "sl-5",
+                "coordinate_worktrees",
+                json!({
+                    "action": "set_limit",
+                    "desired_limit": 3,
+                    "reason": "Need isolated UI worktree alongside backend refactor"
+                }),
+            )],
+        ))
+        .push_response(ModelResponse::text("Raised limit by +1 to 3 with concrete justification."));
+
+    let organizer2 = HarnessProjectOrganizer::new(mock2)
+        .with_workers(workers)
+        .with_outbound(outbound);
+    let (ev_tx2, mut ev_rx2) = broadcast::channel(32);
+    organizer2
+        .handle_trigger(
+            ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid.clone(),
+                reason: "set_limit_step_and_reason_guard".into(),
+            },
+            &registry,
+            &ev_tx2,
+        )
+        .await
+        .expect("floor run 2 ok");
+
+    let mut pass2 = Vec::new();
+    while let Ok(ev) = ev_rx2.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            tool_call_id,
+            success,
+            result_summary,
+            ..
+        } = ev
+        {
+            pass2.push((tool_call_id, success, result_summary));
+        }
+    }
+    assert_eq!(pass2.len(), 3);
+    assert!(!pass2[0].1, "sl-3 jump >+1 must be refused");
+    assert!(pass2[0].2.contains("at most +1 per call"));
+    assert!(!pass2[1].1, "sl-4 raise without reason must be refused");
+    assert!(pass2[1].2.contains("requires a concrete `reason`"));
+    assert!(pass2[2].1, "sl-5 +1 raise with reason must succeed: {}", pass2[2].2);
+    assert_eq!(
+        registry.get_project(&pid).await.unwrap().unwrap().properties.desired_worktree_limit,
+        3
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
 async fn checkpoint_blocks_duplicate_result_publish_unless_run_completed_open_work() {
     let registry = ProjectRegistry::new(
         Arc::new(InMemoryProjectStore::new()),

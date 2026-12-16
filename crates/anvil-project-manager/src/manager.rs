@@ -4894,7 +4894,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 },
                                 "reason": {
                                     "type": ["string", "null"],
-                                    "description": "Concrete justification for action=\"create\" (required when silently exceeding desired_worktree_limit by +1)."
+                                    "description": "Concrete justification (>= 8 chars) required when raising desired_limit via action=\"set_limit\" or silently exceeding desired_worktree_limit by +1 via action=\"create\"."
                                 },
                                 "force": {
                                     "type": ["boolean", "null"],
@@ -4929,6 +4929,25 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         ));
                                     };
                                     let clamped = raw_lim.clamp(1, 12) as u8;
+                                    let current_limit = limit.min(12) as u8;
+                                    if clamped > current_limit {
+                                        if streak > 0 {
+                                            return Ok(ToolOutput::error(format!(
+                                                "Anti-habit soft-limit guard: cannot raise desired_worktree_limit for `{pid}` from {current_limit} to {clamped} while override_streak={streak} > 0. Prune or consolidate excess linked worktrees first, or ask the operator via `ask_user`."
+                                            )));
+                                        }
+                                        if clamped > current_limit.saturating_add(1) {
+                                            return Ok(ToolOutput::error(format!(
+                                                "Bounded autonomy guard: PM may raise desired_worktree_limit by at most +1 per call (current={current_limit}, requested={clamped}). Lower/tighten freely or ask the operator via `ask_user` for larger jumps."
+                                            )));
+                                        }
+                                        let reason = args["reason"].as_str().unwrap_or("").trim();
+                                        if reason.chars().count() < 8 {
+                                            return Ok(ToolOutput::error(
+                                                "Bounded autonomy guard: raising desired_worktree_limit requires a concrete `reason` (>= 8 chars).",
+                                            ));
+                                        }
+                                    }
                                     match reg.set_desired_worktree_limit(&pid, clamped).await {
                                         Ok(updated) => {
                                             if let Some(binding) =
@@ -6116,12 +6135,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         let mut kb_tok_total = 0u64;
         let mut excluded_items_json = Vec::new();
         let mut excluded_tok_total = 0u64;
+        const PM_KB_SUMMARY_BUDGET_CHARS: usize = 8000;
         if let Ok(docs) = registry.kb().list_docs(&project_id).await {
             let mut used = 0usize;
             for doc in docs {
                 let chars = doc.content.chars().count();
-                if used < 8000 {
-                    let taken = chars.min(8000 - used);
+                if used < PM_KB_SUMMARY_BUDGET_CHARS {
+                    let taken = chars.min(PM_KB_SUMMARY_BUDGET_CHARS - used);
                     used += taken;
                     let tok = est_tokens(taken);
                     kb_tok_total += tok;
@@ -6156,7 +6176,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "source": format!("{}.md", doc.slug),
                             "chars": dropped,
                             "estimated_tokens": dt,
-                            "exclusion_reason": "Truncated by 2,400-char PM KB summary budget",
+                            "exclusion_reason": "Truncated by 8,000-char PM KB summary budget",
                         }));
                     }
                 } else {
@@ -6169,7 +6189,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "source": format!("{}.md", doc.slug),
                         "chars": chars,
                         "estimated_tokens": dt,
-                        "exclusion_reason": "Excluded: 2,400-char PM KB budget exhausted by earlier docs",
+                        "exclusion_reason": "Excluded: 8,000-char PM KB budget exhausted by earlier docs",
                     }));
                 }
             }

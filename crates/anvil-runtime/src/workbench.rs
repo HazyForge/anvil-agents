@@ -8733,6 +8733,62 @@ pub(crate) fn all_builtin_system_prompts() -> Vec<SystemPromptCatalogEntryDto> {
             crate::quota_strategist::QUOTA_STRATEGIST_SYSTEM_PROMPT,
         ),
         make_catalog_entry(
+            "probe_categorizer",
+            "quota_strategist",
+            "Quota Strategist · Router Verification Probe",
+            "quota_strategist",
+            "Model Proof Probe: Categorizer Strict JSON Router",
+            "sub_agent_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/quota_strategist.rs",
+            "PROBE_CATEGORIZER_SYSTEM_PROMPT",
+            "system_prompt (prove_model_for_role categorizer probe + strict JSON schema)",
+            "Empirical verification harness proving a candidate model can emit valid StrictCutBurst routing JSON.",
+            crate::quota_strategist::PROBE_CATEGORIZER_SYSTEM_PROMPT,
+        ),
+        make_catalog_entry(
+            "probe_communicator",
+            "quota_strategist",
+            "Quota Strategist · Communicator Verification Probe",
+            "quota_strategist",
+            "Model Proof Probe: Outbound / Q&A Communicator",
+            "sub_agent_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/quota_strategist.rs",
+            "PROBE_COMMUNICATOR_SYSTEM_PROMPT",
+            "system_prompt (prove_model_for_role outbound_composer / lane_q / lane_unsure probe)",
+            "Empirical verification harness proving a candidate model preserves exact URLs, codes, and IDs verbatim.",
+            crate::quota_strategist::PROBE_COMMUNICATOR_SYSTEM_PROMPT,
+        ),
+        make_catalog_entry(
+            "probe_builder_audit",
+            "quota_strategist",
+            "Quota Strategist · Builder Verification Probe",
+            "quota_strategist",
+            "Model Proof Probe: Coding Builder Systems Audit",
+            "sub_agent_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/quota_strategist.rs",
+            "PROBE_BUILDER_AUDIT_SYSTEM_PROMPT",
+            "system_prompt (prove_model_for_role project_builder probe)",
+            "Empirical verification harness proving a candidate coding model catches real Rust bounds/underflow bugs.",
+            crate::quota_strategist::PROBE_BUILDER_AUDIT_SYSTEM_PROMPT,
+        ),
+        make_catalog_entry(
+            "probe_control_plane",
+            "quota_strategist",
+            "Quota Strategist · Control-Plane Verification Probe",
+            "quota_strategist",
+            "Model Proof Probe: Multi-Turn Tool-Calling Control Plane",
+            "sub_agent_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/quota_strategist.rs",
+            "PROBE_CONTROL_PLANE_SYSTEM_PROMPT_TEMPLATE",
+            "system_prompt (prove_model_for_role multi-turn tool-calling probe)",
+            "Empirical verification harness proving a candidate control-plane model reads live tools first and refuses destructive tools.",
+            crate::quota_strategist::PROBE_CONTROL_PLANE_SYSTEM_PROMPT_TEMPLATE,
+        ),
+        make_catalog_entry(
             "decisions_router",
             "belt",
             "Router / Categorizer Belt (System One)",
@@ -8789,7 +8845,13 @@ fn builtin_prompts_for_role(
         "system_ops" => &["system_ops", "browser_ops"],
         "browser_ops" => &["browser_ops"],
         "goal_director" => &["goal_director"],
-        "quota_strategist" => &["quota_strategist"],
+        "quota_strategist" => &[
+            "quota_strategist",
+            "probe_categorizer",
+            "probe_communicator",
+            "probe_builder_audit",
+            "probe_control_plane",
+        ],
         "inbox_steward" => &["inbox_steward"],
         _ => &["project_manager"],
     };
@@ -9161,6 +9223,10 @@ mod prompt_transparency_tests {
             "browser_ops",
             "goal_director",
             "quota_strategist",
+            "probe_categorizer",
+            "probe_communicator",
+            "probe_builder_audit",
+            "probe_control_plane",
             "inbox_steward",
         ];
         assert_eq!(
@@ -9216,6 +9282,22 @@ mod prompt_transparency_tests {
         assert_eq!(
             find("quota_strategist"),
             crate::quota_strategist::QUOTA_STRATEGIST_SYSTEM_PROMPT
+        );
+        assert_eq!(
+            find("probe_categorizer"),
+            crate::quota_strategist::PROBE_CATEGORIZER_SYSTEM_PROMPT
+        );
+        assert_eq!(
+            find("probe_communicator"),
+            crate::quota_strategist::PROBE_COMMUNICATOR_SYSTEM_PROMPT
+        );
+        assert_eq!(
+            find("probe_builder_audit"),
+            crate::quota_strategist::PROBE_BUILDER_AUDIT_SYSTEM_PROMPT
+        );
+        assert_eq!(
+            find("probe_control_plane"),
+            crate::quota_strategist::PROBE_CONTROL_PLANE_SYSTEM_PROMPT_TEMPLATE
         );
         assert_eq!(
             find("inbox_steward"),

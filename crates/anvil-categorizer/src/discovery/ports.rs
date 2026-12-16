@@ -65,6 +65,8 @@ pub struct ProjectDiscoveryResult {
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
 }
 
 /// Source-independent read-only filesystem/project search backend.

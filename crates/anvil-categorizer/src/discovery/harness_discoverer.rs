@@ -15,6 +15,9 @@ use crate::discovery::ports::{
     ProjectDiscoverySource,
 };
 use crate::error::{CategorizerError, Result};
+use crate::model_factory::{BuildingModelRegistry, SLOT_CATEGORIZER, SlotModelResolver};
+use crate::providers::CachedTokensHook;
+use crate::strip_markdown_json_fence;
 use crate::types::{CategorizerEvent, strict_openai_schema};
 
 /// Exact read-only tool allowlist registered on [`HarnessProjectDiscoverer`].
@@ -57,7 +60,7 @@ pub struct StrictDiscoveryOutput {
 /// Dedicated read-only LLM discovery harness backed by bare [`harness::Harness`] and any
 /// source-independent [`ProjectDiscoverySource`].
 pub struct HarnessProjectDiscoverer<M: Model + Clone + 'static> {
-    model: M,
+    models: SlotModelResolver<M>,
     source: Arc<dyn ProjectDiscoverySource>,
     schema: Value,
     max_turns: usize,
@@ -66,11 +69,16 @@ pub struct HarnessProjectDiscoverer<M: Model + Clone + 'static> {
 impl<M: Model + Clone + 'static> HarnessProjectDiscoverer<M> {
     pub fn new(model: M, source: Arc<dyn ProjectDiscoverySource>) -> Self {
         Self {
-            model,
+            models: SlotModelResolver::new(model),
             source,
             schema: strict_openai_schema::<StrictDiscoveryOutput>(),
             max_turns: DEFAULT_DISCOVERY_MAX_TURNS,
         }
+    }
+
+    pub fn with_building_models(mut self, registry: BuildingModelRegistry) -> Self {
+        self.models.set_registry(registry);
+        self
     }
 
     pub fn with_max_turns(mut self, max_turns: usize) -> Self {
@@ -206,8 +214,7 @@ impl<M: Model + Clone + 'static> HarnessProjectDiscoverer<M> {
 #[async_trait]
 impl<M: Model + Clone + 'static> ProjectDiscoverer for HarnessProjectDiscoverer<M> {
     fn model_name(&self) -> Option<&str> {
-        let name = self.model.name().trim();
-        if name.is_empty() { None } else { Some(name) }
+        self.models.fallback_model_name()
     }
 
     async fn discover(
@@ -222,8 +229,13 @@ impl<M: Model + Clone + 'static> ProjectDiscoverer for HarnessProjectDiscoverer<
         let grep_spec = specs_iter.next().expect("grep spec");
         let inspect_spec = specs_iter.next().expect("inspect_candidate spec");
 
-        let mut builder = Harness::builder(self.model.clone())
+        let active_model = self.models.resolve_slot(SLOT_CATEGORIZER);
+        let active_model_name = active_model.name().trim().to_string();
+        let cached_hook = CachedTokensHook::new("anvil:building:discovery");
+        let cached_counter = cached_hook.counter();
+        let mut builder = Harness::builder(active_model)
             .system_prompt(DISCOVERY_SYSTEM_PROMPT)
+            .hook(cached_hook)
             .hook(JsonSchemaHook::new(
                 "project_discovery_result",
                 self.schema.clone(),
@@ -336,15 +348,17 @@ impl<M: Model + Clone + 'static> ProjectDiscoverer for HarnessProjectDiscoverer<
         let model_id = response_model(&output.final_message)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .or_else(|| {
-                let configured = self.model.name().trim();
-                if configured.is_empty() {
+                if active_model_name.is_empty() {
                     None
                 } else {
-                    Some(configured)
+                    Some(active_model_name)
                 }
-            })
-            .map(str::to_string);
+            });
+        let cached_input_tokens = cached_counter
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .min(output.usage.input_tokens);
 
         Ok(ProjectDiscoveryResult {
             source: self.source.source_id().to_string(),
@@ -354,21 +368,7 @@ impl<M: Model + Clone + 'static> ProjectDiscoverer for HarnessProjectDiscoverer<
             model: model_id,
             input_tokens: output.usage.input_tokens,
             output_tokens: output.usage.output_tokens,
+            cached_input_tokens,
         })
     }
-}
-
-fn strip_markdown_json_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```json")
-        && let Some(inner) = rest.strip_suffix("```")
-    {
-        return inner.trim();
-    }
-    if let Some(rest) = trimmed.strip_prefix("```")
-        && let Some(inner) = rest.strip_suffix("```")
-    {
-        return inner.trim();
-    }
-    trimmed
 }

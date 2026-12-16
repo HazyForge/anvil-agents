@@ -18,8 +18,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anvil_categorizer::{
-    CachedTokensHook, CategorizerEvent, ClauseIntent, DynamicModel, ProjectFloorTrigger,
-    ProjectOrganizeRequest, SLOT_INBOX_STEWARD,
+    CachedTokensHook, ClauseIntent, DynamicModel, FactoryToolCapabilityHook, ProjectFloorTrigger,
+    ProjectOrganizeRequest, SLOT_INBOX_STEWARD, ToolExecutionObservation,
 };
 use anvil_projects::ProjectId;
 use anvil_protocol::{
@@ -28,14 +28,12 @@ use anvil_protocol::{
     InboxStewardConfigDto, InboxStewardStatusDto, QuestionPromptDto, QuestionPromptStatus,
 };
 use anvil_tools::{
-    CapabilityKind, CompositionRole, HarnessFactoryId, InboxStewardTool,
-    compose_contexts_for_target,
+    CompositionRole, HarnessFactoryId, InboxStewardTool, compose_contexts_for_target,
 };
-use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use harness::prelude::*;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::error::{Result, RuntimeError};
@@ -628,80 +626,6 @@ pub fn apply_inbox_curations(
     (visible, audit_curated)
 }
 
-/// Real [`harness::Hook`] observing every `InboxStewardTool` call so Studio's Building Debugger
-/// and Tool Board stay 1-to-1 with live Steward curation calls.
-struct InboxStewardCapabilityHook {
-    call_id: String,
-    events: Option<broadcast::Sender<CategorizerEvent>>,
-    tool_calls_executed: Arc<AtomicUsize>,
-    recorded_tools: Arc<std::sync::Mutex<Vec<ExecutionToolCallDto>>>,
-}
-
-#[async_trait]
-impl Hook for InboxStewardCapabilityHook {
-    fn name(&self) -> &str {
-        "anvil-inbox-steward-capability-hook"
-    }
-
-    async fn before_tool(
-        &self,
-        call: &mut ToolCall,
-        _ctx: &RunContext,
-    ) -> harness::Result<ToolHookAction> {
-        if let Some(ref tx) = self.events {
-            let clipped: String = call.arguments.to_string().chars().take(120).collect();
-            let _ = tx.send(CategorizerEvent::FactoryCapabilityStarted {
-                factory_id: HarnessFactoryId::InboxSteward.as_str().to_string(),
-                call_id: self.call_id.clone(),
-                invocation_id: call.id.clone(),
-                capability_name: call.name.clone(),
-                capability_kind: match CapabilityKind::Tool {
-                    CapabilityKind::Tool => "tool".to_string(),
-                    CapabilityKind::Hook => "hook".to_string(),
-                    CapabilityKind::Contract => "contract".to_string(),
-                },
-                arguments_summary: clipped,
-            });
-        }
-        Ok(ToolHookAction::Continue)
-    }
-
-    async fn after_tool(
-        &self,
-        call: &ToolCall,
-        output: &mut ToolOutput,
-        _ctx: &RunContext,
-    ) -> harness::Result<HookAction> {
-        self.tool_calls_executed.fetch_add(1, Ordering::SeqCst);
-        let clipped_out: String = output.content.chars().take(240).collect();
-        let clipped_arg: String = call.arguments.to_string().chars().take(180).collect();
-        if let Ok(mut guard) = self.recorded_tools.lock() {
-            guard.push(ExecutionToolCallDto {
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                input_summary: clipped_arg,
-                output_summary: clipped_out.clone(),
-                is_error: output.is_error,
-                duration_ms: 0,
-                started_at: Utc::now(),
-                finished_at: Some(Utc::now()),
-            });
-        }
-        if let Some(ref tx) = self.events {
-            let _ = tx.send(CategorizerEvent::FactoryCapabilityCompleted {
-                factory_id: HarnessFactoryId::InboxSteward.as_str().to_string(),
-                call_id: self.call_id.clone(),
-                invocation_id: call.id.clone(),
-                capability_name: call.name.clone(),
-                capability_kind: "tool".to_string(),
-                success: !output.is_error,
-                result_summary: clipped_out,
-            });
-        }
-        Ok(HookAction::Continue)
-    }
-}
-
 /// Summary returned by a single [`HarnessInboxStewardAgent`] pass.
 #[derive(Debug, Clone)]
 pub struct InboxStewardPassOutput {
@@ -1034,12 +958,30 @@ async fn run_steward_harness(
         format!("{INBOX_STEWARD_SYSTEM_PROMPT}\n\n{composed_laws_markdown}")
     };
 
-    let hook = InboxStewardCapabilityHook {
-        call_id: call_id.to_string(),
-        events: None,
-        tool_calls_executed: Arc::clone(&tool_calls_executed),
-        recorded_tools: Arc::clone(&recorded_tools),
-    };
+    let recorded_tools_hook = Arc::clone(&recorded_tools);
+    let hook = FactoryToolCapabilityHook::new(
+        "anvil-inbox-steward-capability-hook",
+        HarnessFactoryId::InboxSteward.as_str(),
+        call_id.to_string(),
+        None,
+    )
+    .with_counter(Arc::clone(&tool_calls_executed))
+    .with_clips(180, 240)
+    .with_after_tool(move |obs: ToolExecutionObservation<'_>| {
+        if let Ok(mut guard) = recorded_tools_hook.lock() {
+            let now = Utc::now();
+            guard.push(ExecutionToolCallDto {
+                tool_call_id: obs.tool_call_id.to_string(),
+                tool_name: obs.tool_name.to_string(),
+                input_summary: obs.args_summary.to_string(),
+                output_summary: obs.output_summary.to_string(),
+                is_error: obs.is_error,
+                duration_ms: 0,
+                started_at: now,
+                finished_at: Some(now),
+            });
+        }
+    });
 
     let cached_hook = CachedTokensHook::new("anvil:building:inbox_steward");
     let cached_counter = cached_hook.counter();

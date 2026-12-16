@@ -20113,10 +20113,13 @@ fn resolve_ai_components(
             });
             let disc = disc_ov.or_else(|| {
                 LocalHomeDiscoverySource::from_home().ok().map(|src| {
-                    Arc::new(HarnessProjectDiscoverer::new(
-                        model.clone(),
-                        Arc::new(src) as Arc<dyn ProjectDiscoverySource>,
-                    )) as Arc<dyn ProjectDiscoverer>
+                    Arc::new(
+                        HarnessProjectDiscoverer::new(
+                            model.clone(),
+                            Arc::new(src) as Arc<dyn ProjectDiscoverySource>,
+                        )
+                        .with_building_models(bm.clone()),
+                    ) as Arc<dyn ProjectDiscoverer>
                 })
             });
             ResolvedAiComponents {

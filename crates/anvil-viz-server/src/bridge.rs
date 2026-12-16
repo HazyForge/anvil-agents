@@ -906,10 +906,13 @@ impl LiveBridge {
                 );
                 let disc: Option<Arc<dyn ProjectDiscoverer>> =
                     LocalHomeDiscoverySource::from_home().ok().map(|src| {
-                        Arc::new(HarnessProjectDiscoverer::new(
-                            model.clone(),
-                            Arc::new(src) as Arc<dyn ProjectDiscoverySource>,
-                        )) as Arc<dyn ProjectDiscoverer>
+                        Arc::new(
+                            HarnessProjectDiscoverer::new(
+                                model.clone(),
+                                Arc::new(src) as Arc<dyn ProjectDiscoverySource>,
+                            )
+                            .with_building_models(bm.clone()),
+                        ) as Arc<dyn ProjectDiscoverer>
                     });
                 let comp_model = build_outbound_instant_model()
                     .map(|(m, _)| m)
