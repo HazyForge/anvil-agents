@@ -2110,6 +2110,123 @@ async fn five_hour_windows_are_omitted_from_pace_insights_when_healthy_and_flagg
     );
 }
 
+fn weekly_quota(
+    provider: &str,
+    harness: &str,
+    window_id: &str,
+    remaining: f64,
+) -> anvil_protocol::SubscriptionQuotaDto {
+    let now = chrono::Utc::now();
+    anvil_protocol::SubscriptionQuotaDto {
+        provider: provider.into(),
+        display_name: provider.into(),
+        harnesses: vec![harness.into()],
+        plan: None,
+        account: None,
+        source_node: "test-node".into(),
+        status: "ok".into(),
+        windows: vec![anvil_protocol::QuotaWindowDto {
+            id: window_id.into(),
+            label: "Weekly".into(),
+            window: "weekly".into(),
+            remaining_percent: remaining,
+            used_percent: 100.0 - remaining,
+            metered: true,
+            resets_at: Some((now + chrono::Duration::hours(18)).to_rfc3339()),
+            reset_after_secs: Some(18 * 3600),
+            limit_dollars: None,
+            used_dollars: None,
+            remaining_dollars: None,
+            note: None,
+        }],
+        credits_balance: None,
+        model_availability: Default::default(),
+        pool_note: None,
+        error: None,
+        fetched_at: now.to_rfc3339(),
+    }
+}
+
+fn claude_quota(remaining: f64) -> anvil_runtime::AnvilRuntimeOverrides {
+    anvil_runtime::AnvilRuntimeOverrides {
+        local_subscription_quotas: Some(std::sync::Arc::new([weekly_quota(
+            "anthropic-claude",
+            "claude",
+            "claude-seven_day",
+            remaining,
+        )])),
+        ..Default::default()
+    }
+}
+
+fn create_preflight_goal(rt: &AnvilRuntime) -> anvil_protocol::GlobalGoalDto {
+    use anvil_protocol::{GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode};
+
+    rt.upsert_global_goal(GlobalGoalDto {
+        id: String::new(),
+        title: "Continuous Code & Docs Review".into(),
+        description: "Review random untested modules and docs when cluster is idle".into(),
+        kind: GlobalGoalKind::Evergreen,
+        status: GlobalGoalStatus::Active,
+        priority: 20,
+        target_projects: vec!["*".into()],
+        excluded_projects: Vec::new(),
+        preferred_providers: vec!["anthropic-claude".into()],
+        preferred_harnesses: vec!["claude".into()],
+        autonomy: GoalAutonomyMode::PreFlightVeto,
+        cooldown_secs: 600,
+        last_dispatched_at: None,
+        dispatch_count: 0,
+        completed_count: 0,
+        vetoed_count: 0,
+        progress_notes: Vec::new(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    })
+    .expect("create goal")
+}
+
+#[tokio::test]
+async fn preflight_rejects_exhausted_fixture_even_after_forced_quota_refresh() {
+    let dir = temp_dir("goals-reserve");
+    let rt = AnvilRuntime::start_with_overrides(
+        test_config(Some(dir.clone()), "node-reserve"),
+        claude_quota(0.0),
+    )
+    .await
+    .unwrap();
+    rt.registry()
+        .register_project(anvil_projects::Project::new("anvil-agents", "Anvil Agents"))
+        .await
+        .unwrap();
+    let goal = create_preflight_goal(&rt);
+    let refreshed = rt.inspect_subscription_quotas(true).await;
+    assert_eq!(refreshed.subscriptions.len(), 1);
+    assert_eq!(refreshed.subscriptions[0].windows[0].remaining_percent, 0.0);
+    let error = rt
+        .stage_goal_dispatch(
+            goal.id,
+            "anvil-agents".into(),
+            "Review docs".into(),
+            "Audit README".into(),
+            "anthropic-claude".into(),
+            Some("claude-seven_day".into()),
+            "claude".into(),
+            None,
+            "Check reserve".into(),
+            Some(300),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("claude-seven_day") && error.contains("reserve floor"),
+        "{error}"
+    );
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn global_goals_preflight_veto_and_execute_now_pin_required_harness() {
     use anvil_categorizer::{
@@ -2119,10 +2236,7 @@ async fn global_goals_preflight_veto_and_execute_now_pin_required_harness() {
     use anvil_projects::{
         Project, ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind,
     };
-    use anvil_protocol::{
-        ChatWidgetDto, GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode,
-        GoalDispatchStatus,
-    };
+    use anvil_protocol::{ChatWidgetDto, GoalDispatchStatus};
     use anvil_runtime::AnvilRuntimeOverrides;
     use async_trait::async_trait;
     use std::sync::{Arc, Mutex as StdMutex};
@@ -2197,7 +2311,7 @@ async fn global_goals_preflight_veto_and_execute_now_pin_required_harness() {
         },
         AnvilRuntimeOverrides {
             organizer: Some(organizer),
-            ..AnvilRuntimeOverrides::default()
+            ..claude_quota(72.0)
         },
     )
     .await
@@ -2210,29 +2324,7 @@ async fn global_goals_preflight_veto_and_execute_now_pin_required_harness() {
         .unwrap();
 
     // 1. Create an Evergreen Global Goal with default PreFlightVeto (5-min veto countdown).
-    let goal = rt
-        .upsert_global_goal(GlobalGoalDto {
-            id: String::new(),
-            title: "Continuous Code & Docs Review".into(),
-            description: "Review random untested modules and docs when cluster is idle".into(),
-            kind: GlobalGoalKind::Evergreen,
-            status: GlobalGoalStatus::Active,
-            priority: 20,
-            target_projects: vec!["*".into()],
-            excluded_projects: Vec::new(),
-            preferred_providers: vec!["anthropic-claude".into()],
-            preferred_harnesses: vec!["claude".into()],
-            autonomy: GoalAutonomyMode::PreFlightVeto,
-            cooldown_secs: 600,
-            last_dispatched_at: None,
-            dispatch_count: 0,
-            completed_count: 0,
-            vetoed_count: 0,
-            progress_notes: Vec::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-        })
-        .expect("create goal");
+    let goal = create_preflight_goal(&rt);
 
     let mut ev_rx = rt.subscribe();
 
@@ -2253,6 +2345,7 @@ async fn global_goals_preflight_veto_and_execute_now_pin_required_harness() {
         .await
         .expect("stage dispatch 1");
     assert_eq!(staged1.status, GoalDispatchStatus::PendingVeto);
+    assert_eq!(staged1.remaining_percent_at_plan, Some(72.0));
     assert!(staged1.execute_at.is_some());
 
     // Wait briefly for OutboundChatBus delivery and confirm interactive GoalDispatchNotice widget arrived.
@@ -5921,6 +6014,12 @@ async fn quota_strategist_qa_pass_runs_human_trier_docks_at_pm_and_reconciles_wh
     let rt_holder: Arc<Mutex<Option<AnvilRuntime>>> = Arc::new(Mutex::new(None));
 
     let overrides = anvil_runtime::AnvilRuntimeOverrides {
+        local_subscription_quotas: Some(Arc::new([weekly_quota(
+            "google-ai-ultra",
+            "agy",
+            "gemini-weekly",
+            85.0,
+        )])),
         organizer: Some(Arc::new(RecordingPm {
             docked: Arc::clone(&docked),
         })),
@@ -5994,6 +6093,7 @@ async fn quota_strategist_qa_pass_runs_human_trier_docks_at_pm_and_reconciles_wh
         .expect("stage & execute QA pass immediately even with queued coding work");
 
     assert_eq!(dispatched.dispatch_mode, QuotaDispatchMode::QaPass);
+    assert_eq!(dispatched.remaining_percent_at_plan, Some(85.0));
     assert_eq!(
         dispatched.target_agent_profile_id.as_deref(),
         Some("human-trier")

@@ -203,6 +203,9 @@ pub struct AnvilRuntimeOverrides {
     pub system_ops: Option<Arc<dyn SystemOpsAgent>>,
     pub goal_director: Option<Arc<dyn GoalDirectorAgent>>,
     pub quota_strategist: Option<Arc<dyn QuotaStrategistAgent>>,
+    /// Fixed local probe results for isolated runtimes, including forced refreshes.
+    /// None uses host telemetry. An empty slice represents no local subscriptions.
+    pub local_subscription_quotas: Option<Arc<[anvil_protocol::SubscriptionQuotaDto]>>,
     pub human_trier: Option<Arc<dyn HumanTrierAgent>>,
     pub mesh_adapter: Option<Arc<dyn MeshNetworkAdapter>>,
     pub ops_authorizer: Option<Arc<dyn OpsCodeAuthorizer>>,
@@ -289,6 +292,7 @@ pub struct AnvilRuntime {
             )>,
         >,
     >,
+    local_subscription_quotas: Option<Arc<[anvil_protocol::SubscriptionQuotaDto]>>,
     local_quota_cache: Arc<
         tokio::sync::RwLock<Option<(std::time::Instant, Vec<anvil_protocol::SubscriptionQuotaDto>)>>,
     >,
@@ -631,6 +635,7 @@ impl AnvilRuntime {
             chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
             per_node_quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            local_subscription_quotas: overrides.local_subscription_quotas,
             local_quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
             quota_refresh_lock: Arc::new(Mutex::new(())),
             resource_cache: Arc::new(tokio::sync::RwLock::new(None)),
@@ -3497,8 +3502,7 @@ impl AnvilRuntime {
             if let Some(subs) = cached {
                 subs
             } else {
-                let subs =
-                    crate::telemetry::probe_local_subscription_quotas(&self.identity.label).await;
+                let subs = self.probe_local_subscription_quotas().await;
                 *self.local_quota_cache.write().await =
                     Some((std::time::Instant::now(), subs.clone()));
                 subs
@@ -3521,6 +3525,13 @@ impl AnvilRuntime {
             subscriptions,
             operational_state,
             error: None,
+        }
+    }
+
+    async fn probe_local_subscription_quotas(&self) -> Vec<anvil_protocol::SubscriptionQuotaDto> {
+        match &self.local_subscription_quotas {
+            Some(subscriptions) => subscriptions.to_vec(),
+            None => crate::telemetry::probe_local_subscription_quotas(&self.identity.label).await,
         }
     }
 
@@ -3570,8 +3581,7 @@ impl AnvilRuntime {
             String,
             Vec<anvil_protocol::SubscriptionQuotaDto>,
         > = std::collections::HashMap::new();
-        let local_subs =
-            crate::telemetry::probe_local_subscription_quotas(&self.identity.label).await;
+        let local_subs = self.probe_local_subscription_quotas().await;
         *self.local_quota_cache.write().await =
             Some((std::time::Instant::now(), local_subs.clone()));
         per_node.insert(
@@ -23416,6 +23426,7 @@ mod builder_error_tests {
             },
             AnvilRuntimeOverrides {
                 organizer: Some(Arc::new(Capture(tx))),
+                local_subscription_quotas: Some(review_quota(85.0, 90.0).subscriptions.into()),
                 ..Default::default()
             },
         )
@@ -23426,7 +23437,6 @@ mod builder_error_tests {
             .await
             .unwrap();
         let goal = weekly_review_goal(&rt);
-        *rt.quota_cache.write().await = Some((std::time::Instant::now(), review_quota(85.0, 90.0)));
         let mut staged = match origin {
             Some(GoalDispatchOrigin::QuotaStrategist) => {
                 rt.stage_quota_dispatch(
