@@ -203,6 +203,7 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
             post(browser_handoff_close),
         )
         .route("/api/harnesses", get(list_harnesses))
+        .route("/api/catalog", get(get_model_catalog))
         .route("/api/harnesses/persist-sessions", post(set_harness_persist_sessions))
         .route("/api/models/buildings", get(get_building_models))
         .route("/api/models/building", post(set_building_model))
@@ -470,10 +471,7 @@ async fn connect_daemon_peer(
     State(bridge): State<LiveBridge>,
     Json(req): Json<ConnectPeerReq>,
 ) -> impl IntoResponse {
-    match bridge.connect_daemon_peer(req.addr).await {
-        Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "result": res }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
-    }
+    ok_field_resp(bridge.connect_daemon_peer(req.addr).await, "result")
 }
 
 async fn list_ops_runs(State(bridge): State<LiveBridge>) -> Json<Value> {
@@ -546,10 +544,7 @@ async fn cancel_ops_code(
     State(bridge): State<LiveBridge>,
     Json(req): Json<StudioCancelOpsReq>,
 ) -> impl IntoResponse {
-    match bridge.cancel_ops_code(&req.exec_id).await {
-        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
-    }
+    ok_field_resp(bridge.cancel_ops_code(&req.exec_id).await, "message")
 }
 
 async fn list_browser_handoffs(State(bridge): State<LiveBridge>) -> Json<Value> {
@@ -561,10 +556,7 @@ async fn browser_handoff_frame(
     State(bridge): State<LiveBridge>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match bridge.capture_browser_handoff_frame(&id).await {
-        Ok(frame) => (StatusCode::OK, Json(json!({ "ok": true, "frame": frame }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
-    }
+    ok_field_resp(bridge.capture_browser_handoff_frame(&id).await, "frame")
 }
 
 async fn browser_handoff_input(
@@ -572,10 +564,10 @@ async fn browser_handoff_input(
     Path(id): Path<String>,
     Json(input): Json<anvil_protocol::BrowserHandoffInput>,
 ) -> impl IntoResponse {
-    match bridge.dispatch_browser_handoff_input(&id, input).await {
-        Ok(frame) => (StatusCode::OK, Json(json!({ "ok": true, "frame": frame }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
-    }
+    ok_field_resp(
+        bridge.dispatch_browser_handoff_input(&id, input).await,
+        "frame",
+    )
 }
 
 #[derive(Deserialize)]
@@ -588,13 +580,12 @@ async fn browser_handoff_relay_oauth(
     Path(id): Path<String>,
     Json(req): Json<StudioRelayOAuthReq>,
 ) -> impl IntoResponse {
-    match bridge
-        .relay_browser_oauth_callback(&id, &req.callback_url)
-        .await
-    {
-        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
-    }
+    ok_field_resp(
+        bridge
+            .relay_browser_oauth_callback(&id, &req.callback_url)
+            .await,
+        "message",
+    )
 }
 
 #[derive(Deserialize)]
@@ -608,22 +599,28 @@ async fn browser_handoff_complete(
     Path(id): Path<String>,
     body: Option<Json<StudioCompleteHandoffReq>>,
 ) -> impl IntoResponse {
-    match bridge
-        .complete_browser_handoff(&id, body.and_then(|Json(b)| b.note))
-        .await
-    {
-        Ok(session) => (StatusCode::OK, Json(json!({ "ok": true, "session": session }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
-    }
+    ok_field_resp(
+        bridge
+            .complete_browser_handoff(&id, body.and_then(|Json(b)| b.note))
+            .await,
+        "session",
+    )
 }
 
 async fn browser_handoff_close(
     State(bridge): State<LiveBridge>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match bridge.close_browser_handoff(&id).await {
-        Ok(session) => (StatusCode::OK, Json(json!({ "ok": true, "session": session }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    ok_field_resp(bridge.close_browser_handoff(&id).await, "session")
+}
+
+fn ok_field_resp<T: serde::Serialize>(
+    res: Result<T, String>,
+    key: &str,
+) -> axum::response::Response {
+    match res {
+        Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, key: val }))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
     }
 }
 
@@ -633,6 +630,20 @@ async fn list_harnesses(State(bridge): State<LiveBridge>) -> Json<Value> {
         "ok": true,
         "harnesses": harnesses,
         "master_presets": anvil_projects::BUILTIN_MASTER_PAIR_PRESETS,
+    }))
+}
+
+async fn get_model_catalog(State(bridge): State<LiveBridge>) -> Json<Value> {
+    let harnesses = bridge.list_harnesses().await;
+    let default_kb = anvil_protocol::default_model_expertise_kb(chrono::Utc::now());
+    Json(json!({
+        "ok": true,
+        "building_slots": anvil_protocol::CANONICAL_BUILDING_SLOTS,
+        "default_codex_model": anvil_protocol::DEFAULT_CODEX_MODEL,
+        "default_agy_model": anvil_protocol::DEFAULT_AGY_MODEL,
+        "harnesses": harnesses,
+        "master_presets": anvil_projects::BUILTIN_MASTER_PAIR_PRESETS,
+        "models": default_kb.models,
     }))
 }
 

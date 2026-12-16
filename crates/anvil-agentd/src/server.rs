@@ -38,6 +38,13 @@ impl DaemonServer {
         config: DaemonConfig,
         overrides: AnvilRuntimeOverrides,
     ) -> Result<RunningDaemon, String> {
+        Box::pin(Self::start_with_overrides_inner(config, overrides)).await
+    }
+
+    async fn start_with_overrides_inner(
+        config: DaemonConfig,
+        overrides: AnvilRuntimeOverrides,
+    ) -> Result<RunningDaemon, String> {
         // Bind HTTP listener FIRST so ephemeral port `:0` resolves before advertising to peers!
         let mut desired_bind = config.http_bind;
         if config.bind_mesh_ip {
@@ -83,7 +90,7 @@ impl DaemonServer {
         });
 
         let runtime_cfg = config.to_runtime_config(resolved_advertise.clone());
-        let runtime = AnvilRuntime::start_with_overrides(runtime_cfg, overrides)
+        let runtime = Box::pin(AnvilRuntime::start_with_overrides(runtime_cfg, overrides))
             .await
             .map_err(|e| format!("start anvil-runtime: {e}"))?;
 

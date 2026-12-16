@@ -7,9 +7,8 @@ use crate::render_ir::RenderScene;
 use crate::rules::BehaviorRule;
 use crate::scene::{
     AgentProfileSyncViz, BuildingModelsStateViz, ComposableContextsStateViz, DaemonTopologyViz,
-    IsoSceneEngine, SceneMode, SceneTelemetry,
+    IsoSceneEngine, SceneTelemetry,
 };
-use crate::{DEFAULT_LIBRARY_JSON, DEFAULT_REDRAW_JSON};
 
 #[derive(Serialize)]
 struct RenderBundle {
@@ -23,27 +22,24 @@ struct RenderBundle {
 pub struct WasmIsoBridge {
     engine: IsoSceneEngine,
     /// Native Rust event log so time-travel scrubbing (`seek_to_bundle_json`) replays in Rust
-    /// memory without JS<->WASM JSON round-trips or legacy Excalidraw document rebuilds.
+    /// memory without JS<->WASM JSON round-trips.
     events: Vec<VizEvent>,
     cursor: usize,
 }
 
 #[wasm_bindgen]
 impl WasmIsoBridge {
-    /// Create a live isometric Excalidraw scene mutator pre-loaded with all 82 parts
-    /// from `anvil-agents-parts.excalidrawlib` and `anvil-agents-iso-redraw.excalidraw`.
+    /// Create a live procedural isometric scene mutator (instant startup, zero embedded assets).
     #[wasm_bindgen(constructor)]
     pub fn new() -> Result<WasmIsoBridge, JsValue> {
-        let engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(Self {
-            engine,
+            engine: IsoSceneEngine::new(),
             events: Vec::new(),
             cursor: 0,
         })
     }
 
-    /// Return `{ scene, telemetry }` in a single JS<->WASM call (zero legacy Excalidraw work).
+    /// Return `{ scene, telemetry }` in a single JS<->WASM call.
     pub fn render_bundle_json(&self) -> Result<String, JsValue> {
         let bundle = RenderBundle {
             scene: self.engine.render_scene(),
@@ -72,8 +68,7 @@ impl WasmIsoBridge {
     }
 
     /// Seek the Rust engine cleanly to `target_cursor` (`0..=events.len()`) in native Rust memory
-    /// — O(Δ) forward, fast native replay on rewind, zero JSON re-parsing and zero Excalidraw
-    /// element building — then return `{ scene, telemetry }` ONCE.
+    /// — O(Δ) forward, fast native replay on rewind — then return `{ scene, telemetry }` ONCE.
     pub fn seek_to_bundle_json(&mut self, target_cursor: usize) -> Result<String, JsValue> {
         let clamped = target_cursor.min(self.events.len());
         if clamped < self.cursor {
@@ -96,7 +91,7 @@ impl WasmIsoBridge {
     }
 
     /// Apply a transient live event (such as `burst_window_tick`) directly to the engine without
-    /// storing it in the replay timeline or building unused Excalidraw elements.
+    /// storing it in the replay timeline.
     pub fn apply_transient_event_json(&mut self, event_json: &str) -> Result<(), JsValue> {
         let event: VizEvent =
             serde_json::from_str(event_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -114,7 +109,10 @@ impl WasmIsoBridge {
 
     /// Update the live daemon cluster topology (role, term, peers) rendered as external off-grid
     /// cables plugging into the Leader Intake Port. Pass `"null"` to clear (e.g. during replay).
-    pub fn set_daemon_topology_bundle_json(&mut self, topology_json: &str) -> Result<String, JsValue> {
+    pub fn set_daemon_topology_bundle_json(
+        &mut self,
+        topology_json: &str,
+    ) -> Result<String, JsValue> {
         let topology: Option<DaemonTopologyViz> =
             serde_json::from_str(topology_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.engine.set_daemon_topology(topology);
@@ -134,8 +132,7 @@ impl WasmIsoBridge {
     }
 
     /// Synchronize the live Shared Agent Hall roster (`*`) directly into `agent_hall` bays
-    /// without mutating the event log (keeps seeded built-ins like `human-trier` and
-    /// `videographer` visible even on fresh or archived event logs).
+    /// without mutating the event log.
     pub fn set_agent_profiles_bundle_json(
         &mut self,
         profiles_json: &str,
@@ -147,7 +144,7 @@ impl WasmIsoBridge {
     }
 
     /// Update live per-building LLM model overrides + control-plane default model so every AI
-    /// building's `ModelTag` pill and interactive game menu reflects the active model immediately.
+    /// building's `ModelTag` pill reflects the active model immediately.
     pub fn set_building_models_bundle_json(
         &mut self,
         state_json: &str,
@@ -156,11 +153,6 @@ impl WasmIsoBridge {
             serde_json::from_str(state_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.engine.set_building_models_state(state);
         self.render_bundle_json()
-    }
-
-    /// Raw `.excalidrawlib` JSON so Excalidraw can import all 82 isometric parts into its library drawer.
-    pub fn library_json(&self) -> String {
-        self.engine.library().raw_json().to_string()
     }
 
     /// JSON list of all 82 strongly-typed parts (`part`, `id`, `name`, `category`).
@@ -175,15 +167,9 @@ impl WasmIsoBridge {
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    /// 1-click export of the current live scene as a standalone `.excalidraw` v2 JSON file.
+    /// 1-click export of the current live RenderScene as a standalone `.excalidraw` v2 JSON file.
     pub fn export_excalidraw_json(&self) -> Result<String, JsValue> {
         serde_json::to_string_pretty(&self.engine.export_excalidraw_document())
-            .map_err(|e| JsValue::from_str(&e.to_string()))
-    }
-
-    /// Current Excalidraw v2 elements array ready for `excalidrawAPI.updateScene({ elements })`.
-    pub fn scene_elements_json(&self) -> Result<String, JsValue> {
-        serde_json::to_string(&self.engine.render_elements())
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
@@ -193,9 +179,7 @@ impl WasmIsoBridge {
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    /// Reconstructed full historical state at the current scrubbed timeline cursor (`ANV-24`):
-    /// projects, agents, KB docs & contents, workspace changes, tasks, active instructions,
-    /// model responses, and machine placement decisions.
+    /// Reconstructed full historical state at the current scrubbed timeline cursor (`ANV-24`).
     pub fn inspect_state_at_cursor_json(&self) -> Result<String, JsValue> {
         let snap = self
             .engine
@@ -203,35 +187,10 @@ impl WasmIsoBridge {
         serde_json::to_string(&snap).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    /// Apply one serialized [`VizEvent`] JSON string and return the mutated Excalidraw elements JSON.
-    pub fn apply_event_json(&mut self, event_json: &str) -> Result<String, JsValue> {
-        let event: VizEvent =
-            serde_json::from_str(event_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.engine.apply(event);
-        self.scene_elements_json()
-    }
-
-    /// Switch canvas mode (`"procedural_grid"`, `"live_stage"`, or `"redraw_overlay"`).
-    pub fn set_mode(&mut self, mode: &str) -> Result<String, JsValue> {
-        let parsed = match mode {
-            "live_stage" => SceneMode::LiveStage,
-            "redraw_overlay" => SceneMode::RedrawOverlay,
-            _ => SceneMode::ProceduralGrid,
-        };
-        self.engine.set_mode(parsed);
-        self.scene_elements_json()
-    }
-
     /// Toggle the isometric diamond lattice background grid (fast Canvas2D path).
     pub fn set_show_grid_bundle(&mut self, show: bool) -> Result<String, JsValue> {
         self.engine.set_show_grid(show);
         self.render_bundle_json()
-    }
-
-    /// Toggle the isometric diamond lattice background grid.
-    pub fn set_show_grid(&mut self, show: bool) -> Result<String, JsValue> {
-        self.engine.set_show_grid(show);
-        self.scene_elements_json()
     }
 
     /// App-level toggle to show or hide the 3D isometric filesystem tree islands.
@@ -303,8 +262,7 @@ impl WasmIsoBridge {
         self.render_scene_json()
     }
 
-    /// Step the project's node 3D Worktrees Board selection up (`delta < 0`) or down (`delta > 0`),
-    /// changing the staged worktree on that node island, and return updated scene JSON.
+    /// Step the project's node 3D Worktrees Board selection up (`delta < 0`) or down (`delta > 0`).
     pub fn step_worktree(
         &mut self,
         project_id: &str,
@@ -327,7 +285,7 @@ impl WasmIsoBridge {
             .staged_worktree_path_for(project_id, worker_id.as_deref())
     }
 
-    /// Return the latest recorded diff preview JSON (if any) for `(project_id, path, worker_id)` for offline/replay Visual Diff.
+    /// Return the latest recorded diff preview JSON (if any) for `(project_id, path, worker_id)`.
     pub fn fs_diff_preview_json(
         &self,
         project_id: &str,
@@ -348,12 +306,6 @@ impl WasmIsoBridge {
         self.render_bundle_json()
     }
 
-    /// Set the isometric drag-end snap increment in cells (e.g. `1.0` or `2.0`).
-    pub fn set_snap_step(&mut self, step: f64) -> Result<String, JsValue> {
-        self.engine.set_snap_step(step);
-        self.scene_elements_json()
-    }
-
     /// Snap a dragged node by raw screen pixel delta `(dx, dy)` (at zoom=1.0), returning the
     /// updated Houdini [`RenderScene`] JSON.
     pub fn snap_node_delta_scene(
@@ -364,18 +316,6 @@ impl WasmIsoBridge {
     ) -> Result<String, JsValue> {
         let _ = self.engine.snap_node_delta(node_id, screen_dx, screen_dy);
         self.render_scene_json()
-    }
-
-    /// Called on Excalidraw drag end (`onPointerUp`): inverse-projects the screen delta `(dx, dy)`
-    /// for `node_id`, snaps onto the exact isometric lattice, and returns the re-snapped scene JSON!
-    pub fn snap_node_delta(
-        &mut self,
-        node_id: &str,
-        screen_dx: f64,
-        screen_dy: f64,
-    ) -> Result<String, JsValue> {
-        let _ = self.engine.snap_node_delta(node_id, screen_dx, screen_dy);
-        self.scene_elements_json()
     }
 
     /// Current snapped `(x, y, z)` iso coordinates for every draggable node.
@@ -390,25 +330,13 @@ impl WasmIsoBridge {
         self.render_bundle_json()
     }
 
-    /// Reset all node coordinates back to the default `iso_graph!` layout.
-    pub fn reset_layout(&mut self) -> Result<String, JsValue> {
-        self.engine.reset_layout();
-        self.scene_elements_json()
-    }
-
-    /// Clear runtime events/stacks while keeping active behavior rules & snapped node layout.
-    pub fn reset_state(&mut self) -> Result<String, JsValue> {
-        self.engine.reset_state();
-        self.scene_elements_json()
-    }
-
     /// Return all active [`BehaviorRule`]s as JSON for the browser Behavior Studio panel.
     pub fn rules_json(&self) -> Result<String, JsValue> {
         serde_json::to_string(&self.engine.rules().rules)
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    /// Reassign an event's isometric library part / behavior live (fast Canvas2D path).
+    /// Reassign an event's isometric part / behavior live (fast Canvas2D path).
     pub fn update_rule_bundle_json(&mut self, rule_json: &str) -> Result<String, JsValue> {
         let rule: BehaviorRule =
             serde_json::from_str(rule_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -420,20 +348,6 @@ impl WasmIsoBridge {
     pub fn reset_rules_bundle(&mut self) -> Result<String, JsValue> {
         self.engine.reset_rules();
         self.render_bundle_json()
-    }
-
-    /// Reassign an event's isometric library part / behavior live and return updated scene JSON.
-    pub fn update_rule_json(&mut self, rule_json: &str) -> Result<String, JsValue> {
-        let rule: BehaviorRule =
-            serde_json::from_str(rule_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.engine.set_rule(rule);
-        self.scene_elements_json()
-    }
-
-    /// Reset all behavior bindings back to the Rust `iso_behaviors!` defaults.
-    pub fn reset_rules(&mut self) -> Result<String, JsValue> {
-        self.engine.reset_rules();
-        self.scene_elements_json()
     }
 
     /// Render the active behavior table + snapped node graph as copy-pasteable Rust macro code!

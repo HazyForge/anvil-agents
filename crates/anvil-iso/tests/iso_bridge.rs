@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use anvil_iso::{
-    BehaviorOp, BurstFlushReason, DEFAULT_LIBRARY_JSON, DEFAULT_REDRAW_JSON, IsoCoord, IsoPart,
+    BehaviorOp, BurstFlushReason, IsoCoord, IsoPart,
     IsoSceneEngine, SceneMode, VizEventKind, iso_emit,
 };
 use serde_json::Value;
@@ -23,25 +23,18 @@ fn inverse_isometric_projection_roundtrips_and_snaps_cleanly() {
 }
 
 #[test]
-fn loads_all_82_isometric_parts_from_excalidrawlib() {
-    let engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
-    assert_eq!(engine.library().part_count(), 82);
+fn iso_part_macro_catalog_contains_all_82_typed_parts() {
+    let _engine = IsoSceneEngine::new();
     assert_eq!(IsoPart::catalog().len(), 82);
-
+    let mut ids = HashSet::new();
     for entry in IsoPart::catalog() {
-        assert!(
-            engine.library().get(entry.part).is_some(),
-            "library missing macro catalog part {} ({})",
-            entry.id,
-            entry.name
-        );
+        assert!(ids.insert(entry.id), "duplicate part id {}", entry.id);
     }
 }
 
 #[test]
 fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON)).unwrap();
+    let mut engine = IsoSceneEngine::new();
     assert_eq!(engine.mode(), SceneMode::ProceduralGrid);
 
     // Burst 1: two messages arrive, then cut off by quiet_window.
@@ -165,17 +158,7 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
         }
     );
 
-    // 1. Procedural Houdini Grid mode renders cutoff slicing plane + iso reference grid + unique IDs.
-    let proc_elems = engine.render_elements();
-    assert_unique_ids(&proc_elems);
-    assert!(proc_elems.iter().any(|e| {
-        e.pointer("/customData/partKind").and_then(Value::as_str) == Some("cutoff_plane")
-    }));
-    assert!(proc_elems.iter().any(|e| {
-        e.pointer("/customData/zone").and_then(Value::as_str) == Some("iso_grid")
-    }));
-
-    // 2. Dragging the `history` node by a noisy screen offset snaps cleanly onto the iso lattice!
+    // 1. Dragging the `history` node by a noisy screen offset snaps cleanly onto the iso lattice!
     let before = *engine.node_anchors().get("history").unwrap();
     let delta = IsoCoord::new(3.2, -1.8, 0.0).to_screen_delta();
     let snapped = engine
@@ -184,8 +167,7 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
     assert_eq!(snapped, IsoCoord::new(before.x + 3.0, before.y - 2.0, 0.0));
     assert!(engine.render_graph_macro_source().contains("\"history\""));
 
-    // 3. Dynamic rule reassignment: swap WorkCancelled DropToBin part from Struck -> Yeet in LibraryStage!
-    engine.set_mode(SceneMode::LiveStage);
+    // 2. Dynamic rule reassignment: swap WorkCancelled DropToBin part from Struck -> Yeet!
     let mut rule = engine
         .rules()
         .find(VizEventKind::WorkCancelled, BehaviorOp::DropToBin)
@@ -193,17 +175,9 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
         .clone();
     rule.part = IsoPart::Yeet;
     engine.set_rule(rule);
-
-    let stage_elems = engine.render_elements();
-    assert_unique_ids(&stage_elems);
-    let has_yeet_in_bin = stage_elems.iter().any(|e| {
-        e.pointer("/customData/zone").and_then(Value::as_str) == Some("fluff_bin")
-            && e.pointer("/customData/partId").and_then(Value::as_str) == Some(IsoPart::Yeet.id())
-    });
-    assert!(has_yeet_in_bin, "reassigned Yeet part should render in fluff_bin");
     assert!(engine.rules().render_macro_source().contains("Yeet"));
 
-    // 4. Houdini RenderScene IR carries coupled History + Burst Crate, procedural belt, cutoff planes, and hover inspect metadata!
+    // 3. Houdini RenderScene IR carries coupled History + Burst Crate, procedural belt, cutoff planes, and hover inspect metadata!
     let rs = engine.render_scene();
     assert!(rs.nodes.iter().any(|n| n.node_id == "history"));
     assert!(rs.nodes.iter().any(|n| n.node_id == "belt"));
@@ -220,22 +194,22 @@ fn procedural_houdini_mode_grows_stacks_slices_cutoffs_and_snaps_dragged_nodes()
     )));
     assert!(rs.primitives.iter().any(|p| matches!(p, anvil_iso::RenderPrimitive::CutoffPlane { .. })));
 
-    // 5. Standalone `.excalidraw` v2 export is valid JSON.
+    // 4. Standalone `.excalidraw` v2 export is generated straight from live RenderScene with unique element IDs.
     let doc = engine.export_excalidraw_document();
     assert_eq!(doc.get("type").and_then(Value::as_str), Some("excalidraw"));
     assert_eq!(doc.get("version").and_then(Value::as_u64), Some(2));
-
-    // 6. RedrawOverlay mode renders full base redraw + live overlays with unique IDs.
-    engine.set_mode(SceneMode::RedrawOverlay);
-    let overlay = engine.render_elements();
-    assert!(overlay.len() > 600);
-    assert_unique_ids(&overlay);
+    let exported_elems = doc
+        .get("elements")
+        .and_then(Value::as_array)
+        .expect("elements array");
+    assert!(exported_elems.len() > 50, "expected rich exported factory elements");
+    assert_unique_ids(exported_elems);
 }
 
 #[test]
 fn llm_buildings_track_real_model_unknown_fallback_and_answer_out_flow() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     // 1. Before any call runs, Q AI building's ModelTag explicitly reports `unknown` + `idle`.
     let initial = engine.render_scene();
@@ -343,7 +317,7 @@ fn llm_buildings_track_real_model_unknown_fallback_and_answer_out_flow() {
 #[test]
 fn outbound_bus_shows_passthrough_idle_composer_and_grouped_composer_model_box() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     iso_emit!(
         engine,
@@ -552,7 +526,7 @@ fn outbound_bus_shows_passthrough_idle_composer_and_grouped_composer_model_box()
 #[test]
 fn projects_keep_stable_floor_positions_and_tool_hook_animates_stack_updates() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     for (id, name) in [
         ("hazy-trade", "Hazy Trade"),
@@ -686,7 +660,7 @@ fn projects_keep_stable_floor_positions_and_tool_hook_animates_stack_updates() {
 #[test]
 fn builder_station_property_steward_and_unsure_ask_factory_render_cleanly() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     iso_emit!(
         engine,
@@ -861,7 +835,7 @@ fn builder_station_property_steward_and_unsure_ask_factory_render_cleanly() {
 #[test]
 fn mini_harness_factories_render_macro_driven_tool_boards_and_animate_live_hooks() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     // 1. Even at idle, all 4 always-visible mini factories (Categorizer, General Q, ? Lookback, Outbound Composer)
     // render their exact #[derive(AnvilToolCatalog)] boards + honest `0 tools` dashed slots.
@@ -996,7 +970,7 @@ fn mini_harness_factories_render_macro_driven_tool_boards_and_animate_live_hooks
 #[test]
 fn filesystem_island_renders_tree_folding_badges_edit_beams_and_toggle() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     iso_emit!(
         engine,
@@ -1178,7 +1152,7 @@ fn filesystem_island_renders_tree_folding_badges_edit_beams_and_toggle() {
 #[test]
 fn categorizer_conveyor_splitter_routes_mixed_batch_to_exact_docks_with_non_color_cues() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     // 1. Even on a 100% idle floor, trunk, deterministic splitter, Q/?/fluff/proj belts & docks are visible.
     let idle = engine.render_scene();
@@ -1358,7 +1332,7 @@ fn categorizer_conveyor_splitter_routes_mixed_batch_to_exact_docks_with_non_colo
 #[test]
 fn procedural_belt_router_avoids_all_buildings_and_auto_extends_for_five_projects() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     // Register 5 projects — procedural router must automatically extend the shared Project Spine
     // to all 5 project input docks without clipping through any building!
@@ -1517,7 +1491,7 @@ fn procedural_belt_router_avoids_all_buildings_and_auto_extends_for_five_project
 #[test]
 fn grouped_objects_track_true_aggregate_bounds_and_new_spawns_never_start_overlapped() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     // 1. Spawn project:0 (`alpha`) + attach a wide, deeply nested 20-file FS island that expands
     //    into x = 66..85 (overlapping where project:2's default slot at x = 84 would normally start!).
@@ -1683,7 +1657,7 @@ fn grouped_objects_track_true_aggregate_bounds_and_new_spawns_never_start_overla
 #[test]
 fn worktrees_3d_board_navigates_stages_scrolls_and_stays_inside_fs_island_bounds() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     iso_emit!(
         engine,
@@ -2014,7 +1988,7 @@ fn worktrees_3d_board_navigates_stages_scrolls_and_stays_inside_fs_island_bounds
 #[test]
 fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_procedural_belt() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     // 1. At idle: Burst Crate is physically attached to `history` (no detached `ingress` node),
     //    legacy `RenderPrimitive::Belt` (`main_belt`) is gone, and `belt_history_to_cat` connects
@@ -2272,7 +2246,7 @@ fn history_attached_burst_crate_routes_chopped_bundles_to_categorizer_via_proced
 #[test]
 fn outbound_chat_bus_delivers_reply_boxes_exclusively_via_procedural_conveyor_to_history_stack() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     // 1. At idle: green procedural conveyor `belt_outbound_to_history` links `outbound_bus_out_dock`
     //    -> `history_chat_in_dock` (on the History Stack, never into the Burst Crate), and legacy
@@ -2499,8 +2473,7 @@ fn outbound_chat_bus_delivers_reply_boxes_exclusively_via_procedural_conveyor_to
 
 #[test]
 fn remote_machine_worker_renders_mesh_relay_perimeter_cable_and_host_offline_state() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
         project_id: "edge-agent".into(),
         name: "Edge Telemetry".into(),
@@ -2580,8 +2553,7 @@ fn remote_machine_worker_renders_mesh_relay_perimeter_cable_and_host_offline_sta
 
 #[test]
 fn multi_builder_concurrent_bays_render_distinct_scoped_leases_and_clean_host_labels() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
     engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
         attached: true,
         role: "leader".into(),
@@ -2766,8 +2738,7 @@ fn multi_builder_concurrent_bays_render_distinct_scoped_leases_and_clean_host_la
 
 #[test]
 fn specialist_agent_pods_readonly_bay_and_composed_skills_render_cleanly() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
         project_id: "pulse-flags".into(),
         name: "Pulse Flags".into(),
@@ -2884,8 +2855,7 @@ fn specialist_agent_pods_readonly_bay_and_composed_skills_render_cleanly() {
 
 #[test]
 fn default_pi_property_never_fabricates_phantom_second_bay_when_codex_leases_first() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
     let count_bays = |scene: &anvil_iso::RenderScene| -> usize {
         scene
             .primitives
@@ -2994,8 +2964,7 @@ fn default_pi_property_never_fabricates_phantom_second_bay_when_codex_leases_fir
 
 #[test]
 fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
         project_id: "pulse-flags".into(),
         name: "Pulse Flags".into(),
@@ -3185,8 +3154,7 @@ fn listener_timer_internal_signal_port_and_completed_history_render_cleanly() {
 
 #[test]
 fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
         project_id: "pulse-flags".into(),
         name: "Pulse Flags".into(),
@@ -3368,8 +3336,7 @@ fn hook_and_timer_agents_render_as_mini_llm_factories_on_dedicated_side_floor() 
 
 #[test]
 fn pm_inbox_queue_renders_active_and_queued_envelopes_without_overlapping_floor_elements() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
         project_id: "pulse-flags".into(),
         name: "Pulse Flags".into(),
@@ -3475,8 +3442,7 @@ fn pm_inbox_queue_renders_active_and_queued_envelopes_without_overlapping_floor_
 
 #[test]
 fn shared_agent_hall_renders_distinct_personas_nameplates_wider_spacing_and_self_tune_wire() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
         project_id: "pulse-flags".into(),
         name: "Pulse Flags".into(),
@@ -3626,8 +3592,7 @@ fn shared_agent_hall_renders_distinct_personas_nameplates_wider_spacing_and_self
 
 #[test]
 fn process_contexts_auto_expose_ask_pm_tool_and_nonblocking_ro_pm_side_thread_pod() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
         project_id: "pulse-flags".into(),
         name: "Pulse Flags".into(),
@@ -3792,8 +3757,7 @@ fn process_contexts_auto_expose_ask_pm_tool_and_nonblocking_ro_pm_side_thread_po
 
 #[test]
 fn system_ops_gate_renders_building_eight_tool_board_and_live_tool_pulse_without_overlap() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
 
     // 1. At idle, `lane_ops` building + macro-driven 8-tool SystemOps board render cleanly without overlapping neighbors!
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
@@ -3977,7 +3941,7 @@ fn system_ops_gate_renders_building_eight_tool_board_and_live_tool_pulse_without
 #[test]
 fn cluster_mesh_renders_leader_and_archlinux_peer_with_jit_replication() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
         attached: true,
@@ -4125,7 +4089,7 @@ fn cluster_mesh_renders_leader_and_archlinux_peer_with_jit_replication() {
 #[test]
 fn project_card_distinguishes_cluster_unbound_local_and_remote_hosts_cleanly() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
         attached: true,
@@ -4285,8 +4249,7 @@ fn project_card_distinguishes_cluster_unbound_local_and_remote_hosts_cleanly() {
 
 #[test]
 fn project_manager_consult_system_ops_renders_tool_cube_beam_and_ops_return_dock_parcel() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
 
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
         project_id: "hazy-trade".into(),
@@ -4343,7 +4306,7 @@ fn project_manager_consult_system_ops_renders_tool_cube_beam_and_ops_return_dock
 
 #[test]
 fn run_token_tracker_aggregates_and_deduplicates_control_plane_and_builders() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).unwrap();
+    let mut engine = IsoSceneEngine::new();
 
     // 1. Live BurstCategorized + matching durable LlmUsageRecorded (must NOT double count).
     let events = vec![
@@ -4553,7 +4516,7 @@ fn run_token_tracker_aggregates_and_deduplicates_control_plane_and_builders() {
 fn composable_contexts_hub_renders_slabs_truthful_wires_overrides_and_zero_overlap() {
     use std::collections::BTreeMap;
 
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).unwrap();
+    let mut engine = IsoSceneEngine::new();
 
     // Attach cluster mesh + register hazy-trade (pi builder) + one shared specialist agent.
     engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
@@ -4853,7 +4816,7 @@ fn composable_contexts_hub_renders_slabs_truthful_wires_overrides_and_zero_overl
 #[test]
 fn building_model_targets_link_every_ai_building_and_update_model_tags_live() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON)).expect("scene engine");
+        IsoSceneEngine::new();
 
     let mut overrides = std::collections::BTreeMap::new();
     overrides.insert("categorizer".into(), "gpt-5.4-mini".into());
@@ -4943,8 +4906,7 @@ fn building_model_targets_link_every_ai_building_and_update_model_tags_live() {
 
 #[test]
 fn multi_node_project_renders_equivalent_platform_islands_with_mounted_workers_and_clean_leader_project() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
 
     engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
         attached: true,
@@ -5174,8 +5136,7 @@ fn multi_node_project_renders_equivalent_platform_islands_with_mounted_workers_a
 
 #[test]
 fn unified_agent_hall_hosts_human_trier_and_videographer_with_no_standalone_trier_station() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, Some(DEFAULT_REDRAW_JSON))
-        .expect("parse embedded library and redraw");
+    let mut engine = IsoSceneEngine::new();
 
     iso_emit!(
         engine,
@@ -5342,7 +5303,7 @@ fn assert_unique_ids(elements: &[Value]) {
 
 #[test]
 fn anv22_and_anv24_capacity_badges_and_time_travel_inspection() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load assets");
+    let mut engine = IsoSceneEngine::new();
     engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
         attached: true,
         role: "leader".into(),
@@ -5461,7 +5422,7 @@ fn anv22_and_anv24_capacity_badges_and_time_travel_inspection() {
 
 #[test]
 fn anv24_time_travel_tracks_contexts_responses_and_unbounded_completed_counts() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load assets");
+    let mut engine = IsoSceneEngine::new();
     engine.apply(anvil_iso::VizEvent::ProjectUpserted {
         project_id: "alpha".into(),
         name: "Alpha".into(),
@@ -5595,7 +5556,7 @@ fn anv24_time_travel_tracks_contexts_responses_and_unbounded_completed_counts() 
 
 #[test]
 fn master_harness_renders_coupled_master_and_subordinate_reactors_with_driver_conduit() {
-    let mut engine = IsoSceneEngine::new(anvil_iso::DEFAULT_LIBRARY_JSON, None).unwrap();
+    let mut engine = IsoSceneEngine::new();
     engine.apply(anvil_iso::VizEvent::ProjectPropertiesUpdated {
         project_id: "anvil-agents".into(),
         git_repo_state: "acquired".into(),
@@ -5679,7 +5640,7 @@ fn master_harness_renders_coupled_master_and_subordinate_reactors_with_driver_co
 #[test]
 fn visual_project_mat_hiding_and_solo_focus_preserve_live_state() {
     let mut engine =
-        IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+        IsoSceneEngine::new();
 
     for (pid, name) in [
         ("anvil-agents", "Anvil Agents"),
@@ -5803,7 +5764,7 @@ fn visual_project_mat_hiding_and_solo_focus_preserve_live_state() {
 
 #[test]
 fn durable_replay_consumes_bursts_and_evicts_bypassed_crate_messages() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).unwrap();
+    let mut engine = IsoSceneEngine::new();
 
     // 1. Legacy burst (pre-execution_spans): BurstFlushed + durable LlmUsageRecorded (`cat:{burst_id}`).
     iso_emit!(
@@ -6044,7 +6005,7 @@ fn durable_replay_consumes_bursts_and_evicts_bypassed_crate_messages() {
 
 #[test]
 fn compound_spacing_engine_keeps_six_multi_node_multi_builder_projects_and_core_deck_well_spaced() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+    let mut engine = IsoSceneEngine::new();
 
     // 1. Live 2-node cluster + 4 starter composable contexts + 3 shared agents
     engine.set_daemon_topology(Some(anvil_iso::DaemonTopologyViz {
@@ -6354,7 +6315,7 @@ fn compound_spacing_engine_keeps_six_multi_node_multi_builder_projects_and_core_
 
 #[test]
 fn shared_agent_hall_renders_kind_aware_tool_decks_for_trier_producer_and_specialist() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+    let mut engine = IsoSceneEngine::new();
     for (id, name, kind, backing) in [
         ("human-trier", "Human Trier", "human_trier", None),
         (
@@ -6417,7 +6378,7 @@ fn shared_agent_hall_renders_kind_aware_tool_decks_for_trier_producer_and_specia
 
 #[test]
 fn connector_visibility_metadata_keeps_at_rest_canvas_minimal_and_hover_scoped() {
-    let mut engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).expect("load embedded assets");
+    let mut engine = IsoSceneEngine::new();
     iso_emit!(
         engine,
         ProjectUpserted {

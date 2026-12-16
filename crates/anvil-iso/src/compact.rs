@@ -912,7 +912,7 @@ pub fn compact_viz_events_baseline(
 mod tests {
     use super::*;
     use crate::events::{BurstFlushReason, FsTreeEntryViz};
-    use crate::{DEFAULT_LIBRARY_JSON, IsoSceneEngine};
+    use crate::IsoSceneEngine;
 
     #[test]
     fn compacts_massive_noisy_stream_while_preserving_live_floor_state() {
@@ -1077,11 +1077,11 @@ mod tests {
             baseline.len()
         );
 
-        let mut full_engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).unwrap();
+        let mut full_engine = IsoSceneEngine::new();
         for ev in &raw {
             full_engine.apply(ev.clone());
         }
-        let mut compact_engine = IsoSceneEngine::new(DEFAULT_LIBRARY_JSON, None).unwrap();
+        let mut compact_engine = IsoSceneEngine::new();
         for ev in &baseline {
             compact_engine.apply(ev.clone());
         }

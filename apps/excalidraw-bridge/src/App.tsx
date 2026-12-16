@@ -3730,7 +3730,7 @@ export default function App() {
         if (cancelled) return;
         const bridge = new WasmIsoBridge();
         if (!initialLayoutPrefs.showGrid) {
-          bridge.set_show_grid(false);
+          bridge.set_show_grid_bundle(false);
         }
         if (!initialLayoutPrefs.showFsTree) {
           bridge.set_show_fs_tree(false);

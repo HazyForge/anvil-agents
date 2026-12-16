@@ -1022,6 +1022,19 @@ impl LiveBridge {
         burst_config: BurstConfigDto,
         data_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Box::pin(Self::start_attached_with_data_dir_inner(
+            client,
+            burst_config,
+            data_dir,
+        ))
+        .await
+    }
+
+    async fn start_attached_with_data_dir_inner(
+        client: anvil_agentd::DaemonClient,
+        burst_config: BurstConfigDto,
+        data_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let health = client.health().await?;
         let llm_status = LlmProviderStatus {
             configured: health.llm_configured,
@@ -1040,7 +1053,7 @@ impl LiveBridge {
 
         // Lightweight empty in-memory shell strictly to satisfy non-attached helper types;
         // live commands and events flow directly through `client` (`anvil-agentd`).
-        let inner_val = Self::build_inner(
+        let inner_val = Box::pin(Self::build_inner(
             None,
             burst_config,
             None,
@@ -1053,7 +1066,7 @@ impl LiveBridge {
             Arc::clone(&burst_seq),
             Arc::clone(&fs_fingerprints),
             wire_tx.clone(),
-        )
+        ))
         .await?;
 
         let inner_arc = Arc::new(RwLock::new(inner_val));
@@ -1152,7 +1165,7 @@ impl LiveBridge {
             let cli = client_bg.clone();
             let llm_st = llm_status_bg.clone();
             let self_nid = self_node_id_bg.clone();
-            async move {
+            Box::pin(async move {
                 match update {
                     crate::daemon_attach::DaemonPumpUpdate::Viz {
                         event: viz,
@@ -1877,7 +1890,7 @@ impl LiveBridge {
                         });
                     }
                 }
-            }
+            })
         });
 
         // Wait cleanly for initial batched hydration (race-free watch channel: returns
@@ -2105,6 +2118,10 @@ impl LiveBridge {
     }
 
     pub async fn snapshot_with_options(&self, include_events: bool) -> ServerWireMsg {
+        Box::pin(self.snapshot_with_options_inner(include_events)).await
+    }
+
+    async fn snapshot_with_options_inner(&self, include_events: bool) -> ServerWireMsg {
         let (events, baseline_event_count) = {
             let guard = self.event_log.read().await;
             let evs = if include_events {
@@ -3227,6 +3244,15 @@ impl LiveBridge {
     /// persist the daemon sequence watermark so restarts & refreshes skip archived history, and
     /// broadcast the fresh lightweight snapshot to all connected Studio tabs.
     pub async fn archive_events(
+        &self,
+        name: Option<String>,
+        note: Option<String>,
+        keep_recent: usize,
+    ) -> Result<ArchiveEventsResultDto, String> {
+        Box::pin(self.archive_events_inner(name, note, keep_recent)).await
+    }
+
+    async fn archive_events_inner(
         &self,
         name: Option<String>,
         note: Option<String>,

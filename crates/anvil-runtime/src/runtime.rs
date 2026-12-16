@@ -9630,6 +9630,200 @@ impl AnvilRuntime {
         caller_device_id: Option<&str>,
     ) -> DaemonWireFrame {
         match request {
+            req @ (ClientRequest::Hello { .. }
+            | ClientRequest::Ping
+            | ClientRequest::GetHealth
+            | ClientRequest::GetClusterDoctor
+            | ClientRequest::GetClusterStatus
+            | ClientRequest::GetReconciliationStatus
+            | ClientRequest::ReconcileCluster { .. }
+            | ClientRequest::DiscoverMeshPeers
+            | ClientRequest::ConnectPeer { .. }
+            | ClientRequest::RemovePeer { .. }
+            | ClientRequest::ProbePeer { .. }
+            | ClientRequest::SetNodeCapabilities { .. }
+            | ClientRequest::RunOpsCode { .. }
+            | ClientRequest::CancelOpsCode { .. }
+            | ClientRequest::GetOpsPolicy
+            | ClientRequest::ListBrowserHandoffs
+            | ClientRequest::CaptureBrowserHandoffFrame { .. }
+            | ClientRequest::DispatchBrowserHandoffInput { .. }
+            | ClientRequest::RelayBrowserOAuthCallback { .. }
+            | ClientRequest::CompleteBrowserHandoff { .. }
+            | ClientRequest::CloseBrowserHandoff { .. }
+            | ClientRequest::SendMessage { .. }
+            | ClientRequest::RetryMessageProcessing { .. }
+            | ClientRequest::FlushBurst
+            | ClientRequest::UpdateBurstConfig { .. }
+            | ClientRequest::ResetRuntime
+            | ClientRequest::ListProfiles
+            | ClientRequest::CreateProfile { .. }
+            | ClientRequest::SwitchProfile { .. }
+            | ClientRequest::UpdateProfile { .. }
+            | ClientRequest::DeleteProfile { .. }
+            | ClientRequest::CaptureSnapshot { .. }
+            | ClientRequest::RestoreSnapshot { .. }
+            | ClientRequest::UpdateSnapshot { .. }
+            | ClientRequest::DeleteSnapshot { .. }
+            | ClientRequest::PublishOutbound { .. }
+            | ClientRequest::FlushOutbound
+            | ClientRequest::GetChatTimeline { .. }
+            | ClientRequest::GetPendingReplies { .. }
+            | ClientRequest::ResolvePendingReply { .. }
+            | ClientRequest::AnswerQuestion { .. }
+            | ClientRequest::DismissQuestion { .. }
+            | ClientRequest::ListQuestionPrompts { .. }
+            | ClientRequest::ListChats { .. }
+            | ClientRequest::CreateChat { .. }
+            | ClientRequest::SearchChatArchive { .. }
+            | ClientRequest::Subscribe { .. }
+            | ClientRequest::Unsubscribe
+            | ClientRequest::FetchEventsPage { .. }) => {
+                Box::pin(self.dispatch_cluster_chat_profiles_request(
+                    req_id,
+                    idempotency_key,
+                    req,
+                    trusted_local,
+                    caller_device_id,
+                ))
+                .await
+            }
+            req @ (ClientRequest::ListProjects
+            | ClientRequest::GetGlobalContext
+            | ClientRequest::RegisterProject { .. }
+            | ClientRequest::BindWorkspace { .. }
+            | ClientRequest::InitScratchWorkspace { .. }
+            | ClientRequest::SyncProjectWorkspace { .. }
+            | ClientRequest::ListWorkspaceSyncConflicts { .. }
+            | ClientRequest::ResolveWorkspaceSyncConflict { .. }
+            | ClientRequest::InspectReplicaRecovery { .. }
+            | ClientRequest::PromoteReplicaForRecovery { .. }
+            | ClientRequest::InspectWorkspaceFsTree { .. }
+            | ClientRequest::InspectWorkspaceFileDiff { .. }
+            | ClientRequest::InspectSubscriptionQuotas { .. }
+            | ClientRequest::InspectNodeResources { .. }
+            | ClientRequest::GetGoalDirectorOverview { .. }
+            | ClientRequest::UpsertGlobalGoal { .. }
+            | ClientRequest::DeleteGlobalGoal { .. }
+            | ClientRequest::UpdateGoalDirectorConfig { .. }
+            | ClientRequest::GetModelExpertiseKb
+            | ClientRequest::UpdateModelExpertiseKb { .. }
+            | ClientRequest::TriggerGoalDirectorSweep { .. }
+            | ClientRequest::VetoGoalDispatch { .. }
+            | ClientRequest::ExecuteGoalDispatchNow { .. }
+            | ClientRequest::GetDailyUsageAnalytics { .. }
+            | ClientRequest::EnqueueWork { .. }
+            | ClientRequest::ClaimNextWork { .. }
+            | ClientRequest::UpdateWorkProgress { .. }
+            | ClientRequest::SteerWork { .. }
+            | ClientRequest::CompleteWork { .. }
+            | ClientRequest::FailWork { .. }
+            | ClientRequest::CancelWork { .. }
+            | ClientRequest::RerouteWork { .. }
+            | ClientRequest::DismissGitRepo { .. }
+            | ClientRequest::GetProjectThreads { .. }
+            | ClientRequest::GetProjectHarnessEvents { .. }
+            | ClientRequest::GetProjectEvidence { .. }
+            | ClientRequest::GetProjectLeases { .. }
+            | ClientRequest::WriteKbDoc { .. }
+            | ClientRequest::SetBuilderPaused { .. }
+            | ClientRequest::SetBuilderHarness { .. }
+            | ClientRequest::ListHarnesses
+            | ClientRequest::SetHarnessPersistSessions { .. }
+            | ClientRequest::GetBuildingModels
+            | ClientRequest::SetBuildingModel { .. }
+            | ClientRequest::AbortBuilder { .. }
+            | ClientRequest::TriggerFeeder { .. }) => {
+                Box::pin(self.dispatch_workspace_goals_work_request(req_id, req)).await
+            }
+            req @ (ClientRequest::ListAgentProfiles { .. }
+            | ClientRequest::UpsertAgentProfile { .. }
+            | ClientRequest::DeleteAgentProfile { .. }
+            | ClientRequest::InvokeAgentProfile { .. }
+            | ClientRequest::ListProjectArtifacts { .. }
+            | ClientRequest::GetProjectArtifact { .. }
+            | ClientRequest::RegisterProjectArtifact { .. }
+            | ClientRequest::SetArtifactRetention { .. }
+            | ClientRequest::DeleteProjectArtifact { .. }
+            | ClientRequest::PurgeExpiredArtifacts { .. }
+            | ClientRequest::SubmitArtifactFeedback { .. }
+            | ClientRequest::FireProjectSignal { .. }
+            | ClientRequest::ListScheduledTasks { .. }
+            | ClientRequest::UpsertScheduledTask { .. }
+            | ClientRequest::DeleteScheduledTask { .. }
+            | ClientRequest::FireScheduledTask { .. }
+            | ClientRequest::ListComposableContexts
+            | ClientRequest::UpsertComposableContext { .. }
+            | ClientRequest::DeleteComposableContext { .. }
+            | ClientRequest::PreviewComposedContexts { .. }
+            | ClientRequest::UpdateProjectContextConfig { .. }
+            | ClientRequest::ListAvailableSkills { .. }
+            | ClientRequest::CreatePairingCode { .. }
+            | ClientRequest::ClaimPairingCode { .. }
+            | ClientRequest::ListDevices
+            | ClientRequest::UpdateDeviceScopes { .. }
+            | ClientRequest::RevokeDevice { .. }
+            | ClientRequest::ListActiveSessions
+            | ClientRequest::DisconnectSession { .. }
+            | ClientRequest::RegisterNotificationHook { .. }
+            | ClientRequest::ListNotificationHooks
+            | ClientRequest::RemoveNotificationHook { .. }) => {
+                Box::pin(self.dispatch_agents_contexts_admin_request(
+                    req_id,
+                    req,
+                    trusted_local,
+                ))
+                .await
+            }
+            req @ (ClientRequest::InspectBuildingExecution { .. }
+            | ClientRequest::InspectContextComposition { .. }
+            | ClientRequest::ListSystemPrompts
+            | ClientRequest::GetMessageTrace { .. }
+            | ClientRequest::ListRecentMessageTraces { .. }
+            | ClientRequest::GetExecutionInbox
+            | ClientRequest::DismissInboxEntry { .. }
+            | ClientRequest::TriggerInboxCuration { .. }
+            | ClientRequest::RestoreInboxCuration { .. }
+            | ClientRequest::GetInboxStewardConfig
+            | ClientRequest::UpdateInboxStewardConfig { .. }
+            | ClientRequest::GetWorkItemDetail { .. }
+            | ClientRequest::ListAllWorkItems { .. }
+            | ClientRequest::RecordWorkEvidence { .. }
+            | ClientRequest::ReopenWork { .. }
+            | ClientRequest::AcknowledgeWorkReview { .. }
+            | ClientRequest::UpdateWorkScope { .. }
+            | ClientRequest::ListExecutionCheckpoints { .. }
+            | ClientRequest::CaptureExecutionCheckpoint { .. }
+            | ClientRequest::AssessCheckpointRecovery { .. }
+            | ClientRequest::ResumeFromCheckpoint { .. }
+            | ClientRequest::ExecuteIntervention { .. }
+            | ClientRequest::ListInterventions { .. }
+            | ClientRequest::GetClusterCapacityReport { .. }
+            | ClientRequest::BranchFromHistory { .. }) => {
+                Box::pin(self.execute_workbench_request(req_id.to_string(), req)).await
+            }
+            ClientRequest::GetClusterUpdateStatus
+            | ClientRequest::UpdateClusterUpdatePolicy { .. }
+            | ClientRequest::TriggerClusterUpdateRollout { .. }
+            | ClientRequest::RollbackPeerUpdate { .. } => DaemonWireFrame::err(
+                req_id,
+                WireError::new(
+                    WireErrorCode::Internal,
+                    "cluster update RPC requires PeerMeshManager in anvil-agentd",
+                ),
+            ),
+        }
+    }
+
+    async fn dispatch_cluster_chat_profiles_request(
+        &self,
+        req_id: &str,
+        idempotency_key: Option<String>,
+        request: ClientRequest,
+        trusted_local: bool,
+        caller_device_id: Option<&str>,
+    ) -> DaemonWireFrame {
+        match request {
             ClientRequest::Hello { .. } => DaemonWireFrame::HelloAck {
                 protocol_version: PROTOCOL_VERSION,
                 node: self.identity.clone(),
@@ -10487,6 +10681,16 @@ impl AnvilRuntime {
                     ),
                 }
             }
+            _ => unreachable!("non-cluster/chat/profile request routed elsewhere"),
+        }
+    }
+
+    async fn dispatch_workspace_goals_work_request(
+        &self,
+        req_id: &str,
+        request: ClientRequest,
+    ) -> DaemonWireFrame {
+        match request {
             ClientRequest::ListProjects => match self.list_project_overviews().await {
                 Ok(projects) => {
                     DaemonWireFrame::ok(req_id, ClientResponsePayload::Projects { projects })
@@ -11726,6 +11930,17 @@ impl AnvilRuntime {
                     },
                 )
             }
+            _ => unreachable!("non-workspace/goals/work request routed elsewhere"),
+        }
+    }
+
+    async fn dispatch_agents_contexts_admin_request(
+        &self,
+        req_id: &str,
+        request: ClientRequest,
+        trusted_local: bool,
+    ) -> DaemonWireFrame {
+        match request {
             ClientRequest::ListAgentProfiles { project_id } => {
                 let pid = ProjectId::new(project_id);
                 match self.registry().list_agent_profiles(&pid).await {
@@ -13054,43 +13269,7 @@ impl AnvilRuntime {
                     ),
                 }
             }
-            req @ (ClientRequest::InspectBuildingExecution { .. }
-            | ClientRequest::InspectContextComposition { .. }
-            | ClientRequest::ListSystemPrompts
-            | ClientRequest::GetMessageTrace { .. }
-            | ClientRequest::ListRecentMessageTraces { .. }
-            | ClientRequest::GetExecutionInbox
-            | ClientRequest::DismissInboxEntry { .. }
-            | ClientRequest::TriggerInboxCuration { .. }
-            | ClientRequest::RestoreInboxCuration { .. }
-            | ClientRequest::GetInboxStewardConfig
-            | ClientRequest::UpdateInboxStewardConfig { .. }
-            | ClientRequest::GetWorkItemDetail { .. }
-            | ClientRequest::ListAllWorkItems { .. }
-            | ClientRequest::RecordWorkEvidence { .. }
-            | ClientRequest::ReopenWork { .. }
-            | ClientRequest::AcknowledgeWorkReview { .. }
-            | ClientRequest::UpdateWorkScope { .. }
-            | ClientRequest::ListExecutionCheckpoints { .. }
-            | ClientRequest::CaptureExecutionCheckpoint { .. }
-            | ClientRequest::AssessCheckpointRecovery { .. }
-            | ClientRequest::ResumeFromCheckpoint { .. }
-            | ClientRequest::ExecuteIntervention { .. }
-            | ClientRequest::ListInterventions { .. }
-            | ClientRequest::GetClusterCapacityReport { .. }
-            | ClientRequest::BranchFromHistory { .. }) => {
-                Box::pin(self.execute_workbench_request(req_id.to_string(), req)).await
-            }
-            ClientRequest::GetClusterUpdateStatus
-            | ClientRequest::UpdateClusterUpdatePolicy { .. }
-            | ClientRequest::TriggerClusterUpdateRollout { .. }
-            | ClientRequest::RollbackPeerUpdate { .. } => DaemonWireFrame::err(
-                req_id,
-                WireError::new(
-                    WireErrorCode::Internal,
-                    "cluster update RPC requires PeerMeshManager in anvil-agentd",
-                ),
-            ),
+            _ => unreachable!("non-agent/context/admin request routed elsewhere"),
         }
     }
 

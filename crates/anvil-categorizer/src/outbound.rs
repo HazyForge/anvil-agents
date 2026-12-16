@@ -487,42 +487,14 @@ pub struct GoalDispatchNoticeWidget {
 }
 
 /// One selectable option inside an inline interactive question card.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuestionOptionWidget {
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub recommended: bool,
-}
+pub type QuestionOptionWidget = anvil_protocol::QuestionOptionDto;
 
 /// One structured question inside an inline interactive question card (supports single-select,
 /// multi-select, custom "Other" text input, and optional secret masking).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StructuredQuestionWidget {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub header: Option<String>,
-    pub question: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub options: Vec<QuestionOptionWidget>,
-    #[serde(default)]
-    pub multi_select: bool,
-    #[serde(default = "default_true")]
-    pub allow_other: bool,
-    #[serde(default)]
-    pub is_secret: bool,
-}
+pub type StructuredQuestionWidget = anvil_protocol::StructuredQuestionDto;
 
 /// Submitted answer for one question inside a [`QuestionPromptWidget`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuestionAnswerWidget {
-    pub question_id: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub selected: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub other_text: Option<String>,
-}
+pub type QuestionAnswerWidget = anvil_protocol::QuestionAnswerDto;
 
 /// Inline interactive single-choice / multi-choice / multi-question card attached to an outbound message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -562,43 +534,10 @@ pub struct QuestionPromptWidget {
 }
 
 /// One media/file item rendered inside an interactive [`ArtifactGalleryWidget`] in Chat.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArtifactGalleryItemWidget {
-    pub artifact_id: String,
-    pub project_id: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caption: Option<String>,
-    /// `"image"`, `"video"`, `"audio"`, `"document"`, or `"other"`.
-    pub artifact_kind: String,
-    pub mime_type: String,
-    /// Relative HTTP streaming URL (e.g. `"/api/artifacts/world-economy/art-abc123/content"`).
-    pub url: String,
-    #[serde(default)]
-    pub size_bytes: u64,
-    /// `"human_trier"`, `"project_manager"`, `"builder"`, `"specialist"`, or `"operator"`.
-    #[serde(default)]
-    pub source_kind: String,
-    /// `"ephemeral"`, `"retained"`, or `"pinned"`.
-    #[serde(default)]
-    pub retention: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
-}
+pub type ArtifactGalleryItemWidget = anvil_protocol::ArtifactGalleryItemDto;
 
-/// Interactive media gallery card embedded inline inside a Chat message so operators can watch
-/// videos, inspect images in a lightbox, download, or click "Save / Pin" to protect an artifact
-/// from automatic retention purging.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArtifactGalleryWidget {
-    pub project_id: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    pub artifacts: Vec<ArtifactGalleryItemWidget>,
-}
+/// Interactive media gallery card embedded inline inside a Chat message.
+pub type ArtifactGalleryWidget = anvil_protocol::ArtifactGalleryDto;
 
 /// Strictly typed outbound Chat widget union (pure inert data—zero executable UI).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

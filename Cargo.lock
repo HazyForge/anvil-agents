@@ -93,7 +93,6 @@ dependencies = [
  "anvil-tools",
  "serde",
  "serde_json",
- "thiserror",
  "wasm-bindgen",
 ]
 

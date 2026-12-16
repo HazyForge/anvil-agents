@@ -43,6 +43,8 @@ import type {
   HistoricalBranchResultDto,
   InboxStewardConfigDto,
   InterventionActionDto,
+  MasterPairPreset,
+  ModelExpertiseEntryDto,
   InterventionRecordDto,
   LocalDirBrowseListing,
   MessageTraceDto,
@@ -186,9 +188,16 @@ export const bridgeApi = {
       `/api/chats/search?${params.toString()}`
     );
   },
-  connectDaemonPeer: (addr: string) =>
-    postJson<{ ok: boolean; result: unknown }>("/api/daemon/peers/connect", { addr }),
-  listOpsRuns: () => getJson<{ ok: boolean; runs: OpsCodeRunDto[] }>("/api/ops/runs"),
+  getCatalog: () =>
+    getJson<{
+      ok: boolean;
+      building_slots: string[];
+      default_codex_model: string;
+      default_agy_model: string;
+      harnesses: HarnessCapabilitiesSnapshot[];
+      master_presets: MasterPairPreset[];
+      models: ModelExpertiseEntryDto[];
+    }>("/api/catalog"),
   runOpsCode: (opts: {
     code: string;
     language?: string;
@@ -199,8 +208,6 @@ export const bridgeApi = {
   }) => postJson<{ ok: boolean; result: unknown }>("/api/ops/run", opts),
   cancelOpsCode: (exec_id: string) =>
     postJson<{ ok: boolean; message: string }>("/api/ops/cancel", { exec_id }),
-  listBrowserHandoffs: () =>
-    getJson<{ ok: boolean; sessions: BrowserHandoffSessionDto[] }>("/api/browser/handoffs"),
   captureBrowserHandoffFrame: (sessionId: string) =>
     getJson<{ ok: boolean; frame: BrowserHandoffFrameDto }>(
       `/api/browser/handoffs/${encodeURIComponent(sessionId)}/frame`
@@ -421,8 +428,6 @@ export const bridgeApi = {
       result_summary,
       updated_project_summary,
     }),
-  fail: (project_id: string, work_id: string, error: string) =>
-    postJson("/api/projects/fail", { project_id, work_id, error }),
   cancel: (project_id: string, reason: string, work_id?: string) =>
     postJson("/api/projects/cancel", { project_id, reason, work_id }),
   rerouteWork: (from_project_id: string, work_id: string, to_project_id: string) =>
@@ -582,14 +587,6 @@ export const bridgeApi = {
       `/api/projects/file-diff?${params.toString()}`
     );
   },
-  getProjectWorktrees: (project_id: string) =>
-    getJson<{
-      ok: boolean;
-      project_id: string;
-      active_workspace_path: string;
-      desired_worktree_limit?: number;
-      worktrees: WorktreeViz[];
-    }>(`/api/projects/worktrees?project_id=${encodeURIComponent(project_id)}`),
   checkoutWorktree: (project_id: string, worktree_path: string) =>
     postJson<{
       ok: boolean;
@@ -761,7 +758,6 @@ export const bridgeApi = {
     requires_reply?: boolean;
     batchable?: boolean;
   }) => postJson<{ ok: boolean; item_id: string }>("/api/outbound/publish", req),
-  flushOutbound: () => postJson<{ ok: boolean; delivered_count: number }>("/api/outbound/flush"),
   runQueueReceiptsDemo: () =>
     postJson<{ ok: boolean; delivered_count: number }>("/api/demos/queue-receipts"),
   getQuotas: (refresh = false) =>
@@ -830,15 +826,6 @@ export const bridgeApi = {
     postJson<{ ok: boolean; dispatch: GoalDispatchDto }>("/api/goals/dispatches/run-now", {
       dispatch_id,
     }),
-  getDailyUsageAnalytics: (days = 7) =>
-    getJson<{ ok: boolean; analytics: DailyUsageAnalyticsDto }>(`/api/usage/daily?days=${days}`),
-  listQuestionPrompts: (destination?: string, includeResolved = false) => {
-    const params = new URLSearchParams();
-    if (destination) params.set("destination", destination);
-    if (includeResolved) params.set("include_resolved", "true");
-    const qs = params.toString() ? `?${params.toString()}` : "";
-    return getJson<{ ok: boolean; prompts: QuestionPromptWidget[] }>(`/api/questions${qs}`);
-  },
   answerQuestion: (promptId: string, answers: QuestionAnswer[], destination?: string) =>
     postJson<{ ok: boolean; prompt: QuestionPromptWidget }>(
       `/api/questions/${encodeURIComponent(promptId)}/answer`,
@@ -893,10 +880,6 @@ export const bridgeApi = {
     postJson<{ ok: boolean; inbox: ExecutionInboxDto }>("/api/inbox/curate", { force }),
   restoreInboxCuration: (entry_id: string) =>
     postJson<{ ok: boolean; inbox: ExecutionInboxDto }>("/api/inbox/restore", { entry_id }),
-  getInboxStewardConfig: () =>
-    getJson<{ ok: boolean; config: InboxStewardConfigDto }>("/api/inbox/steward/config"),
-  updateInboxStewardConfig: (config: InboxStewardConfigDto) =>
-    postJson<{ ok: boolean; config: InboxStewardConfigDto }>("/api/inbox/steward/config", config),
   resolvePendingReply: (messageId: string) =>
     postJson<{ ok: boolean; message_id: string }>(
       `/api/pending-replies/${encodeURIComponent(messageId)}/resolve`,
@@ -934,10 +917,6 @@ export const bridgeApi = {
     postJson<{ ok: boolean; deleted: boolean }>("/api/artifacts/delete", {
       project_id: projectId,
       artifact_id: artifactId,
-    }),
-  purgeArtifacts: (projectId?: string) =>
-    postJson<{ ok: boolean; summary: ArtifactPurgeSummary }>("/api/artifacts/purge", {
-      ...(projectId ? { project_id: projectId } : {}),
     }),
   submitArtifactFeedback: (
     projectId: string,

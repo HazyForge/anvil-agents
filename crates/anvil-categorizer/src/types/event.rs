@@ -5,14 +5,7 @@ use crate::types::clause::{CutBurst, CutClause};
 use crate::types::routing::RouteAction;
 
 /// One envelope sitting inside a Project Manager's per-project serialized FIFO Inbox Queue.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PmInboxItemSummary {
-    pub id: String,
-    /// `"chat"`, `"scheduler"`, `"agent"`, `"checkpoint"`, `"stack"`, or `"property"`.
-    pub source_kind: String,
-    pub label: String,
-    pub active: bool,
-}
+pub type PmInboxItemSummary = anvil_protocol::PmInboxItemDto;
 
 /// Real-time observability events emitted as bursts flow through the Cutter, Categorizer, and Router.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
