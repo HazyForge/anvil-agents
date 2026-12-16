@@ -775,10 +775,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         project_id: &ProjectId,
         source_kind: &str,
         label: String,
+        delivery_id: Option<&str>,
         events: &broadcast::Sender<CategorizerEvent>,
     ) -> PmInboxTurnGuard {
         let inbox = self.inbox_for(project_id);
-        let entry_id = format!("pmq-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let entry_id = delivery_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("pmq-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
         let waiting_entry = PmInboxItemSummary {
             id: entry_id.clone(),
             source_kind: source_kind.to_string(),
@@ -7054,6 +7057,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 &req.project_id,
                 "chat",
                 format!("[{}] {}", req.intent.as_str(), req.title),
+                None,
                 events,
             )
             .await;
@@ -7165,6 +7169,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         &project_id,
                         "property",
                         format!("missing {property}"),
+                        None,
                         events,
                     )
                     .await;
@@ -7390,6 +7395,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         &project_id,
                         "checkpoint",
                         reason.clone(),
+                        None,
                         events,
                     )
                     .await;
@@ -7577,6 +7583,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         &project_id,
                         "stack",
                         reason.clone(),
+                        None,
                         events,
                     )
                     .await;
@@ -7774,6 +7781,8 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         &project_id,
                         signal.source_kind.as_str(),
                         format!("{} · {}", signal.source_label, signal.trigger_reason),
+                        (signal.source_kind == ProjectSignalSourceKind::Agent)
+                            .then_some(signal.signal_id.as_str()),
                         events,
                     )
                     .await;
@@ -8073,6 +8082,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             &project_id,
                             "builder_question",
                             format!("Question from {harness}: {title}"),
+                            None,
                             events,
                         )
                         .await;

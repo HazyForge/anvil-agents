@@ -108,7 +108,8 @@ use crate::browser::{
 use crate::capabilities::{apply_capability_updates, normalize_capability_tag, probe_local_platform};
 use crate::error::{Result, RuntimeError};
 use crate::event_log::{
-    DaemonStore, GoalDispatchClaimOutcome, StoredIdempotencyRow, StoredQuestionPromptRow,
+    DaemonStore, GoalDispatchClaimOutcome, SpecialistReportHandoffRecord, StoredIdempotencyRow,
+    StoredQuestionPromptRow,
 };
 use crate::goal_director::HarnessGoalDirectorAgent;
 use crate::human_trier::{HarnessHumanTrierAgent, RuntimeProjectHumanTrierBridge};
@@ -221,6 +222,24 @@ struct RuntimeCore {
     agent_wake_tx: mpsc::UnboundedSender<AgentWakeRequest>,
     burst_config: BurstConfig,
     checkpoint_interval_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecialistDeliveryStage {
+    Queued,
+    Processing,
+}
+
+struct SpecialistDeliveryInFlightGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, SpecialistDeliveryStage>>>,
+    delivery_id: String,
+}
+
+impl Drop for SpecialistDeliveryInFlightGuard {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.delivery_id);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +367,8 @@ pub struct AnvilRuntime {
     /// Fast-path flag avoiding 1s SQLite scans across all projects when 0 Agent Hall profiles use legacy `AgentTrigger::Timer`.
     has_timer_profiles: Arc<std::sync::atomic::AtomicBool>,
     in_flight_schedules: ScheduleInFlightTracker,
+    in_flight_specialist_deliveries:
+        Arc<std::sync::Mutex<HashMap<String, SpecialistDeliveryStage>>>,
     chat_activity_cache: Arc<std::sync::RwLock<HashMap<String, PeerChatActivity>>>,
     quota_cache: Arc<tokio::sync::RwLock<Option<(std::time::Instant, SubscriptionQuotasSnapshot)>>>,
     per_node_quota_cache: Arc<
@@ -698,6 +719,7 @@ impl AnvilRuntime {
             timer_last_fired: Arc::new(Mutex::new(HashMap::new())),
             has_timer_profiles: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             in_flight_schedules: ScheduleInFlightTracker::default(),
+            in_flight_specialist_deliveries: Arc::new(std::sync::Mutex::new(HashMap::new())),
             chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
             per_node_quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
@@ -1598,6 +1620,10 @@ impl AnvilRuntime {
             self.has_timer_profiles
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             self.in_flight_schedules.clear();
+            self.in_flight_specialist_deliveries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.pending_builder_questions.lock().await.clear();
         }
         self.spawn_background_loops(
@@ -2304,6 +2330,10 @@ impl AnvilRuntime {
         self.has_timer_profiles
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.in_flight_schedules.clear();
+        self.in_flight_specialist_deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.pending_builder_questions.lock().await.clear();
         self.set_state_epoch(target_epoch);
 
@@ -6110,11 +6140,23 @@ impl AnvilRuntime {
         pm_outcome: &str,
         summary: &str,
     ) {
+        if self.record_goal_dispatch_from_agent_wake(dispatch_id, succeeded, pm_outcome, summary) {
+            self.schedule_fast_quota_refill_if_cramming().await;
+        }
+    }
+
+    fn record_goal_dispatch_from_agent_wake(
+        &self,
+        dispatch_id: &str,
+        succeeded: bool,
+        pm_outcome: &str,
+        summary: &str,
+    ) -> bool {
         let Ok(Some(mut dispatch)) = self.daemon_store.get_goal_dispatch(dispatch_id) else {
-            return;
+            return false;
         };
         if dispatch.status != GoalDispatchStatus::Dispatched {
-            return;
+            return false;
         }
         let now = Utc::now();
         dispatch.status = if succeeded {
@@ -6168,7 +6210,213 @@ impl AnvilRuntime {
                 let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
             }
         }
-        self.schedule_fast_quota_refill_if_cramming().await;
+        true
+    }
+
+    fn persist_specialist_handoff(
+        &self,
+        packet: &anvil_projects::ProjectSignalPacket,
+        quota_dispatch_id: Option<&str>,
+        received: bool,
+        delivered: bool,
+    ) -> Result<SpecialistReportHandoffRecord> {
+        if !self.leadership.is_writable_leader() || packet.signal_id.trim().is_empty() {
+            return Err(RuntimeError::Storage(
+                "specialist handoff requires a writable leader and delivery ID".into(),
+            ));
+        }
+        let has_reached_stage = |entry: &SpecialistReportHandoffRecord| match entry.status.as_str()
+        {
+            "delivered" => true,
+            "received" => !delivered,
+            "pending" => !received && !delivered,
+            _ => false,
+        };
+        if let Some(entry) = self
+            .daemon_store
+            .get_specialist_handoff(&packet.signal_id)?
+            && has_reached_stage(&entry)
+        {
+            return Ok(entry);
+        }
+        self.emit_event(DaemonEvent::SpecialistReportHandoffUpdated {
+            delivery_id: packet.signal_id.clone(),
+            project_id: packet.project_id.to_string(),
+            packet_json: serde_json::to_string(packet)
+                .map_err(|err| RuntimeError::Storage(err.to_string()))?,
+            quota_dispatch_id: quota_dispatch_id.map(str::to_owned),
+            received,
+            delivered,
+        })?;
+        self.daemon_store
+            .get_specialist_handoff(&packet.signal_id)?
+            .filter(has_reached_stage)
+            .ok_or_else(|| {
+                RuntimeError::Storage("specialist handoff stage was not persisted".into())
+            })
+    }
+
+    /// Enqueue a durably persisted specialist report handoff onto the volatile `floor_tx`
+    /// channel for PM delivery, guarding against duplicate concurrent enqueues.
+    ///
+    /// On send failure, removes the in-flight queue entry immediately while leaving the
+    /// durable SQLite row `"pending"` so a subsequent replay can deliver it once healthy.
+    async fn enqueue_specialist_handoff_to_floor(
+        &self,
+        rec: SpecialistReportHandoffRecord,
+    ) -> std::result::Result<bool, String> {
+        if self
+            .daemon_store
+            .is_specialist_handoff_delivered(&rec.delivery_id)
+            .map_err(|err| err.to_string())?
+        {
+            return Ok(false);
+        }
+        {
+            let mut map = self
+                .in_flight_specialist_deliveries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.contains_key(&rec.delivery_id) {
+                return Ok(false);
+            }
+            map.insert(rec.delivery_id.clone(), SpecialistDeliveryStage::Queued);
+        }
+        let trigger = ProjectFloorTrigger::InternalSignal {
+            project_id: rec.project_id.clone(),
+            signal: Box::new(rec.packet),
+        };
+        if let Err(err) = self.floor_tx().send(trigger) {
+            let mut map = self
+                .in_flight_specialist_deliveries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                map.get(&rec.delivery_id),
+                Some(SpecialistDeliveryStage::Queued)
+            ) {
+                map.remove(&rec.delivery_id);
+            }
+            tracing::warn!(
+                delivery_id = %rec.delivery_id,
+                project_id = %rec.project_id,
+                error = %err,
+                "failed to enqueue durable specialist report handoff to floor_tx; leaving pending for replay"
+            );
+            return Err(err.to_string());
+        }
+        Ok(true)
+    }
+
+    /// Replay all unacknowledged specialist report handoffs from SQLite into the Project Floor.
+    ///
+    /// Safe to call on startup, periodically, or concurrently: already-delivered rows are never
+    /// returned, in-flight deliveries are skipped, and paused projects remain pending until
+    /// unpaused. Returns the number of pending deliveries newly enqueued to `floor_tx`.
+    pub async fn replay_pending_specialist_handoffs(&self) -> usize {
+        if !self.leadership.is_writable_leader() {
+            return 0;
+        }
+        let pending = match self.daemon_store.list_pending_specialist_handoffs() {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to query pending specialist report handoffs for replay"
+                );
+                return 0;
+            }
+        };
+        let mut enqueued = 0usize;
+        for rec in pending {
+            if let Ok(Some(proj)) = self.registry().get_project(&rec.project_id).await
+                && proj.properties.builder_paused
+                && !rec.packet.allows_delivery_while_builder_paused()
+            {
+                continue;
+            }
+            if matches!(
+                self.enqueue_specialist_handoff_to_floor(rec).await,
+                Ok(true)
+            ) {
+                enqueued += 1;
+            }
+        }
+        enqueued
+    }
+
+    fn clear_queued_specialist_delivery(&self, delivery_id: &str) {
+        let mut map = self
+            .in_flight_specialist_deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(map.get(delivery_id), Some(SpecialistDeliveryStage::Queued)) {
+            map.remove(delivery_id);
+        }
+    }
+
+    fn try_begin_specialist_delivery(
+        &self,
+        delivery_id: &str,
+    ) -> Option<SpecialistDeliveryInFlightGuard> {
+        let mut map = self
+            .in_flight_specialist_deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            map.get(delivery_id),
+            Some(SpecialistDeliveryStage::Processing)
+        ) {
+            return None;
+        }
+        map.insert(delivery_id.to_string(), SpecialistDeliveryStage::Processing);
+        Some(SpecialistDeliveryInFlightGuard {
+            map: Arc::clone(&self.in_flight_specialist_deliveries),
+            delivery_id: delivery_id.to_string(),
+        })
+    }
+
+    async fn finalize_specialist_handoff_after_pm_turn(
+        &self,
+        rec: &SpecialistReportHandoffRecord,
+        project_id: &ProjectId,
+        outcome: &std::result::Result<
+            Option<anvil_categorizer::ProjectOrganizerOutput>,
+            anvil_categorizer::CategorizerError,
+        >,
+    ) {
+        match outcome {
+            Ok(Some(_)) => {
+                let reconciled = rec.quota_dispatch_id.as_deref().is_some_and(|did| {
+                    self.record_goal_dispatch_from_agent_wake(
+                        did,
+                        true,
+                        "specialist_delivered_to_pm",
+                        &rec.packet.summary,
+                    )
+                });
+                if let Err(err) = self.persist_specialist_handoff(
+                    &rec.packet,
+                    rec.quota_dispatch_id.as_deref(),
+                    true,
+                    true,
+                ) {
+                    tracing::warn!(delivery_id = %rec.delivery_id, error = %err, "failed to finalize PM inbox entry");
+                }
+                if reconciled {
+                    self.schedule_fast_quota_refill_if_cramming().await;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    delivery_id = %rec.delivery_id,
+                    project_id = %project_id,
+                    error = %err,
+                    "PM turn failed while delivering specialist report; keeping handoff pending for replay"
+                );
+            }
+        }
     }
 
     /// Reconcile a `pm_review_brief` Quota Strategist dispatch immediately after the target PM turn
@@ -16009,6 +16257,10 @@ impl AnvilRuntime {
         checkpoint_interval_secs: u64,
     ) {
         let mut tasks = Vec::new();
+        self.in_flight_specialist_deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         // AA-013: Pre-warm cluster resource telemetry cache asynchronously right on startup so
         // disk-aware placement has live disk/CPU/RAM data without blocking the first chat burst.
         {
@@ -16235,20 +16487,43 @@ impl AnvilRuntime {
 
                         let outcome = org.wake_shared_agent(wake_req, &rt.registry(), &ev_tx).await;
                         match outcome {
-                            Ok(Some(agent_msg)) => {
-                                let summary_for_quota = agent_msg.summary.clone();
-                                let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                                    project_id: pid,
-                                    signal: Box::new(agent_msg),
-                                });
-                                if let Some(ref did) = quota_dispatch_id {
-                                    rt.reconcile_goal_dispatch_from_agent_wake(
-                                        did,
-                                        true,
-                                        "specialist_delivered_to_pm",
-                                        &summary_for_quota,
-                                    )
-                                    .await;
+                            Ok(Some(mut agent_msg)) => {
+                                agent_msg.signal_id = agent_msg.signal_id.trim().to_owned();
+                                if agent_msg.signal_id.is_empty() {
+                                    agent_msg.signal_id =
+                                        format!("sig-agent-{}", uuid::Uuid::new_v4().simple());
+                                }
+                                // Persist durable handoff FIRST before volatile `floor_tx` send
+                                // and before marking any linked `goal_dispatch` delivered to PM.
+                                match rt.persist_specialist_handoff(
+                                    &agent_msg,
+                                    quota_dispatch_id.as_deref(),
+                                    false,
+                                    false,
+                                ) {
+                                    Ok(rec) => {
+                                        if rec.status != "delivered" {
+                                            let _ =
+                                                rt.enqueue_specialist_handoff_to_floor(rec).await;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::error!(
+                                            project_id = %pid,
+                                            signal_id = %agent_msg.signal_id,
+                                            error = %err,
+                                            "failed to persist durable specialist report handoff"
+                                        );
+                                        if let Some(ref did) = quota_dispatch_id {
+                                            rt.reconcile_goal_dispatch_from_agent_wake(
+                                                did,
+                                                false,
+                                                "specialist_handoff_persist_failed",
+                                                &err.to_string(),
+                                            )
+                                            .await;
+                                        }
+                                    }
                                 }
                             }
                             Ok(None) => {
@@ -16287,7 +16562,15 @@ impl AnvilRuntime {
             let ev_tx = floor_events_tx.clone();
             tasks.push(tokio::spawn(async move {
                 let mut loop_guard = anvil_project_manager::AutoDispatchLoopGuard::default();
-                while let Some(trigger) = floor_rx.recv().await {
+                let mut specialist_turns = tokio::task::JoinSet::new();
+                loop {
+                    let mut trigger = tokio::select! {
+                        trigger = floor_rx.recv() => match trigger {
+                            Some(trigger) => trigger,
+                            None => break,
+                        },
+                        _ = specialist_turns.join_next(), if !specialist_turns.is_empty() => continue,
+                    };
                     let pid = trigger.project_id().clone();
                     let _sched_guard = match &trigger {
                         ProjectFloorTrigger::InternalSignal { signal, .. }
@@ -16299,6 +16582,33 @@ impl AnvilRuntime {
                             )
                         }
                         _ => None,
+                    };
+                    let specialist_handoff = match &trigger {
+                        ProjectFloorTrigger::InternalSignal { signal, .. }
+                            if !signal.signal_id.is_empty() =>
+                        {
+                            match rt.daemon_store.get_specialist_handoff(&signal.signal_id) {
+                                Ok(record) => record,
+                                Err(err) => {
+                                    rt.clear_queued_specialist_delivery(&signal.signal_id);
+                                    tracing::warn!(error = %err, "failed to read specialist handoff");
+                                    continue;
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
+                    let specialist_guard = if let Some(ref rec) = specialist_handoff {
+                        if rec.status == "delivered" {
+                            rt.clear_queued_specialist_delivery(&rec.delivery_id);
+                            continue;
+                        }
+                        match rt.try_begin_specialist_delivery(&rec.delivery_id) {
+                            Some(guard) => Some(guard),
+                            None => continue,
+                        }
+                    } else {
+                        None
                     };
                     if !rt.leadership.is_writable_leader() {
                         continue;
@@ -16436,6 +16746,25 @@ impl AnvilRuntime {
                         }
                         ProjectFloorTrigger::BuilderQuestionRequested { .. } => {}
                     }
+                    if let Some(ref rec) = specialist_handoff {
+                        if rec.project_id != pid {
+                            continue;
+                        }
+                        trigger = ProjectFloorTrigger::InternalSignal {
+                            project_id: rec.project_id.clone(),
+                            signal: Box::new(rec.packet.clone()),
+                        };
+                        match rt.persist_specialist_handoff(
+                            &rec.packet, rec.quota_dispatch_id.as_deref(), true, false,
+                        ) {
+                            Ok(entry) if entry.status == "received" => {}
+                            Ok(_) => continue,
+                            Err(err) => {
+                                tracing::warn!(delivery_id = %rec.delivery_id, error = %err, "failed to admit specialist report to PM inbox");
+                                continue;
+                            }
+                        }
+                    }
                     let org_clone = org.clone();
                     let reg_clone = rt.registry();
                     let ev_tx_clone = ev_tx.clone();
@@ -16459,11 +16788,28 @@ impl AnvilRuntime {
                         _ => None,
                     };
                     let pid_after = pid.clone();
-                    tokio::spawn(async move {
+                    let durable = specialist_handoff.is_some();
+                    let turn_term = rt.leadership.current_term();
+                    let turn_epoch = rt.state_epoch();
+                    let turn = async move {
                         let _sched_guard = _sched_guard;
+                        let _specialist_guard = specialist_guard;
                         let outcome = org_clone
                             .handle_trigger(trigger, &reg_clone, &ev_tx_clone)
                             .await;
+                        if let Some(rec) = specialist_handoff
+                            && rt_after.leadership.is_writable_leader()
+                            && rt_after.leadership.current_term() == turn_term
+                            && rt_after.state_epoch() == turn_epoch
+                        {
+                            rt_after
+                                .finalize_specialist_handoff_after_pm_turn(
+                                    &rec,
+                                    &pid_after,
+                                    &outcome,
+                                )
+                                .await;
+                        }
                         if let Some(did) = quota_brief_dispatch_id {
                             rt_after
                                 .reconcile_goal_dispatch_after_pm_turn(&did, &pid_after, outcome)
@@ -16477,7 +16823,25 @@ impl AnvilRuntime {
                                 .ensure_builder_question_proxied_if_still_triaging(&req_id)
                                 .await;
                         }
-                    });
+                    };
+                    if durable {
+                        specialist_turns.spawn(turn);
+                    } else {
+                        tokio::spawn(turn);
+                    }
+                }
+            }));
+
+            // 1c. Durable specialist report handoff startup + periodic replay loop:
+            //     Recovers any unacknowledged specialist reports persisted before a crash,
+            //     restart, channel send failure, pause, or transient PM error.
+            let rt_replay = self.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(10));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    rt_replay.replay_pending_specialist_handoffs().await;
                 }
             }));
         }
@@ -23499,6 +23863,65 @@ mod builder_error_tests {
         ));
     }
 
+    #[test]
+    fn specialist_handoff_replication_preserves_pending_and_acknowledged_reports() {
+        let leader = crate::event_log::DaemonStore::open_in_memory().unwrap();
+        let follower = crate::event_log::DaemonStore::open_in_memory().unwrap();
+        let node_id = NodeId::new("handoff-leader");
+        let project_id = ProjectId::new("handoff-project");
+
+        for (id, received, delivered) in [
+            ("pending", false, false),
+            ("received", false, false),
+            ("received", true, false),
+            ("acknowledged", false, false),
+            ("acknowledged", true, false),
+            ("acknowledged", true, true),
+            ("acknowledged", false, false),
+        ] {
+            let packet = ProjectSignalPacket::new(
+                id,
+                project_id.clone(),
+                ProjectSignalSourceKind::Agent,
+                "code-auditor",
+                "Code Auditor",
+                "scheduled_interval",
+                "Audit report",
+            );
+            leader
+                .append_event(
+                    1,
+                    &node_id,
+                    DaemonEvent::SpecialistReportHandoffUpdated {
+                        delivery_id: id.into(),
+                        project_id: project_id.to_string(),
+                        packet_json: serde_json::to_string(&packet).unwrap(),
+                        quota_dispatch_id: None,
+                        received,
+                        delivered,
+                    },
+                )
+                .unwrap();
+        }
+
+        let events = leader.all_events_after(0, 10).unwrap();
+        for event in &events {
+            assert!(follower.insert_replicated_event(event).unwrap());
+            assert!(!follower.insert_replicated_event(event).unwrap());
+        }
+        let pending = follower.list_pending_specialist_handoffs().unwrap();
+        let stages: Vec<_> = pending
+            .iter()
+            .map(|record| (record.delivery_id.as_str(), record.status.as_str()))
+            .collect();
+        assert_eq!(stages, [("pending", "pending"), ("received", "received")]);
+        assert!(
+            follower
+                .is_specialist_handoff_delivered("acknowledged")
+                .unwrap()
+        );
+    }
+
     fn weekly_review_goal(rt: &AnvilRuntime) -> GlobalGoalDto {
         use anvil_protocol::GlobalGoalKind;
 
@@ -25171,5 +25594,944 @@ mod builder_error_tests {
         assert_eq!(expired.status, QuestionPromptStatus::Expired);
 
         rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn specialist_report_handoff_survives_floor_send_failure_and_replays_once_on_restart() {
+        check_specialist_restart_before_receipt(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn specialist_report_handoff_replays_after_persist_before_send() {
+        check_specialist_restart_before_receipt(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn specialist_report_handoff_replays_after_send_before_receipt() {
+        check_specialist_restart_before_receipt(true, true).await;
+    }
+
+    async fn check_specialist_restart_before_receipt(send_succeeds: bool, run_wake: bool) {
+        use anvil_categorizer::{
+            AgentWakeRequest, CategorizerEvent, ProjectFloorTrigger, ProjectOrganizerOutput,
+            ProjectStackOrganizer,
+        };
+        use anvil_projects::{
+            Project, ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind,
+        };
+        use anvil_protocol::{
+            GlobalGoalDto, GlobalGoalStatus, GoalDispatchDto, GoalDispatchStatus, QuotaDispatchMode,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingSpecialistOrganizer {
+            delivered_signal_ids: Arc<std::sync::Mutex<Vec<String>>>,
+            wake_calls: Arc<AtomicUsize>,
+            summary: String,
+        }
+
+        #[async_trait]
+        impl ProjectStackOrganizer for RecordingSpecialistOrganizer {
+            async fn organize(
+                &self,
+                _req: anvil_categorizer::ProjectOrganizeRequest,
+                _registry: &ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+                unreachable!("test only exercises internal signals")
+            }
+
+            async fn handle_trigger(
+                &self,
+                trigger: ProjectFloorTrigger,
+                _registry: &ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+                if let ProjectFloorTrigger::InternalSignal { signal, .. } = trigger {
+                    self.delivered_signal_ids
+                        .lock()
+                        .unwrap()
+                        .push(signal.signal_id.clone());
+                }
+                Ok(Some(ProjectOrganizerOutput {
+                    summary: "PM handled specialist report".into(),
+                    model: Some("test-model".into()),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cached_input_tokens: 0,
+                    uncached_input_tokens: 10,
+                    tool_calls_executed: 0,
+                    mutated_stack: false,
+                    published_to_outbound: false,
+                    accepted_receipt_hint: None,
+                    context_report_json: None,
+                }))
+            }
+
+            async fn wake_shared_agent(
+                &self,
+                req: AgentWakeRequest,
+                _registry: &ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<Option<ProjectSignalPacket>> {
+                self.wake_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(ProjectSignalPacket::new(
+                    format!("sig-agent-{}", uuid::Uuid::new_v4().simple()),
+                    req.project_id,
+                    ProjectSignalSourceKind::Agent,
+                    req.profile_id,
+                    "Code Auditor",
+                    format!("{}:handoff", req.trigger_reason),
+                    self.summary.clone(),
+                )))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-specialist-send-fail-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let delivered_1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wakes_1 = Arc::new(AtomicUsize::new(0));
+        let rt1 = AnvilRuntime::start_with_overrides(
+            AnvilRuntimeConfig {
+                data_dir: Some(dir.clone()),
+                node_id: Some("node-spec-1".into()),
+                enable_live_llm: false,
+                ..AnvilRuntimeConfig::default()
+            },
+            AnvilRuntimeOverrides {
+                organizer: Some(Arc::new(RecordingSpecialistOrganizer {
+                    delivered_signal_ids: Arc::clone(&delivered_1),
+                    wake_calls: Arc::clone(&wakes_1),
+                    summary: "Durable specialist report after floor send failure".into(),
+                })),
+                ..AnvilRuntimeOverrides::default()
+            },
+        )
+        .await
+        .expect("start rt1");
+
+        let pid = ProjectId::new("spec-durability");
+        rt1.registry()
+            .register_project(Project::new(pid.clone(), "Spec Durability"))
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let goal_id = "goal-spec-1".to_string();
+        let dispatch_id = "gd-spec-send-fail".to_string();
+        rt1.daemon_store
+            .upsert_global_goal(GlobalGoalDto {
+                id: goal_id.clone(),
+                title: "Audit durability".into(),
+                description: "Ensure specialist reports survive restarts".into(),
+                status: GlobalGoalStatus::Active,
+                priority: 1,
+                target_projects: vec![pid.to_string()],
+                progress_notes: Vec::new(),
+                kind: Default::default(),
+                excluded_projects: Vec::new(),
+                preferred_providers: Vec::new(),
+                preferred_harnesses: Vec::new(),
+                autonomy: Default::default(),
+                cooldown_secs: 1800,
+                last_dispatched_at: None,
+                dispatch_count: 0,
+                vetoed_count: 0,
+                completed_count: 0,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        rt1.daemon_store
+            .upsert_goal_dispatch(&GoalDispatchDto {
+                id: dispatch_id.clone(),
+                goal_id: goal_id.clone(),
+                project_id: pid.to_string(),
+                provider: "openai".into(),
+                required_harness: "pi".into(),
+                required_model: None,
+                title: "Specialist audit".into(),
+                prompt: "Audit handoff".into(),
+                rationale: "test".into(),
+                dispatch_mode: QuotaDispatchMode::SpecialistRun,
+                target_agent_profile_id: Some("code-auditor".into()),
+                goal_title: "Specialist test".into(),
+                origin: None,
+                window_id: None,
+                signal_id: None,
+                remaining_percent_at_plan: None,
+                reset_after_secs_at_plan: None,
+                pacing_mode: None,
+                urgency_score: None,
+                entropy_posture: None,
+                status: GoalDispatchStatus::Dispatched,
+                execute_at: Some(now),
+                created_at: now,
+                dispatched_at: Some(now),
+                resolved_at: None,
+                work_item_id: None,
+                pm_outcome: None,
+                resolution_note: None,
+            })
+            .unwrap();
+
+        let (isolated_tx, isolated_rx) = mpsc::unbounded_channel();
+        let mut isolated_rx = send_succeeds.then_some(isolated_rx);
+        rt1.core.write().unwrap().floor_tx = isolated_tx;
+
+        if run_wake {
+            rt1.agent_wake_tx()
+                .send(AgentWakeRequest {
+                    wake_id: "wake-send-fail-1".into(),
+                    source_kind: ProjectSignalSourceKind::QuotaStrategist.as_str().into(),
+                    source_id: dispatch_id.clone(),
+                    source_label: "Quota Strategist".into(),
+                    project_id: pid.clone(),
+                    profile_id: "code-auditor".into(),
+                    trigger_reason: "quota_specialist_run".into(),
+                    context_prompt: "Audit durability".into(),
+                    completed_work_ids: Vec::new(),
+                    required_harness: Some("pi".into()),
+                    required_model: None,
+                    skills: Vec::new(),
+                    target_url: None,
+                    launch_hint: None,
+                    target_node: None,
+                })
+                .expect("send wake");
+        } else {
+            rt1.persist_specialist_handoff(
+                &ProjectSignalPacket::new(
+                    "persisted-before-send",
+                    pid.clone(),
+                    ProjectSignalSourceKind::Agent,
+                    "code-auditor",
+                    "Code Auditor",
+                    "quota_specialist_run",
+                    "Audit durability",
+                ),
+                Some(&dispatch_id),
+                false,
+                false,
+            )
+            .unwrap();
+        }
+
+        if let Some(rx) = isolated_rx.as_mut() {
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap(),
+                Some(ProjectFloorTrigger::InternalSignal { .. })
+            ));
+        }
+
+        // Wait for wake runner to persist the durable handoff.
+        let mut pending = Vec::new();
+        for _ in 0..40 {
+            pending = rt1.daemon_store.list_pending_specialist_handoffs().unwrap();
+            if !pending.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            pending.len(),
+            1,
+            "handoff must be durably persisted before floor_tx send"
+        );
+        let delivery_id = pending[0].delivery_id.clone();
+        assert_eq!(
+            pending[0].quota_dispatch_id.as_deref(),
+            Some(dispatch_id.as_str())
+        );
+        assert!(
+            delivered_1.lock().unwrap().is_empty(),
+            "PM must not have received report when floor_tx send failed"
+        );
+        let dispatch_before_restart = rt1
+            .daemon_store
+            .get_goal_dispatch(&dispatch_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dispatch_before_restart.status,
+            GoalDispatchStatus::Dispatched,
+            "goal_dispatch must NOT be marked specialist_delivered_to_pm on send failure"
+        );
+        assert_eq!(pending[0].status, "pending");
+        if !send_succeeds {
+            assert_eq!(rt1.replay_pending_specialist_handoffs().await, 0);
+        }
+
+        // Restart daemon against the same SQLite data_dir.
+        rt1.shutdown().await;
+
+        let delivered_2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wakes_2 = Arc::new(AtomicUsize::new(0));
+        let rt2 = AnvilRuntime::start_with_overrides(
+            AnvilRuntimeConfig {
+                data_dir: Some(dir.clone()),
+                node_id: Some("node-spec-1".into()),
+                enable_live_llm: false,
+                ..AnvilRuntimeConfig::default()
+            },
+            AnvilRuntimeOverrides {
+                organizer: Some(Arc::new(RecordingSpecialistOrganizer {
+                    delivered_signal_ids: Arc::clone(&delivered_2),
+                    wake_calls: Arc::clone(&wakes_2),
+                    summary: "unused on replay".into(),
+                })),
+                ..AnvilRuntimeOverrides::default()
+            },
+        )
+        .await
+        .expect("start rt2");
+
+        // Wait for startup replay to deliver the persisted report to PM.
+        for _ in 0..40 {
+            if rt2
+                .daemon_store
+                .is_specialist_handoff_delivered(&delivery_id)
+                .unwrap()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            rt2.daemon_store
+                .is_specialist_handoff_delivered(&delivery_id)
+                .unwrap(),
+            "startup replay must durably mark handoff delivered after PM turn"
+        );
+        assert_eq!(
+            *delivered_2.lock().unwrap(),
+            vec![delivery_id.clone()],
+            "restarted PM must receive the exact persisted delivery_id once"
+        );
+        assert_eq!(
+            wakes_2.load(Ordering::SeqCst),
+            0,
+            "replay delivers persisted report directly without re-running specialist"
+        );
+        let dispatch_after_restart = rt2
+            .daemon_store
+            .get_goal_dispatch(&dispatch_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch_after_restart.status, GoalDispatchStatus::Completed);
+        assert_eq!(
+            dispatch_after_restart.pm_outcome.as_deref(),
+            Some("specialist_delivered_to_pm")
+        );
+        let goal_after = rt2.daemon_store.get_global_goal(&goal_id).unwrap().unwrap();
+        assert_eq!(goal_after.completed_count, 1);
+
+        rt2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn specialist_report_handoff_recovers_crash_mid_pm_turn_and_dedups_duplicate_replays() {
+        use anvil_categorizer::{
+            AgentWakeRequest, CategorizerEvent, ProjectFloorTrigger, ProjectOrganizerOutput,
+            ProjectStackOrganizer,
+        };
+        use anvil_projects::{
+            Project, ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind,
+        };
+        use anvil_protocol::{
+            GlobalGoalDto, GlobalGoalStatus, GoalDispatchDto, GoalDispatchStatus, QuotaDispatchMode,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct BlockingPmOrganizer {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            calls: Arc<AtomicUsize>,
+            delivered_ids: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl ProjectStackOrganizer for BlockingPmOrganizer {
+            async fn organize(
+                &self,
+                _req: anvil_categorizer::ProjectOrganizeRequest,
+                _registry: &ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+                unreachable!("test only exercises internal signals")
+            }
+
+            async fn handle_trigger(
+                &self,
+                trigger: ProjectFloorTrigger,
+                _registry: &ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let ProjectFloorTrigger::InternalSignal { signal, .. } = trigger {
+                    self.delivered_ids
+                        .lock()
+                        .unwrap()
+                        .push(signal.signal_id.clone());
+                }
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(Some(ProjectOrganizerOutput {
+                    summary: "PM done".into(),
+                    model: Some("test-model".into()),
+                    input_tokens: 5,
+                    output_tokens: 5,
+                    cached_input_tokens: 0,
+                    uncached_input_tokens: 5,
+                    tool_calls_executed: 0,
+                    mutated_stack: false,
+                    published_to_outbound: false,
+                    accepted_receipt_hint: None,
+                    context_report_json: None,
+                }))
+            }
+
+            async fn wake_shared_agent(
+                &self,
+                req: AgentWakeRequest,
+                _registry: &ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<Option<ProjectSignalPacket>> {
+                Ok(Some(ProjectSignalPacket::new(
+                    format!("sig-agent-{}", uuid::Uuid::new_v4().simple()),
+                    req.project_id,
+                    ProjectSignalSourceKind::Agent,
+                    req.profile_id,
+                    "Code Auditor",
+                    "scheduled_interval:handoff",
+                    "Crash-window specialist findings",
+                )))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-specialist-crash-mid-pm-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let entered_1 = Arc::new(Notify::new());
+        let release_1 = Arc::new(Notify::new());
+        let calls_1 = Arc::new(AtomicUsize::new(0));
+        let delivered_1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let rt1 = AnvilRuntime::start_with_overrides(
+            AnvilRuntimeConfig {
+                data_dir: Some(dir.clone()),
+                node_id: Some("node-spec-2".into()),
+                enable_live_llm: false,
+                ..AnvilRuntimeConfig::default()
+            },
+            AnvilRuntimeOverrides {
+                organizer: Some(Arc::new(BlockingPmOrganizer {
+                    entered: Arc::clone(&entered_1),
+                    release: Arc::clone(&release_1),
+                    calls: Arc::clone(&calls_1),
+                    delivered_ids: Arc::clone(&delivered_1),
+                })),
+                ..AnvilRuntimeOverrides::default()
+            },
+        )
+        .await
+        .expect("start rt1");
+
+        let pid = ProjectId::new("spec-crash-pm");
+        rt1.registry()
+            .register_project(Project::new(pid.clone(), "Spec Crash PM"))
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let goal_id = "goal-spec-2".to_string();
+        let dispatch_id = "gd-spec-crash-pm".to_string();
+        rt1.daemon_store
+            .upsert_global_goal(GlobalGoalDto {
+                id: goal_id.clone(),
+                title: "Crash mid PM".into(),
+                description: "Recover mid-turn crash".into(),
+                status: GlobalGoalStatus::Active,
+                priority: 1,
+                target_projects: vec![pid.to_string()],
+                progress_notes: Vec::new(),
+                kind: Default::default(),
+                excluded_projects: Vec::new(),
+                preferred_providers: Vec::new(),
+                preferred_harnesses: Vec::new(),
+                autonomy: Default::default(),
+                cooldown_secs: 1800,
+                last_dispatched_at: None,
+                dispatch_count: 0,
+                vetoed_count: 0,
+                completed_count: 0,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        rt1.daemon_store
+            .upsert_goal_dispatch(&GoalDispatchDto {
+                id: dispatch_id.clone(),
+                goal_id: goal_id.clone(),
+                project_id: pid.to_string(),
+                provider: "openai".into(),
+                required_harness: "pi".into(),
+                required_model: None,
+                title: "Crash mid PM audit".into(),
+                prompt: "Audit".into(),
+                rationale: "test".into(),
+                dispatch_mode: QuotaDispatchMode::SpecialistRun,
+                target_agent_profile_id: Some("code-auditor".into()),
+                goal_title: "Specialist test".into(),
+                origin: None,
+                window_id: None,
+                signal_id: None,
+                remaining_percent_at_plan: None,
+                reset_after_secs_at_plan: None,
+                pacing_mode: None,
+                urgency_score: None,
+                entropy_posture: None,
+                status: GoalDispatchStatus::Dispatched,
+                execute_at: Some(now),
+                created_at: now,
+                dispatched_at: Some(now),
+                resolved_at: None,
+                work_item_id: None,
+                pm_outcome: None,
+                resolution_note: None,
+            })
+            .unwrap();
+
+        rt1.agent_wake_tx()
+            .send(AgentWakeRequest {
+                wake_id: "wake-crash-mid-pm".into(),
+                source_kind: ProjectSignalSourceKind::QuotaStrategist.as_str().into(),
+                source_id: dispatch_id.clone(),
+                source_label: "Quota Strategist".into(),
+                project_id: pid.clone(),
+                profile_id: "code-auditor".into(),
+                trigger_reason: "quota_specialist_run".into(),
+                context_prompt: "Audit".into(),
+                completed_work_ids: Vec::new(),
+                required_harness: Some("pi".into()),
+                required_model: None,
+                skills: Vec::new(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+            })
+            .expect("send wake");
+
+        // Wait until PM turn has started and is blocked mid-flight.
+        tokio::time::timeout(Duration::from_secs(2), entered_1.notified())
+            .await
+            .expect("PM turn should enter");
+
+        let pending_mid_turn = rt1.daemon_store.list_pending_specialist_handoffs().unwrap();
+        assert_eq!(pending_mid_turn.len(), 1);
+        let handoff_rec = pending_mid_turn[0].clone();
+        assert_eq!(handoff_rec.status, "received");
+        assert_eq!(
+            rt1.daemon_store
+                .get_goal_dispatch(&dispatch_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            GoalDispatchStatus::Dispatched,
+            "goal_dispatch must remain Dispatched while PM turn is in-flight"
+        );
+
+        // Concurrent duplicate replay while first delivery is Processing must be deduplicated.
+        assert_eq!(rt1.replay_pending_specialist_handoffs().await, 0);
+        let _ = rt1.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+            project_id: pid.clone(),
+            signal: Box::new(handoff_rec.packet.clone()),
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            calls_1.load(Ordering::SeqCst),
+            1,
+            "in-flight duplicate replay must NOT invoke handle_trigger concurrently"
+        );
+
+        // Simulate abrupt daemon crash before PM completes (never notify release_1).
+        rt1.shutdown().await;
+
+        // Restart daemon on same data_dir with a healthy non-blocking PM.
+        let entered_2 = Arc::new(Notify::new());
+        let release_2 = Arc::new(Notify::new());
+        let calls_2 = Arc::new(AtomicUsize::new(0));
+        let delivered_2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Pre-arm release_2 so the recovered PM turn completes immediately.
+        release_2.notify_one();
+
+        let rt2 = AnvilRuntime::start_with_overrides(
+            AnvilRuntimeConfig {
+                data_dir: Some(dir.clone()),
+                node_id: Some("node-spec-2".into()),
+                enable_live_llm: false,
+                ..AnvilRuntimeConfig::default()
+            },
+            AnvilRuntimeOverrides {
+                organizer: Some(Arc::new(BlockingPmOrganizer {
+                    entered: Arc::clone(&entered_2),
+                    release: Arc::clone(&release_2),
+                    calls: Arc::clone(&calls_2),
+                    delivered_ids: Arc::clone(&delivered_2),
+                })),
+                ..AnvilRuntimeOverrides::default()
+            },
+        )
+        .await
+        .expect("start rt2");
+
+        for _ in 0..40 {
+            if rt2
+                .daemon_store
+                .is_specialist_handoff_delivered(&handoff_rec.delivery_id)
+                .unwrap()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            rt2.daemon_store
+                .is_specialist_handoff_delivered(&handoff_rec.delivery_id)
+                .unwrap(),
+            "restarted runtime must recover and deliver the interrupted specialist handoff"
+        );
+        assert_eq!(calls_2.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *delivered_2.lock().unwrap(),
+            vec![handoff_rec.delivery_id.clone()]
+        );
+
+        // Post-delivery duplicate replay attempts (API replay, store re-record, direct floor_tx)
+        // must all be strictly idempotent no-ops.
+        assert_eq!(rt2.replay_pending_specialist_handoffs().await, 0);
+        let re_recorded = rt2
+            .persist_specialist_handoff(&handoff_rec.packet, Some(&dispatch_id), false, false)
+            .unwrap();
+        assert_eq!(
+            re_recorded.status, "delivered",
+            "re-recording an already-delivered handoff must never downgrade it to pending"
+        );
+        let _ = rt2.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+            project_id: pid.clone(),
+            signal: Box::new(handoff_rec.packet.clone()),
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            calls_2.load(Ordering::SeqCst),
+            1,
+            "duplicate replay after durable completion must not invoke PM again"
+        );
+        let receipts = rt2
+            .daemon_store
+            .all_events_after(0, 10_000)
+            .unwrap()
+            .into_iter()
+            .filter(|env| {
+                matches!(
+                    &env.event,
+                    DaemonEvent::SpecialistReportHandoffUpdated {
+                        delivery_id, received: true, delivered: false, ..
+                    } if delivery_id == &handoff_rec.delivery_id
+                )
+            })
+            .count();
+        assert_eq!(
+            receipts, 1,
+            "resuming a received report must reuse its durable receipt"
+        );
+        let goal_after = rt2.daemon_store.get_global_goal(&goal_id).unwrap().unwrap();
+        assert_eq!(goal_after.completed_count, 1);
+
+        rt2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn specialist_report_handoff_preserves_quiet_noop_and_distinct_identical_reports() {
+        use anvil_categorizer::{
+            AgentWakeRequest, CategorizerEvent, ProjectFloorTrigger, ProjectOrganizerOutput,
+            ProjectStackOrganizer,
+        };
+        use anvil_projects::{
+            Project, ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind,
+        };
+        use anvil_protocol::{
+            GlobalGoalDto, GlobalGoalStatus, GoalDispatchDto, GoalDispatchStatus, QuotaDispatchMode,
+        };
+
+        struct ScriptedSpecialistOrganizer {
+            delivered: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        }
+
+        #[async_trait]
+        impl ProjectStackOrganizer for ScriptedSpecialistOrganizer {
+            async fn organize(
+                &self,
+                _req: anvil_categorizer::ProjectOrganizeRequest,
+                _registry: &ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+                unreachable!("test only exercises internal signals")
+            }
+
+            async fn handle_trigger(
+                &self,
+                trigger: ProjectFloorTrigger,
+                _registry: &ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+                if let ProjectFloorTrigger::InternalSignal { signal, .. } = trigger {
+                    self.delivered
+                        .lock()
+                        .unwrap()
+                        .push((signal.signal_id.clone(), signal.summary.clone()));
+                }
+                Ok(Some(ProjectOrganizerOutput {
+                    summary: "PM processed".into(),
+                    model: Some("test-model".into()),
+                    input_tokens: 4,
+                    output_tokens: 4,
+                    cached_input_tokens: 0,
+                    uncached_input_tokens: 4,
+                    tool_calls_executed: 0,
+                    mutated_stack: false,
+                    published_to_outbound: false,
+                    accepted_receipt_hint: None,
+                    context_report_json: None,
+                }))
+            }
+
+            async fn wake_shared_agent(
+                &self,
+                req: AgentWakeRequest,
+                _registry: &ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<Option<ProjectSignalPacket>> {
+                if req.wake_id == "wake-noop" {
+                    return Ok(None);
+                }
+                // Two distinct runs producing byte-for-byte identical report summaries.
+                Ok(Some(ProjectSignalPacket::new(
+                    format!("sig-agent-{}", uuid::Uuid::new_v4().simple()),
+                    req.project_id,
+                    ProjectSignalSourceKind::Agent,
+                    req.profile_id,
+                    "Code Auditor",
+                    "scheduled_interval:handoff",
+                    "Identical actionable specialist findings",
+                )))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-specialist-noop-identical-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rt = AnvilRuntime::start_with_overrides(
+            AnvilRuntimeConfig {
+                data_dir: Some(dir.clone()),
+                node_id: Some("node-spec-3".into()),
+                enable_live_llm: false,
+                ..AnvilRuntimeConfig::default()
+            },
+            AnvilRuntimeOverrides {
+                organizer: Some(Arc::new(ScriptedSpecialistOrganizer {
+                    delivered: Arc::clone(&delivered),
+                })),
+                ..AnvilRuntimeOverrides::default()
+            },
+        )
+        .await
+        .expect("start rt");
+
+        let pid = ProjectId::new("spec-noop-identical");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "Spec Noop Identical"))
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let goal_id = "goal-spec-3".to_string();
+        let noop_dispatch_id = "gd-spec-noop".to_string();
+        rt.daemon_store
+            .upsert_global_goal(GlobalGoalDto {
+                id: goal_id.clone(),
+                title: "Noop check".into(),
+                description: "Preserve noop".into(),
+                status: GlobalGoalStatus::Active,
+                priority: 1,
+                target_projects: vec![pid.to_string()],
+                progress_notes: Vec::new(),
+                kind: Default::default(),
+                excluded_projects: Vec::new(),
+                preferred_providers: Vec::new(),
+                preferred_harnesses: Vec::new(),
+                autonomy: Default::default(),
+                cooldown_secs: 1800,
+                last_dispatched_at: None,
+                dispatch_count: 0,
+                vetoed_count: 0,
+                completed_count: 0,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        rt.daemon_store
+            .upsert_goal_dispatch(&GoalDispatchDto {
+                id: noop_dispatch_id.clone(),
+                goal_id: goal_id.clone(),
+                project_id: pid.to_string(),
+                provider: "openai".into(),
+                required_harness: "pi".into(),
+                required_model: None,
+                title: "Noop specialist".into(),
+                prompt: "Check".into(),
+                rationale: "test".into(),
+                dispatch_mode: QuotaDispatchMode::SpecialistRun,
+                target_agent_profile_id: Some("code-auditor".into()),
+                goal_title: "Specialist test".into(),
+                origin: None,
+                window_id: None,
+                signal_id: None,
+                remaining_percent_at_plan: None,
+                reset_after_secs_at_plan: None,
+                pacing_mode: None,
+                urgency_score: None,
+                entropy_posture: None,
+                status: GoalDispatchStatus::Dispatched,
+                execute_at: Some(now),
+                created_at: now,
+                dispatched_at: Some(now),
+                resolved_at: None,
+                work_item_id: None,
+                pm_outcome: None,
+                resolution_note: None,
+            })
+            .unwrap();
+
+        // 1. Quiet noop wake -> no PM delivery, no pending handoff, dispatch marked specialist_completed.
+        rt.agent_wake_tx()
+            .send(AgentWakeRequest {
+                wake_id: "wake-noop".into(),
+                source_kind: ProjectSignalSourceKind::QuotaStrategist.as_str().into(),
+                source_id: noop_dispatch_id.clone(),
+                source_label: "Quota Strategist".into(),
+                project_id: pid.clone(),
+                profile_id: "code-auditor".into(),
+                trigger_reason: "quota_specialist_run".into(),
+                context_prompt: "Check".into(),
+                completed_work_ids: Vec::new(),
+                required_harness: None,
+                required_model: None,
+                skills: Vec::new(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+            })
+            .expect("send noop wake");
+
+        for _ in 0..40 {
+            if rt
+                .daemon_store
+                .get_goal_dispatch(&noop_dispatch_id)
+                .unwrap()
+                .unwrap()
+                .status
+                == GoalDispatchStatus::Completed
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let noop_d = rt
+            .daemon_store
+            .get_goal_dispatch(&noop_dispatch_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(noop_d.status, GoalDispatchStatus::Completed);
+        assert_eq!(noop_d.pm_outcome.as_deref(), Some("specialist_completed"));
+        assert!(delivered.lock().unwrap().is_empty());
+        assert!(
+            rt.daemon_store
+                .list_pending_specialist_handoffs()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Two distinct runs with identical report text -> BOTH must be delivered to PM!
+        for wake_id in ["wake-identical-1", "wake-identical-2"] {
+            rt.agent_wake_tx()
+                .send(AgentWakeRequest {
+                    wake_id: wake_id.into(),
+                    source_kind: "scheduler".into(),
+                    source_id: "sched-audit".into(),
+                    source_label: "Audit Watch".into(),
+                    project_id: pid.clone(),
+                    profile_id: "code-auditor".into(),
+                    trigger_reason: "scheduled_interval:300s".into(),
+                    context_prompt: "Audit".into(),
+                    completed_work_ids: Vec::new(),
+                    required_harness: None,
+                    required_model: None,
+                    skills: Vec::new(),
+                    target_url: None,
+                    launch_hint: None,
+                    target_node: None,
+                })
+                .expect("send identical wake");
+        }
+
+        for _ in 0..40 {
+            if delivered.lock().unwrap().len() == 2
+                && rt
+                    .daemon_store
+                    .list_pending_specialist_handoffs()
+                    .unwrap()
+                    .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let seen = delivered.lock().unwrap().clone();
+        assert_eq!(
+            seen.len(),
+            2,
+            "both distinct identical specialist reports must be delivered to PM"
+        );
+        assert_eq!(seen[0].1, "Identical actionable specialist findings");
+        assert_eq!(seen[1].1, "Identical actionable specialist findings");
+        assert_ne!(
+            seen[0].0, seen[1].0,
+            "each distinct identical report must have its own unique delivery_id"
+        );
+        assert!(
+            rt.daemon_store
+                .list_pending_specialist_handoffs()
+                .unwrap()
+                .is_empty()
+        );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

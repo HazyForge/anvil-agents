@@ -549,6 +549,16 @@ pub enum DaemonEvent {
     ExecutionSpanRecorded {
         span: ExecutionSpanDto,
     },
+    /// Replicated specialist report admission, PM inbox receipt, or processing acknowledgement.
+    /// Each update carries the original packet so replay can reconstruct the handoff.
+    SpecialistReportHandoffUpdated {
+        delivery_id: String,
+        project_id: String,
+        packet_json: String,
+        quota_dispatch_id: Option<String>,
+        received: bool,
+        delivered: bool,
+    },
     /// Durable execution checkpoint snapshot / recovery update (`ANV-19`).
     ExecutionCheckpointUpdated {
         checkpoint: ExecutionCheckpointDto,
@@ -769,6 +779,7 @@ impl DaemonEvent {
             | Self::ModelExpertiseKbUpdated { .. }
             | Self::GoalDispatchUpdated { .. }
             | Self::GoalDirectorRunStatus { .. }
+            | Self::SpecialistReportHandoffUpdated { .. }
             | Self::ExecutionCheckpointUpdated { .. }
             | Self::InterventionUpdated { .. }
             | Self::InboxEntryDismissed { .. }
@@ -849,6 +860,7 @@ impl DaemonEvent {
             | Self::GoalDirectorConfigUpdated { .. }
             | Self::ModelExpertiseKbUpdated { .. }
             | Self::GoalDispatchUpdated { .. }
+            | Self::SpecialistReportHandoffUpdated { .. }
             | Self::ExecutionCheckpointUpdated { .. }
             | Self::InterventionUpdated { .. }
             | Self::InboxEntryDismissed { .. }

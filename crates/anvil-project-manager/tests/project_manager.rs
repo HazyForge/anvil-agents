@@ -6801,3 +6801,123 @@ async fn fast_dispatch_skips_readonly_leases_and_respects_claimed_settling_depen
 
     let _ = std::fs::remove_dir_all(&tmp_ws);
 }
+
+#[tokio::test]
+async fn wake_shared_agent_preserves_quiet_noop_and_assigns_distinct_delivery_ids_to_identical_reports()
+{
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("pulse-flags");
+    registry
+        .register_project(Project::new("pulse-flags", "Pulse Flags"))
+        .await
+        .unwrap();
+    let profile = AgentProfile::new(
+        "*",
+        "code-auditor",
+        "Code Auditor",
+        "Read-only specialist reviewer",
+        "Inspect code and submit_report.",
+    );
+    registry.upsert_agent_profile(profile).await.unwrap();
+
+    let mock = MockModel::new();
+    // Run 1: quiet noop -> must return None
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-noop",
+            "submit_report",
+            json!({
+                "outcome": "noop",
+                "summary": "Nothing actionable.",
+                "findings": []
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::text("Staying quiet."))
+    // Run 2: actionable report #1
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-rep-1",
+            "submit_report",
+            json!({
+                "outcome": "completed",
+                "summary": "Found missing retry guard in handoff path.",
+                "findings": ["Missing durable outbox before channel send"]
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::text("Report #1 submitted."))
+    // Run 3: byte-for-byte identical actionable report #2 (distinct run)
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-rep-2",
+            "submit_report",
+            json!({
+                "outcome": "completed",
+                "summary": "Found missing retry guard in handoff path.",
+                "findings": ["Missing durable outbox before channel send"]
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::text("Report #2 submitted."));
+
+    let organizer = HarnessProjectOrganizer::new(mock);
+    let (ev_tx, _ev_rx) = broadcast::channel(64);
+    let make_wake = |wake_id: &str| anvil_categorizer::AgentWakeRequest {
+        wake_id: wake_id.into(),
+        source_kind: "scheduler".into(),
+        source_id: "sched-audit".into(),
+        source_label: "Audit Watch".into(),
+        project_id: pid.clone(),
+        profile_id: "code-auditor".into(),
+        trigger_reason: "scheduled_interval:300s".into(),
+        context_prompt: "Audit specialist delivery durability.".into(),
+        completed_work_ids: vec![],
+        required_harness: None,
+        required_model: None,
+        skills: vec![],
+        target_url: None,
+        launch_hint: None,
+        target_node: None,
+    };
+
+    let noop_pkt = organizer
+        .wake_shared_agent(make_wake("wake-noop"), &registry, &ev_tx)
+        .await
+        .expect("noop wake succeeds");
+    assert!(noop_pkt.is_none(), "quiet noop must still return None");
+
+    let pkt1 = organizer
+        .wake_shared_agent(make_wake("wake-rep-1"), &registry, &ev_tx)
+        .await
+        .expect("first report wake succeeds")
+        .expect("first non-noop report produces a packet");
+    let pkt2 = organizer
+        .wake_shared_agent(make_wake("wake-rep-2"), &registry, &ev_tx)
+        .await
+        .expect("second report wake succeeds")
+        .expect("second identical non-noop report produces a packet");
+
+    assert_eq!(
+        pkt1.summary, pkt2.summary,
+        "both runs produced identical report summaries"
+    );
+    assert_ne!(
+        pkt1.signal_id, pkt2.signal_id,
+        "distinct runs with identical reports must get distinct stable delivery IDs"
+    );
+    assert!(pkt1.signal_id.starts_with("sig-agent-"));
+    assert!(pkt2.signal_id.starts_with("sig-agent-"));
+    assert!(
+        pkt1.signal_id.len() >= 32,
+        "delivery_id should carry full UUID entropy, got {}",
+        pkt1.signal_id
+    );
+}

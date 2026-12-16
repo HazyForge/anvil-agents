@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use anvil_projects::{ProjectId, ProjectSignalPacket};
 use anvil_protocol::{
     AuthScope, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClaimedDeviceTokenDto,
     ClientSurface, DaemonEvent, DaemonEventEnvelope, DaemonWireFrame, DailyModelUsageDto,
@@ -44,6 +45,27 @@ pub enum GoalDispatchClaimOutcome {
     AlreadyResolved(GoalDispatchDto),
     ParentGoalInactive(GoalDispatchDto),
     DuplicateInFlight(GoalDispatchDto),
+}
+
+/// Persisted specialist report handoff awaiting durable PM receipt.
+///
+/// Keyed by `delivery_id` (`packet.signal_id`), which is uniquely generated per specialist
+/// delivery so distinct runs with identical reports each deliver independently while replays
+/// of the same delivery remain strictly idempotent across restarts and retries.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SpecialistReportHandoffRecord {
+    pub delivery_id: String,
+    pub project_id: ProjectId,
+    pub packet: ProjectSignalPacket,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_dispatch_id: Option<String>,
+    /// `"pending"` before PM receipt, `"received"` in the durable inbox,
+    /// and `"delivered"` after PM processing.
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<DateTime<Utc>>,
 }
 
 /// Persisted idempotency cache row exported inside complete runtime snapshots (`ANV-03`).
@@ -431,7 +453,20 @@ impl DaemonStore {
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_inbox_curation_kind
-                ON inbox_curation_decisions(decision_kind, user_restored);",
+                ON inbox_curation_decisions(decision_kind, user_restored);
+
+            CREATE TABLE IF NOT EXISTS specialist_report_handoffs (
+                delivery_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                packet_json TEXT NOT NULL,
+                quota_dispatch_id TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                delivered_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_specialist_report_handoffs_pending
+                ON specialist_report_handoffs(status, created_at);",
         )
         .map_err(sqlite_err)?;
 
@@ -538,7 +573,8 @@ impl DaemonStore {
                  DELETE FROM completion_notifications;
                  DELETE FROM inbox_dismissals;
                  DELETE FROM watcher_cooldowns;
-                 DELETE FROM inbox_curation_decisions;",
+                 DELETE FROM inbox_curation_decisions;
+                 DELETE FROM specialist_report_handoffs;",
             )
             .map_err(sqlite_err)?;
             Ok(())
@@ -3681,6 +3717,102 @@ impl DaemonStore {
         })
     }
 
+    pub fn get_specialist_handoff(
+        &self,
+        delivery_id: &str,
+    ) -> Result<Option<SpecialistReportHandoffRecord>> {
+        self.with_conn(|conn| Self::read_specialist_handoff_row(conn, delivery_id))
+    }
+
+    pub fn list_pending_specialist_handoffs(&self) -> Result<Vec<SpecialistReportHandoffRecord>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT delivery_id, project_id, packet_json, quota_dispatch_id,
+                            status, created_at, updated_at, delivered_at
+                     FROM specialist_report_handoffs
+                     WHERE status IN ('pending', 'received')
+                     ORDER BY created_at ASC, delivery_id ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], Self::decode_specialist_handoff_row)
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(sqlite_err)?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn is_specialist_handoff_delivered(&self, delivery_id: &str) -> Result<bool> {
+        self.with_conn(|conn| {
+            let status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM specialist_report_handoffs WHERE delivery_id = ?1",
+                    params![delivery_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Ok(status.as_deref() == Some("delivered"))
+        })
+    }
+
+    fn read_specialist_handoff_row(
+        conn: &Connection,
+        delivery_id: &str,
+    ) -> Result<Option<SpecialistReportHandoffRecord>> {
+        conn.query_row(
+            "SELECT delivery_id, project_id, packet_json, quota_dispatch_id,
+                    status, created_at, updated_at, delivered_at
+             FROM specialist_report_handoffs
+             WHERE delivery_id = ?1",
+            params![delivery_id],
+            Self::decode_specialist_handoff_row,
+        )
+        .optional()
+        .map_err(sqlite_err)
+    }
+
+    fn decode_specialist_handoff_row(
+        r: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<SpecialistReportHandoffRecord> {
+        let delivery_id: String = r.get(0)?;
+        let project_id: String = r.get(1)?;
+        let packet_json: String = r.get(2)?;
+        let quota_dispatch_id: Option<String> = r.get(3)?;
+        let status: String = r.get(4)?;
+        let created_at_str: String = r.get(5)?;
+        let updated_at_str: String = r.get(6)?;
+        let delivered_at_str: Option<String> = r.get(7)?;
+        let packet: ProjectSignalPacket = serde_json::from_str(&packet_json).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        let created_at = DateTime::parse_from_rfc3339(&created_at_str)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let updated_at = DateTime::parse_from_rfc3339(&updated_at_str)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let delivered_at = delivered_at_str.and_then(|s| {
+            DateTime::parse_from_rfc3339(&s)
+                .ok()
+                .map(|d| d.with_timezone(&Utc))
+        });
+        Ok(SpecialistReportHandoffRecord {
+            delivery_id,
+            project_id: ProjectId::new(project_id),
+            packet,
+            quota_dispatch_id,
+            status,
+            created_at,
+            updated_at,
+            delivered_at,
+        })
+    }
+
     /// Persist an operator dismissal or snooze for an Execution Inbox entry (`ANV-16`).
     pub fn dismiss_inbox_entry(
         &self,
@@ -4572,6 +4704,7 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::BuilderTokenUsage { .. } => "builder_token_usage",
         DaemonEvent::BuilderReasoningUpdated { .. } => "builder_reasoning_updated",
         DaemonEvent::ExecutionSpanRecorded { .. } => "execution_span_recorded",
+        DaemonEvent::SpecialistReportHandoffUpdated { .. } => "specialist_report_handoff_updated",
         DaemonEvent::ExecutionCheckpointUpdated { .. } => "execution_checkpoint_updated",
         DaemonEvent::InterventionUpdated { .. } => "intervention_updated",
         DaemonEvent::PlacementDecisionRecorded { .. } => "placement_decision_recorded",
@@ -4849,6 +4982,45 @@ fn insert_envelope_tx(tx: &rusqlite::Transaction<'_>, envelope: &DaemonEventEnve
                     &span.status,
                     &started,
                     &span_json,
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+        DaemonEvent::SpecialistReportHandoffUpdated {
+            delivery_id,
+            project_id,
+            packet_json,
+            quota_dispatch_id,
+            received,
+            delivered,
+        } => {
+            let now = format_ts(&envelope.timestamp);
+            let status = match (received, delivered) {
+                (_, true) => "delivered",
+                (true, false) => "received",
+                _ => "pending",
+            };
+            tx.execute(
+                "INSERT INTO specialist_report_handoffs (
+                    delivery_id, project_id, packet_json, quota_dispatch_id,
+                    status, created_at, updated_at, delivered_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
+                 ON CONFLICT(delivery_id) DO UPDATE SET
+                    status = excluded.status,
+                    updated_at = excluded.updated_at,
+                    delivered_at = excluded.delivered_at
+                 WHERE specialist_report_handoffs.status = 'pending'
+                    AND excluded.status != 'pending'
+                    OR specialist_report_handoffs.status = 'received'
+                    AND excluded.status = 'delivered'",
+                params![
+                    delivery_id,
+                    project_id,
+                    packet_json,
+                    quota_dispatch_id,
+                    status,
+                    &now,
+                    delivered.then_some(&now),
                 ],
             )
             .map_err(sqlite_err)?;
