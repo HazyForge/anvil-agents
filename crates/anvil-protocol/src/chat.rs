@@ -471,3 +471,73 @@ pub struct ChatArchiveSearchHitDto {
     pub created_at: DateTime<Utc>,
     pub score: f64,
 }
+
+/// Optional anchor attaching an in-chat Aside conversation to a specific chat message,
+/// Question Card, Execution Inbox entry, or Workspace Sync Conflict (or general chat).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAsideAnchorDto {
+    /// Anchor kind: `"chat"`, `"message"`, `"question"`, `"inbox_entry"`, or `"conflict"`.
+    #[serde(default = "default_aside_anchor_kind")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+}
+
+fn default_aside_anchor_kind() -> String {
+    "chat".to_string()
+}
+
+impl Default for ChatAsideAnchorDto {
+    fn default() -> Self {
+        Self {
+            kind: default_aside_anchor_kind(),
+            message_id: None,
+            prompt_id: None,
+            entry_id: None,
+            project_id: None,
+            title: None,
+            excerpt: None,
+        }
+    }
+}
+
+/// One user question or advisor reply inside an in-chat Aside thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAsideTurnDto {
+    pub turn_id: String,
+    /// `"user"` or `"assistant"`.
+    pub role: String,
+    pub content: String,
+    /// Compact read-only sources/tools/files the Aside Advisor actually inspected for this reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inspected_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Persistent, cross-device in-chat Aside discussion thread (never fires Categorizer or mutates
+/// project stacks — strictly a side-discussion with an omniscient read-only advisor).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAsideThreadDto {
+    pub thread_id: String,
+    pub destination: String,
+    #[serde(default)]
+    pub anchor: ChatAsideAnchorDto,
+    #[serde(default)]
+    pub turns: Vec<ChatAsideTurnDto>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}

@@ -10553,7 +10553,10 @@ impl AnvilRuntime {
             | ClientRequest::ListInterAgentMessages { .. }
             | ClientRequest::InvokeEfficiencyArchitect { .. }
             | ClientRequest::CreateCustomEntity { .. }
-            | ClientRequest::UpdateEntityPrivileges { .. }) => {
+            | ClientRequest::UpdateEntityPrivileges { .. }
+            | ClientRequest::SendChatAside { .. }
+            | ClientRequest::ListChatAsides { .. }
+            | ClientRequest::ClearChatAside { .. }) => {
                 Box::pin(self.dispatch_agents_contexts_admin_request(
                     req_id,
                     req,
@@ -14244,6 +14247,57 @@ impl AnvilRuntime {
                         WireError::new(WireErrorCode::InvalidRequest, err),
                     ),
                 }
+            }
+            ClientRequest::SendChatAside {
+                destination,
+                thread_id,
+                anchor,
+                message,
+            } => match Box::pin(crate::chat_aside::send_chat_aside_turn(
+                self,
+                destination.as_deref(),
+                thread_id.as_deref(),
+                anchor,
+                &message,
+            ))
+            .await
+            {
+                Ok(thread) => DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(json!({
+                        "ok": true,
+                        "thread": thread,
+                    })),
+                ),
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err),
+                ),
+            },
+            ClientRequest::ListChatAsides { destination, limit } => {
+                let threads = crate::chat_aside::list_chat_aside_threads(
+                    self,
+                    destination.as_deref(),
+                    limit,
+                );
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(json!({
+                        "ok": true,
+                        "threads": threads,
+                    })),
+                )
+            }
+            ClientRequest::ClearChatAside { thread_id } => {
+                let removed = crate::chat_aside::clear_chat_aside_thread(self, &thread_id);
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(json!({
+                        "ok": true,
+                        "removed": removed,
+                        "thread_id": thread_id,
+                    })),
+                )
             }
             _ => unreachable!("non-agent/context/admin request routed elsewhere"),
         }
@@ -21574,7 +21628,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::ListAgentDirectory
         | ClientRequest::ListPromptOverrides
         | ClientRequest::GetPromptHistory { .. }
-        | ClientRequest::ListInterAgentMessages { .. } => AuthScope::View,
+        | ClientRequest::ListInterAgentMessages { .. }
+        | ClientRequest::ListChatAsides { .. } => AuthScope::View,
 
         // Interactive execution operations
         ClientRequest::SendMessage { .. }
@@ -21628,7 +21683,9 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::PurgeExpiredArtifacts { .. }
         | ClientRequest::SubmitArtifactFeedback { .. }
         | ClientRequest::RouteInterAgentMessage { .. }
-        | ClientRequest::InvokeEfficiencyArchitect { .. } => AuthScope::Execute,
+        | ClientRequest::InvokeEfficiencyArchitect { .. }
+        | ClientRequest::SendChatAside { .. }
+        | ClientRequest::ClearChatAside { .. } => AuthScope::Execute,
 
         // Privileged administrative operations
         ClientRequest::ConnectPeer { .. }
@@ -21800,6 +21857,9 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::InvokeEfficiencyArchitect { .. }
             | ClientRequest::CreateCustomEntity { .. }
             | ClientRequest::UpdateEntityPrivileges { .. }
+            | ClientRequest::SendChatAside { .. }
+            | ClientRequest::ListChatAsides { .. }
+            | ClientRequest::ClearChatAside { .. }
     )
 }
 

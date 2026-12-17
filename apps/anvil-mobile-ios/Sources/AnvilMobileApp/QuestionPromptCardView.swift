@@ -4,6 +4,7 @@ struct QuestionPromptCardView: View {
     let prompt: MobileQuestionPrompt
     let onAnswer: (String, [MobileQuestionAnswer]) -> Void
     let onDismiss: (String, String?) -> Void
+    var onDiscussAside: ((MobileQuestionPrompt) -> Void)? = nil
 
     @State private var selections: [String: [String]] = [:]
     @State private var otherActive: [String: Bool] = [:]
@@ -145,11 +146,33 @@ struct QuestionPromptCardView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(submitting)
+
+                    if let onDiscussAside {
+                        Button {
+                            onDiscussAside(prompt)
+                        } label: {
+                            Label("Aside", systemImage: "bubble.left.and.text.bubble.right")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.cyan)
+                        .controlSize(.small)
+                    }
                 }
             } else if let resolvedBy = prompt.resolvedBy, !resolvedBy.isEmpty {
-                Text("Resolved by \(resolvedBy)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Resolved by \(resolvedBy)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    if let onDiscussAside {
+                        Button("Aside") {
+                            onDiscussAside(prompt)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.cyan)
+                    }
+                }
             }
         }
         .padding(11)

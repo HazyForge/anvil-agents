@@ -3,6 +3,7 @@ import { normalizeQuestionMultiSelect } from "@anvil/ui";
 import { desktopApi } from "../ipc";
 import type {
   BrowserHandoffSessionDto,
+  ChatAsideAnchorDto,
   DesktopSnapshot,
   InboxActionDto,
   InboxCategory,
@@ -32,6 +33,7 @@ interface ExecutionInboxPaneProps {
   onOpenQuotas: () => void;
   onInspectDiff: (projectId: string, projectName: string) => void;
   onOpenIsoStudio: (opts?: { view?: string; projectId?: string }) => void;
+  onOpenAside?: (anchor: ChatAsideAnchorDto) => void;
 }
 
 const CATEGORIES: Array<{ id: "all" | InboxCategory; label: string; short: string }> = [
@@ -216,6 +218,7 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
   onOpenQuotas,
   onInspectDiff,
   onOpenIsoStudio,
+  onOpenAside,
 }) => {
   const inbox = snapshot.execution_inbox ?? null;
   const [filter, setFilter] = useState<"all" | InboxCategory>("all");
@@ -1007,6 +1010,33 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
               onClick={() => onInspectDiff(projectObj.project_id, projectObj.name)}
             >
               Files &amp; Diff
+            </button>
+          )}
+          {onOpenAside && (
+            <button
+              type="button"
+              className="btn-ghost-xs inbox-aside-btn"
+              onClick={() =>
+                onOpenAside({
+                  kind:
+                    entry.category === "conflicting_change"
+                      ? "conflict"
+                      : entry.category === "question_awaiting_answer"
+                        ? "question"
+                        : "inbox_entry",
+                  entry_id: entry.id,
+                  prompt_id:
+                    typeof entry.metadata?.prompt_id === "string"
+                      ? entry.metadata.prompt_id
+                      : null,
+                  project_id: entry.project_id ?? null,
+                  title: entry.title,
+                  excerpt: [entry.summary, entry.detail].filter(Boolean).join("\n\n").slice(0, 900),
+                })
+              }
+              title="Open read-only Aside Advisor to inspect live state & code for this inbox card"
+            >
+              Aside
             </button>
           )}
         </div>

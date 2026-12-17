@@ -2555,6 +2555,61 @@ impl DaemonClient {
         .await
     }
 
+    pub async fn send_chat_aside(
+        &self,
+        destination: Option<String>,
+        thread_id: Option<String>,
+        anchor: Option<anvil_protocol::ChatAsideAnchorDto>,
+        message: String,
+    ) -> Result<anvil_protocol::ChatAsideThreadDto, String> {
+        let val = self
+            .call_json(
+                ClientRequest::SendChatAside {
+                    destination,
+                    thread_id,
+                    anchor,
+                    message,
+                },
+                "send_chat_aside",
+                true,
+            )
+            .await?;
+        let thread_val = val.get("thread").cloned().unwrap_or(val);
+        serde_json::from_value(thread_val).map_err(|e| format!("decode chat aside thread: {e}"))
+    }
+
+    pub async fn list_chat_asides(
+        &self,
+        destination: Option<String>,
+        limit: Option<usize>,
+    ) -> Result<Vec<anvil_protocol::ChatAsideThreadDto>, String> {
+        let val = self
+            .call_json(
+                ClientRequest::ListChatAsides {
+                    destination,
+                    limit: limit.unwrap_or(40),
+                },
+                "list_chat_asides",
+                true,
+            )
+            .await?;
+        let arr = val.get("threads").cloned().unwrap_or(val);
+        serde_json::from_value(arr).map_err(|e| format!("decode chat aside threads: {e}"))
+    }
+
+    pub async fn clear_chat_aside(&self, thread_id: &str) -> Result<bool, String> {
+        let val = self
+            .call_json(
+                ClientRequest::ClearChatAside {
+                    thread_id: thread_id.to_string(),
+                },
+                "clear_chat_aside",
+                true,
+            )
+            .await?;
+        Ok(val.get("removed").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
     pub async fn collect_next_event(
         stream: &mut EventStreamHandle,
         timeout: Duration,

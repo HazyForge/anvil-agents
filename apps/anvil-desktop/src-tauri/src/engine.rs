@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anvil_protocol::{
-    BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
+    BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatAsideAnchorDto,
+    ChatAsideThreadDto, ChatStackSummaryDto,
     ClientRequest, ClientResponsePayload, ClientSurface, ContextCompositionReportDto, DaemonEvent,
     DaemonWireFrame, DiscoveredMeshPeer, ExecutionInboxDto, GlobalGoalDto, GoalDirectorConfigDto,
     GoalDirectorOverviewDto, GoalDispatchDto, InterAgentMessageDto, InterAgentRouteRequestDto,
@@ -1395,6 +1396,92 @@ impl DesktopEngine {
             other => Err(format!(
                 "unexpected route_inter_agent_message response: {other:?}"
             )),
+        }
+    }
+
+    pub async fn send_chat_aside(
+        &self,
+        destination: Option<String>,
+        thread_id: Option<String>,
+        anchor: Option<ChatAsideAnchorDto>,
+        message: String,
+    ) -> Result<ChatAsideThreadDto, String> {
+        let conn = self.active_connection()?;
+        let eff_dest = destination.or_else(|| {
+            self.store
+                .lock()
+                .ok()
+                .map(|g| g.active_destination.clone())
+        });
+        match transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::SendChatAside {
+                destination: eff_dest,
+                thread_id,
+                anchor,
+                message,
+            },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            ClientResponsePayload::Json(val) => {
+                let thread_val = val.get("thread").cloned().unwrap_or(val);
+                serde_json::from_value(thread_val)
+                    .map_err(|e| format!("failed decoding chat aside thread: {e}"))
+            }
+            other => Err(format!("unexpected send_chat_aside response: {other:?}")),
+        }
+    }
+
+    pub async fn list_chat_asides(
+        &self,
+        destination: Option<String>,
+        limit: Option<usize>,
+    ) -> Result<Vec<ChatAsideThreadDto>, String> {
+        let conn = self.active_connection()?;
+        match transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::ListChatAsides {
+                destination,
+                limit: limit.unwrap_or(40),
+            },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            ClientResponsePayload::Json(val) => {
+                let arr = val.get("threads").cloned().unwrap_or(val);
+                serde_json::from_value(arr)
+                    .map_err(|e| format!("failed decoding chat aside threads: {e}"))
+            }
+            other => Err(format!("unexpected list_chat_asides response: {other:?}")),
+        }
+    }
+
+    pub async fn clear_chat_aside(&self, thread_id: String) -> Result<bool, String> {
+        let conn = self.active_connection()?;
+        match transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::ClearChatAside { thread_id },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            ClientResponsePayload::Json(val) => Ok(val
+                .get("removed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)),
+            other => Err(format!("unexpected clear_chat_aside response: {other:?}")),
         }
     }
 

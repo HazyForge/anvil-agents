@@ -565,6 +565,121 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       background: rgba(52, 211, 153, 0.16); color: #6ee7b7; border: 1px solid rgba(52, 211, 153, 0.3);
     }
     .qp-foot { font-size: 11px; color: var(--muted); border-top: 1px dashed var(--border); padding-top: 5px; }
+
+    /* Chat Aside Advisor (Slide-up read-only side discussion) */
+    .header-actions { display: flex; align-items: center; gap: 7px; }
+    .aside-header-btn {
+      display: inline-flex; align-items: center; gap: 5px;
+      background: rgba(167, 139, 250, 0.14); color: #ddd6fe;
+      border: 1px solid rgba(167, 139, 250, 0.42); border-radius: 10px;
+      padding: 6px 10px; font-size: 12.5px; font-weight: 700; cursor: pointer;
+    }
+    .aside-header-btn .aside-dot {
+      width: 7px; height: 7px; border-radius: 999px; background: #a78bfa;
+      box-shadow: 0 0 8px rgba(167, 139, 250, 0.85);
+    }
+    .aside-header-btn .aside-badge {
+      background: rgba(167, 139, 250, 0.34); color: #f5f3ff;
+      font-size: 10.5px; padding: 0 5px; border-radius: 999px;
+    }
+    .msg-aside-link, .qp-aside-btn {
+      background: rgba(167, 139, 250, 0.11); color: #c4b5fd;
+      border: 1px solid rgba(167, 139, 250, 0.32); border-radius: 7px;
+      padding: 2px 7px; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .qp-aside-btn { padding: 7px 10px; border-radius: 9px; font-size: 12px; }
+    #aside-backdrop {
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.64);
+      display: none; align-items: flex-end; justify-content: center; z-index: 45;
+    }
+    #aside-backdrop.show { display: flex; }
+    .aside-sheet {
+      width: 100%; max-width: 780px; height: 84dvh; max-height: 84dvh;
+      background: #101320; border-top-left-radius: 20px; border-top-right-radius: 20px;
+      border-top: 1px solid rgba(167, 139, 250, 0.35);
+      display: flex; flex-direction: column; overflow: hidden;
+      padding-bottom: env(safe-area-inset-bottom);
+    }
+    .aside-sheet-head {
+      padding: 12px 14px 10px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      flex-shrink: 0;
+    }
+    .aside-sheet-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .aside-sheet-title-row { display: flex; align-items: center; gap: 6px; font-size: 14.5px; font-weight: 700; }
+    .aside-ro-pill {
+      font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
+      background: rgba(167, 139, 250, 0.16); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.38);
+    }
+    .aside-sheet-sub { font-size: 11px; color: var(--muted); }
+    .aside-thread-bar { padding: 8px 14px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+    .aside-thread-select {
+      width: 100%; background: var(--surface); color: var(--text);
+      border: 1px solid var(--border); border-radius: 9px; padding: 7px 10px; font-size: 13px;
+    }
+    .aside-anchor-box {
+      margin: 8px 14px 0; padding: 8px 10px; border-radius: 10px;
+      background: rgba(167, 139, 250, 0.08); border: 1px solid rgba(167, 139, 250, 0.28);
+      font-size: 12px; color: var(--muted); flex-shrink: 0;
+    }
+    .aside-anchor-box strong { color: #e9d5ff; }
+    .aside-anchor-excerpt {
+      margin-top: 4px; max-height: 60px; overflow-y: auto; white-space: pre-wrap; color: var(--text); opacity: 0.85;
+    }
+    #aside-body {
+      flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+      -webkit-overflow-scrolling: touch;
+    }
+    .aside-starters { display: flex; flex-direction: column; gap: 7px; margin-top: 6px; }
+    .aside-starter {
+      text-align: left; padding: 9px 11px; border-radius: 11px;
+      background: var(--surface); border: 1px solid var(--border);
+      color: var(--text); font-size: 13px; cursor: pointer;
+    }
+    .aside-turn {
+      padding: 9px 11px; border-radius: 12px; font-size: 14px; line-height: 1.45;
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .aside-turn.user {
+      align-self: flex-end; max-width: 90%; background: rgba(167, 139, 250, 0.22);
+      border: 1px solid rgba(167, 139, 250, 0.4); color: #f5f3ff; white-space: pre-wrap;
+    }
+    .aside-turn.assistant {
+      align-self: flex-start; width: 100%; background: var(--surface); border: 1px solid var(--border);
+    }
+    .aside-turn-meta { font-size: 10.5px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .aside-turn-author { font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #c4b5fd; }
+    .aside-sources { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; padding-top: 5px; border-top: 1px dashed var(--border); }
+    .aside-src-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px;
+      padding: 1px 6px; border-radius: 5px; background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.3); color: #bae6fd;
+    }
+    .aside-use-btn {
+      align-self: flex-start; margin-top: 4px;
+      background: rgba(167, 139, 250, 0.14); color: #ddd6fe;
+      border: 1px solid rgba(167, 139, 250, 0.38); border-radius: 8px;
+      padding: 4px 9px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    }
+    #aside-error {
+      margin: 0 14px 6px; padding: 7px 10px; border-radius: 9px; display: none;
+      background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(239, 68, 68, 0.4); color: #fecaca; font-size: 12px;
+    }
+    #aside-composer {
+      display: flex; align-items: flex-end; gap: 8px; padding: 10px 12px;
+      border-top: 1px solid var(--border); background: var(--surface); flex-shrink: 0;
+    }
+    #aside-input {
+      flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 14px; padding: 9px 12px; font-size: 15px; font-family: inherit;
+      resize: none; max-height: 110px; outline: none;
+    }
+    #aside-input:focus { border-color: #a78bfa; }
+    #aside-send {
+      background: #8b5cf6; color: #fff; border: none; border-radius: 999px;
+      width: 38px; height: 38px; font-size: 17px; font-weight: 800; cursor: pointer; flex-shrink: 0;
+    }
+    #aside-send:disabled { opacity: 0.45; }
   </style>
 </head>
 <body>
@@ -577,7 +692,14 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       </div>
       <div id="topology" class="topology">Not connected</div>
     </div>
-    <button id="settings-btn" class="icon-btn" type="button">Info</button>
+    <div class="header-actions">
+      <button id="aside-btn" class="aside-header-btn" type="button" style="display:none;">
+        <span class="aside-dot"></span>
+        <span>Aside</span>
+        <span id="aside-count-badge" class="aside-badge" style="display:none;">0</span>
+      </button>
+      <button id="settings-btn" class="icon-btn" type="button">Info</button>
+    </div>
   </header>
 
   <section id="pair-view">
@@ -657,6 +779,35 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
   </div>
 </div>
 
+<div id="aside-backdrop">
+  <div class="aside-sheet" role="dialog" aria-label="Chat Aside Advisor">
+    <div class="aside-sheet-head">
+      <div class="aside-sheet-title">
+        <div class="aside-sheet-title-row">
+          <span>Aside Advisor</span>
+          <span class="aside-ro-pill">Read-Only · Live + Code</span>
+        </div>
+        <div class="aside-sheet-sub">Discuss right here without touching main chat or cards</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button id="aside-new-btn" class="icon-btn" type="button" style="padding:5px 8px;font-size:12px;">+ New</button>
+        <button id="aside-clear-btn" class="icon-btn" type="button" style="padding:5px 8px;font-size:12px;display:none;">Clear</button>
+        <button id="aside-close-btn" class="icon-btn" type="button" style="padding:5px 9px;font-size:12px;">Done</button>
+      </div>
+    </div>
+    <div id="aside-thread-bar" class="aside-thread-bar" style="display:none;">
+      <select id="aside-thread-select" class="aside-thread-select"></select>
+    </div>
+    <div id="aside-anchor-box" class="aside-anchor-box" style="display:none;"></div>
+    <div id="aside-body"></div>
+    <div id="aside-error"></div>
+    <form id="aside-composer" autocomplete="off">
+      <textarea id="aside-input" rows="1" placeholder="Ask Aside Advisor anything…"></textarea>
+      <button id="aside-send" type="submit" aria-label="Ask Aside">↑</button>
+    </form>
+  </div>
+</div>
+
 <div id="sheet-backdrop">
   <div class="sheet">
     <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -707,6 +858,10 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     targetWorker: null,
     activeProfileId: "main",
     draftsByProfile: new Map(),
+    asideThreads: [],
+    activeAsideThreadId: null,
+    asideAnchor: { kind: "chat" },
+    asideBusy: false,
     phase: "disconnected",
   };
 
@@ -1342,6 +1497,22 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       const actions = document.createElement("div");
       actions.className = "qp-actions";
       actions.appendChild(submitBtn);
+      const asideBtn = document.createElement("button");
+      asideBtn.type = "button";
+      asideBtn.className = "qp-aside-btn";
+      asideBtn.textContent = "Aside";
+      asideBtn.onclick = () =>
+        openMobileAside({
+          kind: "question",
+          prompt_id: prompt.prompt_id,
+          project_id: prompt.project_id || null,
+          title: prompt.title || "Question Card",
+          excerpt: [
+            prompt.summary || "",
+            ...(questions || []).map((q) => q.question + (q.options?.length ? " [" + q.options.map((o) => o.label).join(" / ") + "]" : "")),
+          ].filter(Boolean).join("\n"),
+        });
+      actions.appendChild(asideBtn);
       actions.appendChild(dismissBtn);
       card.appendChild(actions);
       qContainers.forEach((fn) => fn());
@@ -1507,7 +1678,27 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         const qWidgets = (Array.isArray(m.widgets) ? m.widgets : []).filter((w) => w && w.widget === "question_prompt");
         const allQuestionsResolved = qWidgets.length > 0 && qWidgets.every((w) => w.status && w.status !== "pending");
         if (m.requires_reply && !allQuestionsResolved) badges.push("awaiting reply");
-        meta.textContent = badges.filter(Boolean).join(" · ");
+        const metaText = document.createElement("span");
+        metaText.textContent = badges.filter(Boolean).join(" · ");
+        meta.appendChild(metaText);
+        if (m.message_id) {
+          const asideBtn = document.createElement("button");
+          asideBtn.type = "button";
+          asideBtn.className = "msg-aside-link";
+          asideBtn.textContent = "Aside";
+          asideBtn.onclick = () => {
+            const qp = qWidgets[0] || null;
+            openMobileAside({
+              kind: qp ? "question" : "message",
+              message_id: m.message_id,
+              prompt_id: qp ? qp.prompt_id : null,
+              project_id: m.project_id || (qp ? qp.project_id : null) || null,
+              title: (qp && qp.title) || (m.project_id ? `${m.project_id} update` : isUser ? "Your message" : "Anvil message"),
+              excerpt: String(m.content || "").slice(0, 700),
+            });
+          };
+          meta.appendChild(asideBtn);
+        }
       }
       row.appendChild(meta);
       container.appendChild(row);
@@ -1575,9 +1766,9 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       q.textContent = useContent ? (p.content || p.question || "") : p.question;
       card.appendChild(q);
 
+      const row = document.createElement("div");
+      row.className = "choice-row";
       if (Array.isArray(p.choices) && p.choices.length > 0) {
-        const row = document.createElement("div");
-        row.className = "choice-row";
         for (const ch of p.choices) {
           const btn = document.createElement("button");
           btn.type = "button";
@@ -1586,8 +1777,22 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
           btn.onclick = () => replyPending(p.message_id, ch);
           row.appendChild(btn);
         }
-        card.appendChild(row);
       }
+      const pAsideBtn = document.createElement("button");
+      pAsideBtn.type = "button";
+      pAsideBtn.className = "msg-aside-link";
+      pAsideBtn.textContent = "Aside";
+      pAsideBtn.onclick = () =>
+        openMobileAside({
+          kind: p.question_prompt ? "question" : "message",
+          message_id: p.message_id,
+          prompt_id: p.question_prompt ? p.question_prompt.prompt_id : null,
+          project_id: p.project_id || null,
+          title: p.title || "Pending question",
+          excerpt: String(p.content || p.question || "").slice(0, 700),
+        });
+      row.appendChild(pAsideBtn);
+      card.appendChild(row);
       bar.appendChild(card);
     }
   }
@@ -2167,6 +2372,8 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       renderHandoffs();
       renderPending();
       renderTimeline(true);
+      $("aside-btn").style.display = "inline-flex";
+      loadMobileAsides();
       openWebSocket();
     } catch (err) {
       if (String(err.message) === "UNAUTHORIZED") {
@@ -2447,6 +2654,274 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
   $("hm-done").onclick = () => { if (state.activeHandoffId) completeMobileHandoff(state.activeHandoffId); };
 
   $("settings-btn").onclick = () => { renderTopology(); $("sheet-backdrop").classList.add("show"); };
+
+  async function callMobileRpc(op, fields) {
+    const payload = await apiRpc({ op, ...(fields || {}) });
+    if (payload && payload.ok === false) {
+      throw new Error((payload.error && payload.error.message) || `RPC ${op} failed`);
+    }
+    return (payload && payload.payload && payload.payload.value) || (payload && payload.payload) || payload;
+  }
+
+  function updateAsideHeaderBadge() {
+    const badge = $("aside-count-badge");
+    if (!badge) return;
+    const n = state.asideThreads.length;
+    badge.textContent = String(n);
+    badge.style.display = n > 0 ? "inline-block" : "none";
+  }
+
+  async function loadMobileAsides() {
+    try {
+      const data = await callMobileRpc("list_chat_asides", { destination: DEST, limit: 40 });
+      state.asideThreads = Array.isArray(data?.threads) ? data.threads : [];
+      if (state.activeAsideThreadId && !state.asideThreads.some((t) => t.thread_id === state.activeAsideThreadId)) {
+        state.activeAsideThreadId = state.asideThreads[0]?.thread_id || null;
+      }
+      updateAsideHeaderBadge();
+      if ($("aside-backdrop").classList.contains("show")) renderMobileAside();
+    } catch {}
+  }
+
+  function openMobileAside(anchor) {
+    const nextAnchor = anchor || { kind: "chat" };
+    state.asideAnchor = nextAnchor;
+    const matched = state.asideThreads.find((t) => {
+      if (nextAnchor.prompt_id && t.anchor?.prompt_id === nextAnchor.prompt_id) return true;
+      if (nextAnchor.entry_id && t.anchor?.entry_id === nextAnchor.entry_id) return true;
+      if (nextAnchor.message_id && t.anchor?.message_id === nextAnchor.message_id) return true;
+      return false;
+    });
+    if (matched) {
+      state.activeAsideThreadId = matched.thread_id;
+    } else if (nextAnchor.kind !== "chat") {
+      state.activeAsideThreadId = null;
+    } else if (!state.activeAsideThreadId && state.asideThreads.length > 0) {
+      state.activeAsideThreadId = state.asideThreads[0].thread_id;
+    }
+    $("aside-error").style.display = "none";
+    $("aside-backdrop").classList.add("show");
+    renderMobileAside();
+    setTimeout(() => { try { $("aside-input").focus(); } catch {} }, 60);
+  }
+
+  function renderMobileAside() {
+    const thread = state.asideThreads.find((t) => t.thread_id === state.activeAsideThreadId) || null;
+    const effAnchor = (thread && thread.anchor) || state.asideAnchor || { kind: "chat" };
+    $("aside-clear-btn").style.display = thread ? "inline-block" : "none";
+
+    const bar = $("aside-thread-bar");
+    const sel = $("aside-thread-select");
+    if (state.asideThreads.length > 0) {
+      bar.style.display = "block";
+      sel.innerHTML = "";
+      const newOpt = document.createElement("option");
+      newOpt.value = "";
+      newOpt.textContent = effAnchor.kind !== "chat" && !thread
+        ? `New Aside · ${effAnchor.title || effAnchor.project_id || effAnchor.kind}`
+        : "New General Chat Aside";
+      sel.appendChild(newOpt);
+      for (const t of state.asideThreads) {
+        const opt = document.createElement("option");
+        opt.value = t.thread_id;
+        const lbl = (t.anchor?.title || t.anchor?.project_id || "General Chat Aside").slice(0, 44);
+        opt.textContent = `${lbl} (${(t.turns || []).length})`;
+        sel.appendChild(opt);
+      }
+      sel.value = thread ? thread.thread_id : "";
+    } else {
+      bar.style.display = "none";
+    }
+
+    const anchorBox = $("aside-anchor-box");
+    if (effAnchor && effAnchor.kind && effAnchor.kind !== "chat") {
+      anchorBox.style.display = "block";
+      const head = `<strong>${escapeHtml(String(effAnchor.kind).toUpperCase())}</strong>`
+        + (effAnchor.project_id ? ` · <code>${escapeHtml(effAnchor.project_id)}</code>` : "")
+        + (effAnchor.title ? ` · ${escapeHtml(effAnchor.title)}` : "");
+      const exc = effAnchor.excerpt
+        ? `<div class="aside-anchor-excerpt">${escapeHtml(effAnchor.excerpt)}</div>`
+        : "";
+      anchorBox.innerHTML = head + exc;
+    } else {
+      anchorBox.style.display = "none";
+    }
+
+    const body = $("aside-body");
+    body.innerHTML = "";
+    const turns = (thread && Array.isArray(thread.turns)) ? thread.turns : [];
+    if (turns.length === 0 && !state.asideBusy) {
+      const intro = document.createElement("div");
+      intro.style.cssText = "font-size:13px;color:var(--muted);line-height:1.45;";
+      intro.textContent = "Ask anything about this chat, a card, quotas, conflicts, or how Anvil's code works. I inspect live cluster state, git, and source files read-only without touching main chat.";
+      body.appendChild(intro);
+      const starters = effAnchor.kind === "question"
+        ? [
+            "What is this actually asking and why?",
+            "Check live quotas & code — is this recommendation right?",
+            "What happens if I unlock it with an xhigh coding floor?",
+          ]
+        : [
+            "Explain what's happening here from live state & code",
+            "Check live quotas, active runs, and any inbox blockers",
+            "What's the cleanest reply to send in main chat?",
+          ];
+      const list = document.createElement("div");
+      list.className = "aside-starters";
+      for (const s of starters) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "aside-starter";
+        b.textContent = s;
+        b.onclick = () => sendMobileAside(s);
+        list.appendChild(b);
+      }
+      body.appendChild(list);
+    } else {
+      for (const t of turns) {
+        const el = document.createElement("div");
+        el.className = "aside-turn " + (t.role === "user" ? "user" : "assistant");
+        const meta = document.createElement("div");
+        meta.className = "aside-turn-meta";
+        const who = document.createElement("span");
+        who.className = "aside-turn-author";
+        who.textContent = t.role === "user" ? "You" : "Aside Advisor";
+        meta.appendChild(who);
+        if (t.model) {
+          const mSpan = document.createElement("span");
+          mSpan.textContent = t.model;
+          meta.appendChild(mSpan);
+        }
+        if (t.duration_ms > 0) {
+          const dSpan = document.createElement("span");
+          dSpan.textContent = (t.duration_ms / 1000).toFixed(1) + "s";
+          meta.appendChild(dSpan);
+        }
+        el.appendChild(meta);
+
+        const content = document.createElement("div");
+        if (t.role === "assistant") {
+          content.className = "md";
+          content.innerHTML = renderMarkdown(t.content || "");
+        } else {
+          content.textContent = t.content || "";
+        }
+        el.appendChild(content);
+
+        if (t.role === "assistant") {
+          if (Array.isArray(t.inspected_sources) && t.inspected_sources.length > 0) {
+            const srcs = document.createElement("div");
+            srcs.className = "aside-sources";
+            for (const src of t.inspected_sources.slice(0, 6)) {
+              const pill = document.createElement("span");
+              pill.className = "aside-src-pill";
+              pill.textContent = src;
+              srcs.appendChild(pill);
+            }
+            el.appendChild(srcs);
+          }
+          const useBtn = document.createElement("button");
+          useBtn.type = "button";
+          useBtn.className = "aside-use-btn";
+          useBtn.textContent = "Use in Main Chat";
+          useBtn.onclick = () => {
+            const inp = $("msg-input");
+            inp.value = inp.value.trim() ? `${inp.value}\n\n${t.content}` : t.content;
+            inp.dispatchEvent(new Event("input"));
+            $("aside-backdrop").classList.remove("show");
+            inp.focus();
+          };
+          el.appendChild(useBtn);
+        }
+        body.appendChild(el);
+      }
+      if (state.asideBusy) {
+        const wait = document.createElement("div");
+        wait.className = "aside-turn assistant";
+        wait.innerHTML = `<div class="aside-turn-meta"><span class="aside-turn-author">Aside Advisor</span></div><div style="color:var(--muted);font-style:italic;">Inspecting live cluster state &amp; codebase…</div>`;
+        body.appendChild(wait);
+      }
+    }
+    body.scrollTop = body.scrollHeight;
+  }
+
+  async function sendMobileAside(rawText) {
+    const inp = $("aside-input");
+    const text = String(rawText != null ? rawText : inp.value).trim();
+    if (!text || state.asideBusy) return;
+    if (rawText == null) {
+      inp.value = "";
+      inp.style.height = "auto";
+    }
+    state.asideBusy = true;
+    $("aside-send").disabled = true;
+    $("aside-error").style.display = "none";
+    renderMobileAside();
+    try {
+      const thread = state.asideThreads.find((t) => t.thread_id === state.activeAsideThreadId) || null;
+      const data = await callMobileRpc("send_chat_aside", {
+        destination: DEST,
+        thread_id: thread ? thread.thread_id : null,
+        anchor: (thread && thread.anchor) || state.asideAnchor || { kind: "chat" },
+        message: text,
+      });
+      const updated = data && data.thread ? data.thread : data;
+      if (updated && updated.thread_id) {
+        state.asideThreads = [
+          updated,
+          ...state.asideThreads.filter((t) => t.thread_id !== updated.thread_id),
+        ];
+        state.activeAsideThreadId = updated.thread_id;
+        updateAsideHeaderBadge();
+      }
+    } catch (err) {
+      const errEl = $("aside-error");
+      errEl.textContent = String(err.message || err);
+      errEl.style.display = "block";
+      if (rawText == null) inp.value = text;
+    } finally {
+      state.asideBusy = false;
+      $("aside-send").disabled = false;
+      renderMobileAside();
+    }
+  }
+
+  $("aside-btn").onclick = () => openMobileAside({ kind: "chat" });
+  $("aside-close-btn").onclick = () => $("aside-backdrop").classList.remove("show");
+  $("aside-backdrop").onclick = (e) => { if (e.target === $("aside-backdrop")) $("aside-backdrop").classList.remove("show"); };
+  $("aside-new-btn").onclick = () => {
+    state.activeAsideThreadId = null;
+    state.asideAnchor = { kind: "chat" };
+    renderMobileAside();
+  };
+  $("aside-clear-btn").onclick = async () => {
+    if (!state.activeAsideThreadId || state.asideBusy) return;
+    const tid = state.activeAsideThreadId;
+    try {
+      await callMobileRpc("clear_chat_aside", { thread_id: tid });
+      state.asideThreads = state.asideThreads.filter((t) => t.thread_id !== tid);
+      state.activeAsideThreadId = state.asideThreads[0]?.thread_id || null;
+      updateAsideHeaderBadge();
+      renderMobileAside();
+    } catch (err) {
+      $("aside-error").textContent = String(err.message || err);
+      $("aside-error").style.display = "block";
+    }
+  };
+  $("aside-thread-select").onchange = (e) => {
+    const id = e.target.value || null;
+    state.activeAsideThreadId = id;
+    const found = state.asideThreads.find((t) => t.thread_id === id);
+    if (found && found.anchor) state.asideAnchor = found.anchor;
+    renderMobileAside();
+  };
+  $("aside-composer").onsubmit = (e) => { e.preventDefault(); sendMobileAside(); };
+  $("aside-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMobileAside();
+    }
+  });
   $("close-sheet").onclick = () => $("sheet-backdrop").classList.remove("show");
   $("sheet-backdrop").onclick = (e) => { if (e.target === $("sheet-backdrop")) $("sheet-backdrop").classList.remove("show"); };
   $("reconnect-btn").onclick = () => { $("sheet-backdrop").classList.remove("show"); hydrateAndConnect(); };

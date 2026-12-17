@@ -1489,7 +1489,7 @@ impl AnvilRuntime {
         }
     }
 
-    fn persist_span(&self, mut span: ExecutionSpanDto) {
+    pub(crate) fn persist_span(&self, mut span: ExecutionSpanDto) {
         span.normalize_prompt_cache();
         let _ = self.store().upsert_execution_span(&span);
         if self.leadership().is_writable_leader() {
@@ -1940,6 +1940,7 @@ impl AnvilRuntime {
             "goal_director" => "goal_director",
             "quota_strategist" => "quota_strategist",
             "efficiency_architect" | "efficiency" | "eff" => "efficiency_architect",
+            "aside_advisor" | "aside" | "chat_aside" => "aside_advisor",
             "outbound_composer" | "outbound_bus" | "outbound" => "outbound_composer",
             "inbox_steward" | "inbox_curator" | "inbox" => "inbox_steward",
             _ => "project_manager",
@@ -1947,7 +1948,9 @@ impl AnvilRuntime {
         let role_enum = match canonical_role {
             "builder" | "builder_master" => CompositionRole::Builder,
             "specialist" => CompositionRole::Specialist,
-            "system_ops" | "browser_ops" | "efficiency_architect" => CompositionRole::SystemOps,
+            "system_ops" | "browser_ops" | "efficiency_architect" | "aside_advisor" => {
+                CompositionRole::SystemOps
+            }
             "readonly_pm" => CompositionRole::ReadOnlyPm,
             "human_trier" => CompositionRole::HumanTrier,
             "artifact_producer" => CompositionRole::ArtifactProducer,
@@ -8964,6 +8967,20 @@ pub(crate) fn all_builtin_system_prompts() -> Vec<SystemPromptCatalogEntryDto> {
             "Audits token/cache efficiency, patches misaligned agent prompts under AutonomyEngine bounds, collaborates with System Ops on errors, and docks code fixes onto `anvil-agents`.",
             crate::efficiency_architect::EFFICIENCY_ARCHITECT_SYSTEM_PROMPT,
         ),
+        make_catalog_entry(
+            "aside_advisor",
+            "aside_advisor",
+            "Chat Aside Advisor AI",
+            "aside_advisor",
+            "Chat Aside Advisor System Prompt",
+            "core_system_prompt",
+            "anvil-runtime",
+            "crates/anvil-runtime/src/chat_aside.rs",
+            "ASIDE_ADVISOR_SYSTEM_PROMPT",
+            "system_prompt (omniscient read-only in-chat side-discussion advisor across Desktop, Mobile & Studio)",
+            "Answers operator side-discussions right inside chat with read-only access to live cluster state, quotas, inbox/conflicts, prompts, and codebase/git inspection without mutating state.",
+            crate::chat_aside::ASIDE_ADVISOR_SYSTEM_PROMPT,
+        ),
     ]
 }
 
@@ -9002,6 +9019,7 @@ fn builtin_prompts_for_role(
         ],
         "inbox_steward" => &["inbox_steward"],
         "efficiency_architect" => &["efficiency_architect"],
+        "aside_advisor" => &["aside_advisor"],
         _ => &["project_manager"],
     };
     wanted_ids
@@ -9378,6 +9396,7 @@ mod prompt_transparency_tests {
             "probe_control_plane",
             "inbox_steward",
             "efficiency_architect",
+            "aside_advisor",
         ];
         assert_eq!(
             entries.len(),
@@ -9456,6 +9475,10 @@ mod prompt_transparency_tests {
         assert_eq!(
             find("efficiency_architect"),
             crate::efficiency_architect::EFFICIENCY_ARCHITECT_SYSTEM_PROMPT
+        );
+        assert_eq!(
+            find("aside_advisor"),
+            crate::chat_aside::ASIDE_ADVISOR_SYSTEM_PROMPT
         );
     }
 }

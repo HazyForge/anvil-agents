@@ -17,6 +17,7 @@ pub const CANONICAL_BUILDING_SLOTS: &[&str] = &[
     "goal_director",
     "quota_strategist",
     "efficiency_architect",
+    "aside_advisor",
     "human_trier",
     "inbox_steward",
     "project_manager",
@@ -95,6 +96,12 @@ pub fn normalize_building_slot(raw: &str) -> Option<String> {
         | "performance"
         | "self_improver"
         | "lane_efficiency" => "efficiency_architect",
+        "aside_advisor"
+        | "aside"
+        | "chat_aside"
+        | "aside-advisor"
+        | "advisor"
+        | "discuss_advisor" => "aside_advisor",
         "human_trier" | "trier" | "human-trier" | "lane_trier" | "human_trier_ai" => "human_trier",
         "inbox_steward" | "inbox" | "steward" | "inbox-steward" | "inbox_curator" => {
             "inbox_steward"

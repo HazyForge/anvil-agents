@@ -38,10 +38,11 @@ pub use browser::{
 };
 pub use chat::{
     ArtifactGalleryDto, ArtifactGalleryItemDto, ChatActivityState, ChatArchiveSearchHitDto,
-    ChatDeliveryItemDto, ChatProcessingStage, ChatReceiptDto, ChatReceiptItemDto,
-    ChatStackSummaryDto, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, PendingReplyItem,
-    QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto, QuestionPromptSource,
-    QuestionPromptStatus, ReplyContextDto, StructuredQuestionDto,
+    ChatAsideAnchorDto, ChatAsideThreadDto, ChatAsideTurnDto, ChatDeliveryItemDto,
+    ChatProcessingStage, ChatReceiptDto, ChatReceiptItemDto, ChatStackSummaryDto,
+    ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, PendingReplyItem, QuestionAnswerDto,
+    QuestionOptionDto, QuestionPromptDto, QuestionPromptSource, QuestionPromptStatus,
+    ReplyContextDto, StructuredQuestionDto,
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 pub use doctor::{ClusterDoctorReport, DoctorCheckDto, DoctorOverallStatus, DoctorSeverity};

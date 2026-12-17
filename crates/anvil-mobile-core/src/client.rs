@@ -453,6 +453,155 @@ impl AnvilMobileClient {
         });
     }
 
+    /// Ask the omniscient read-only `aside_advisor` a question right inside mobile chat (blocking
+    /// on the Rust runtime thread so SwiftUI can `await` it cleanly off the MainActor).
+    pub fn send_chat_aside(
+        &self,
+        thread_id: Option<String>,
+        anchor: Option<crate::types::MobileChatAsideAnchor>,
+        message: String,
+    ) -> Result<crate::types::MobileChatAsideThread, MobileClientError> {
+        let Some((base_url, token, destination)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let proto_anchor = anchor.map(|a| anvil_protocol::ChatAsideAnchorDto {
+            kind: a.kind,
+            message_id: a.message_id,
+            prompt_id: a.prompt_id,
+            entry_id: a.entry_id,
+            project_id: a.project_id,
+            title: a.title,
+            excerpt: a.excerpt,
+        });
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::SendChatAside {
+                    destination: Some(destination),
+                    thread_id,
+                    anchor: proto_anchor,
+                    message,
+                },
+                None,
+            )
+            .await
+            {
+                Ok(DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::Json(val)),
+                    ..
+                }) => {
+                    let thread_val = val.get("thread").cloned().unwrap_or(val);
+                    let dto: anvil_protocol::ChatAsideThreadDto =
+                        serde_json::from_value(thread_val).map_err(|e| {
+                            MobileClientError::Protocol {
+                                message: format!("decode chat aside thread: {e}"),
+                            }
+                        })?;
+                    Ok(map_aside_thread_to_mobile(dto))
+                }
+                Ok(DaemonWireFrame::Response { error, .. }) => Err(MobileClientError::Protocol {
+                    message: error
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "aside advisor call failed".into()),
+                }),
+                Ok(_) => Err(MobileClientError::Protocol {
+                    message: "unexpected send_chat_aside response".into(),
+                }),
+                Err(err) => Err(err),
+            }
+        })
+    }
+
+    /// List persisted in-chat Aside threads for the currently active mobile chat destination.
+    pub fn list_chat_asides(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<crate::types::MobileChatAsideThread>, MobileClientError> {
+        let Some((base_url, token, destination)) = self.active_target() else {
+            return Ok(Vec::new());
+        };
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::ListChatAsides {
+                    destination: Some(destination),
+                    limit: limit.clamp(1, 60) as usize,
+                },
+                None,
+            )
+            .await
+            {
+                Ok(DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::Json(val)),
+                    ..
+                }) => {
+                    let arr = val.get("threads").cloned().unwrap_or(val);
+                    let dtos: Vec<anvil_protocol::ChatAsideThreadDto> =
+                        serde_json::from_value(arr).map_err(|e| MobileClientError::Protocol {
+                            message: format!("decode chat aside threads: {e}"),
+                        })?;
+                    Ok(dtos.into_iter().map(map_aside_thread_to_mobile).collect())
+                }
+                Ok(DaemonWireFrame::Response { error, .. }) => Err(MobileClientError::Protocol {
+                    message: error
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "list_chat_asides failed".into()),
+                }),
+                Ok(_) => Err(MobileClientError::Protocol {
+                    message: "unexpected list_chat_asides response".into(),
+                }),
+                Err(err) => Err(err),
+            }
+        })
+    }
+
+    /// Delete one persisted in-chat Aside thread.
+    pub fn clear_chat_aside(&self, thread_id: String) -> Result<bool, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Ok(false);
+        };
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::ClearChatAside { thread_id },
+                None,
+            )
+            .await
+            {
+                Ok(DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::Json(val)),
+                    ..
+                }) => Ok(val
+                    .get("removed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)),
+                Ok(DaemonWireFrame::Response { error, .. }) => Err(MobileClientError::Protocol {
+                    message: error
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "clear_chat_aside failed".into()),
+                }),
+                Ok(_) => Err(MobileClientError::Protocol {
+                    message: "unexpected clear_chat_aside response".into(),
+                }),
+                Err(err) => Err(err),
+            }
+        })
+    }
+
     /// Paginate older durable chat history strictly before the oldest loaded `seq`.
     pub fn load_older_messages(&self) {
         let Some((base_url, token, destination)) = self.active_target() else {
@@ -914,5 +1063,38 @@ async fn run_connection_loop(
             _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
         }
         backoff_ms = ((backoff_ms as f64) * 1.7).min(15_000.0) as u64;
+    }
+}
+
+fn map_aside_thread_to_mobile(
+    dto: anvil_protocol::ChatAsideThreadDto,
+) -> crate::types::MobileChatAsideThread {
+    crate::types::MobileChatAsideThread {
+        thread_id: dto.thread_id,
+        destination: dto.destination,
+        anchor: crate::types::MobileChatAsideAnchor {
+            kind: dto.anchor.kind,
+            message_id: dto.anchor.message_id,
+            prompt_id: dto.anchor.prompt_id,
+            entry_id: dto.anchor.entry_id,
+            project_id: dto.anchor.project_id,
+            title: dto.anchor.title,
+            excerpt: dto.anchor.excerpt,
+        },
+        turns: dto
+            .turns
+            .into_iter()
+            .map(|t| crate::types::MobileChatAsideTurn {
+                turn_id: t.turn_id,
+                role: t.role,
+                content: t.content,
+                inspected_sources: t.inspected_sources,
+                model: t.model,
+                duration_ms: t.duration_ms,
+                created_at_ms: t.created_at.timestamp_millis(),
+            })
+            .collect(),
+        created_at_ms: dto.created_at.timestamp_millis(),
+        updated_at_ms: dto.updated_at.timestamp_millis(),
     }
 }

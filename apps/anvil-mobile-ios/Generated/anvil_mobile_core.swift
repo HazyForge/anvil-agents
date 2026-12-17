@@ -631,6 +631,11 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
     func clearAndDisconnect() 
     
     /**
+     * Delete one persisted in-chat Aside thread.
+     */
+    func clearChatAside(threadId: String) throws  -> Bool
+    
+    /**
      * Detach the current observer (e.g. during teardown).
      */
     func clearObserver() 
@@ -655,6 +660,11 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
      * Dismiss / cancel an interactive question prompt without answering.
      */
     func dismissQuestion(promptId: String, reason: String?) 
+    
+    /**
+     * List persisted in-chat Aside threads for the currently active mobile chat destination.
+     */
+    func listChatAsides(limit: UInt32) throws  -> [MobileChatAsideThread]
     
     /**
      * Paginate older durable chat history strictly before the oldest loaded `seq`.
@@ -683,6 +693,12 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
      * (without duplicating the message in daemon history).
      */
     func retryFailedMessage(localId: String) 
+    
+    /**
+     * Ask the omniscient read-only `aside_advisor` a question right inside mobile chat (blocking
+     * on the Rust runtime thread so SwiftUI can `await` it cleanly off the MainActor).
+     */
+    func sendChatAside(threadId: String?, anchor: MobileChatAsideAnchor?, message: String) throws  -> MobileChatAsideThread
     
     /**
      * Optimistically append a user chat message and deliver it with a stable `idempotency_key`.
@@ -804,6 +820,19 @@ open func clearAndDisconnect()  {try! rustCall() {
 }
     
     /**
+     * Delete one persisted in-chat Aside thread.
+     */
+open func clearChatAside(threadId: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_clear_chat_aside(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(threadId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Detach the current observer (e.g. during teardown).
      */
 open func clearObserver()  {try! rustCall() {
@@ -863,6 +892,19 @@ open func dismissQuestion(promptId: String, reason: String?)  {try! rustCall() {
         FfiConverterOptionString.lower(reason),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * List persisted in-chat Aside threads for the currently active mobile chat destination.
+     */
+open func listChatAsides(limit: UInt32)throws  -> [MobileChatAsideThread]  {
+    return try  FfiConverterSequenceTypeMobileChatAsideThread.lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_list_chat_asides(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt32.lower(limit),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -928,6 +970,22 @@ open func retryFailedMessage(localId: String)  {try! rustCall() {
         FfiConverterString.lower(localId),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Ask the omniscient read-only `aside_advisor` a question right inside mobile chat (blocking
+     * on the Rust runtime thread so SwiftUI can `await` it cleanly off the MainActor).
+     */
+open func sendChatAside(threadId: String?, anchor: MobileChatAsideAnchor?, message: String)throws  -> MobileChatAsideThread  {
+    return try  FfiConverterTypeMobileChatAsideThread_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_send_chat_aside(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(threadId),
+        FfiConverterOptionTypeMobileChatAsideAnchor.lower(anchor),
+        FfiConverterString.lower(message),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -1026,6 +1084,234 @@ public func FfiConverterTypeAnvilMobileClient_lift(_ handle: UInt64) throws -> A
 }
 
 
+
+
+/**
+ * Anchor linking a mobile in-chat Aside conversation to a specific message, question card,
+ * inbox entry, conflict, or general chat.
+ */
+public struct MobileChatAsideAnchor: Equatable, Hashable {
+    public var kind: String
+    public var messageId: String?
+    public var promptId: String?
+    public var entryId: String?
+    public var projectId: String?
+    public var title: String?
+    public var excerpt: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(kind: String, messageId: String?, promptId: String?, entryId: String?, projectId: String?, title: String?, excerpt: String?) {
+        self.kind = kind
+        self.messageId = messageId
+        self.promptId = promptId
+        self.entryId = entryId
+        self.projectId = projectId
+        self.title = title
+        self.excerpt = excerpt
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileChatAsideAnchor: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileChatAsideAnchor: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileChatAsideAnchor {
+        return
+            try MobileChatAsideAnchor(
+                kind: FfiConverterString.read(from: &buf), 
+                messageId: FfiConverterOptionString.read(from: &buf), 
+                promptId: FfiConverterOptionString.read(from: &buf), 
+                entryId: FfiConverterOptionString.read(from: &buf), 
+                projectId: FfiConverterOptionString.read(from: &buf), 
+                title: FfiConverterOptionString.read(from: &buf), 
+                excerpt: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileChatAsideAnchor, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.kind, into: &buf)
+        FfiConverterOptionString.write(value.messageId, into: &buf)
+        FfiConverterOptionString.write(value.promptId, into: &buf)
+        FfiConverterOptionString.write(value.entryId, into: &buf)
+        FfiConverterOptionString.write(value.projectId, into: &buf)
+        FfiConverterOptionString.write(value.title, into: &buf)
+        FfiConverterOptionString.write(value.excerpt, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileChatAsideAnchor_lift(_ buf: RustBuffer) throws -> MobileChatAsideAnchor {
+    return try FfiConverterTypeMobileChatAsideAnchor.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileChatAsideAnchor_lower(_ value: MobileChatAsideAnchor) -> RustBuffer {
+    return FfiConverterTypeMobileChatAsideAnchor.lower(value)
+}
+
+
+/**
+ * Persisted cross-device in-chat Aside thread returned to SwiftUI/Kotlin clients.
+ */
+public struct MobileChatAsideThread: Equatable, Hashable {
+    public var threadId: String
+    public var destination: String
+    public var anchor: MobileChatAsideAnchor
+    public var turns: [MobileChatAsideTurn]
+    public var createdAtMs: Int64
+    public var updatedAtMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(threadId: String, destination: String, anchor: MobileChatAsideAnchor, turns: [MobileChatAsideTurn], createdAtMs: Int64, updatedAtMs: Int64) {
+        self.threadId = threadId
+        self.destination = destination
+        self.anchor = anchor
+        self.turns = turns
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileChatAsideThread: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileChatAsideThread: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileChatAsideThread {
+        return
+            try MobileChatAsideThread(
+                threadId: FfiConverterString.read(from: &buf), 
+                destination: FfiConverterString.read(from: &buf), 
+                anchor: FfiConverterTypeMobileChatAsideAnchor.read(from: &buf), 
+                turns: FfiConverterSequenceTypeMobileChatAsideTurn.read(from: &buf), 
+                createdAtMs: FfiConverterInt64.read(from: &buf), 
+                updatedAtMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileChatAsideThread, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.threadId, into: &buf)
+        FfiConverterString.write(value.destination, into: &buf)
+        FfiConverterTypeMobileChatAsideAnchor.write(value.anchor, into: &buf)
+        FfiConverterSequenceTypeMobileChatAsideTurn.write(value.turns, into: &buf)
+        FfiConverterInt64.write(value.createdAtMs, into: &buf)
+        FfiConverterInt64.write(value.updatedAtMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileChatAsideThread_lift(_ buf: RustBuffer) throws -> MobileChatAsideThread {
+    return try FfiConverterTypeMobileChatAsideThread.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileChatAsideThread_lower(_ value: MobileChatAsideThread) -> RustBuffer {
+    return FfiConverterTypeMobileChatAsideThread.lower(value)
+}
+
+
+/**
+ * One user or advisor turn inside a persisted mobile Chat Aside thread.
+ */
+public struct MobileChatAsideTurn: Equatable, Hashable {
+    public var turnId: String
+    public var role: String
+    public var content: String
+    public var inspectedSources: [String]
+    public var model: String?
+    public var durationMs: UInt64?
+    public var createdAtMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(turnId: String, role: String, content: String, inspectedSources: [String], model: String?, durationMs: UInt64?, createdAtMs: Int64) {
+        self.turnId = turnId
+        self.role = role
+        self.content = content
+        self.inspectedSources = inspectedSources
+        self.model = model
+        self.durationMs = durationMs
+        self.createdAtMs = createdAtMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileChatAsideTurn: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileChatAsideTurn: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileChatAsideTurn {
+        return
+            try MobileChatAsideTurn(
+                turnId: FfiConverterString.read(from: &buf), 
+                role: FfiConverterString.read(from: &buf), 
+                content: FfiConverterString.read(from: &buf), 
+                inspectedSources: FfiConverterSequenceString.read(from: &buf), 
+                model: FfiConverterOptionString.read(from: &buf), 
+                durationMs: FfiConverterOptionUInt64.read(from: &buf), 
+                createdAtMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileChatAsideTurn, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.turnId, into: &buf)
+        FfiConverterString.write(value.role, into: &buf)
+        FfiConverterString.write(value.content, into: &buf)
+        FfiConverterSequenceString.write(value.inspectedSources, into: &buf)
+        FfiConverterOptionString.write(value.model, into: &buf)
+        FfiConverterOptionUInt64.write(value.durationMs, into: &buf)
+        FfiConverterInt64.write(value.createdAtMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileChatAsideTurn_lift(_ buf: RustBuffer) throws -> MobileChatAsideTurn {
+    return try FfiConverterTypeMobileChatAsideTurn.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileChatAsideTurn_lower(_ value: MobileChatAsideTurn) -> RustBuffer {
+    return FfiConverterTypeMobileChatAsideTurn.lower(value)
+}
 
 
 /**
@@ -2745,6 +3031,30 @@ public func FfiConverterCallbackInterfaceMobileChatObserver_lift(_ handle: UInt6
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
+    typealias SwiftType = UInt64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
     typealias SwiftType = Int64?
 
@@ -2785,6 +3095,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMobileChatAsideAnchor: FfiConverterRustBuffer {
+    typealias SwiftType = MobileChatAsideAnchor?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileChatAsideAnchor.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileChatAsideAnchor.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -2882,6 +3216,56 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileChatAsideThread: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileChatAsideThread]
+
+    public static func write(_ value: [MobileChatAsideThread], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileChatAsideThread.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileChatAsideThread] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileChatAsideThread]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileChatAsideThread.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileChatAsideTurn: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileChatAsideTurn]
+
+    public static func write(_ value: [MobileChatAsideTurn], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileChatAsideTurn.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileChatAsideTurn] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileChatAsideTurn]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileChatAsideTurn.read(from: &buf))
         }
         return seq
     }
@@ -3133,6 +3517,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_clear_and_disconnect() != 49626) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_clear_chat_aside() != 12876) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_clear_observer() != 26899) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3148,6 +3535,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_dismiss_question() != 8784) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_list_chat_asides() != 16139) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_load_older_messages() != 15969) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3161,6 +3551,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_retry_failed_message() != 51763) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_send_chat_aside() != 29430) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_send_message() != 36528) {

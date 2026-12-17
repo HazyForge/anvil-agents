@@ -1128,3 +1128,32 @@ export interface InterAgentMessageDto {
   created_at: string;
   completed_at?: string | null;
 }
+
+export interface ChatAsideAnchorDto {
+  kind: "chat" | "message" | "question" | "inbox_entry" | "conflict" | string;
+  message_id?: string | null;
+  prompt_id?: string | null;
+  entry_id?: string | null;
+  project_id?: string | null;
+  title?: string | null;
+  excerpt?: string | null;
+}
+
+export interface ChatAsideTurnDto {
+  turn_id: string;
+  role: "user" | "assistant" | string;
+  content: string;
+  inspected_sources?: string[];
+  model?: string | null;
+  duration_ms?: number | null;
+  created_at: string;
+}
+
+export interface ChatAsideThreadDto {
+  thread_id: string;
+  destination: string;
+  anchor: ChatAsideAnchorDto;
+  turns: ChatAsideTurnDto[];
+  created_at: string;
+  updated_at: string;
+}

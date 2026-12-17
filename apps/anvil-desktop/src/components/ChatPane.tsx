@@ -7,6 +7,8 @@ import {
 import { desktopApi } from "../ipc";
 import type {
   BrowserHandoffSessionDto,
+  ChatAsideAnchorDto,
+  ChatAsideThreadDto,
   DesktopSnapshot,
   PendingReplyItem,
   QuestionAnswerDto,
@@ -19,6 +21,7 @@ import {
   PanelLeftIcon,
   PanelRightIcon,
 } from "./AnvilIcon";
+import { ChatAsidePanel } from "./ChatAsidePanel";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { OpsActivityTray } from "./OpsInlineCard";
 import { QuestionPromptCard } from "./QuestionPromptCard";
@@ -35,8 +38,19 @@ interface ChatPaneProps {
   sidebarCollapsed: boolean;
   drawerOpen: boolean;
   replyTarget: ReplyContextDto | null;
+  asideOpen: boolean;
+  asideAnchor: ChatAsideAnchorDto | null;
+  asideThreads: ChatAsideThreadDto[];
+  activeAsideThreadId: string | null;
+  asideDraftSeed?: { text: string; nonce: number } | null;
   jumpToMessageReq?: { messageId: string; nonce: number } | null;
   onSetReplyTarget: (ctx: ReplyContextDto | null) => void;
+  onToggleAside: () => void;
+  onOpenAside: (anchor?: ChatAsideAnchorDto | null) => void;
+  onSelectAsideThread: (threadId: string | null) => void;
+  onUpdateAsideAnchor: (anchor: ChatAsideAnchorDto | null) => void;
+  onAsideThreadsChanged: (next: ChatAsideThreadDto[], activeId?: string | null) => void;
+  onDraftFromAside: (text: string) => void;
   onExpandSidebar: () => void;
   onToggleDrawer: (tab?: "runs" | "projects" | "inbox") => void;
   onSendMessage: (content: string, replyContext?: ReplyContextDto | null) => Promise<void>;
@@ -79,8 +93,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   sidebarCollapsed,
   drawerOpen,
   replyTarget,
+  asideOpen,
+  asideAnchor,
+  asideThreads,
+  activeAsideThreadId,
+  asideDraftSeed,
   jumpToMessageReq,
   onSetReplyTarget,
+  onToggleAside,
+  onOpenAside,
+  onSelectAsideThread,
+  onUpdateAsideAnchor,
+  onAsideThreadsChanged,
+  onDraftFromAside,
   onExpandSidebar,
   onToggleDrawer,
   onSendMessage,
@@ -107,6 +132,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const draft = draftsByProfile[runtimeProfileKey] ?? "";
   const setDraft = (next: string) =>
     setDraftsByProfile((prev) => ({ ...prev, [runtimeProfileKey]: next }));
+
+  useEffect(() => {
+    if (!asideDraftSeed?.text) return;
+    setDraftsByProfile((prev) => ({
+      ...prev,
+      [runtimeProfileKey]: prev[runtimeProfileKey]?.trim()
+        ? `${prev[runtimeProfileKey]}\n\n${asideDraftSeed.text}`
+        : asideDraftSeed.text,
+    }));
+    textareaRef.current?.focus();
+  }, [asideDraftSeed?.nonce]);
   const [sending, setSending] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -492,6 +528,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
           <button
             type="button"
+            className={`aside-toggle-btn ${asideOpen ? "active" : ""}`}
+            onClick={onToggleAside}
+            title="Open Aside Advisor right in chat (Ctrl+/) — omniscient read-only side discussion"
+          >
+            <span className="aside-toggle-dot" aria-hidden="true" />
+            <span>Aside</span>
+            {asideThreads.length > 0 && (
+              <span className="aside-toggle-badge">{asideThreads.length}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
             className="studio-launch-btn"
             onClick={() => onOpenIsoStudio()}
             title={`Launch Iso Studio in browser (${studioUrlLabel}) · Ctrl+Shift+O`}
@@ -604,6 +653,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         </div>
       )}
 
+      <div className={`chat-body-split ${asideOpen ? "with-aside" : ""}`}>
+        <div className="chat-main-column">
       <div ref={scrollRef} className="chat-scroll-area" onScroll={handleChatScroll}>
         <div ref={streamContentRef} className="chat-column">
           {snapshot.has_more_history && (
@@ -737,7 +788,25 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                               )}
                             </div>
                           ) : msg.delivery_state === "sent" ? (
-                            <span>{formatMsgTime(msg.created_at_ms)}</span>
+                            <>
+                              <button
+                                type="button"
+                                className="msg-aside-btn"
+                                onClick={() =>
+                                  onOpenAside({
+                                    kind: "message",
+                                    message_id: msg.id,
+                                    project_id: msg.project_id ?? null,
+                                    title: "Discuss your message",
+                                    excerpt: msg.content.slice(0, 600),
+                                  })
+                                }
+                                title="Discuss this message in a read-only Aside"
+                              >
+                                Aside
+                              </button>
+                              <span>{formatMsgTime(msg.created_at_ms)}</span>
+                            </>
                           ) : null}
                         </div>
                       </div>
@@ -1004,6 +1073,36 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                               ↩ Reply
                             </button>
                           )}
+                          <button
+                            type="button"
+                            className="msg-aside-btn"
+                            onClick={() => {
+                              const qp = (msg.widgets ?? []).find(
+                                (w) => w.widget === "question_prompt"
+                              );
+                              onOpenAside({
+                                kind: qp ? "question" : "message",
+                                message_id: msg.id,
+                                prompt_id:
+                                  qp && qp.widget === "question_prompt" ? qp.prompt_id : null,
+                                project_id:
+                                  msg.project_id ??
+                                  (qp && qp.widget === "question_prompt" ? qp.project_id : null) ??
+                                  null,
+                                title:
+                                  (qp && qp.widget === "question_prompt" ? qp.title : null) ??
+                                  (msg.project_id
+                                    ? `${msg.project_id} update`
+                                    : msg.lane
+                                      ? `${msg.lane} message`
+                                      : "Chat message"),
+                                excerpt: msg.content.slice(0, 800),
+                              });
+                            }}
+                            title="Discuss this message in a read-only Aside with full live + codebase visibility"
+                          >
+                            Aside
+                          </button>
                           <span>{formatMsgTime(msg.created_at_ms)}</span>
                         </div>
                       </div>
@@ -1107,6 +1206,23 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                         <button
                           type="button"
                           className="btn-ghost-sm"
+                          onClick={() =>
+                            onOpenAside({
+                              kind: item.question_prompt ? "question" : "message",
+                              message_id: item.message_id,
+                              prompt_id: item.question_prompt?.prompt_id ?? null,
+                              project_id: item.project_id ?? null,
+                              title: item.title || "Pending question",
+                              excerpt: (item.content || summary).slice(0, 800),
+                            })
+                          }
+                          title="Discuss this pending item in a read-only Aside"
+                        >
+                          Aside
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost-sm"
                           onClick={() => void onResolvePending(item.message_id)}
                           title="Dismiss this pending prompt"
                         >
@@ -1192,9 +1308,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               <div className="composer-hints">
                 <span className="composer-hint">
                   {snapshot.preferences.send_on_enter
-                    ? "Enter to send · Shift+Enter newline"
-                    : "Ctrl+Enter to send"}
+                    ? "Enter to send · Shift+Enter newline · Ctrl+/ Aside"
+                    : "Ctrl+Enter to send · Ctrl+/ Aside"}
                 </span>
+                <button
+                  type="button"
+                  className={`btn-ghost-xs aside-composer-btn ${asideOpen ? "active" : ""}`}
+                  onClick={onToggleAside}
+                  title="Discuss in a read-only Aside without sending to main chat (Ctrl+/)"
+                >
+                  Aside
+                </button>
                 {snapshot.activity.state === "buffering" && (
                   <button
                     type="button"
@@ -1216,6 +1340,21 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             </div>
           </div>
         </div>
+      </div>
+        </div>
+
+        <ChatAsidePanel
+          open={asideOpen}
+          destination={snapshot.active_destination}
+          anchor={asideAnchor}
+          threads={asideThreads}
+          activeThreadId={activeAsideThreadId}
+          onSelectThread={onSelectAsideThread}
+          onUpdateAnchor={onUpdateAsideAnchor}
+          onThreadsChanged={onAsideThreadsChanged}
+          onDraftToMainChat={onDraftFromAside}
+          onClose={onToggleAside}
+        />
       </div>
     </main>
   );

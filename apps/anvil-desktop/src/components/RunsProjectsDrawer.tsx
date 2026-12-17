@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import type {
   BrowserHandoffSessionDto,
+  ChatAsideAnchorDto,
   DesktopSnapshot,
   PendingReplyItem,
 } from "../types";
@@ -33,6 +34,7 @@ interface RunsProjectsDrawerProps {
   onOpenInboxModal: () => void;
   onInspectDiff: (projectId: string, projectName: string) => void;
   onOpenIsoStudio: (opts?: { view?: string; projectId?: string }) => void;
+  onOpenAside?: (anchor: ChatAsideAnchorDto) => void;
 }
 
 export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
@@ -58,6 +60,7 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
   onOpenInboxModal,
   onInspectDiff,
   onOpenIsoStudio,
+  onOpenAside,
 }) => {
   const [expandedProject, setExpandedProject] = useState<string | null>(focusedProjectId);
   const [steerDrafts, setSteerDrafts] = useState<Record<string, string>>({});
@@ -489,6 +492,7 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
             onOpenQuotas={onOpenQuotas}
             onInspectDiff={onInspectDiff}
             onOpenIsoStudio={onOpenIsoStudio}
+            onOpenAside={onOpenAside}
           />
         )}
       </div>

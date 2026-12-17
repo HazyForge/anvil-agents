@@ -49,6 +49,19 @@ struct ChatView: View {
                         items: visiblePendingReplies,
                         onChoose: { messageID, choice in
                             store.replyToPending(messageID: messageID, replyText: choice)
+                        },
+                        onDiscussAside: { item in
+                            store.openAside(
+                                anchor: MobileChatAsideAnchor(
+                                    kind: item.questionPrompt != nil ? "question" : "message",
+                                    messageId: item.messageId,
+                                    promptId: item.questionPrompt?.promptId,
+                                    entryId: nil,
+                                    projectId: item.projectId,
+                                    title: item.title ?? item.kind.capitalized,
+                                    excerpt: String((item.question ?? item.content).prefix(320))
+                                )
+                            )
                         }
                     )
                 }
@@ -100,6 +113,32 @@ struct ChatView: View {
                                         },
                                         onDismissQuestion: { promptID, reason in
                                             store.dismissQuestion(promptID: promptID, reason: reason)
+                                        },
+                                        onDiscussMessage: {
+                                            store.openAside(
+                                                anchor: MobileChatAsideAnchor(
+                                                    kind: "message",
+                                                    messageId: message.id,
+                                                    promptId: nil,
+                                                    entryId: nil,
+                                                    projectId: message.projectId,
+                                                    title: message.senderKind == .user ? "Your message" : "Anvil reply",
+                                                    excerpt: String(message.content.prefix(320))
+                                                )
+                                            )
+                                        },
+                                        onDiscussQuestion: { prompt in
+                                            store.openAside(
+                                                anchor: MobileChatAsideAnchor(
+                                                    kind: "question",
+                                                    messageId: message.id,
+                                                    promptId: prompt.promptId,
+                                                    entryId: nil,
+                                                    projectId: prompt.projectId ?? message.projectId,
+                                                    title: prompt.title,
+                                                    excerpt: String((prompt.summary ?? prompt.questions.first?.question ?? "").prefix(320))
+                                                )
+                                            )
                                         }
                                     )
                                     .id(message.id)
@@ -216,7 +255,22 @@ struct ChatView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Switch daemon endpoint or view connection status")
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        composerFocused = false
+                        store.openAside(anchor: nil)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "bubble.left.and.text.bubble.right")
+                            if !store.asideThreads.isEmpty {
+                                Text("\(store.asideThreads.count)")
+                                    .font(.caption2.weight(.bold))
+                            }
+                        }
+                    }
+                    .tint(.cyan)
+                    .accessibilityLabel("Open read-only Chat Aside advisor")
+
                     Button {
                         openAddEndpointOnSheet = false
                         store.refreshStatus()
@@ -228,6 +282,14 @@ struct ChatView: View {
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(
+                isPresented: Binding(
+                    get: { store.showAsideSheet },
+                    set: { store.showAsideSheet = $0 }
+                )
+            ) {
+                ChatAsideSheetView(store: store)
+            }
             .sheet(isPresented: $showInfoSheet) {
                 DaemonInfoSheet(
                     store: store,
@@ -401,6 +463,7 @@ private struct SyncProgressBannerView: View {
 private struct PendingRepliesStripView: View {
     let items: [MobilePendingReply]
     let onChoose: (String, String) -> Void
+    let onDiscussAside: (MobilePendingReply) -> Void
 
     var body: some View {
         VStack(spacing: 8) {
@@ -414,6 +477,15 @@ private struct PendingRepliesStripView: View {
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.orange)
                         Spacer()
+                        Button {
+                            onDiscussAside(item)
+                        } label: {
+                            Label("Aside", systemImage: "bubble.left.and.text.bubble.right")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.cyan)
+                        .controlSize(.mini)
                     }
 
                     Text(item.question ?? item.content)
@@ -459,6 +531,8 @@ private struct MessageBubbleRow: View {
     let onRetry: () -> Void
     let onAnswerQuestion: (String, [MobileQuestionAnswer]) -> Void
     let onDismissQuestion: (String, String?) -> Void
+    let onDiscussMessage: () -> Void
+    let onDiscussQuestion: (MobileQuestionPrompt) -> Void
 
     private var isUser: Bool {
         message.senderKind == .user
@@ -487,7 +561,8 @@ private struct MessageBubbleRow: View {
                         QuestionPromptCardView(
                             prompt: prompt,
                             onAnswer: onAnswerQuestion,
-                            onDismiss: onDismissQuestion
+                            onDismiss: onDismissQuestion,
+                            onDiscussAside: onDiscussQuestion
                         )
                     }
                 }
@@ -499,7 +574,11 @@ private struct MessageBubbleRow: View {
                         .stroke(Color.white.opacity(isUser ? 0 : 0.09), lineWidth: 1)
                 )
 
-                MessageMetaFooter(message: message, onRetry: onRetry)
+                MessageMetaFooter(
+                    message: message,
+                    onRetry: onRetry,
+                    onDiscussAside: onDiscussMessage
+                )
             }
 
             if !isUser { Spacer(minLength: 24) }
@@ -539,6 +618,7 @@ private struct MarkdownTextView: View {
 private struct MessageMetaFooter: View {
     let message: MobileChatMessage
     let onRetry: () -> Void
+    let onDiscussAside: () -> Void
 
     var body: some View {
         HStack(spacing: 6) {
@@ -587,6 +667,10 @@ private struct MessageMetaFooter: View {
                             .foregroundStyle(.orange)
                     }
                 }
+                Button("Aside", action: onDiscussAside)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.cyan)
+                    .accessibilityLabel("Discuss this message in a read-only Aside")
             }
         }
         .padding(.horizontal, 4)

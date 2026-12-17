@@ -70,6 +70,7 @@ pub enum HarnessFactoryId {
     GoalDirector,
     QuotaStrategist,
     EfficiencyArchitect,
+    AsideAdvisor,
     HumanTrier,
     InboxSteward,
     ProjectManager,
@@ -93,6 +94,7 @@ impl HarnessFactoryId {
             Self::GoalDirector => "goal_director",
             Self::QuotaStrategist => "quota_strategist",
             Self::EfficiencyArchitect => "efficiency_architect",
+            Self::AsideAdvisor => "aside_advisor",
             Self::HumanTrier => "human_trier",
             Self::InboxSteward => "inbox_steward",
             Self::ProjectManager => "project_manager",
@@ -109,6 +111,7 @@ impl HarnessFactoryId {
             "goal_director" => Some(Self::GoalDirector),
             "quota_strategist" => Some(Self::QuotaStrategist),
             "efficiency_architect" => Some(Self::EfficiencyArchitect),
+            "aside_advisor" => Some(Self::AsideAdvisor),
             "human_trier" => Some(Self::HumanTrier),
             "inbox_steward" => Some(Self::InboxSteward),
             "project_manager" => Some(Self::ProjectManager),
@@ -126,6 +129,7 @@ impl HarnessFactoryId {
             Self::GoalDirector => "Goal Director AI",
             Self::QuotaStrategist => "Quota Strategist AI",
             Self::EfficiencyArchitect => "Efficiency Architect AI (Perf & Self-Improve)",
+            Self::AsideAdvisor => "Chat Aside Advisor AI (Omniscient Read-Only)",
             Self::HumanTrier => "Human Trier AI (QA Tester)",
             Self::InboxSteward => "Inbox Steward AI (Attention Curator)",
             Self::ProjectManager => "Project Manager AI",
@@ -143,6 +147,7 @@ impl HarnessFactoryId {
             Self::GoalDirector => GoalDirectorTool::CATALOG,
             Self::QuotaStrategist => QuotaStrategistTool::CATALOG,
             Self::EfficiencyArchitect => EfficiencyArchitectTool::CATALOG,
+            Self::AsideAdvisor => AsideAdvisorTool::CATALOG,
             Self::HumanTrier => HumanTrierTool::CATALOG,
             Self::InboxSteward => InboxStewardTool::CATALOG,
             Self::ProjectManager => ProjectManagerTool::CATALOG,
@@ -160,6 +165,7 @@ impl HarnessFactoryId {
             Self::GoalDirector => "GoalDirectorTool",
             Self::QuotaStrategist => "QuotaStrategistTool",
             Self::EfficiencyArchitect => "EfficiencyArchitectTool",
+            Self::AsideAdvisor => "AsideAdvisorTool",
             Self::HumanTrier => "HumanTrierTool",
             Self::InboxSteward => "InboxStewardTool",
             Self::ProjectManager => "ProjectManagerTool",
@@ -1552,6 +1558,105 @@ pub enum EfficiencyArchitectTool {
         desc = "Privileged (`forge_custom_entities`): create a new reusable custom Agent Hall entity with scoped instructions, tools, model, and backing project (cannot self-grant privileged mutation flags)."
     )]
     CreateCustomEntity,
+}
+
+/// Canonical capability catalog for the dedicated **Chat Aside Advisor AI** (`aside_advisor`),
+/// a strictly read-only omniscient side-discussion advisor embedded in Desktop, Mobile, and Studio
+/// chat with full visibility into live cluster state, quotas, inbox/conflicts, prompts, and
+/// codebase/git inspection across `anvil-agents` and every tracked project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, AnvilToolCatalog)]
+pub enum AsideAdvisorTool {
+    // Row 0 — Live Cluster, Quotas, Inbox & Project State (4 cols)
+    #[tool(
+        name = "inspect_cluster_state",
+        label = "clstr",
+        group = Inspect,
+        target = ClusterMesh,
+        row = 0,
+        col = 0,
+        mutates_stack = false,
+        desc = "Inspect all tracked projects (builder harness/model, strict_model_lock, coding_min_tier, temporary overrides, active/queued work), cluster nodes, building models, and recent execution spans."
+    )]
+    InspectClusterState,
+    #[tool(
+        name = "inspect_quotas_and_goals",
+        label = "quota",
+        group = Inspect,
+        target = RuntimeConfig,
+        row = 0,
+        col = 1,
+        mutates_stack = false,
+        desc = "Inspect live subscription quotas, weekly pace insights, burn velocity, Model Expertise KB proofs & recent changes, Global Goals, and quota dispatches."
+    )]
+    InspectQuotasAndGoals,
+    #[tool(
+        name = "inspect_inbox_and_questions",
+        label = "inbox",
+        group = Inspect,
+        target = ExecutionInbox,
+        row = 0,
+        col = 2,
+        mutates_stack = false,
+        desc = "Inspect Execution Inbox entries, open Question Prompts (full options/summary/harness), pending replies, Workspace Sync Conflicts (conflicting files), and recent inter-agent messages."
+    )]
+    InspectInboxAndQuestions,
+    #[tool(
+        name = "inspect_project_context",
+        label = "proj",
+        group = Context,
+        target = TodoStack,
+        row = 0,
+        col = 3,
+        mutates_stack = false,
+        desc = "Inspect one tracked project's full work stack, leases, KB docs (list or read a specific doc), Agent Hall profiles, and pre-execution context composition."
+    )]
+    InspectProjectContext,
+
+    // Row 1 — Read-Only Codebase, File, Git & System Prompt Inspection (4 cols)
+    #[tool(
+        name = "search_codebase",
+        label = "rgrep",
+        group = Inspect,
+        target = BuilderWorkspace,
+        row = 1,
+        col = 0,
+        mutates_stack = false,
+        desc = "Fast read-only ripgrep/text search across `anvil-agents` or any tracked project's local workspace (returns matching file paths, line numbers, and snippets)."
+    )]
+    SearchCodebase,
+    #[tool(
+        name = "read_code_file",
+        label = "readf",
+        group = Inspect,
+        target = BuilderWorkspace,
+        row = 1,
+        col = 1,
+        mutates_stack = false,
+        desc = "Read exact line ranges (up to 250 lines) from any file inside `anvil-agents` or a tracked project's workspace (path-jailed strictly inside the workspace root)."
+    )]
+    ReadCodeFile,
+    #[tool(
+        name = "inspect_git_state",
+        label = "gitst",
+        group = Inspect,
+        target = BuilderWorkspace,
+        row = 1,
+        col = 2,
+        mutates_stack = false,
+        desc = "Strictly read-only git inspection (`status`, `log`, `diff_stat`, `diff_file`, `branches`, `worktrees`) on `anvil-agents` or any tracked project's workspace."
+    )]
+    InspectGitState,
+    #[tool(
+        name = "inspect_system_prompts",
+        label = "pmpts",
+        group = Context,
+        target = RuntimeConfig,
+        row = 1,
+        col = 3,
+        mutates_stack = false,
+        desc = "Read the live canonical or overridden system prompt text for any Anvil agent/building so you can explain exact agent instructions verbatim."
+    )]
+    InspectSystemPrompts,
 }
 
 #[cfg(test)]

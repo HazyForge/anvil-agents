@@ -278,3 +278,42 @@ pub struct MobileChatSnapshot {
 pub trait MobileChatObserver: Send + Sync {
     fn on_state_changed(&self, snapshot: MobileChatSnapshot);
 }
+
+/// Anchor linking a mobile in-chat Aside conversation to a specific message, question card,
+/// inbox entry, conflict, or general chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileChatAsideAnchor {
+    pub kind: String,
+    pub message_id: Option<String>,
+    pub prompt_id: Option<String>,
+    pub entry_id: Option<String>,
+    pub project_id: Option<String>,
+    pub title: Option<String>,
+    pub excerpt: Option<String>,
+}
+
+/// One user or advisor turn inside a persisted mobile Chat Aside thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileChatAsideTurn {
+    pub turn_id: String,
+    pub role: String,
+    pub content: String,
+    pub inspected_sources: Vec<String>,
+    pub model: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub created_at_ms: i64,
+}
+
+/// Persisted cross-device in-chat Aside thread returned to SwiftUI/Kotlin clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileChatAsideThread {
+    pub thread_id: String,
+    pub destination: String,
+    pub anchor: MobileChatAsideAnchor,
+    pub turns: Vec<MobileChatAsideTurn>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}

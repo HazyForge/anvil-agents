@@ -4,6 +4,8 @@ import type {
   BrowserHandoffFrameDto,
   BrowserHandoffInput,
   ChatArchiveSearchHitDto,
+  ChatAsideAnchorDto,
+  ChatAsideThreadDto,
   ChatStackSummaryDto,
   ConnectionKind,
   ConnectionProbeResult,
@@ -246,6 +248,28 @@ export const desktopApi = {
 
   routeInterAgentMessage: (request: InterAgentRouteRequestDto) =>
     invoke<InterAgentMessageDto>("route_inter_agent_message", { request }),
+
+  sendChatAside: (opts: {
+    destination?: string | null;
+    threadId?: string | null;
+    anchor?: ChatAsideAnchorDto | null;
+    message: string;
+  }) =>
+    invoke<ChatAsideThreadDto>("send_chat_aside", {
+      destination: opts.destination ?? null,
+      threadId: opts.threadId ?? null,
+      anchor: opts.anchor ?? null,
+      message: opts.message,
+    }),
+
+  listChatAsides: (destination?: string | null, limit = 40) =>
+    invoke<ChatAsideThreadDto[]>("list_chat_asides", {
+      destination: destination ?? null,
+      limit,
+    }),
+
+  clearChatAside: (threadId: string) =>
+    invoke<boolean>("clear_chat_aside", { threadId }),
 
   discoverMeshPeers: () => invoke<DiscoveredMeshPeer[]>("discover_mesh_peers"),
 

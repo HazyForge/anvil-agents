@@ -16,10 +16,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use anvil_categorizer::{
-    GoalDirectorRequest, QuotaStrategistRequest, SLOT_CATEGORIZER, SLOT_EFFICIENCY_ARCHITECT,
-    SLOT_GOAL_DIRECTOR, SLOT_HUMAN_TRIER, SLOT_INBOX_STEWARD, SLOT_LANE_Q, SLOT_LANE_UNSURE,
-    SLOT_OUTBOUND_COMPOSER, SLOT_QUOTA_STRATEGIST, SLOT_SYSTEM_OPS, SystemOpsRequest,
-    project_manager_slot,
+    GoalDirectorRequest, QuotaStrategistRequest, SLOT_ASIDE_ADVISOR, SLOT_CATEGORIZER,
+    SLOT_EFFICIENCY_ARCHITECT, SLOT_GOAL_DIRECTOR, SLOT_HUMAN_TRIER, SLOT_INBOX_STEWARD,
+    SLOT_LANE_Q, SLOT_LANE_UNSURE, SLOT_OUTBOUND_COMPOSER, SLOT_QUOTA_STRATEGIST, SLOT_SYSTEM_OPS,
+    SystemOpsRequest, project_manager_slot,
 };
 use anvil_projects::{
     AgentKind, AgentOrigin, AgentProfile, HarnessKind, ProjectId, ProjectSignalPacket,
@@ -137,6 +137,28 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
                 "entity_forge",
             ],
             prompt_ids: &["efficiency_architect"],
+        },
+        BuiltinSpec {
+            entity_id: "aside_advisor",
+            display_name: "Chat Aside Advisor",
+            category: "control_plane",
+            role_id: "aside_advisor",
+            building_id: "aside_advisor",
+            backing_project_id: Some("anvil-agents"),
+            icon_glyph: "ASD",
+            accent_color: "#a78bfa",
+            description: "Omniscient read-only side-discussion advisor embedded in Desktop, Mobile, and Studio chat with live state + codebase/git inspection and zero side effects.",
+            model_slot: SLOT_ASIDE_ADVISOR,
+            factory: Some(HarnessFactoryId::AsideAdvisor),
+            capabilities: &[
+                "aside_discussion",
+                "read_only_code_inspection",
+                "live_state_explainer",
+                "quota_analysis",
+                "conflict_diagnosis",
+                "git_inspection",
+            ],
+            prompt_ids: &["aside_advisor"],
         },
         BuiltinSpec {
             entity_id: "system_ops",

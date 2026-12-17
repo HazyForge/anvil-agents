@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use anvil_protocol::{
-    BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
+    BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatAsideAnchorDto,
+    ChatAsideThreadDto, ChatStackSummaryDto,
     ContextCompositionReportDto, DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto,
     GoalDispatchDto, InterAgentMessageDto, InterAgentRouteRequestDto, InterventionActionDto,
     PeerFsDiffResponse, PeerFsTreeResponse,
@@ -467,6 +468,36 @@ pub async fn route_inter_agent_message(
     request: InterAgentRouteRequestDto,
 ) -> Result<InterAgentMessageDto, String> {
     engine.route_inter_agent_message(request).await
+}
+
+#[tauri::command]
+pub async fn send_chat_aside(
+    engine: State<'_, Arc<DesktopEngine>>,
+    destination: Option<String>,
+    thread_id: Option<String>,
+    anchor: Option<ChatAsideAnchorDto>,
+    message: String,
+) -> Result<ChatAsideThreadDto, String> {
+    engine
+        .send_chat_aside(destination, thread_id, anchor, message)
+        .await
+}
+
+#[tauri::command]
+pub async fn list_chat_asides(
+    engine: State<'_, Arc<DesktopEngine>>,
+    destination: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<ChatAsideThreadDto>, String> {
+    engine.list_chat_asides(destination, limit).await
+}
+
+#[tauri::command]
+pub async fn clear_chat_aside(
+    engine: State<'_, Arc<DesktopEngine>>,
+    thread_id: String,
+) -> Result<bool, String> {
+    engine.clear_chat_aside(thread_id).await
 }
 
 #[tauri::command]

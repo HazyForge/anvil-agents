@@ -11,6 +11,7 @@ pub mod artifacts;
 pub mod autonomy;
 pub mod browser;
 pub mod capabilities;
+pub mod chat_aside;
 pub mod efficiency_architect;
 pub mod error;
 pub mod event_log;
@@ -55,6 +56,9 @@ pub use capabilities::{
     detect_local_browseros_neo, detect_local_cua_driver_binary, detect_local_xvfb_binary,
     detect_physical_host_fingerprint, normalize_capability_tag, probe_local_platform,
     probe_local_toolchains,
+};
+pub use chat_aside::{
+    HarnessChatAsideAgent, clear_chat_aside_thread, list_chat_aside_threads, send_chat_aside_turn,
 };
 pub use efficiency_architect::{
     EfficiencyArchitectOutput, EfficiencyArchitectRequest, HarnessEfficiencyArchitectAgent,

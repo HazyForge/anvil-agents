@@ -10,8 +10,8 @@ use crate::browser::{
     BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
 };
 use crate::chat::{
-    ChatArchiveSearchHitDto, ChatStackSummaryDto, ChatTimelinePage, PendingReplyItem,
-    QuestionAnswerDto, QuestionPromptDto, ReplyContextDto,
+    ChatArchiveSearchHitDto, ChatAsideAnchorDto, ChatStackSummaryDto, ChatTimelinePage,
+    PendingReplyItem, QuestionAnswerDto, QuestionPromptDto, ReplyContextDto,
 };
 use crate::cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 use crate::entities::{
@@ -1172,6 +1172,28 @@ pub enum ClientRequest {
     UpdateEntityPrivileges {
         entity_id: String,
         privileges: Vec<AgentPrivilege>,
+    },
+    /// Send a turn inside an in-chat Aside discussion with the omniscient read-only `aside_advisor`
+    /// (never fires Categorizer, mutates stacks, or closes open Question Cards).
+    SendChatAside {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<ChatAsideAnchorDto>,
+        message: String,
+    },
+    /// List persisted in-chat Aside threads (optionally filtered to one `destination`).
+    ListChatAsides {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default = "default_chat_list_limit")]
+        limit: usize,
+    },
+    /// Delete / reset one persisted in-chat Aside thread.
+    ClearChatAside {
+        thread_id: String,
     },
 }
 

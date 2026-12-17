@@ -32,6 +32,22 @@ final class ChatStore {
     var isLoadingHistory: Bool = false
     var lastError: String? = nil
 
+    // In-chat Aside Advisor (omniscient read-only side thread persisted in daemon.db)
+    var asideThreads: [MobileChatAsideThread] = []
+    var activeAsideThreadId: String? = nil
+    var asideAnchor: MobileChatAsideAnchor = MobileChatAsideAnchor(
+        kind: "chat",
+        messageId: nil,
+        promptId: nil,
+        entryId: nil,
+        projectId: nil,
+        title: nil,
+        excerpt: nil
+    )
+    var asideBusy: Bool = false
+    var asideError: String? = nil
+    var showAsideSheet: Bool = false
+
     @ObservationIgnored private let core: AnvilMobileClient
     @ObservationIgnored private var observerBridge: ObserverBridge?
     @ObservationIgnored private var stateEpoch: UInt64 = 0
@@ -383,6 +399,155 @@ final class ChatStore {
         core.dismissQuestion(promptId: promptID, reason: reason)
     }
 
+    var activeAsideThread: MobileChatAsideThread? {
+        guard let activeAsideThreadId else { return nil }
+        return asideThreads.first { $0.threadId == activeAsideThreadId }
+    }
+
+    func refreshAsideThreads() {
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            if let threads = try? coreRef.listChatAsides(limit: 40) {
+                await MainActor.run {
+                    self.asideThreads = threads
+                    if let activeId = self.activeAsideThreadId,
+                       !threads.contains(where: { $0.threadId == activeId }) {
+                        self.activeAsideThreadId = threads.first?.threadId
+                    }
+                }
+            }
+        }
+    }
+
+    func openAside(anchor: MobileChatAsideAnchor? = nil) {
+        let nextAnchor = anchor ?? MobileChatAsideAnchor(
+            kind: "chat",
+            messageId: nil,
+            promptId: nil,
+            entryId: nil,
+            projectId: nil,
+            title: nil,
+            excerpt: nil
+        )
+        asideAnchor = nextAnchor
+        asideError = nil
+
+        if let matched = asideThreads.first(where: { thread in
+            if let pid = nextAnchor.promptId, !pid.isEmpty, thread.anchor.promptId == pid {
+                return true
+            }
+            if let eid = nextAnchor.entryId, !eid.isEmpty, thread.anchor.entryId == eid {
+                return true
+            }
+            if let mid = nextAnchor.messageId, !mid.isEmpty, thread.anchor.messageId == mid {
+                return true
+            }
+            return false
+        }) {
+            activeAsideThreadId = matched.threadId
+        } else if nextAnchor.kind != "chat" {
+            activeAsideThreadId = nil
+        } else if activeAsideThreadId == nil, let first = asideThreads.first {
+            activeAsideThreadId = first.threadId
+        }
+
+        showAsideSheet = true
+        if asideThreads.isEmpty {
+            refreshAsideThreads()
+        }
+    }
+
+    func startNewAsideThread() {
+        activeAsideThreadId = nil
+        asideAnchor = MobileChatAsideAnchor(
+            kind: "chat",
+            messageId: nil,
+            promptId: nil,
+            entryId: nil,
+            projectId: nil,
+            title: nil,
+            excerpt: nil
+        )
+        asideError = nil
+    }
+
+    func selectAsideThread(_ threadId: String?) {
+        activeAsideThreadId = threadId
+        asideError = nil
+        if let threadId, let matched = asideThreads.first(where: { $0.threadId == threadId }) {
+            asideAnchor = matched.anchor
+        }
+    }
+
+    func sendAsideMessage(_ rawText: String) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !asideBusy else { return }
+        asideBusy = true
+        asideError = nil
+        let coreRef = self.core
+        let threadId = self.activeAsideThreadId
+        let anchor = self.asideAnchor
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                let updated = try coreRef.sendChatAside(
+                    threadId: threadId,
+                    anchor: anchor,
+                    message: trimmed
+                )
+                await MainActor.run {
+                    var next = self.asideThreads.filter { $0.threadId != updated.threadId }
+                    next.insert(updated, at: 0)
+                    self.asideThreads = next
+                    self.activeAsideThreadId = updated.threadId
+                    self.asideAnchor = updated.anchor
+                    self.asideBusy = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.asideBusy = false
+                    self.asideError = Self.describe(error)
+                }
+            }
+        }
+    }
+
+    func clearActiveAsideThread() {
+        guard let threadId = activeAsideThreadId, !asideBusy else { return }
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            _ = try? coreRef.clearChatAside(threadId: threadId)
+            await MainActor.run {
+                self.asideThreads.removeAll { $0.threadId == threadId }
+                self.activeAsideThreadId = self.asideThreads.first?.threadId
+                if let next = self.activeAsideThread {
+                    self.asideAnchor = next.anchor
+                } else {
+                    self.asideAnchor = MobileChatAsideAnchor(
+                        kind: "chat",
+                        messageId: nil,
+                        promptId: nil,
+                        entryId: nil,
+                        projectId: nil,
+                        title: nil,
+                        excerpt: nil
+                    )
+                }
+            }
+        }
+    }
+
+    func useAsideReplyInMainChat(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            setDraft(trimmed)
+        } else {
+            setDraft(draftText + "\n\n" + trimmed)
+        }
+        showAsideSheet = false
+    }
+
     func loadOlderMessages() {
         core.loadOlderMessages()
     }
@@ -406,6 +571,10 @@ final class ChatStore {
         draftText = ""
         savedEndpoints = []
         endpointError = nil
+        asideThreads = []
+        activeAsideThreadId = nil
+        asideError = nil
+        showAsideSheet = false
         isPaired = false
         pairingError = nil
     }
@@ -418,8 +587,12 @@ final class ChatStore {
         hasAppliedSnapshot = true
         stateEpoch = snapshot.stateEpoch
 
+        let becameConnected = connectionPhase != .connected && snapshot.connectionPhase == .connected
         if connectionPhase != snapshot.connectionPhase {
             connectionPhase = snapshot.connectionPhase
+        }
+        if becameConnected {
+            refreshAsideThreads()
         }
         if activeProfileId != snapshot.activeProfileId {
             activeProfileId = snapshot.activeProfileId

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from "react";
 import { desktopApi } from "./ipc";
 import type {
   BrowserHandoffSessionDto,
+  ChatAsideAnchorDto,
+  ChatAsideThreadDto,
   DesktopSnapshot,
   PendingReplyItem,
   ReplyContextDto,
@@ -76,6 +78,13 @@ export const App: React.FC = () => {
   const [activeHandoff, setActiveHandoff] = useState<BrowserHandoffSessionDto | null>(null);
   const [diffProject, setDiffProject] = useState<{ id: string; name: string } | null>(null);
   const [replyTarget, setReplyTarget] = useState<ReplyContextDto | null>(null);
+  const [asideOpen, setAsideOpen] = useState(false);
+  const [asideAnchor, setAsideAnchor] = useState<ChatAsideAnchorDto | null>(null);
+  const [asideThreads, setAsideThreads] = useState<ChatAsideThreadDto[]>([]);
+  const [activeAsideThreadId, setActiveAsideThreadId] = useState<string | null>(null);
+  const [asideDraftSeed, setAsideDraftSeed] = useState<{ text: string; nonce: number } | null>(
+    null
+  );
   const [jumpToMessageReq, setJumpToMessageReq] = useState<{
     messageId: string;
     nonce: number;
@@ -104,6 +113,48 @@ export const App: React.FC = () => {
     },
     []
   );
+
+  const handleOpenAside = useCallback(
+    (anchor?: ChatAsideAnchorDto | null) => {
+      const nextAnchor: ChatAsideAnchorDto = anchor ?? { kind: "chat" };
+      setAsideAnchor(nextAnchor);
+      const matched = asideThreads.find((t) => {
+        if (nextAnchor.prompt_id && t.anchor?.prompt_id === nextAnchor.prompt_id) return true;
+        if (nextAnchor.entry_id && t.anchor?.entry_id === nextAnchor.entry_id) return true;
+        if (nextAnchor.message_id && t.anchor?.message_id === nextAnchor.message_id) return true;
+        return false;
+      });
+      if (matched) {
+        setActiveAsideThreadId(matched.thread_id);
+      } else if (nextAnchor.kind !== "chat") {
+        setActiveAsideThreadId(null);
+      } else if (!activeAsideThreadId && asideThreads.length > 0) {
+        setActiveAsideThreadId(asideThreads[0].thread_id);
+      }
+      setInboxModalOpen(false);
+      setAsideOpen(true);
+    },
+    [activeAsideThreadId, asideThreads]
+  );
+
+  useEffect(() => {
+    if (snapshot.connection_phase !== "connected") return;
+    let cancelled = false;
+    void desktopApi
+      .listChatAsides(snapshot.active_destination, 40)
+      .then((list) => {
+        if (!cancelled) {
+          setAsideThreads(list);
+          setActiveAsideThreadId((cur) =>
+            cur && list.some((t) => t.thread_id === cur) ? cur : list[0]?.thread_id ?? null
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [snapshot.active_destination, snapshot.connection_phase]);
 
   useEffect(() => {
     let unlistenSnap: (() => void) | undefined;
@@ -175,6 +226,9 @@ export const App: React.FC = () => {
       } else if (key === "n") {
         e.preventDefault();
         void handleNewChat();
+      } else if (key === "/") {
+        e.preventDefault();
+        setAsideOpen((v) => !v);
       } else if (key === ".") {
         e.preventDefault();
         setDrawerOpen((v) => !v);
@@ -305,8 +359,24 @@ export const App: React.FC = () => {
         sidebarCollapsed={sidebarCollapsed}
         drawerOpen={drawerOpen}
         replyTarget={replyTarget}
+        asideOpen={asideOpen}
+        asideAnchor={asideAnchor}
+        asideThreads={asideThreads}
+        activeAsideThreadId={activeAsideThreadId}
+        asideDraftSeed={asideDraftSeed}
         jumpToMessageReq={jumpToMessageReq}
         onSetReplyTarget={setReplyTarget}
+        onToggleAside={() => setAsideOpen((v) => !v)}
+        onOpenAside={handleOpenAside}
+        onSelectAsideThread={setActiveAsideThreadId}
+        onUpdateAsideAnchor={setAsideAnchor}
+        onAsideThreadsChanged={(next, activeId) => {
+          setAsideThreads(next);
+          if (activeId !== undefined) setActiveAsideThreadId(activeId);
+        }}
+        onDraftFromAside={(text) =>
+          setAsideDraftSeed({ text, nonce: Date.now() })
+        }
         onExpandSidebar={() => setSidebarCollapsed(false)}
         onToggleDrawer={handleToggleDrawer}
         onSendMessage={async (content, replyCtx) => {
@@ -398,6 +468,7 @@ export const App: React.FC = () => {
         }}
         onInspectDiff={(id, name) => setDiffProject({ id, name })}
         onOpenIsoStudio={(opts) => void handleOpenIsoStudio(opts)}
+        onOpenAside={handleOpenAside}
       />
 
       <ConnectionsModal
@@ -546,6 +617,7 @@ export const App: React.FC = () => {
                 }}
                 onInspectDiff={(id, name) => setDiffProject({ id, name })}
                 onOpenIsoStudio={(opts) => void handleOpenIsoStudio(opts)}
+                onOpenAside={handleOpenAside}
               />
             </div>
           </div>
