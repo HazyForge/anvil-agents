@@ -457,7 +457,7 @@ Environment=ANVIL_VIZ_PORT=4177
 Environment=ANVIL_VIZ_RECORDINGS_DIR=$VIZ_RECORDINGS_DIR
 Environment=ANVIL_VIZ_ARCHIVES_DIR=$VIZ_ARCHIVES_DIR
 Environment=ANVIL_VIZ_STATIC_DIR=$PROD_UI_DIR
-ExecStartPre=/bin/sh -c 'for i in \$(seq 1 40); do [ -S %t/anvil-agentd/daemon.sock ] && exit 0; sleep 0.2; done; exit 1'
+ExecStartPre=/bin/sh -c 'for i in \$(seq 1 200); do [ -S %t/anvil-agentd/daemon.sock ] && exit 0; sleep 0.2; done; exit 1'
 ExecStart=$BIN_DIR/anvil-viz-server
 Restart=always
 RestartSec=2
