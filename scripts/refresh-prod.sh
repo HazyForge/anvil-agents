@@ -169,12 +169,12 @@ restart_prod_services() {
 verify_prod_health() {
   local health_json=""
   local ready=0
-  for _ in $(seq 1 80); do
+  for _ in $(seq 1 160); do
     if systemctl --user is-active --quiet anvil-agentd.service \
        && systemctl --user is-active --quiet anvil-viz-server.service; then
       health_json="$(curl -fsS --max-time 2 http://127.0.0.1:4180/v1/health 2>/dev/null || true)"
       if [[ -n "$health_json" ]] \
-         && curl -fsS --max-time 2 http://127.0.0.1:4177/api/state >/dev/null 2>&1; then
+         && curl -fsS --max-time 5 http://127.0.0.1:4177/api/state >/dev/null 2>&1; then
         if python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
@@ -198,7 +198,7 @@ sys.exit(0 if d.get("ok") is True and role in ("leader", "follower") else 1)
   systemctl --user is-active --quiet anvil-agentd.service \
     && systemctl --user is-active --quiet anvil-viz-server.service \
     && curl -fsS --max-time 2 http://127.0.0.1:4180/v1/health >/dev/null 2>&1 \
-    && curl -fsS --max-time 2 http://127.0.0.1:4177/api/state >/dev/null 2>&1
+    && curl -fsS --max-time 5 http://127.0.0.1:4177/api/state >/dev/null 2>&1
 }
 
 restore_prev_artifacts() {
