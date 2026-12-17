@@ -26,6 +26,7 @@ pub mod notifications;
 pub mod ops_code;
 pub mod profiles;
 pub mod prompt_overrides;
+pub mod push;
 pub mod quota_strategist;
 pub mod readiness;
 pub mod runtime;
@@ -99,6 +100,10 @@ pub use profiles::{
     build_seeded_fixtures_snapshot, summarize_snapshot,
 };
 pub use prompt_overrides::{PromptOverrideManager, default_privileges_for_builtin_entity};
+pub use push::{
+    InboxPushCoordinator, build_inbox_apns_payload, effective_entry_fingerprint,
+    parse_apns_p8_pem, sign_apns_jwt, spawn_inbox_push_loop,
+};
 pub use readiness::{
     LockedCrate, VerifiedCacheSyncSummary, WorkspaceReadinessReport, check_cargo_index_yanked,
     inspect_workspace_readiness, parse_cargo_lock_packages, prepare_verified_cargo_crate_cache,

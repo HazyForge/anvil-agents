@@ -25,7 +25,10 @@ pub use types::MobileChatObserver;
 pub use types::{
     MobileChatActivity, MobileChatAsideAnchor, MobileChatAsideThread, MobileChatAsideTurn,
     MobileChatMessage, MobileChatSnapshot, MobileClientError, MobileClusterSummary,
-    MobileConnectionPhase, MobileCredentials, MobileDeliveryState, MobilePendingReply,
-    MobileQuestionAnswer, MobileQuestionOption, MobileQuestionPrompt, MobileQueueReceipt,
-    MobileReceiptItem, MobileSenderKind, MobileStructuredQuestion, MobileWorkerHost,
+    MobileConnectionPhase, MobileCredentials, MobileDeliveryState, MobileDiscussReply,
+    MobileExecutionInbox, MobileInboxAction, MobileInboxBundleMember, MobileInboxCuratedEntry,
+    MobileInboxEntry, MobileInboxStewardStatus, MobilePendingReply, MobilePushPreferences,
+    MobilePushStatus, MobileQuestionAnswer, MobileQuestionOption, MobileQuestionPrompt,
+    MobileQueueReceipt, MobileReceiptItem, MobileSenderKind, MobileStructuredQuestion,
+    MobileWorkerHost,
 };

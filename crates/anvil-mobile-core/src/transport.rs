@@ -6,8 +6,9 @@
 use std::time::Duration;
 
 use anvil_protocol::{
-    ChatTimelinePage, ClaimedDeviceTokenDto, ClientIdentity, ClientRequest, ClientRequestFrame,
-    ClientSurface, ClusterStatus, DaemonHealthDto, DaemonWireFrame, EventCursor, PROTOCOL_VERSION,
+    ApnsStatusDto, ChatTimelinePage, ClaimedDeviceTokenDto, ClientIdentity, ClientRequest,
+    ClientRequestFrame, ClientResponsePayload, ClientSurface, ClusterStatus, DaemonHealthDto,
+    DaemonWireFrame, DevicePushRegistrationDto, EventCursor, ExecutionInboxDto, PROTOCOL_VERSION,
     PendingReplyItem, SubscriptionTopic, WireErrorCode,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -203,6 +204,54 @@ pub async fn fetch_pending(
     Ok(parsed.items)
 }
 
+pub async fn fetch_execution_inbox(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+) -> Result<ExecutionInboxDto, MobileClientError> {
+    match rpc_call(http, base_url, token, ClientRequest::GetExecutionInbox, None).await? {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::ExecutionInbox(inbox)),
+            ..
+        } => Ok(inbox),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => Err(MobileClientError::Protocol {
+            message: err.message,
+        }),
+        other => Err(MobileClientError::Protocol {
+            message: format!("unexpected GetExecutionInbox reply: {other:?}"),
+        }),
+    }
+}
+
+pub async fn fetch_push_status(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+) -> Result<(ApnsStatusDto, Option<DevicePushRegistrationDto>), MobileClientError> {
+    match rpc_call(http, base_url, token, ClientRequest::GetPushStatus, None).await? {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload:
+                Some(ClientResponsePayload::PushStatus {
+                    apns,
+                    current_device,
+                }),
+            ..
+        } => Ok((apns, current_device)),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => Err(MobileClientError::Protocol {
+            message: err.message,
+        }),
+        other => Err(MobileClientError::Protocol {
+            message: format!("unexpected GetPushStatus reply: {other:?}"),
+        }),
+    }
+}
+
 pub async fn rpc_call(
     http: &reqwest::Client,
     base_url: &str,
@@ -331,7 +380,11 @@ pub async fn connect_ws_chat_stream(
         request_id: "sub-1".to_string(),
         idempotency_key: None,
         request: ClientRequest::Subscribe {
-            topics: vec![SubscriptionTopic::Chat, SubscriptionTopic::Cluster],
+            topics: vec![
+                SubscriptionTopic::Chat,
+                SubscriptionTopic::Projects,
+                SubscriptionTopic::Cluster,
+            ],
             since: Some(since),
             destination: Some(destination.to_string()),
         },

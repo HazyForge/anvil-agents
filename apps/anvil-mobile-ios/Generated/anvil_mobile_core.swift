@@ -647,6 +647,11 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
     func connect(baseUrl: String, bearerToken: String, deviceLabel: String?) throws 
     
     /**
+     * Trigger an immediate Inbox Steward curation pass and refresh the mobile inbox snapshot.
+     */
+    func curateInbox(force: Bool) throws  -> String
+    
+    /**
      * Read the latest immutable UI snapshot synchronously.
      */
     func currentSnapshot()  -> MobileChatSnapshot
@@ -657,9 +662,21 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
     func disconnect() 
     
     /**
+     * Direct Discuss: send an interactive question directly to the owning agent (e.g.
+     * `quota_strategist`, `project_manager:<pid>`, `system_ops`, `goal_director`) via
+     * `RouteInterAgentMessage` without closing or resolving the open Question / Inbox card.
+     */
+    func discussInboxItem(entryId: String, targetEntityId: String, targetLabel: String, promptId: String?, projectId: String?, cardTitle: String, cardContext: String, transcript: String, message: String) throws  -> MobileDiscussReply
+    
+    /**
      * Dismiss / cancel an interactive question prompt without answering.
      */
     func dismissQuestion(promptId: String, reason: String?) 
+    
+    /**
+     * Execute any canonical Execution Inbox action from mobile Reels and immediately refresh the inbox.
+     */
+    func executeInboxAction(entryId: String, actionKind: String, payloadJson: String, note: String?) throws  -> String
     
     /**
      * List persisted in-chat Aside threads for the currently active mobile chat destination.
@@ -679,14 +696,35 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
     func pairWithCode(baseUrl: String, code: String, deviceLabel: String) throws  -> MobileCredentials
     
     /**
-     * Refresh health, cluster topology (leader/follower state), and unresolved pending replies.
+     * Refresh the curated Execution Inbox snapshot asynchronously.
+     */
+    func refreshInbox() 
+    
+    /**
+     * Refresh daemon APNs configuration status and current device registration asynchronously.
+     */
+    func refreshPushStatus() 
+    
+    /**
+     * Refresh health, cluster topology (leader/follower state), unresolved pending replies,
+     * Execution Inbox, and push registration status.
      */
     func refreshStatus() 
+    
+    /**
+     * Register or refresh the native iOS APNs push device token on the Leader daemon.
+     */
+    func registerPushToken(pushToken: String, environment: String, bundleId: String?, preferences: MobilePushPreferences?) throws  -> MobilePushStatus
     
     /**
      * Reply to a pending question/blocker choice and mark that pending item resolved.
      */
     func replyToPending(pendingMessageId: String, replyText: String) 
+    
+    /**
+     * Restore a Steward-curated inbox entry back into the active Reels feed.
+     */
+    func restoreInboxCuration(entryId: String) throws 
     
     /**
      * Retry a previously failed optimistic send OR a post-ingest message whose LLM processing failed
@@ -707,6 +745,11 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
     func sendMessage(content: String) 
     
     /**
+     * Request a test APNs push notification for this device from the Leader daemon.
+     */
+    func sendTestPush() throws  -> String
+    
+    /**
      * Persist the unsent draft text under the currently active profile (isolated across profile switches).
      */
     func setDraft(text: String) 
@@ -721,6 +764,16 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
      * new messages should target for workspace creation and builds.
      */
     func setTargetWorker(workerLabel: String?) 
+    
+    /**
+     * Unregister the current device's APNs push token on the Leader daemon.
+     */
+    func unregisterPushToken() throws 
+    
+    /**
+     * Update per-device push notification category/severity preferences on the Leader daemon.
+     */
+    func updatePushPreferences(preferences: MobilePushPreferences) throws  -> MobilePushStatus
     
 }
 /**
@@ -859,6 +912,19 @@ open func connect(baseUrl: String, bearerToken: String, deviceLabel: String?)thr
 }
     
     /**
+     * Trigger an immediate Inbox Steward curation pass and refresh the mobile inbox snapshot.
+     */
+open func curateInbox(force: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_curate_inbox(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(force),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Read the latest immutable UI snapshot synchronously.
      */
 open func currentSnapshot() -> MobileChatSnapshot  {
@@ -882,6 +948,29 @@ open func disconnect()  {try! rustCall() {
 }
     
     /**
+     * Direct Discuss: send an interactive question directly to the owning agent (e.g.
+     * `quota_strategist`, `project_manager:<pid>`, `system_ops`, `goal_director`) via
+     * `RouteInterAgentMessage` without closing or resolving the open Question / Inbox card.
+     */
+open func discussInboxItem(entryId: String, targetEntityId: String, targetLabel: String, promptId: String?, projectId: String?, cardTitle: String, cardContext: String, transcript: String, message: String)throws  -> MobileDiscussReply  {
+    return try  FfiConverterTypeMobileDiscussReply_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_discuss_inbox_item(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(entryId),
+        FfiConverterString.lower(targetEntityId),
+        FfiConverterString.lower(targetLabel),
+        FfiConverterOptionString.lower(promptId),
+        FfiConverterOptionString.lower(projectId),
+        FfiConverterString.lower(cardTitle),
+        FfiConverterString.lower(cardContext),
+        FfiConverterString.lower(transcript),
+        FfiConverterString.lower(message),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Dismiss / cancel an interactive question prompt without answering.
      */
 open func dismissQuestion(promptId: String, reason: String?)  {try! rustCall() {
@@ -892,6 +981,22 @@ open func dismissQuestion(promptId: String, reason: String?)  {try! rustCall() {
         FfiConverterOptionString.lower(reason),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Execute any canonical Execution Inbox action from mobile Reels and immediately refresh the inbox.
+     */
+open func executeInboxAction(entryId: String, actionKind: String, payloadJson: String, note: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_execute_inbox_action(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(entryId),
+        FfiConverterString.lower(actionKind),
+        FfiConverterString.lower(payloadJson),
+        FfiConverterOptionString.lower(note),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -936,7 +1041,30 @@ open func pairWithCode(baseUrl: String, code: String, deviceLabel: String)throws
 }
     
     /**
-     * Refresh health, cluster topology (leader/follower state), and unresolved pending replies.
+     * Refresh the curated Execution Inbox snapshot asynchronously.
+     */
+open func refreshInbox()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_refresh_inbox(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Refresh daemon APNs configuration status and current device registration asynchronously.
+     */
+open func refreshPushStatus()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_refresh_push_status(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Refresh health, cluster topology (leader/follower state), unresolved pending replies,
+     * Execution Inbox, and push registration status.
      */
 open func refreshStatus()  {try! rustCall() {
         uniffiCallStatus in
@@ -944,6 +1072,22 @@ open func refreshStatus()  {try! rustCall() {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Register or refresh the native iOS APNs push device token on the Leader daemon.
+     */
+open func registerPushToken(pushToken: String, environment: String, bundleId: String?, preferences: MobilePushPreferences?)throws  -> MobilePushStatus  {
+    return try  FfiConverterTypeMobilePushStatus_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_register_push_token(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pushToken),
+        FfiConverterString.lower(environment),
+        FfiConverterOptionString.lower(bundleId),
+        FfiConverterOptionTypeMobilePushPreferences.lower(preferences),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -955,6 +1099,18 @@ open func replyToPending(pendingMessageId: String, replyText: String)  {try! rus
             self.uniffiCloneHandle(),
         FfiConverterString.lower(pendingMessageId),
         FfiConverterString.lower(replyText),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Restore a Steward-curated inbox entry back into the active Reels feed.
+     */
+open func restoreInboxCuration(entryId: String)throws   {try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_restore_inbox_curation(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(entryId),uniffiCallStatus
     )
 }
 }
@@ -1002,6 +1158,18 @@ open func sendMessage(content: String)  {try! rustCall() {
 }
     
     /**
+     * Request a test APNs push notification for this device from the Leader daemon.
+     */
+open func sendTestPush()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_send_test_push(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Persist the unsent draft text under the currently active profile (isolated across profile switches).
      */
 open func setDraft(text: String)  {try! rustCall() {
@@ -1036,6 +1204,30 @@ open func setTargetWorker(workerLabel: String?)  {try! rustCall() {
         FfiConverterOptionString.lower(workerLabel),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Unregister the current device's APNs push token on the Leader daemon.
+     */
+open func unregisterPushToken()throws   {try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_unregister_push_token(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Update per-device push notification category/severity preferences on the Leader daemon.
+     */
+open func updatePushPreferences(preferences: MobilePushPreferences)throws  -> MobilePushStatus  {
+    return try  FfiConverterTypeMobilePushStatus_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_update_push_preferences(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeMobilePushPreferences_lower(preferences),uniffiCallStatus
+    )
+})
 }
     
 
@@ -1450,13 +1642,15 @@ public struct MobileChatSnapshot: Equatable, Hashable {
     public var syncProgress: MobileSyncProgress?
     public var messages: [MobileChatMessage]
     public var pendingReplies: [MobilePendingReply]
+    public var executionInbox: MobileExecutionInbox?
+    public var pushStatus: MobilePushStatus?
     public var hasMoreHistory: Bool
     public var isLoadingHistory: Bool
     public var lastError: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(connectionPhase: MobileConnectionPhase, serverUrl: String, destination: String, deviceLabel: String?, activeProfileId: String, activeProfileName: String, stateEpoch: UInt64, draftText: String, cluster: MobileClusterSummary?, availableWorkers: [MobileWorkerHost], selectedWorker: String?, activity: MobileChatActivity, syncProgress: MobileSyncProgress?, messages: [MobileChatMessage], pendingReplies: [MobilePendingReply], hasMoreHistory: Bool, isLoadingHistory: Bool, lastError: String?) {
+    public init(connectionPhase: MobileConnectionPhase, serverUrl: String, destination: String, deviceLabel: String?, activeProfileId: String, activeProfileName: String, stateEpoch: UInt64, draftText: String, cluster: MobileClusterSummary?, availableWorkers: [MobileWorkerHost], selectedWorker: String?, activity: MobileChatActivity, syncProgress: MobileSyncProgress?, messages: [MobileChatMessage], pendingReplies: [MobilePendingReply], executionInbox: MobileExecutionInbox?, pushStatus: MobilePushStatus?, hasMoreHistory: Bool, isLoadingHistory: Bool, lastError: String?) {
         self.connectionPhase = connectionPhase
         self.serverUrl = serverUrl
         self.destination = destination
@@ -1472,6 +1666,8 @@ public struct MobileChatSnapshot: Equatable, Hashable {
         self.syncProgress = syncProgress
         self.messages = messages
         self.pendingReplies = pendingReplies
+        self.executionInbox = executionInbox
+        self.pushStatus = pushStatus
         self.hasMoreHistory = hasMoreHistory
         self.isLoadingHistory = isLoadingHistory
         self.lastError = lastError
@@ -1508,6 +1704,8 @@ public struct FfiConverterTypeMobileChatSnapshot: FfiConverterRustBuffer {
                 syncProgress: FfiConverterOptionTypeMobileSyncProgress.read(from: &buf), 
                 messages: FfiConverterSequenceTypeMobileChatMessage.read(from: &buf), 
                 pendingReplies: FfiConverterSequenceTypeMobilePendingReply.read(from: &buf), 
+                executionInbox: FfiConverterOptionTypeMobileExecutionInbox.read(from: &buf), 
+                pushStatus: FfiConverterOptionTypeMobilePushStatus.read(from: &buf), 
                 hasMoreHistory: FfiConverterBool.read(from: &buf), 
                 isLoadingHistory: FfiConverterBool.read(from: &buf), 
                 lastError: FfiConverterOptionString.read(from: &buf)
@@ -1530,6 +1728,8 @@ public struct FfiConverterTypeMobileChatSnapshot: FfiConverterRustBuffer {
         FfiConverterOptionTypeMobileSyncProgress.write(value.syncProgress, into: &buf)
         FfiConverterSequenceTypeMobileChatMessage.write(value.messages, into: &buf)
         FfiConverterSequenceTypeMobilePendingReply.write(value.pendingReplies, into: &buf)
+        FfiConverterOptionTypeMobileExecutionInbox.write(value.executionInbox, into: &buf)
+        FfiConverterOptionTypeMobilePushStatus.write(value.pushStatus, into: &buf)
         FfiConverterBool.write(value.hasMoreHistory, into: &buf)
         FfiConverterBool.write(value.isLoadingHistory, into: &buf)
         FfiConverterOptionString.write(value.lastError, into: &buf)
@@ -1728,6 +1928,551 @@ public func FfiConverterTypeMobileCredentials_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
+ * Response from direct inter-agent Discuss on a Question Card / Inbox Reel.
+ */
+public struct MobileDiscussReply: Equatable, Hashable {
+    public var targetEntityId: String
+    public var targetLabel: String
+    public var responseText: String
+    public var status: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(targetEntityId: String, targetLabel: String, responseText: String, status: String) {
+        self.targetEntityId = targetEntityId
+        self.targetLabel = targetLabel
+        self.responseText = responseText
+        self.status = status
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileDiscussReply: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileDiscussReply: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileDiscussReply {
+        return
+            try MobileDiscussReply(
+                targetEntityId: FfiConverterString.read(from: &buf), 
+                targetLabel: FfiConverterString.read(from: &buf), 
+                responseText: FfiConverterString.read(from: &buf), 
+                status: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileDiscussReply, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.targetEntityId, into: &buf)
+        FfiConverterString.write(value.targetLabel, into: &buf)
+        FfiConverterString.write(value.responseText, into: &buf)
+        FfiConverterString.write(value.status, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileDiscussReply_lift(_ buf: RustBuffer) throws -> MobileDiscussReply {
+    return try FfiConverterTypeMobileDiscussReply.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileDiscussReply_lower(_ value: MobileDiscussReply) -> RustBuffer {
+    return FfiConverterTypeMobileDiscussReply.lower(value)
+}
+
+
+/**
+ * Curated Execution Inbox snapshot pushed to SwiftUI/Kotlin clients.
+ */
+public struct MobileExecutionInbox: Equatable, Hashable {
+    public var totalCount: UInt32
+    public var criticalCount: UInt32
+    public var entries: [MobileInboxEntry]
+    public var curatedEntries: [MobileInboxCuratedEntry]
+    public var stewardStatus: MobileInboxStewardStatus?
+    public var generatedAtEpochMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(totalCount: UInt32, criticalCount: UInt32, entries: [MobileInboxEntry], curatedEntries: [MobileInboxCuratedEntry], stewardStatus: MobileInboxStewardStatus?, generatedAtEpochMs: Int64) {
+        self.totalCount = totalCount
+        self.criticalCount = criticalCount
+        self.entries = entries
+        self.curatedEntries = curatedEntries
+        self.stewardStatus = stewardStatus
+        self.generatedAtEpochMs = generatedAtEpochMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileExecutionInbox: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileExecutionInbox: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileExecutionInbox {
+        return
+            try MobileExecutionInbox(
+                totalCount: FfiConverterUInt32.read(from: &buf), 
+                criticalCount: FfiConverterUInt32.read(from: &buf), 
+                entries: FfiConverterSequenceTypeMobileInboxEntry.read(from: &buf), 
+                curatedEntries: FfiConverterSequenceTypeMobileInboxCuratedEntry.read(from: &buf), 
+                stewardStatus: FfiConverterOptionTypeMobileInboxStewardStatus.read(from: &buf), 
+                generatedAtEpochMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileExecutionInbox, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.totalCount, into: &buf)
+        FfiConverterUInt32.write(value.criticalCount, into: &buf)
+        FfiConverterSequenceTypeMobileInboxEntry.write(value.entries, into: &buf)
+        FfiConverterSequenceTypeMobileInboxCuratedEntry.write(value.curatedEntries, into: &buf)
+        FfiConverterOptionTypeMobileInboxStewardStatus.write(value.stewardStatus, into: &buf)
+        FfiConverterInt64.write(value.generatedAtEpochMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileExecutionInbox_lift(_ buf: RustBuffer) throws -> MobileExecutionInbox {
+    return try FfiConverterTypeMobileExecutionInbox.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileExecutionInbox_lower(_ value: MobileExecutionInbox) -> RustBuffer {
+    return FfiConverterTypeMobileExecutionInbox.lower(value)
+}
+
+
+/**
+ * One executable action button on an Execution Inbox card (payload stays opaque JSON for Rust).
+ */
+public struct MobileInboxAction: Equatable, Hashable {
+    public var kind: String
+    public var label: String
+    /**
+     * `"primary"`, `"danger"`, or `"secondary"`.
+     */
+    public var style: String
+    public var payloadJson: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(kind: String, label: String, 
+        /**
+         * `"primary"`, `"danger"`, or `"secondary"`.
+         */style: String, payloadJson: String) {
+        self.kind = kind
+        self.label = label
+        self.style = style
+        self.payloadJson = payloadJson
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileInboxAction: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileInboxAction: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileInboxAction {
+        return
+            try MobileInboxAction(
+                kind: FfiConverterString.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                style: FfiConverterString.read(from: &buf), 
+                payloadJson: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileInboxAction, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.kind, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterString.write(value.style, into: &buf)
+        FfiConverterString.write(value.payloadJson, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileInboxAction_lift(_ buf: RustBuffer) throws -> MobileInboxAction {
+    return try FfiConverterTypeMobileInboxAction.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileInboxAction_lower(_ value: MobileInboxAction) -> RustBuffer {
+    return FfiConverterTypeMobileInboxAction.lower(value)
+}
+
+
+/**
+ * One member inside a Steward-bundled Execution Inbox card.
+ */
+public struct MobileInboxBundleMember: Equatable, Hashable {
+    public var id: String
+    public var title: String
+    public var summary: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, title: String, summary: String) {
+        self.id = id
+        self.title = title
+        self.summary = summary
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileInboxBundleMember: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileInboxBundleMember: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileInboxBundleMember {
+        return
+            try MobileInboxBundleMember(
+                id: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                summary: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileInboxBundleMember, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.summary, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileInboxBundleMember_lift(_ buf: RustBuffer) throws -> MobileInboxBundleMember {
+    return try FfiConverterTypeMobileInboxBundleMember.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileInboxBundleMember_lower(_ value: MobileInboxBundleMember) -> RustBuffer {
+    return FfiConverterTypeMobileInboxBundleMember.lower(value)
+}
+
+
+/**
+ * One Steward-curated (hidden/merged/snoozed) inbox record that the operator can restore in 1 tap.
+ */
+public struct MobileInboxCuratedEntry: Equatable, Hashable {
+    public var entryId: String
+    public var decisionKind: String
+    public var title: String
+    public var reason: String
+    public var lawId: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(entryId: String, decisionKind: String, title: String, reason: String, lawId: String?) {
+        self.entryId = entryId
+        self.decisionKind = decisionKind
+        self.title = title
+        self.reason = reason
+        self.lawId = lawId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileInboxCuratedEntry: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileInboxCuratedEntry: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileInboxCuratedEntry {
+        return
+            try MobileInboxCuratedEntry(
+                entryId: FfiConverterString.read(from: &buf), 
+                decisionKind: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                reason: FfiConverterString.read(from: &buf), 
+                lawId: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileInboxCuratedEntry, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.entryId, into: &buf)
+        FfiConverterString.write(value.decisionKind, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.reason, into: &buf)
+        FfiConverterOptionString.write(value.lawId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileInboxCuratedEntry_lift(_ buf: RustBuffer) throws -> MobileInboxCuratedEntry {
+    return try FfiConverterTypeMobileInboxCuratedEntry.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileInboxCuratedEntry_lower(_ value: MobileInboxCuratedEntry) -> RustBuffer {
+    return FfiConverterTypeMobileInboxCuratedEntry.lower(value)
+}
+
+
+/**
+ * One actionable Execution Inbox entry pre-shaped for mobile Reels swipe triage.
+ */
+public struct MobileInboxEntry: Equatable, Hashable {
+    public var id: String
+    public var category: String
+    public var categoryLabel: String
+    public var severity: String
+    public var title: String
+    public var summary: String
+    public var detail: String?
+    public var projectId: String?
+    public var workItemId: String?
+    public var createdAtEpochMs: Int64
+    public var curationNote: String?
+    public var bundledCount: UInt32
+    public var supersededCount: UInt32
+    public var bundleMembers: [MobileInboxBundleMember]
+    public var actions: [MobileInboxAction]
+    public var questionPrompt: MobileQuestionPrompt?
+    public var pendingReply: MobilePendingReply?
+    public var discussTargetEntityId: String
+    public var discussTargetLabel: String
+    public var supportsDirectDiscuss: Bool
+    public var canReopenWork: Bool
+    public var fingerprint: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, category: String, categoryLabel: String, severity: String, title: String, summary: String, detail: String?, projectId: String?, workItemId: String?, createdAtEpochMs: Int64, curationNote: String?, bundledCount: UInt32, supersededCount: UInt32, bundleMembers: [MobileInboxBundleMember], actions: [MobileInboxAction], questionPrompt: MobileQuestionPrompt?, pendingReply: MobilePendingReply?, discussTargetEntityId: String, discussTargetLabel: String, supportsDirectDiscuss: Bool, canReopenWork: Bool, fingerprint: String?) {
+        self.id = id
+        self.category = category
+        self.categoryLabel = categoryLabel
+        self.severity = severity
+        self.title = title
+        self.summary = summary
+        self.detail = detail
+        self.projectId = projectId
+        self.workItemId = workItemId
+        self.createdAtEpochMs = createdAtEpochMs
+        self.curationNote = curationNote
+        self.bundledCount = bundledCount
+        self.supersededCount = supersededCount
+        self.bundleMembers = bundleMembers
+        self.actions = actions
+        self.questionPrompt = questionPrompt
+        self.pendingReply = pendingReply
+        self.discussTargetEntityId = discussTargetEntityId
+        self.discussTargetLabel = discussTargetLabel
+        self.supportsDirectDiscuss = supportsDirectDiscuss
+        self.canReopenWork = canReopenWork
+        self.fingerprint = fingerprint
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileInboxEntry: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileInboxEntry: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileInboxEntry {
+        return
+            try MobileInboxEntry(
+                id: FfiConverterString.read(from: &buf), 
+                category: FfiConverterString.read(from: &buf), 
+                categoryLabel: FfiConverterString.read(from: &buf), 
+                severity: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                summary: FfiConverterString.read(from: &buf), 
+                detail: FfiConverterOptionString.read(from: &buf), 
+                projectId: FfiConverterOptionString.read(from: &buf), 
+                workItemId: FfiConverterOptionString.read(from: &buf), 
+                createdAtEpochMs: FfiConverterInt64.read(from: &buf), 
+                curationNote: FfiConverterOptionString.read(from: &buf), 
+                bundledCount: FfiConverterUInt32.read(from: &buf), 
+                supersededCount: FfiConverterUInt32.read(from: &buf), 
+                bundleMembers: FfiConverterSequenceTypeMobileInboxBundleMember.read(from: &buf), 
+                actions: FfiConverterSequenceTypeMobileInboxAction.read(from: &buf), 
+                questionPrompt: FfiConverterOptionTypeMobileQuestionPrompt.read(from: &buf), 
+                pendingReply: FfiConverterOptionTypeMobilePendingReply.read(from: &buf), 
+                discussTargetEntityId: FfiConverterString.read(from: &buf), 
+                discussTargetLabel: FfiConverterString.read(from: &buf), 
+                supportsDirectDiscuss: FfiConverterBool.read(from: &buf), 
+                canReopenWork: FfiConverterBool.read(from: &buf), 
+                fingerprint: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileInboxEntry, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.category, into: &buf)
+        FfiConverterString.write(value.categoryLabel, into: &buf)
+        FfiConverterString.write(value.severity, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.summary, into: &buf)
+        FfiConverterOptionString.write(value.detail, into: &buf)
+        FfiConverterOptionString.write(value.projectId, into: &buf)
+        FfiConverterOptionString.write(value.workItemId, into: &buf)
+        FfiConverterInt64.write(value.createdAtEpochMs, into: &buf)
+        FfiConverterOptionString.write(value.curationNote, into: &buf)
+        FfiConverterUInt32.write(value.bundledCount, into: &buf)
+        FfiConverterUInt32.write(value.supersededCount, into: &buf)
+        FfiConverterSequenceTypeMobileInboxBundleMember.write(value.bundleMembers, into: &buf)
+        FfiConverterSequenceTypeMobileInboxAction.write(value.actions, into: &buf)
+        FfiConverterOptionTypeMobileQuestionPrompt.write(value.questionPrompt, into: &buf)
+        FfiConverterOptionTypeMobilePendingReply.write(value.pendingReply, into: &buf)
+        FfiConverterString.write(value.discussTargetEntityId, into: &buf)
+        FfiConverterString.write(value.discussTargetLabel, into: &buf)
+        FfiConverterBool.write(value.supportsDirectDiscuss, into: &buf)
+        FfiConverterBool.write(value.canReopenWork, into: &buf)
+        FfiConverterOptionString.write(value.fingerprint, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileInboxEntry_lift(_ buf: RustBuffer) throws -> MobileInboxEntry {
+    return try FfiConverterTypeMobileInboxEntry.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileInboxEntry_lower(_ value: MobileInboxEntry) -> RustBuffer {
+    return FfiConverterTypeMobileInboxEntry.lower(value)
+}
+
+
+/**
+ * Concise status summary for the LLM Inbox Steward shown inside mobile Reels Inbox.
+ */
+public struct MobileInboxStewardStatus: Equatable, Hashable {
+    public var enabled: Bool
+    public var running: Bool
+    public var activeModel: String?
+    public var lastSummary: String?
+    public var activeCurationsCount: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(enabled: Bool, running: Bool, activeModel: String?, lastSummary: String?, activeCurationsCount: UInt32) {
+        self.enabled = enabled
+        self.running = running
+        self.activeModel = activeModel
+        self.lastSummary = lastSummary
+        self.activeCurationsCount = activeCurationsCount
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileInboxStewardStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileInboxStewardStatus: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileInboxStewardStatus {
+        return
+            try MobileInboxStewardStatus(
+                enabled: FfiConverterBool.read(from: &buf), 
+                running: FfiConverterBool.read(from: &buf), 
+                activeModel: FfiConverterOptionString.read(from: &buf), 
+                lastSummary: FfiConverterOptionString.read(from: &buf), 
+                activeCurationsCount: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileInboxStewardStatus, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterBool.write(value.running, into: &buf)
+        FfiConverterOptionString.write(value.activeModel, into: &buf)
+        FfiConverterOptionString.write(value.lastSummary, into: &buf)
+        FfiConverterUInt32.write(value.activeCurationsCount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileInboxStewardStatus_lift(_ buf: RustBuffer) throws -> MobileInboxStewardStatus {
+    return try FfiConverterTypeMobileInboxStewardStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileInboxStewardStatus_lower(_ value: MobileInboxStewardStatus) -> RustBuffer {
+    return FfiConverterTypeMobileInboxStewardStatus.lower(value)
+}
+
+
+/**
  * Unresolved actionable question or blocker awaiting a user tap/reply.
  */
 public struct MobilePendingReply: Equatable, Hashable {
@@ -1813,6 +2558,152 @@ public func FfiConverterTypeMobilePendingReply_lift(_ buf: RustBuffer) throws ->
 #endif
 @Sendable public func FfiConverterTypeMobilePendingReply_lower(_ value: MobilePendingReply) -> RustBuffer {
     return FfiConverterTypeMobilePendingReply.lower(value)
+}
+
+
+/**
+ * Per-device push notification preferences mirrored across UniFFI.
+ */
+public struct MobilePushPreferences: Equatable, Hashable {
+    public var enabled: Bool
+    public var categories: [String]
+    public var minSeverity: String
+    public var includeChatMessages: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(enabled: Bool, categories: [String], minSeverity: String, includeChatMessages: Bool) {
+        self.enabled = enabled
+        self.categories = categories
+        self.minSeverity = minSeverity
+        self.includeChatMessages = includeChatMessages
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobilePushPreferences: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobilePushPreferences: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobilePushPreferences {
+        return
+            try MobilePushPreferences(
+                enabled: FfiConverterBool.read(from: &buf), 
+                categories: FfiConverterSequenceString.read(from: &buf), 
+                minSeverity: FfiConverterString.read(from: &buf), 
+                includeChatMessages: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobilePushPreferences, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterSequenceString.write(value.categories, into: &buf)
+        FfiConverterString.write(value.minSeverity, into: &buf)
+        FfiConverterBool.write(value.includeChatMessages, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobilePushPreferences_lift(_ buf: RustBuffer) throws -> MobilePushPreferences {
+    return try FfiConverterTypeMobilePushPreferences.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobilePushPreferences_lower(_ value: MobilePushPreferences) -> RustBuffer {
+    return FfiConverterTypeMobilePushPreferences.lower(value)
+}
+
+
+/**
+ * Combined daemon APNs status + calling device push registration state.
+ */
+public struct MobilePushStatus: Equatable, Hashable {
+    public var apnsConfigured: Bool
+    public var apnsEnvironment: String
+    public var bundleId: String
+    public var registeredOnDaemon: Bool
+    public var tokenSuffix: String?
+    public var lastPushedAtEpochMs: Int64?
+    public var lastError: String?
+    public var preferences: MobilePushPreferences
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(apnsConfigured: Bool, apnsEnvironment: String, bundleId: String, registeredOnDaemon: Bool, tokenSuffix: String?, lastPushedAtEpochMs: Int64?, lastError: String?, preferences: MobilePushPreferences) {
+        self.apnsConfigured = apnsConfigured
+        self.apnsEnvironment = apnsEnvironment
+        self.bundleId = bundleId
+        self.registeredOnDaemon = registeredOnDaemon
+        self.tokenSuffix = tokenSuffix
+        self.lastPushedAtEpochMs = lastPushedAtEpochMs
+        self.lastError = lastError
+        self.preferences = preferences
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobilePushStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobilePushStatus: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobilePushStatus {
+        return
+            try MobilePushStatus(
+                apnsConfigured: FfiConverterBool.read(from: &buf), 
+                apnsEnvironment: FfiConverterString.read(from: &buf), 
+                bundleId: FfiConverterString.read(from: &buf), 
+                registeredOnDaemon: FfiConverterBool.read(from: &buf), 
+                tokenSuffix: FfiConverterOptionString.read(from: &buf), 
+                lastPushedAtEpochMs: FfiConverterOptionInt64.read(from: &buf), 
+                lastError: FfiConverterOptionString.read(from: &buf), 
+                preferences: FfiConverterTypeMobilePushPreferences.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobilePushStatus, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.apnsConfigured, into: &buf)
+        FfiConverterString.write(value.apnsEnvironment, into: &buf)
+        FfiConverterString.write(value.bundleId, into: &buf)
+        FfiConverterBool.write(value.registeredOnDaemon, into: &buf)
+        FfiConverterOptionString.write(value.tokenSuffix, into: &buf)
+        FfiConverterOptionInt64.write(value.lastPushedAtEpochMs, into: &buf)
+        FfiConverterOptionString.write(value.lastError, into: &buf)
+        FfiConverterTypeMobilePushPreferences.write(value.preferences, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobilePushStatus_lift(_ buf: RustBuffer) throws -> MobilePushStatus {
+    return try FfiConverterTypeMobilePushStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobilePushStatus_lower(_ value: MobilePushStatus) -> RustBuffer {
+    return FfiConverterTypeMobilePushStatus.lower(value)
 }
 
 
@@ -3151,6 +4042,126 @@ fileprivate struct FfiConverterOptionTypeMobileClusterSummary: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeMobileExecutionInbox: FfiConverterRustBuffer {
+    typealias SwiftType = MobileExecutionInbox?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileExecutionInbox.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileExecutionInbox.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMobileInboxStewardStatus: FfiConverterRustBuffer {
+    typealias SwiftType = MobileInboxStewardStatus?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileInboxStewardStatus.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileInboxStewardStatus.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMobilePendingReply: FfiConverterRustBuffer {
+    typealias SwiftType = MobilePendingReply?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobilePendingReply.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobilePendingReply.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMobilePushPreferences: FfiConverterRustBuffer {
+    typealias SwiftType = MobilePushPreferences?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobilePushPreferences.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobilePushPreferences.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMobilePushStatus: FfiConverterRustBuffer {
+    typealias SwiftType = MobilePushStatus?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobilePushStatus.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobilePushStatus.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeMobileQuestionPrompt: FfiConverterRustBuffer {
     typealias SwiftType = MobileQuestionPrompt?
 
@@ -3291,6 +4302,106 @@ fileprivate struct FfiConverterSequenceTypeMobileChatMessage: FfiConverterRustBu
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeMobileChatMessage.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileInboxAction: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileInboxAction]
+
+    public static func write(_ value: [MobileInboxAction], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileInboxAction.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileInboxAction] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileInboxAction]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileInboxAction.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileInboxBundleMember: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileInboxBundleMember]
+
+    public static func write(_ value: [MobileInboxBundleMember], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileInboxBundleMember.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileInboxBundleMember] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileInboxBundleMember]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileInboxBundleMember.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileInboxCuratedEntry: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileInboxCuratedEntry]
+
+    public static func write(_ value: [MobileInboxCuratedEntry], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileInboxCuratedEntry.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileInboxCuratedEntry] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileInboxCuratedEntry]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileInboxCuratedEntry.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileInboxEntry: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileInboxEntry]
+
+    public static func write(_ value: [MobileInboxEntry], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileInboxEntry.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileInboxEntry] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileInboxEntry]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileInboxEntry.read(from: &buf))
         }
         return seq
     }
@@ -3526,13 +4637,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_connect() != 15820) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_curate_inbox() != 55871) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_current_snapshot() != 25546) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_disconnect() != 57265) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_discuss_inbox_item() != 44264) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_dismiss_question() != 8784) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_execute_inbox_action() != 45204) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_list_chat_asides() != 16139) {
@@ -3544,10 +4664,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_pair_with_code() != 47369) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_refresh_status() != 38947) {
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_refresh_inbox() != 28063) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_refresh_push_status() != 17298) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_refresh_status() != 23901) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_register_push_token() != 26651) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_reply_to_pending() != 37053) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_restore_inbox_curation() != 17272) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_retry_failed_message() != 51763) {
@@ -3559,6 +4691,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_send_message() != 36528) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_send_test_push() != 2462) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_set_draft() != 15237) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3566,6 +4701,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_set_target_worker() != 56384) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_unregister_push_token() != 26710) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_update_push_preferences() != 23884) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_constructor_anvilmobileclient_new() != 23496) {

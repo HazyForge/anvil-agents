@@ -483,6 +483,72 @@ pub enum InboxCategory {
     AgentWaitingResources,
 }
 
+impl InboxCategory {
+    pub const ALL: &'static [Self] = &[
+        Self::QuestionAwaitingAnswer,
+        Self::BlockedAgent,
+        Self::FailedTask,
+        Self::ConflictingChange,
+        Self::CompletedAwaitingInspection,
+        Self::DecisionAwaitingApproval,
+        Self::AgentWaitingResources,
+    ];
+
+    /// Default action-required inbox categories eligible for mobile push notifications.
+    pub fn default_push_categories() -> Vec<Self> {
+        vec![
+            Self::QuestionAwaitingAnswer,
+            Self::BlockedAgent,
+            Self::FailedTask,
+            Self::ConflictingChange,
+            Self::DecisionAwaitingApproval,
+        ]
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QuestionAwaitingAnswer => "question_awaiting_answer",
+            Self::BlockedAgent => "blocked_agent",
+            Self::FailedTask => "failed_task",
+            Self::ConflictingChange => "conflicting_change",
+            Self::CompletedAwaitingInspection => "completed_awaiting_inspection",
+            Self::DecisionAwaitingApproval => "decision_awaiting_approval",
+            Self::AgentWaitingResources => "agent_waiting_resources",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::QuestionAwaitingAnswer => "Question",
+            Self::BlockedAgent => "Blocked",
+            Self::FailedTask => "Failed",
+            Self::ConflictingChange => "Conflict",
+            Self::CompletedAwaitingInspection => "Review",
+            Self::DecisionAwaitingApproval => "Approval",
+            Self::AgentWaitingResources => "Resources",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "question_awaiting_answer" | "question" | "questions" => {
+                Some(Self::QuestionAwaitingAnswer)
+            }
+            "blocked_agent" | "blocked" => Some(Self::BlockedAgent),
+            "failed_task" | "failed" => Some(Self::FailedTask),
+            "conflicting_change" | "conflict" | "conflicts" => Some(Self::ConflictingChange),
+            "completed_awaiting_inspection" | "review" | "inspection" => {
+                Some(Self::CompletedAwaitingInspection)
+            }
+            "decision_awaiting_approval" | "approval" | "approvals" | "decision" => {
+                Some(Self::DecisionAwaitingApproval)
+            }
+            "agent_waiting_resources" | "resources" => Some(Self::AgentWaitingResources),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InboxSeverity {
@@ -490,6 +556,37 @@ pub enum InboxSeverity {
     High,
     Normal,
     Low,
+}
+
+impl InboxSeverity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::High => "high",
+            Self::Normal => "normal",
+            Self::Low => "low",
+        }
+    }
+
+    /// Higher number means more severe (Low=0, Normal=1, High=2, Critical=3).
+    pub const fn urgency_level(self) -> u8 {
+        match self {
+            Self::Low => 0,
+            Self::Normal => 1,
+            Self::High => 2,
+            Self::Critical => 3,
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "critical" => Some(Self::Critical),
+            "high" => Some(Self::High),
+            "normal" | "medium" => Some(Self::Normal),
+            "low" => Some(Self::Low),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

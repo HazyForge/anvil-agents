@@ -11,14 +11,16 @@ use std::sync::{Arc, Mutex};
 
 use anvil_projects::{ProjectId, ProjectSignalPacket};
 use anvil_protocol::{
-    AuthScope, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClaimedDeviceTokenDto,
-    ClientSurface, DaemonEvent, DaemonEventEnvelope, DaemonWireFrame, DailyModelUsageDto,
-    DailyProviderUsageDto, DailyUsageAnalyticsDto, EventCursor, ExecutionCheckpointDto,
-    ExecutionSpanDto, GlobalGoalDto, GlobalGoalStatus, GoalDispatchDto, GoalDispatchStatus,
-    InboxCategory, InboxCurationDecisionKind, InboxCurationRecordDto, InboxSeverity,
-    InterventionRecordDto, NodeId, NotificationHookDto, NotificationHookTarget, PairedDeviceDto,
-    PairingCodeDto, PendingReplyItem, PlacementDecisionRecordDto, ProviderPaceInsightDto,
-    QuestionPromptDto, QuestionPromptStatus, SubscriptionQuotasSnapshot, SubscriptionTopic,
+    ApnsEnvironment, AuthScope, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto,
+    ClaimedDeviceTokenDto, ClientSurface, DEFAULT_IOS_BUNDLE_ID, DaemonEvent, DaemonEventEnvelope,
+    DaemonWireFrame, DailyModelUsageDto, DailyProviderUsageDto, DailyUsageAnalyticsDto,
+    DevicePushRegistrationDto, EventCursor, ExecutionCheckpointDto, ExecutionSpanDto,
+    GlobalGoalDto, GlobalGoalStatus, GoalDispatchDto, GoalDispatchStatus, InboxCategory,
+    InboxCurationDecisionKind, InboxCurationRecordDto, InboxSeverity, InterventionRecordDto,
+    NodeId, NotificationHookDto, NotificationHookTarget, PairedDeviceDto, PairingCodeDto,
+    PendingReplyItem, PlacementDecisionRecordDto, ProviderPaceInsightDto, PushPlatform,
+    PushPreferencesDto, QuestionPromptDto, QuestionPromptStatus, SubscriptionQuotasSnapshot,
+    SubscriptionTopic,
 };
 use chrono::{DateTime, Duration, Timelike, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -45,6 +47,56 @@ pub enum GoalDispatchClaimOutcome {
     AlreadyResolved(GoalDispatchDto),
     ParentGoalInactive(GoalDispatchDto),
     DuplicateInFlight(GoalDispatchDto),
+}
+
+/// Internal persisted mobile push registration (includes full APNs device token).
+#[derive(Debug, Clone)]
+pub struct StoredPushDevice {
+    pub device_id: String,
+    pub device_label: String,
+    pub platform: PushPlatform,
+    pub push_token: String,
+    pub bundle_id: String,
+    pub environment: ApnsEnvironment,
+    pub preferences: PushPreferencesDto,
+    pub registered_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub last_pushed_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub invalidated_at: Option<DateTime<Utc>>,
+    pub last_badge_count: Option<u32>,
+}
+
+impl StoredPushDevice {
+    pub fn to_public_dto(&self) -> DevicePushRegistrationDto {
+        let len = self.push_token.len();
+        let suffix = if len > 8 {
+            self.push_token[len - 8..].to_string()
+        } else {
+            self.push_token.clone()
+        };
+        DevicePushRegistrationDto {
+            device_id: self.device_id.clone(),
+            device_label: self.device_label.clone(),
+            platform: self.platform,
+            token_suffix: suffix,
+            bundle_id: self.bundle_id.clone(),
+            environment: self.environment,
+            preferences: self.preferences.clone(),
+            registered_at: self.registered_at,
+            updated_at: self.updated_at,
+            last_pushed_at: self.last_pushed_at,
+            last_error: self.last_error.clone(),
+            invalidated: self.invalidated_at.is_some(),
+        }
+    }
+}
+
+pub(crate) fn normalize_push_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '<' && *c != '>')
+        .collect::<String>()
+        .to_ascii_lowercase()
 }
 
 /// Persisted specialist report handoff awaiting durable PM receipt.
@@ -466,7 +518,35 @@ impl DaemonStore {
                 delivered_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_specialist_report_handoffs_pending
-                ON specialist_report_handoffs(status, created_at);",
+                ON specialist_report_handoffs(status, created_at);
+
+            CREATE TABLE IF NOT EXISTS device_push_tokens (
+                device_id TEXT PRIMARY KEY,
+                device_label TEXT NOT NULL,
+                platform TEXT NOT NULL DEFAULT 'apns',
+                push_token TEXT NOT NULL,
+                bundle_id TEXT NOT NULL,
+                environment TEXT NOT NULL DEFAULT 'production',
+                preferences_json TEXT NOT NULL,
+                registered_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_pushed_at TEXT,
+                last_error TEXT,
+                invalidated_at TEXT,
+                last_badge_count INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_device_push_tokens_token
+                ON device_push_tokens(platform, push_token);
+
+            CREATE TABLE IF NOT EXISTS inbox_push_receipts (
+                receipt_key TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL,
+                entry_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                pushed_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_inbox_push_receipts_pushed_at
+                ON inbox_push_receipts(pushed_at);",
         )
         .map_err(sqlite_err)?;
 
@@ -1942,6 +2022,14 @@ impl DaemonStore {
                     params![device_id, now],
                 )
                 .map_err(sqlite_err)?;
+            let _ = conn.execute(
+                "DELETE FROM device_push_tokens WHERE device_id = ?1",
+                params![device_id],
+            );
+            let _ = conn.execute(
+                "DELETE FROM inbox_push_receipts WHERE device_id = ?1",
+                params![device_id],
+            );
             Ok(changed > 0)
         })
     }
@@ -2004,6 +2092,349 @@ impl DaemonStore {
                 )
                 .map_err(sqlite_err)?;
             Ok(changed > 0)
+        })
+    }
+
+    // --- Mobile Push Device Tokens & Deduplication Receipts ---
+
+    pub fn upsert_push_device(
+        &self,
+        device_id: &str,
+        device_label: &str,
+        platform: PushPlatform,
+        push_token: &str,
+        bundle_id: Option<&str>,
+        environment: ApnsEnvironment,
+        preferences: Option<PushPreferencesDto>,
+    ) -> Result<(StoredPushDevice, bool)> {
+        let clean_token = normalize_push_token(push_token);
+        if clean_token.len() < 16 {
+            return Err(RuntimeError::InvalidArgument(
+                "push_token must be at least 16 characters".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        let now_str = format_ts(&now);
+        let bundle = bundle_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_IOS_BUNDLE_ID)
+            .to_string();
+        let label = if device_label.trim().is_empty() {
+            "iPhone".to_string()
+        } else {
+            device_label.trim().to_string()
+        };
+
+        self.with_conn(|conn| {
+            // Preserve existing preferences if caller did not pass explicit overrides.
+            let existing: Option<(String, String, Option<String>, Option<i64>)> = conn
+                .query_row(
+                    "SELECT preferences_json, registered_at, last_pushed_at, last_badge_count
+                     FROM device_push_tokens WHERE device_id = ?1",
+                    params![device_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+
+            let is_new = existing.is_none();
+            let effective_prefs = match preferences {
+                Some(p) => p,
+                None => existing
+                    .as_ref()
+                    .and_then(|(raw, _, _, _)| serde_json::from_str::<PushPreferencesDto>(raw).ok())
+                    .unwrap_or_default(),
+            };
+            let registered_at = existing
+                .as_ref()
+                .map(|(_, reg, _, _)| parse_ts(reg))
+                .unwrap_or(now);
+            let registered_at_str = format_ts(&registered_at);
+            let last_pushed_at = existing
+                .as_ref()
+                .and_then(|(_, _, lp, _)| lp.as_deref().map(parse_ts));
+            let last_badge_count = existing
+                .as_ref()
+                .and_then(|(_, _, _, bc)| bc.and_then(|v| u32::try_from(v).ok()));
+            let prefs_json = serde_json::to_string(&effective_prefs)?;
+
+            // Deduplicate physical device token if re-paired under a different device_id.
+            let _ = conn.execute(
+                "DELETE FROM device_push_tokens
+                 WHERE platform = ?1 AND push_token = ?2 AND device_id != ?3",
+                params![platform.as_str(), &clean_token, device_id],
+            );
+
+            conn.execute(
+                "INSERT INTO device_push_tokens (
+                    device_id, device_label, platform, push_token, bundle_id, environment,
+                    preferences_json, registered_at, updated_at, last_pushed_at, last_error,
+                    invalidated_at, last_badge_count
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                    device_label = excluded.device_label,
+                    platform = excluded.platform,
+                    push_token = excluded.push_token,
+                    bundle_id = excluded.bundle_id,
+                    environment = excluded.environment,
+                    preferences_json = excluded.preferences_json,
+                    updated_at = excluded.updated_at,
+                    last_error = NULL,
+                    invalidated_at = NULL",
+                params![
+                    device_id,
+                    &label,
+                    platform.as_str(),
+                    &clean_token,
+                    &bundle,
+                    environment.as_str(),
+                    &prefs_json,
+                    &registered_at_str,
+                    &now_str,
+                    last_pushed_at.as_ref().map(format_ts),
+                    last_badge_count.map(i64::from),
+                ],
+            )
+            .map_err(sqlite_err)?;
+
+            Ok((
+                StoredPushDevice {
+                    device_id: device_id.to_string(),
+                    device_label: label,
+                    platform,
+                    push_token: clean_token,
+                    bundle_id: bundle,
+                    environment,
+                    preferences: effective_prefs,
+                    registered_at,
+                    updated_at: now,
+                    last_pushed_at,
+                    last_error: None,
+                    invalidated_at: None,
+                    last_badge_count,
+                },
+                is_new,
+            ))
+        })
+    }
+
+    pub fn update_push_preferences(
+        &self,
+        device_id: &str,
+        preferences: PushPreferencesDto,
+    ) -> Result<Option<StoredPushDevice>> {
+        let now_str = format_ts(&Utc::now());
+        let prefs_json = serde_json::to_string(&preferences)?;
+        self.with_conn(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE device_push_tokens
+                     SET preferences_json = ?2, updated_at = ?3
+                     WHERE device_id = ?1",
+                    params![device_id, &prefs_json, &now_str],
+                )
+                .map_err(sqlite_err)?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            Self::query_push_device_on_conn(conn, device_id)
+        })
+    }
+
+    pub fn get_push_device(&self, device_id: &str) -> Result<Option<StoredPushDevice>> {
+        self.with_conn(|conn| Self::query_push_device_on_conn(conn, device_id))
+    }
+
+    pub fn list_push_devices(&self, include_invalidated: bool) -> Result<Vec<StoredPushDevice>> {
+        self.with_conn(|conn| {
+            let sql = if include_invalidated {
+                "SELECT device_id, device_label, platform, push_token, bundle_id, environment,
+                        preferences_json, registered_at, updated_at, last_pushed_at, last_error,
+                        invalidated_at, last_badge_count
+                 FROM device_push_tokens
+                 ORDER BY updated_at DESC"
+            } else {
+                "SELECT device_id, device_label, platform, push_token, bundle_id, environment,
+                        preferences_json, registered_at, updated_at, last_pushed_at, last_error,
+                        invalidated_at, last_badge_count
+                 FROM device_push_tokens
+                 WHERE invalidated_at IS NULL
+                 ORDER BY updated_at DESC"
+            };
+            let mut stmt = conn.prepare(sql).map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], Self::row_to_push_device)
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(sqlite_err)?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn unregister_push_device(
+        &self,
+        device_id: Option<&str>,
+        push_token: Option<&str>,
+    ) -> Result<bool> {
+        self.with_conn(|conn| {
+            let mut removed = 0usize;
+            if let Some(did) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+                removed += conn
+                    .execute(
+                        "DELETE FROM device_push_tokens WHERE device_id = ?1",
+                        params![did],
+                    )
+                    .map_err(sqlite_err)?;
+                let _ = conn.execute(
+                    "DELETE FROM inbox_push_receipts WHERE device_id = ?1",
+                    params![did],
+                );
+            }
+            if let Some(tok) = push_token.map(normalize_push_token).filter(|s| !s.is_empty()) {
+                removed += conn
+                    .execute(
+                        "DELETE FROM device_push_tokens WHERE push_token = ?1",
+                        params![tok],
+                    )
+                    .map_err(sqlite_err)?;
+            }
+            Ok(removed > 0)
+        })
+    }
+
+    pub fn record_push_delivery_result(
+        &self,
+        device_id: &str,
+        delivered_at: Option<DateTime<Utc>>,
+        error: Option<&str>,
+        invalidate: bool,
+        badge_count: Option<u32>,
+    ) -> Result<()> {
+        let now_str = format_ts(&Utc::now());
+        let delivered_str = delivered_at.as_ref().map(format_ts);
+        let invalidated_str = if invalidate { Some(now_str.clone()) } else { None };
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE device_push_tokens
+                 SET last_pushed_at = COALESCE(?2, last_pushed_at),
+                     last_error = ?3,
+                     invalidated_at = COALESCE(?4, invalidated_at),
+                     last_badge_count = COALESCE(?5, last_badge_count)
+                 WHERE device_id = ?1",
+                params![
+                    device_id,
+                    delivered_str,
+                    error,
+                    invalidated_str,
+                    badge_count.map(i64::from),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn has_push_receipt(
+        &self,
+        device_id: &str,
+        entry_id: &str,
+        fingerprint: &str,
+    ) -> Result<bool> {
+        let key = format!("{device_id}:{entry_id}:{fingerprint}");
+        self.with_conn(|conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM inbox_push_receipts WHERE receipt_key = ?1",
+                    params![&key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Ok(exists.is_some())
+        })
+    }
+
+    pub fn record_push_receipts(
+        &self,
+        device_id: &str,
+        entries: &[(String, String)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let now_str = format_ts(&now);
+        let cutoff_str = format_ts(&(now - Duration::days(7)));
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT OR REPLACE INTO inbox_push_receipts
+                         (receipt_key, device_id, entry_id, fingerprint, pushed_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )
+                    .map_err(sqlite_err)?;
+                for (entry_id, fingerprint) in entries {
+                    let key = format!("{device_id}:{entry_id}:{fingerprint}");
+                    stmt.execute(params![&key, device_id, entry_id, fingerprint, &now_str])
+                        .map_err(sqlite_err)?;
+                }
+            }
+            let _ = tx.execute(
+                "DELETE FROM inbox_push_receipts WHERE pushed_at < ?1",
+                params![&cutoff_str],
+            );
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+    }
+
+    fn query_push_device_on_conn(
+        conn: &Connection,
+        device_id: &str,
+    ) -> Result<Option<StoredPushDevice>> {
+        conn.query_row(
+            "SELECT device_id, device_label, platform, push_token, bundle_id, environment,
+                    preferences_json, registered_at, updated_at, last_pushed_at, last_error,
+                    invalidated_at, last_badge_count
+             FROM device_push_tokens WHERE device_id = ?1",
+            params![device_id],
+            Self::row_to_push_device,
+        )
+        .optional()
+        .map_err(sqlite_err)
+    }
+
+    fn row_to_push_device(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredPushDevice> {
+        let platform_raw: String = r.get(2)?;
+        let env_raw: String = r.get(5)?;
+        let prefs_raw: String = r.get(6)?;
+        let reg_raw: String = r.get(7)?;
+        let upd_raw: String = r.get(8)?;
+        let lp_raw: Option<String> = r.get(9)?;
+        let inv_raw: Option<String> = r.get(11)?;
+        let badge_raw: Option<i64> = r.get(12)?;
+        Ok(StoredPushDevice {
+            device_id: r.get(0)?,
+            device_label: r.get(1)?,
+            platform: PushPlatform::parse_loose(&platform_raw).unwrap_or(PushPlatform::Apns),
+            push_token: r.get(3)?,
+            bundle_id: r.get(4)?,
+            environment: ApnsEnvironment::parse_loose(&env_raw)
+                .unwrap_or(ApnsEnvironment::Production),
+            preferences: serde_json::from_str(&prefs_raw).unwrap_or_default(),
+            registered_at: parse_ts(&reg_raw),
+            updated_at: parse_ts(&upd_raw),
+            last_pushed_at: lp_raw.as_deref().map(parse_ts),
+            last_error: r.get(10)?,
+            invalidated_at: inv_raw.as_deref().map(parse_ts),
+            last_badge_count: badge_raw.and_then(|v| u32::try_from(v).ok()),
         })
     }
 

@@ -389,6 +389,7 @@ pub struct AnvilRuntime {
     telemetry_watch_config: Arc<std::sync::RwLock<TelemetryWatchConfig>>,
     goal_director_config: Arc<std::sync::RwLock<GoalDirectorConfigDto>>,
     inbox_steward: crate::inbox_steward::InboxStewardCoordinator,
+    inbox_push: crate::push::InboxPushCoordinator,
     last_user_activity_at: Arc<std::sync::RwLock<chrono::DateTime<Utc>>>,
     goal_sweep_lock: Arc<Mutex<()>>,
     pending_builder_questions: Arc<Mutex<HashMap<String, PendingBuilderQuestion>>>,
@@ -689,6 +690,7 @@ impl AnvilRuntime {
                 .collect()
         };
 
+        let push_data_dir = config.data_dir.clone();
         let runtime = Self {
             identity: identity.clone(),
             data_dir: config.data_dir,
@@ -744,6 +746,7 @@ impl AnvilRuntime {
                     None
                 },
             ),
+            inbox_push: crate::push::InboxPushCoordinator::new(push_data_dir),
             last_user_activity_at: Arc::new(std::sync::RwLock::new(Utc::now())),
             goal_sweep_lock: Arc::new(Mutex::new(())),
             pending_builder_questions: Arc::new(Mutex::new(HashMap::new())),
@@ -876,6 +879,10 @@ impl AnvilRuntime {
 
     pub fn inbox_steward(&self) -> &crate::inbox_steward::InboxStewardCoordinator {
         &self.inbox_steward
+    }
+
+    pub fn inbox_push(&self) -> &crate::push::InboxPushCoordinator {
+        &self.inbox_push
     }
 
     pub fn inbox_steward_config(&self) -> InboxStewardConfigDto {
@@ -9507,33 +9514,39 @@ impl AnvilRuntime {
             match &env.event {
                 DaemonEvent::QuestionPromptUpdated { prompt, .. } => {
                     let urgent = !prompt.status.is_open();
-                    self.inbox_steward.notify_event(
-                        if urgent {
-                            "question_prompt_resolved"
-                        } else {
-                            "question_prompt_opened"
-                        },
-                        urgent,
-                    );
+                    let ev_reason = if urgent {
+                        "question_prompt_resolved"
+                    } else {
+                        "question_prompt_opened"
+                    };
+                    self.inbox_steward.notify_event(ev_reason, urgent);
+                    self.inbox_push.notify_inbox_changed(ev_reason, false);
                 }
                 DaemonEvent::OutboundDelivered {
                     requires_reply: true,
                     ..
                 } => {
                     self.inbox_steward.notify_event("outbound_requires_reply", false);
+                    self.inbox_push.notify_inbox_changed("outbound_requires_reply", false);
                 }
                 DaemonEvent::PendingReplyResolved { .. } => {
                     self.inbox_steward.notify_event("pending_reply_resolved", true);
+                    self.inbox_push.notify_inbox_changed("pending_reply_resolved", false);
                 }
                 DaemonEvent::WorkItemChanged { status, .. }
                     if matches!(status.as_str(), "completed" | "failed") =>
                 {
                     self.inbox_steward.notify_event("work_item_terminal", false);
+                    self.inbox_push.notify_inbox_changed("work_item_terminal", false);
                 }
                 DaemonEvent::GoalDispatchUpdated { .. }
                 | DaemonEvent::WorkspaceSyncConflictDetected { .. }
                 | DaemonEvent::ComposableContextChanged { .. } => {
                     self.inbox_steward.notify_event("inbox_signal_changed", false);
+                    self.inbox_push.notify_inbox_changed("inbox_signal_changed", false);
+                }
+                DaemonEvent::BrowserHandoffUpdated { .. } => {
+                    self.inbox_push.notify_inbox_changed("browser_handoff_updated", false);
                 }
                 _ => {}
             }
@@ -10544,6 +10557,13 @@ impl AnvilRuntime {
             | ClientRequest::RegisterNotificationHook { .. }
             | ClientRequest::ListNotificationHooks
             | ClientRequest::RemoveNotificationHook { .. }
+            | ClientRequest::RegisterPushToken { .. }
+            | ClientRequest::UpdatePushPreferences { .. }
+            | ClientRequest::UnregisterPushToken { .. }
+            | ClientRequest::GetPushStatus
+            | ClientRequest::ListPushDevices
+            | ClientRequest::ConfigureApns { .. }
+            | ClientRequest::SendTestPush { .. }
             | ClientRequest::ListAgentDirectory
             | ClientRequest::ListPromptOverrides
             | ClientRequest::GetPromptHistory { .. }
@@ -10561,6 +10581,7 @@ impl AnvilRuntime {
                     req_id,
                     req,
                     trusted_local,
+                    caller_device_id,
                 ))
                 .await
             }
@@ -12781,6 +12802,7 @@ impl AnvilRuntime {
         req_id: &str,
         request: ClientRequest,
         trusted_local: bool,
+        caller_device_id: Option<&str>,
     ) -> DaemonWireFrame {
         match request {
             ClientRequest::ListAgentProfiles { project_id } => {
@@ -14082,6 +14104,235 @@ impl AnvilRuntime {
                     Err(err) => DaemonWireFrame::err(
                         req_id,
                         WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::RegisterPushToken {
+                push_token,
+                platform,
+                bundle_id,
+                environment,
+                device_label,
+                preferences,
+            } => {
+                let effective_device_id = caller_device_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        let clean = crate::event_log::normalize_push_token(&push_token);
+                        let suffix: String = clean.chars().rev().take(12).collect::<String>().chars().rev().collect();
+                        format!("dev-push-{suffix}")
+                    });
+                let resolved_label = device_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        self.daemon_store
+                            .list_devices()
+                            .ok()
+                            .and_then(|devs| {
+                                devs.into_iter()
+                                    .find(|d| d.device_id == effective_device_id)
+                                    .map(|d| d.label)
+                            })
+                    })
+                    .unwrap_or_else(|| "iPhone".to_string());
+                let resolved_env = environment
+                    .unwrap_or_else(|| self.inbox_push.status(0).default_environment);
+                match self.daemon_store.upsert_push_device(
+                    &effective_device_id,
+                    &resolved_label,
+                    platform,
+                    &push_token,
+                    bundle_id.as_deref(),
+                    resolved_env,
+                    preferences,
+                ) {
+                    Ok((stored, is_new)) => {
+                        if is_new {
+                            self.inbox_push
+                                .seed_receipts_for_device(self, &stored.device_id)
+                                .await;
+                        }
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::PushRegistration(stored.to_public_dto()),
+                        )
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::UpdatePushPreferences {
+                device_id,
+                preferences,
+            } => {
+                let target_id = if trusted_local {
+                    device_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or(caller_device_id)
+                } else {
+                    if let Some(req_did) = device_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        && caller_device_id != Some(req_did)
+                    {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Unauthorized,
+                                "non-admin devices may only update their own push preferences",
+                            ),
+                        );
+                    }
+                    caller_device_id
+                };
+                let Some(target_id) = target_id else {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            "no registered device_id associated with this request",
+                        ),
+                    );
+                };
+                match self.daemon_store.update_push_preferences(target_id, preferences) {
+                    Ok(Some(stored)) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::PushRegistration(stored.to_public_dto()),
+                    ),
+                    Ok(None) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("no push registration found for device '{target_id}'"),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::UnregisterPushToken {
+                device_id,
+                push_token,
+            } => {
+                let target_device_id = if trusted_local {
+                    device_id.as_deref().or(caller_device_id)
+                } else {
+                    caller_device_id
+                };
+                match self
+                    .daemon_store
+                    .unregister_push_device(target_device_id, push_token.as_deref())
+                {
+                    Ok(removed) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Ack {
+                            message: if removed {
+                                "push token unregistered".to_string()
+                            } else {
+                                "no matching push token found".to_string()
+                            },
+                        },
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::GetPushStatus => {
+                let active_count = self
+                    .daemon_store
+                    .list_push_devices(false)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let apns = self.inbox_push.status(active_count);
+                let current_device = caller_device_id
+                    .and_then(|did| self.daemon_store.get_push_device(did).ok().flatten())
+                    .map(|d| d.to_public_dto());
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::PushStatus {
+                        apns,
+                        current_device,
+                    },
+                )
+            }
+            ClientRequest::ListPushDevices => match self.daemon_store.list_push_devices(true) {
+                Ok(devices) => DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::PushDevices {
+                        devices: devices.into_iter().map(|d| d.to_public_dto()).collect(),
+                    },
+                ),
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::Internal, err.to_string()),
+                ),
+            },
+            ClientRequest::ConfigureApns { config } => {
+                match self.inbox_push.configure_apns(config) {
+                    Ok(mut apns) => {
+                        apns.registered_device_count = self
+                            .daemon_store
+                            .list_push_devices(false)
+                            .map(|v| v.len())
+                            .unwrap_or(0);
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::PushStatus {
+                                apns,
+                                current_device: None,
+                            },
+                        )
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::SendTestPush {
+                device_id,
+                title,
+                body,
+            } => {
+                let target_device_id = if trusted_local {
+                    device_id.as_deref()
+                } else {
+                    if let Some(req_did) = device_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        && caller_device_id != Some(req_did)
+                    {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Unauthorized,
+                                "non-admin devices may only send test pushes to themselves",
+                            ),
+                        );
+                    }
+                    caller_device_id
+                };
+                match self
+                    .inbox_push
+                    .send_test_push(self, target_device_id, title.as_deref(), body.as_deref())
+                    .await
+                {
+                    Ok(res) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::PushTestResult(res),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
                     ),
                 }
             }
@@ -18828,6 +19079,9 @@ impl AnvilRuntime {
         // 5f. Event-Driven Inbox Steward Coalescing Loop (Leader-only, 0-LLM pre-gated):
         tasks.push(crate::inbox_steward::spawn_inbox_steward_loop(self.clone()));
 
+        // 5g. Steward-Gated Direct APNs Inbox Push Watcher (Leader-only):
+        tasks.push(crate::push::spawn_inbox_push_loop(self.clone()));
+
         // 5e. Dynamic Quota-Aware Goal Director Evaluation Loop (Leader-only):
         //     Runs a lightweight 0-LLM pre-gate (enabled, active Global Goals, idle cluster,
         //     headroom above reserve floor, evaluation cadence / dynamic next_evaluation_at)
@@ -18968,18 +19222,35 @@ impl AnvilRuntime {
                                 .ok()
                                 .flatten()
                                 .map(|m| serde_json::Value::Object(m.metadata.into_iter().collect()));
+                            let msg_id_for_push = delivery.message_id.clone();
                             let daemon_ev = map_outbound_delivery(delivery, stored_meta);
-                            if let Ok(env) = rt.emit_event(daemon_ev)
-                                && let Ok(hooks) = rt.daemon_store.list_notification_hooks()
-                            {
-                                dispatch_notification_hooks(
-                                    hooks,
-                                    env,
-                                    primary_kind,
-                                    requires_reply,
-                                    project_id,
-                                    content,
-                                );
+                            if let Ok(env) = rt.emit_event(daemon_ev) {
+                                if let Ok(hooks) = rt.daemon_store.list_notification_hooks() {
+                                    dispatch_notification_hooks(
+                                        hooks,
+                                        env,
+                                        primary_kind,
+                                        requires_reply,
+                                        project_id.clone(),
+                                        content.clone(),
+                                    );
+                                }
+                                if !requires_reply {
+                                    let rt_push = rt.clone();
+                                    let pid_push = project_id.clone();
+                                    let content_push = content.clone();
+                                    tokio::spawn(async move {
+                                        rt_push
+                                            .inbox_push()
+                                            .notify_general_chat_message(
+                                                &rt_push,
+                                                &msg_id_for_push,
+                                                pid_push.as_deref(),
+                                                &content_push,
+                                            )
+                                            .await;
+                                    });
+                                }
                             }
                             let _ = rt.emit_event(DaemonEvent::ChatActivityChanged {
                                 destination: dest_key,
@@ -21629,7 +21900,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::ListPromptOverrides
         | ClientRequest::GetPromptHistory { .. }
         | ClientRequest::ListInterAgentMessages { .. }
-        | ClientRequest::ListChatAsides { .. } => AuthScope::View,
+        | ClientRequest::ListChatAsides { .. }
+        | ClientRequest::GetPushStatus => AuthScope::View,
 
         // Interactive execution operations
         ClientRequest::SendMessage { .. }
@@ -21685,7 +21957,11 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::RouteInterAgentMessage { .. }
         | ClientRequest::InvokeEfficiencyArchitect { .. }
         | ClientRequest::SendChatAside { .. }
-        | ClientRequest::ClearChatAside { .. } => AuthScope::Execute,
+        | ClientRequest::ClearChatAside { .. }
+        | ClientRequest::RegisterPushToken { .. }
+        | ClientRequest::UpdatePushPreferences { .. }
+        | ClientRequest::UnregisterPushToken { .. }
+        | ClientRequest::SendTestPush { .. } => AuthScope::Execute,
 
         // Privileged administrative operations
         ClientRequest::ConnectPeer { .. }
@@ -21731,6 +22007,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::RegisterNotificationHook { .. }
         | ClientRequest::ListNotificationHooks
         | ClientRequest::RemoveNotificationHook { .. }
+        | ClientRequest::ListPushDevices
+        | ClientRequest::ConfigureApns { .. }
         | ClientRequest::BranchFromHistory { .. }
         | ClientRequest::UpdateClusterUpdatePolicy { .. }
         | ClientRequest::TriggerClusterUpdateRollout { .. }
@@ -21781,7 +22059,8 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::PublishOutbound { .. }
             | ClientRequest::FlushOutbound
             | ClientRequest::ResolvePendingReply { .. }
-        | ClientRequest::DismissInboxEntry { .. }
+            | ClientRequest::GetExecutionInbox
+            | ClientRequest::DismissInboxEntry { .. }
             | ClientRequest::TriggerInboxCuration { .. }
             | ClientRequest::RestoreInboxCuration { .. }
             | ClientRequest::UpdateInboxStewardConfig { .. }
@@ -21839,6 +22118,13 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::ExecuteGoalDispatchNow { .. }
             | ClientRequest::RegisterNotificationHook { .. }
             | ClientRequest::RemoveNotificationHook { .. }
+            | ClientRequest::RegisterPushToken { .. }
+            | ClientRequest::UpdatePushPreferences { .. }
+            | ClientRequest::UnregisterPushToken { .. }
+            | ClientRequest::GetPushStatus
+            | ClientRequest::ListPushDevices
+            | ClientRequest::ConfigureApns { .. }
+            | ClientRequest::SendTestPush { .. }
             | ClientRequest::RecordWorkEvidence { .. }
             | ClientRequest::ReopenWork { .. }
             | ClientRequest::AcknowledgeWorkReview { .. }

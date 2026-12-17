@@ -5,22 +5,12 @@ struct ChatView: View {
 
     @State private var showInfoSheet = false
     @State private var openAddEndpointOnSheet = false
-    @State private var showLiveIso = false
     @FocusState private var composerFocused: Bool
 
     private let bottomAnchorID = "chat-bottom-anchor"
 
     private var liveIsoURL: URL? {
-        guard let components = URLComponents(string: store.serverURL),
-              let host = components.host, !host.isEmpty else {
-            return nil
-        }
-        var iso = URLComponents()
-        iso.scheme = components.scheme ?? "http"
-        iso.host = host
-        iso.port = 4177
-        iso.path = "/live"
-        return iso.url
+        store.liveIsoURL
     }
 
     private var visiblePendingReplies: [MobilePendingReply] {
@@ -39,11 +29,42 @@ struct ChatView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if showLiveIso, let isoURL = liveIsoURL {
-                    LiveIsoWebView(url: isoURL)
-                } else {
-                    VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                if store.inboxTotalCount > 0 {
+                    Button {
+                        composerFocused = false
+                        store.openInboxReels()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "rectangle.stack.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.orange)
+                            Text(
+                                "\(store.inboxTotalCount) Inbox item\(store.inboxTotalCount == 1 ? "" : "s") waiting"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            Spacer()
+                            HStack(spacing: 3) {
+                                Text("Swipe Reels")
+                                    .font(.caption2.weight(.bold))
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.bold))
+                            }
+                            .foregroundStyle(.orange)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.orange.opacity(0.14))
+                        .overlay(alignment: .bottom) {
+                            Rectangle()
+                                .fill(Color.orange.opacity(0.25))
+                                .frame(height: 1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 if !visiblePendingReplies.isEmpty {
                     PendingRepliesStripView(
                         items: visiblePendingReplies,
@@ -127,17 +148,18 @@ struct ChatView: View {
                                                 )
                                             )
                                         },
-                                        onDiscussQuestion: { prompt in
-                                            store.openAside(
-                                                anchor: MobileChatAsideAnchor(
-                                                    kind: "question",
-                                                    messageId: message.id,
-                                                    promptId: prompt.promptId,
-                                                    entryId: nil,
-                                                    projectId: prompt.projectId ?? message.projectId,
-                                                    title: prompt.title,
-                                                    excerpt: String((prompt.summary ?? prompt.questions.first?.question ?? "").prefix(320))
-                                                )
+                                        onDiscussQuestionDirect: { prompt in
+                                            store.openDiscussForQuestionPrompt(
+                                                prompt,
+                                                messageId: message.id,
+                                                mode: .direct
+                                            )
+                                        },
+                                        onDiscussQuestionAside: { prompt in
+                                            store.openDiscussForQuestionPrompt(
+                                                prompt,
+                                                messageId: message.id,
+                                                mode: .aside
                                             )
                                         }
                                     )
@@ -187,25 +209,21 @@ struct ChatView: View {
                         store.sendMessage(outgoing)
                     }
                 )
-                    }
-                }
             }
             .background(Color(red: 0.04, green: 0.055, blue: 0.08))
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         composerFocused = false
-                        showLiveIso.toggle()
+                        store.showPushSettingsSheet = true
                     } label: {
-                        Label(
-                            showLiveIso ? "Chat" : "Live Iso",
-                            systemImage: showLiveIso ? "bubble.left.and.bubble.right" : "cube.transparent"
-                        )
-                        .labelStyle(.titleAndIcon)
-                        .font(.caption.weight(.semibold))
+                        let active = PushNotificationManager.shared.isAuthorized
+                            && (store.pushStatus?.preferences.enabled ?? true)
+                        Image(systemName: active ? "bell.badge.fill" : "bell.slash")
+                            .font(.subheadline.weight(.semibold))
                     }
-                    .tint(showLiveIso ? .orange : .primary)
-                    .accessibilityLabel(showLiveIso ? "Switch to Chat" : "Open Live Isometric View")
+                    .tint(PushNotificationManager.shared.isAuthorized ? Color.orange : Color.secondary)
+                    .accessibilityLabel("Push notification settings")
                 }
                 ToolbarItem(placement: .principal) {
                     Menu {
@@ -532,7 +550,8 @@ private struct MessageBubbleRow: View {
     let onAnswerQuestion: (String, [MobileQuestionAnswer]) -> Void
     let onDismissQuestion: (String, String?) -> Void
     let onDiscussMessage: () -> Void
-    let onDiscussQuestion: (MobileQuestionPrompt) -> Void
+    let onDiscussQuestionDirect: (MobileQuestionPrompt) -> Void
+    let onDiscussQuestionAside: (MobileQuestionPrompt) -> Void
 
     private var isUser: Bool {
         message.senderKind == .user
@@ -562,7 +581,8 @@ private struct MessageBubbleRow: View {
                             prompt: prompt,
                             onAnswer: onAnswerQuestion,
                             onDismiss: onDismissQuestion,
-                            onDiscussAside: onDiscussQuestion
+                            onDiscussDirect: onDiscussQuestionDirect,
+                            onDiscussAside: onDiscussQuestionAside
                         )
                     }
                 }
@@ -1068,6 +1088,23 @@ private struct DaemonInfoSheet: View {
                         LabeledContent("Mesh", value: "\(c.meshProvider) (\(c.meshOnline ? "online" : "offline"))")
                         LabeledContent("LLM", value: "\(c.llmProvider) / \(c.llmModel)")
                     }
+                }
+
+                Section("Push Notifications") {
+                    LabeledContent("APNs Status") {
+                        Text(store.pushStatus?.apnsConfigured == true ? "Direct APNs Live" : "Local Fallback")
+                            .foregroundStyle(store.pushStatus?.apnsConfigured == true ? Color.green : Color.orange)
+                    }
+                    Button {
+                        dismiss()
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(350))
+                            store.showPushSettingsSheet = true
+                        }
+                    } label: {
+                        Label("Configure Inbox Push Alerts…", systemImage: "bell.badge.fill")
+                    }
+                    .tint(.orange)
                 }
 
                 Section {

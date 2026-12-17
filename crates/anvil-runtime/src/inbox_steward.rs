@@ -1996,6 +1996,11 @@ pub fn spawn_inbox_steward_loop(runtime: AnvilRuntime) -> tokio::task::JoinHandl
 
             let res =
                 run_inbox_steward_pass(&runtime, &reason, force, urgent_answer, None).await;
+            // Steward curation just completed (or fast-skipped); evaluate mobile push alerts
+            // against the clean, deduplicated Execution Inbox.
+            runtime
+                .inbox_push()
+                .notify_inbox_changed(format!("post_steward:{reason}"), true);
             for waiter in manual_waiters {
                 match &res {
                     Ok(st) => {

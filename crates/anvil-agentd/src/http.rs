@@ -179,6 +179,21 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/rpc", post(rpc_handler))
         .route("/v1/chat/timeline", get(chat_timeline))
         .route("/v1/chat/pending", get(chat_pending))
+        .route("/v1/inbox", get(get_execution_inbox_http))
+        .route("/v1/inbox/curate", post(curate_execution_inbox_http))
+        .route("/v1/inbox/dismiss", post(dismiss_inbox_entry_http))
+        .route("/v1/inbox/restore", post(restore_inbox_curation_http))
+        .route("/v1/push/status", get(get_push_status_http))
+        .route("/v1/push/test", post(send_test_push_http))
+        .route("/v1/devices/push-token", post(register_push_token_http))
+        .route(
+            "/v1/devices/push-token/unregister",
+            post(unregister_push_token_http),
+        )
+        .route(
+            "/v1/devices/push-preferences",
+            post(update_push_preferences_http),
+        )
         .route("/v1/chat/questions", get(list_question_prompts))
         .route("/v1/chat/questions/{id}/answer", post(answer_question_http))
         .route(
@@ -773,6 +788,283 @@ async fn chat_pending(
         },
         |p| match p {
             ClientResponsePayload::PendingReplies { items } => Some(json!({ "items": items })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn get_execution_inbox_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-get-inbox",
+        ClientRequest::GetExecutionInbox,
+        |p| match p {
+            ClientResponsePayload::ExecutionInbox(inbox) => Some(json!({ "inbox": inbox })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct CurateInboxBody {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn curate_execution_inbox_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<CurateInboxBody>>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-curate-inbox",
+        ClientRequest::TriggerInboxCuration {
+            force: body.map(|b| b.0.force).unwrap_or(true),
+        },
+        |p| match p {
+            ClientResponsePayload::ExecutionInbox(inbox) => Some(json!({ "inbox": inbox })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct DismissInboxBody {
+    entry_id: String,
+    #[serde(default)]
+    fingerprint: Option<String>,
+    #[serde(default)]
+    snooze_secs: Option<u64>,
+}
+
+async fn dismiss_inbox_entry_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<DismissInboxBody>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-dismiss-inbox",
+        ClientRequest::DismissInboxEntry {
+            entry_id: body.entry_id,
+            fingerprint: body.fingerprint,
+            snooze_secs: body.snooze_secs,
+        },
+        |p| match p {
+            ClientResponsePayload::Ack { message } => Some(json!({ "ok": true, "message": message })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct RestoreInboxBody {
+    entry_id: String,
+}
+
+async fn restore_inbox_curation_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<RestoreInboxBody>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-restore-inbox",
+        ClientRequest::RestoreInboxCuration {
+            entry_id: body.entry_id,
+        },
+        |p| match p {
+            ClientResponsePayload::ExecutionInbox(inbox) => Some(json!({ "inbox": inbox })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn get_push_status_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-push-status",
+        ClientRequest::GetPushStatus,
+        |p| match p {
+            ClientResponsePayload::PushStatus {
+                apns,
+                current_device,
+            } => Some(json!({ "apns": apns, "current_device": current_device })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct RegisterPushTokenBody {
+    push_token: String,
+    #[serde(default)]
+    platform: anvil_protocol::PushPlatform,
+    #[serde(default)]
+    bundle_id: Option<String>,
+    #[serde(default)]
+    environment: Option<anvil_protocol::ApnsEnvironment>,
+    #[serde(default)]
+    device_label: Option<String>,
+    #[serde(default)]
+    preferences: Option<anvil_protocol::PushPreferencesDto>,
+}
+
+async fn register_push_token_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<RegisterPushTokenBody>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-register-push",
+        ClientRequest::RegisterPushToken {
+            push_token: body.push_token,
+            platform: body.platform,
+            bundle_id: body.bundle_id,
+            environment: body.environment,
+            device_label: body.device_label,
+            preferences: body.preferences,
+        },
+        |p| match p {
+            ClientResponsePayload::PushRegistration(reg) => Some(json!({ "device": reg })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct UpdatePushPrefsBody {
+    #[serde(default)]
+    device_id: Option<String>,
+    preferences: anvil_protocol::PushPreferencesDto,
+}
+
+async fn update_push_preferences_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<UpdatePushPrefsBody>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-update-push-prefs",
+        ClientRequest::UpdatePushPreferences {
+            device_id: body.device_id,
+            preferences: body.preferences,
+        },
+        |p| match p {
+            ClientResponsePayload::PushRegistration(reg) => Some(json!({ "device": reg })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct UnregisterPushBody {
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    push_token: Option<String>,
+}
+
+async fn unregister_push_token_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<UnregisterPushBody>>,
+) -> impl IntoResponse {
+    let b = body.map(|j| j.0);
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-unregister-push",
+        ClientRequest::UnregisterPushToken {
+            device_id: b.as_ref().and_then(|v| v.device_id.clone()),
+            push_token: b.and_then(|v| v.push_token),
+        },
+        |p| match p {
+            ClientResponsePayload::Ack { message } => Some(json!({ "ok": true, "message": message })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct TestPushBody {
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+async fn send_test_push_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<TestPushBody>>,
+) -> impl IntoResponse {
+    let b = body.map(|j| j.0);
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        None,
+        "http-test-push",
+        ClientRequest::SendTestPush {
+            device_id: b.as_ref().and_then(|v| v.device_id.clone()),
+            title: b.as_ref().and_then(|v| v.title.clone()),
+            body: b.and_then(|v| v.body),
+        },
+        |p| match p {
+            ClientResponsePayload::PushTestResult(res) => Some(json!({ "result": res })),
             _ => None,
         },
     )

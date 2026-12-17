@@ -715,3 +715,269 @@ async fn anv09_mobile_profile_switch_isolates_messages_rehydrates_and_preserves_
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn mobile_core_inbox_reels_push_registration_and_actions_via_follower() {
+    use anvil_mobile_core::MobilePushPreferences;
+    use anvil_protocol::{
+        QuestionOptionDto, QuestionPromptDto, QuestionPromptSource, QuestionPromptStatus,
+        StructuredQuestionDto,
+    };
+
+    let dir_wsl = temp_dir("reels-leader");
+    let dir_arch = temp_dir("reels-follower");
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let addr_arch = format!("http://127.0.0.1:{port_arch}");
+    let cluster_token = "reels-push-cluster-token".to_string();
+
+    let daemon_wsl = DaemonServer::start(node_config(
+        dir_wsl.clone(),
+        "node-wsl-reels",
+        "ubuntu-wsl",
+        port_wsl,
+        vec![addr_arch.clone()],
+        cluster_token.clone(),
+        false,
+    ))
+    .await
+    .expect("start leader");
+
+    for _ in 0..40 {
+        if daemon_wsl.runtime.leadership().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(daemon_wsl.runtime.leadership().is_leader());
+
+    let daemon_arch = DaemonServer::start(node_config(
+        dir_arch.clone(),
+        "node-arch-reels",
+        "archlinux",
+        port_arch,
+        vec![addr_wsl.clone()],
+        cluster_token,
+        true,
+    ))
+    .await
+    .expect("start follower");
+
+    for _ in 0..60 {
+        if matches!(
+            daemon_arch.runtime.leadership().role(),
+            anvil_protocol::NodeRole::Follower { .. }
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Verify /mobile PWA serves Reels Inbox + Direct Discuss UI
+    let pwa_body = reqwest::Client::new()
+        .get(format!("{addr_arch}/mobile"))
+        .send()
+        .await
+        .expect("GET /mobile")
+        .text()
+        .await
+        .unwrap();
+    assert!(pwa_body.contains("Inbox Reels"));
+    assert!(pwa_body.contains("reels-scroller"));
+    assert!(pwa_body.contains("discuss-backdrop"));
+
+    // Pair mobile client against Follower
+    let arch_uds = DaemonClient::unix(daemon_arch.socket_path.as_ref().unwrap());
+    let pairing = arch_uds
+        .create_pairing_code("iPhone Reels", ClientSurface::Mobile, 300)
+        .await
+        .expect("mint pairing code");
+
+    let client = AnvilMobileClient::new(None);
+    let c_pair = Arc::clone(&client);
+    let arch_url = addr_arch.clone();
+    let code = pairing.code.clone();
+    let creds = tokio::task::spawn_blocking(move || {
+        c_pair.pair_with_code(arch_url, code, "iPhone Reels".into())
+    })
+    .await
+    .unwrap()
+    .expect("pair via follower");
+
+    client
+        .connect(
+            creds.base_url.clone(),
+            creds.bearer_token.clone(),
+            Some(creds.device_label.clone()),
+        )
+        .expect("connect");
+
+    for _ in 0..60 {
+        if client.current_snapshot().connection_phase == MobileConnectionPhase::Connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert_eq!(
+        client.current_snapshot().connection_phase,
+        MobileConnectionPhase::Connected
+    );
+
+    // 1. Register iOS APNs push token via Follower -> forwarded to Leader SQLite!
+    let c_reg = Arc::clone(&client);
+    let push_status = tokio::task::spawn_blocking(move || {
+        c_reg.register_push_token(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            "sandbox".into(),
+            Some("io.hazyforge.anvilchat".into()),
+            None,
+        )
+    })
+    .await
+    .unwrap()
+    .expect("register push token via follower");
+    assert!(push_status.registered_on_daemon);
+    assert_eq!(push_status.token_suffix.as_deref(), Some("89abcdef"));
+    assert_eq!(push_status.apns_environment, "sandbox");
+    assert_eq!(push_status.preferences.categories.len(), 5);
+
+    // Update push preferences (add review category, tighten min_severity to normal)
+    let c_prefs = Arc::clone(&client);
+    let updated_status = tokio::task::spawn_blocking(move || {
+        c_prefs.update_push_preferences(MobilePushPreferences {
+            enabled: true,
+            categories: vec![
+                "question_awaiting_answer".into(),
+                "blocked_agent".into(),
+                "completed_awaiting_inspection".into(),
+            ],
+            min_severity: "normal".into(),
+            include_chat_messages: true,
+        })
+    })
+    .await
+    .unwrap()
+    .expect("update push preferences");
+    assert_eq!(updated_status.preferences.categories.len(), 3);
+    assert_eq!(updated_status.preferences.min_severity, "normal");
+    assert!(updated_status.preferences.include_chat_messages);
+
+    // 2. Insert a live Question Card on Leader -> verify mobile snapshot hydrates Reels Inbox entry
+    // with synthesized QuestionPrompt AND Quota Strategist direct Discuss target!
+    let now = chrono::Utc::now();
+    let qp = QuestionPromptDto {
+        prompt_id: "qp-qs-reels-1".to_string(),
+        source: QuestionPromptSource::AnvilAgent,
+        title: "Unlock coding tier floor?".to_string(),
+        summary: Some("Quota headroom is at 68%.".to_string()),
+        project_id: Some("anvil-agents".to_string()),
+        harness: Some("quota_strategist".to_string()),
+        worker_id: None,
+        thread_id: None,
+        destination: Some("local_chat".to_string()),
+        questions: vec![StructuredQuestionDto {
+            id: "q1".to_string(),
+            header: Some("Policy".to_string()),
+            question: "Should we unlock coding floor for 2h?".to_string(),
+            options: vec![
+                QuestionOptionDto {
+                    label: "Unlock 2h".to_string(),
+                    description: Some("Reverts automatically".to_string()),
+                    recommended: true,
+                },
+                QuestionOptionDto {
+                    label: "Keep Conserve".to_string(),
+                    description: None,
+                    recommended: false,
+                },
+            ],
+            multi_select: false,
+            allow_other: true,
+            is_secret: false,
+        }],
+        status: QuestionPromptStatus::Pending,
+        answers: Vec::new(),
+        resolved_by: None,
+        created_at: now,
+        resolved_at: None,
+        topic_key: None,
+        fingerprint: Some("fp-reels-q1".to_string()),
+        superseded_by: None,
+    };
+    daemon_wsl
+        .runtime
+        .store()
+        .upsert_question_prompt(&qp, None)
+        .expect("store question prompt on leader");
+    daemon_wsl
+        .runtime
+        .emit_event(DaemonEvent::QuestionPromptUpdated {
+            destination: "local_chat".to_string(),
+            prompt: qp.clone(),
+        })
+        .expect("emit question prompt event");
+
+    let mut saw_reel_entry = false;
+    for _ in 0..80 {
+        if let Some(inbox) = client.current_snapshot().execution_inbox
+            && let Some(entry) = inbox.entries.iter().find(|e| e.id == "question:qp-qs-reels-1")
+        {
+            assert_eq!(entry.discuss_target_entity_id, "quota_strategist");
+            assert_eq!(entry.discuss_target_label, "Quota Strategist");
+            assert!(entry.question_prompt.is_some());
+            assert_eq!(
+                entry.question_prompt.as_ref().unwrap().questions[0].options.len(),
+                2
+            );
+            saw_reel_entry = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        saw_reel_entry,
+        "mobile client via follower must hydrate live Execution Inbox Reel card: {:?}",
+        client.current_snapshot().execution_inbox
+    );
+
+    // 3. Dismiss/Snooze via execute_inbox_action -> clears from Reels!
+    let c_act = Arc::clone(&client);
+    let toast = tokio::task::spawn_blocking(move || {
+        c_act.execute_inbox_action(
+            "question:qp-qs-reels-1".into(),
+            "dismiss_inbox_entry".into(),
+            r#"{"entry_id":"question:qp-qs-reels-1","snooze_secs":7200}"#.into(),
+            None,
+        )
+    })
+    .await
+    .unwrap()
+    .expect("snooze inbox entry");
+    assert!(toast.contains("Snoozed"));
+
+    // 4. Unregister push token cleanly
+    let c_unreg = Arc::clone(&client);
+    tokio::task::spawn_blocking(move || c_unreg.unregister_push_token())
+        .await
+        .unwrap()
+        .expect("unregister push token");
+    assert!(
+        daemon_wsl
+            .runtime
+            .store()
+            .list_push_devices(false)
+            .unwrap()
+            .is_empty(),
+        "Leader SQLite must have 0 active push devices after unregister"
+    );
+
+    client.disconnect();
+    tokio::task::spawn_blocking(move || drop(client))
+        .await
+        .unwrap();
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_arch);
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+}

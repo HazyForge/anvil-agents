@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::auth::{
-    ActiveSessionDto, AuthScope, ClaimedDeviceTokenDto, NotificationHookDto,
-    NotificationHookTarget, PairedDeviceDto, PairingCodeDto,
+    ActiveSessionDto, ApnsConfigInputDto, ApnsEnvironment, ApnsStatusDto, AuthScope,
+    ClaimedDeviceTokenDto, DevicePushRegistrationDto, NotificationHookDto, NotificationHookTarget,
+    PairedDeviceDto, PairingCodeDto, PushPlatform, PushPreferencesDto, PushTestResultDto,
 };
 use crate::browser::{
     BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
@@ -948,6 +949,50 @@ pub enum ClientRequest {
     RemoveNotificationHook {
         hook_id: String,
     },
+    /// Register or refresh a mobile device push token (APNs) and optional notification preferences.
+    RegisterPushToken {
+        push_token: String,
+        #[serde(default)]
+        platform: PushPlatform,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<ApnsEnvironment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferences: Option<PushPreferencesDto>,
+    },
+    /// Update notification category/severity preferences for the caller's device (or a specified device for admins).
+    UpdatePushPreferences {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+        preferences: PushPreferencesDto,
+    },
+    /// Remove/unregister a mobile device push token (e.g. on sign-out/unpair or opt-out).
+    UnregisterPushToken {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        push_token: Option<String>,
+    },
+    /// Read daemon APNs configuration status and the calling device's current push registration.
+    GetPushStatus,
+    /// List all registered mobile push devices on the Leader (admin).
+    ListPushDevices,
+    /// Configure direct Apple APNs `.p8` credentials on the Leader daemon (admin).
+    ConfigureApns {
+        config: ApnsConfigInputDto,
+    },
+    /// Send a test push notification to the calling device (or specified/all devices for admins).
+    SendTestPush {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+    },
 
     // --- ANV-14..ANV-24: Workbench, Debugger, Trace, Inbox, Checkpoints, Interventions, Capacity & Branching ---
     /// Inspect live & recent execution spans, prompts, tokens, reasoning, tool calls, and DB changes for an Iso building (`ANV-14`).
@@ -1311,6 +1356,16 @@ pub enum ClientResponsePayload {
     NotificationHooks {
         hooks: Vec<NotificationHookDto>,
     },
+    PushRegistration(DevicePushRegistrationDto),
+    PushStatus {
+        apns: ApnsStatusDto,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_device: Option<DevicePushRegistrationDto>,
+    },
+    PushDevices {
+        devices: Vec<DevicePushRegistrationDto>,
+    },
+    PushTestResult(PushTestResultDto),
     OpsCodeResult(OpsCodeBatchResult),
     OpsPolicy(OpsPolicySummary),
     BrowserHandoffs {

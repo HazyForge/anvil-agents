@@ -66,6 +66,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "update" | "updates" => cmd_update(rest).await,
         "pair" => cmd_pair(rest).await,
         "devices" => cmd_devices(rest).await,
+        "push" => cmd_push(rest).await,
         "systemd-unit" => cmd_systemd_unit(rest),
         other => Err(format!(
             "unknown subcommand '{other}'. Run `anvil-agentd --help` for usage."
@@ -197,6 +198,8 @@ AUTH & PAIRING COMMANDS:
                             Mint a one-time pairing code for a mobile/TUI/desktop client
   devices [list | revoke <device-id>]
                             List or revoke paired remote devices
+  push <status|configure-apns|devices|test> [options]
+                            Configure direct Apple APNs (.p8) push notifications & inspect iOS push devices
 
 COMMON CONNECTION OPTIONS:
   --socket PATH             Connect via Unix Domain Socket (default: $XDG_RUNTIME_DIR/anvil-agentd/daemon.sock)
@@ -3361,6 +3364,206 @@ async fn cmd_inbox(args: Vec<String>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+async fn cmd_push(args: Vec<String>) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let sub = rest.first().map(String::as_str).unwrap_or("status");
+    let sub_args = if rest.is_empty() { &[][..] } else { &rest[1..] };
+
+    match sub {
+        "status" => {
+            let as_json = sub_args.iter().any(|a| a == "--json");
+            let (apns, _) = client.get_push_status().await?;
+            let devices = client.list_push_devices().await.unwrap_or_default();
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "apns": apns,
+                        "devices": devices,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            println!("APNs Push Status:");
+            println!("  Configured:         {}", apns.configured);
+            if let Some(src) = apns.source.as_deref() {
+                println!("  Source:             {src}");
+            }
+            if let Some(tid) = apns.team_id.as_deref() {
+                println!("  Team ID:            {tid}");
+            }
+            if let Some(kid) = apns.key_id.as_deref() {
+                println!("  Key ID:             {kid}");
+            }
+            println!("  Bundle ID:          {}", apns.bundle_id);
+            println!("  Default Env:        {}", apns.default_environment.as_str());
+            println!("  Registered Devices: {}", apns.registered_device_count);
+            if let Some(ts) = apns.last_delivery_at {
+                println!("  Last Delivery:      {}", ts.to_rfc3339());
+            }
+            if let Some(err) = apns.last_delivery_error.as_deref() {
+                println!("  Last Error:         {err}");
+            }
+            if !apns.configured {
+                println!("\nConfigure direct APNs push with:");
+                println!("  anvil-agentd push configure-apns --key-id <KEY_ID> --team-id CS54B27626 --key-file /path/to/AuthKey_<KEY_ID>.p8");
+            }
+            Ok(())
+        }
+        "configure-apns" | "configure" => {
+            let mut key_id = String::new();
+            let mut team_id = String::new();
+            let mut bundle_id = anvil_protocol::DEFAULT_IOS_BUNDLE_ID.to_string();
+            let mut key_file: Option<String> = None;
+            let mut env = anvil_protocol::ApnsEnvironment::Production;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--key-id" if i + 1 < sub_args.len() => {
+                        key_id = sub_args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--team-id" if i + 1 < sub_args.len() => {
+                        team_id = sub_args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--bundle-id" if i + 1 < sub_args.len() => {
+                        bundle_id = sub_args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--key-file" | "--p8" if i + 1 < sub_args.len() => {
+                        key_file = Some(sub_args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--env" | "--environment" if i + 1 < sub_args.len() => {
+                        env = anvil_protocol::ApnsEnvironment::parse_loose(&sub_args[i + 1])
+                            .ok_or_else(|| {
+                                format!(
+                                    "invalid --env '{}' (expected production or sandbox)",
+                                    sub_args[i + 1]
+                                )
+                            })?;
+                        i += 2;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown argument '{other}'. Usage: anvil-agentd push configure-apns --key-id <ID> --team-id <TEAM> --key-file <AuthKey.p8> [--bundle-id io.hazyforge.anvilchat] [--env production|sandbox]"
+                        ));
+                    }
+                }
+            }
+            let key_path = key_file.ok_or_else(|| {
+                "missing --key-file <AuthKey.p8>. Usage: anvil-agentd push configure-apns --key-id <ID> --team-id <TEAM> --key-file <AuthKey.p8>".to_string()
+            })?;
+            let private_key_pem = std::fs::read_to_string(&key_path)
+                .map_err(|e| format!("failed reading --key-file '{key_path}': {e}"))?;
+            let apns = client
+                .configure_apns(anvil_protocol::ApnsConfigInputDto {
+                    key_id,
+                    team_id,
+                    bundle_id,
+                    private_key_pem: Some(private_key_pem),
+                    private_key_path: None,
+                    default_environment: env,
+                })
+                .await?;
+            println!(
+                "Configured APNs push: key_id={} team_id={} bundle_id={} env={} (active devices: {})",
+                apns.key_id.as_deref().unwrap_or("-"),
+                apns.team_id.as_deref().unwrap_or("-"),
+                apns.bundle_id,
+                apns.default_environment.as_str(),
+                apns.registered_device_count,
+            );
+            Ok(())
+        }
+        "devices" | "list" => {
+            let as_json = sub_args.iter().any(|a| a == "--json");
+            let devices = client.list_push_devices().await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&devices).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            if devices.is_empty() {
+                println!("No iOS push devices registered yet.");
+                return Ok(());
+            }
+            println!("Registered Push Devices ({}):", devices.len());
+            for dev in devices {
+                let cats: Vec<&str> = dev
+                    .preferences
+                    .categories
+                    .iter()
+                    .map(|c| c.short_label())
+                    .collect();
+                println!(
+                    "  - {} ({}) · env={} · token=…{} · enabled={}{}",
+                    dev.device_label,
+                    dev.device_id,
+                    dev.environment.as_str(),
+                    dev.token_suffix,
+                    dev.preferences.enabled,
+                    if dev.invalidated { " [INVALIDATED]" } else { "" }
+                );
+                println!(
+                    "    categories=[{}] · min_severity={:?}",
+                    cats.join(", "),
+                    dev.preferences.min_severity
+                );
+                if let Some(lp) = dev.last_pushed_at {
+                    println!("    last_pushed_at={}", lp.to_rfc3339());
+                }
+                if let Some(err) = dev.last_error.as_deref() {
+                    println!("    last_error={err}");
+                }
+            }
+            Ok(())
+        }
+        "test" => {
+            let mut device_id: Option<String> = None;
+            let mut title: Option<String> = None;
+            let mut body: Option<String> = None;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--device" if i + 1 < sub_args.len() => {
+                        device_id = Some(sub_args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--title" if i + 1 < sub_args.len() => {
+                        title = Some(sub_args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--body" if i + 1 < sub_args.len() => {
+                        body = Some(sub_args[i + 1].clone());
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let res = client.send_test_push(device_id, title, body).await?;
+            println!(
+                "Test push result: delivered {}/{} device(s).",
+                res.delivered, res.attempted
+            );
+            for err in &res.errors {
+                println!("  error: {err}");
+            }
+            if res.delivered == 0 && !res.errors.is_empty() {
+                return Err(res.errors.join("; "));
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown push subcommand '{other}'. Usage: anvil-agentd push <status|configure-apns|devices|test>"
+        )),
+    }
 }
 
 async fn cmd_goals(args: Vec<String>) -> Result<(), String> {

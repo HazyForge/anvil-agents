@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::cursor::ClientSurface;
+use crate::workbench::{InboxCategory, InboxSeverity};
 
 /// Fine-grained authorization scope separating read-only observation, normal execution,
 /// and privileged administrative actions.
@@ -171,4 +172,183 @@ pub struct NotificationHookDto {
 
 fn default_true() -> bool {
     true
+}
+
+/// Default Apple bundle identifier for the native Anvil Agents iOS app.
+pub const DEFAULT_IOS_BUNDLE_ID: &str = "io.hazyforge.anvilchat";
+
+/// Mobile push delivery platform.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushPlatform {
+    #[default]
+    Apns,
+}
+
+impl PushPlatform {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Apns => "apns",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "apns" | "ios" | "apple" => Some(Self::Apns),
+            _ => None,
+        }
+    }
+}
+
+/// Target APNs environment (`production` for TestFlight/App Store, `sandbox` for Xcode debug).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApnsEnvironment {
+    #[default]
+    Production,
+    Sandbox,
+}
+
+impl ApnsEnvironment {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Sandbox => "sandbox",
+        }
+    }
+
+    pub const fn host(self) -> &'static str {
+        match self {
+            Self::Production => "https://api.push.apple.com",
+            Self::Sandbox => "https://api.sandbox.push.apple.com",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "production" | "prod" | "release" | "testflight" => Some(Self::Production),
+            "sandbox" | "dev" | "development" | "debug" => Some(Self::Sandbox),
+            _ => None,
+        }
+    }
+}
+
+fn default_push_categories() -> Vec<InboxCategory> {
+    InboxCategory::default_push_categories()
+}
+
+fn default_push_min_severity() -> InboxSeverity {
+    InboxSeverity::Low
+}
+
+/// Per-device notification filtering preferences stored alongside the registered push token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushPreferencesDto {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Curated Execution Inbox categories that trigger push notifications on this device.
+    #[serde(default = "default_push_categories")]
+    pub categories: Vec<InboxCategory>,
+    /// Minimum severity threshold (defaults to `Low` so all selected action-needed categories fire).
+    #[serde(default = "default_push_min_severity")]
+    pub min_severity: InboxSeverity,
+    /// Optional toggle to also notify on general outbound chat messages that do not require a reply.
+    #[serde(default)]
+    pub include_chat_messages: bool,
+}
+
+impl Default for PushPreferencesDto {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            categories: InboxCategory::default_push_categories(),
+            min_severity: InboxSeverity::Low,
+            include_chat_messages: false,
+        }
+    }
+}
+
+impl PushPreferencesDto {
+    pub fn matches_inbox_item(&self, category: InboxCategory, severity: InboxSeverity) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if severity.urgency_level() < self.min_severity.urgency_level() {
+            return false;
+        }
+        self.categories.contains(&category)
+    }
+}
+
+/// Safe metadata describing one registered mobile push device (never exposes full raw device token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePushRegistrationDto {
+    pub device_id: String,
+    pub device_label: String,
+    #[serde(default)]
+    pub platform: PushPlatform,
+    /// Last 8 hex characters of the registered device token for debugging without exposing the full token.
+    pub token_suffix: String,
+    pub bundle_id: String,
+    #[serde(default)]
+    pub environment: ApnsEnvironment,
+    #[serde(default)]
+    pub preferences: PushPreferencesDto,
+    pub registered_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pushed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub invalidated: bool,
+}
+
+/// Safe status summary of the daemon's APNs configuration (never exposes `.p8` key material).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApnsStatusDto {
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    pub bundle_id: String,
+    #[serde(default)]
+    pub default_environment: ApnsEnvironment,
+    #[serde(default)]
+    pub registered_device_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery_error: Option<String>,
+}
+
+/// Admin-only input payload to persist Apple APNs `.p8` JWT signing credentials on the Leader daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApnsConfigInputDto {
+    pub key_id: String,
+    pub team_id: String,
+    #[serde(default = "default_ios_bundle_id")]
+    pub bundle_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_path: Option<String>,
+    #[serde(default)]
+    pub default_environment: ApnsEnvironment,
+}
+
+fn default_ios_bundle_id() -> String {
+    DEFAULT_IOS_BUNDLE_ID.to_string()
+}
+
+/// Result summary returned by `SendTestPush`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushTestResultDto {
+    pub attempted: usize,
+    pub delivered: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
 }

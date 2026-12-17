@@ -22,8 +22,10 @@ pub mod wire;
 pub mod workbench;
 
 pub use auth::{
-    ActiveSessionDto, AuthScope, ClaimedDeviceTokenDto, NotificationHookDto,
-    NotificationHookTarget, PairedDeviceDto, PairingCodeDto,
+    ActiveSessionDto, ApnsConfigInputDto, ApnsEnvironment, ApnsStatusDto, AuthScope,
+    ClaimedDeviceTokenDto, DEFAULT_IOS_BUNDLE_ID, DevicePushRegistrationDto, NotificationHookDto,
+    NotificationHookTarget, PairedDeviceDto, PairingCodeDto, PushPlatform, PushPreferencesDto,
+    PushTestResultDto,
 };
 pub use autonomy::{
     ApprovalGrantDto, AuthorshipOrigin, AutonomyCooldownDto, AutonomyTier, BoundedNumeric,

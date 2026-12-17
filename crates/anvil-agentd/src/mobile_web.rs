@@ -680,6 +680,205 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       width: 38px; height: 38px; font-size: 17px; font-weight: 800; cursor: pointer; flex-shrink: 0;
     }
     #aside-send:disabled { opacity: 0.45; }
+
+    /* Bottom tab bar + Reels Inbox */
+    #mobile-tabs {
+      display: none; grid-template-columns: 1fr 1fr;
+      background: rgba(15, 20, 30, 0.96);
+      border-top: 1px solid var(--border);
+      padding: 6px 10px calc(6px + env(safe-area-inset-bottom));
+      gap: 8px; flex-shrink: 0;
+    }
+    #mobile-tabs.show { display: grid; }
+    .tab-btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+      background: transparent; color: var(--muted);
+      border: 1px solid transparent; border-radius: 12px;
+      padding: 8px 10px; font-size: 13.5px; font-weight: 700; cursor: pointer;
+    }
+    .tab-btn.active {
+      background: rgba(255, 122, 47, 0.16);
+      border-color: rgba(255, 122, 47, 0.4);
+      color: #ffad7a;
+    }
+    .tab-badge {
+      background: var(--accent); color: #111; border-radius: 999px;
+      padding: 1px 6px; font-size: 11px; font-weight: 800; line-height: 1.3;
+    }
+    #chat-inbox-banner {
+      display: none; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 8px 12px; background: rgba(255, 122, 47, 0.14);
+      border-bottom: 1px solid rgba(255, 122, 47, 0.3);
+      color: var(--text); font-size: 12.5px; font-weight: 600;
+      cursor: pointer; flex-shrink: 0;
+    }
+    #chat-inbox-banner.show { display: flex; }
+    #chat-inbox-banner span.cta { color: #ffad7a; font-weight: 700; }
+
+    #inbox-view { display: none; flex: 1; flex-direction: column; min-height: 0; position: relative; }
+    #inbox-view.active { display: flex; }
+    .reels-topbar {
+      padding: 8px 12px; background: rgba(15, 20, 31, 0.96);
+      border-bottom: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 7px; flex-shrink: 0;
+    }
+    .reels-topbar-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .reels-title-wrap { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .reels-title { font-size: 15px; font-weight: 800; }
+    .reels-pos-pill {
+      font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 999px;
+      background: rgba(255,122,47,0.2); color: #ffad7a; font-variant-numeric: tabular-nums;
+    }
+    .reels-cleared-pill {
+      font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 999px;
+      background: rgba(34,197,94,0.18); color: #86efac; display: none;
+    }
+    .reels-tools { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .reels-tool-btn {
+      background: rgba(255,255,255,0.07); color: var(--text);
+      border: 1px solid var(--border); border-radius: 999px;
+      padding: 5px 9px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+    }
+    .reels-tool-btn.purple { color: #d8b4fe; border-color: rgba(192,132,252,0.35); background: rgba(192,132,252,0.14); }
+    .reels-tool-btn.active { color: #ffad7a; border-color: rgba(255,122,47,0.45); background: rgba(255,122,47,0.18); }
+    .reels-filters {
+      display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;
+      scrollbar-width: none; -webkit-overflow-scrolling: touch;
+    }
+    .reels-filters::-webkit-scrollbar { display: none; }
+    .reels-filter-pill {
+      background: rgba(255,255,255,0.06); color: var(--muted);
+      border: 1px solid var(--border); border-radius: 999px;
+      padding: 5px 10px; font-size: 12px; font-weight: 700; white-space: nowrap; cursor: pointer;
+    }
+    .reels-filter-pill.active {
+      background: var(--accent); color: #111; border-color: var(--accent);
+    }
+
+    #reels-scroller {
+      flex: 1; min-height: 0; overflow-y: scroll;
+      scroll-snap-type: y mandatory; -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+    #reels-scroller::-webkit-scrollbar { display: none; }
+    .reel-slide {
+      height: 100%; min-height: 100%;
+      scroll-snap-align: start; scroll-snap-stop: always;
+      display: flex; align-items: flex-end; gap: 10px;
+      padding: 12px 10px 16px 12px; position: relative;
+      background: linear-gradient(155deg, rgba(99,102,241,0.16) 0%, #0a0e17 48%, #070a11 100%);
+    }
+    .reel-slide.sev-critical { background: linear-gradient(155deg, rgba(239,68,68,0.22) 0%, #0b0e16 50%, #070a11 100%); }
+    .reel-slide.sev-high { background: linear-gradient(155deg, rgba(255,122,47,0.2) 0%, #0b0e16 50%, #070a11 100%); }
+    .reel-slide.sev-low { background: linear-gradient(155deg, rgba(56,189,248,0.15) 0%, #0a0e17 50%, #070a11 100%); }
+    .reel-card {
+      flex: 1; min-width: 0; max-height: 100%; overflow-y: auto;
+      background: rgba(19, 24, 37, 0.94); border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 20px; padding: 15px; display: flex; flex-direction: column; gap: 11px;
+    }
+    .reel-slide.sev-critical .reel-card { border-color: rgba(239,68,68,0.45); }
+    .reel-slide.sev-high .reel-card { border-color: rgba(255,122,47,0.42); }
+    .reel-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .reel-sev {
+      font-size: 10.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em;
+      padding: 2px 8px; border-radius: 999px; background: rgba(99,102,241,0.25); color: #c7d2fe;
+    }
+    .reel-sev.critical { background: rgba(239,68,68,0.25); color: #fca5a5; }
+    .reel-sev.high { background: rgba(255,122,47,0.24); color: #fdba74; }
+    .reel-sev.low { background: rgba(56,189,248,0.2); color: #7dd3fc; }
+    .reel-cat {
+      font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+      background: rgba(255,255,255,0.09); color: var(--text);
+    }
+    .reel-steward {
+      font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+      background: rgba(192,132,252,0.2); color: #e9d5ff;
+    }
+    .reel-age { margin-left: auto; font-size: 11px; color: var(--muted); }
+    .reel-proj { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: #ffad7a; font-weight: 700; }
+    .reel-title { font-size: 18px; font-weight: 800; line-height: 1.25; }
+    .reel-summary { font-size: 14px; color: rgba(238,242,248,0.9); line-height: 1.45; white-space: pre-wrap; }
+    .reel-note {
+      font-size: 12px; color: #e9d5ff; background: rgba(192,132,252,0.12);
+      border-radius: 10px; padding: 7px 10px;
+    }
+    .reel-detail-box {
+      font-size: 12px; color: var(--muted); background: rgba(255,255,255,0.04);
+      border-radius: 10px; padding: 8px 10px; white-space: pre-wrap;
+    }
+    .reel-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 2px; }
+    .reel-act-btn {
+      width: 100%; border-radius: 12px; padding: 11px 14px;
+      font-size: 14px; font-weight: 700; cursor: pointer;
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+    }
+    .reel-act-btn.primary { background: var(--accent); color: #111; border-color: var(--accent); }
+    .reel-act-btn.danger { background: rgba(239,68,68,0.2); color: #fecaca; border-color: rgba(239,68,68,0.45); }
+    .reel-act-btn:disabled { opacity: 0.45; }
+    .reel-inline-row { display: flex; gap: 7px; }
+    .reel-inline-row input {
+      flex: 1; min-width: 0; background: #0a0e16; color: var(--text);
+      border: 1px solid var(--border); border-radius: 11px; padding: 9px 11px; font-size: 14px;
+    }
+    .reel-rail {
+      width: 52px; flex-shrink: 0; display: flex; flex-direction: column;
+      align-items: center; gap: 12px; padding-bottom: 4px;
+    }
+    .rail-btn {
+      display: flex; flex-direction: column; align-items: center; gap: 3px;
+      background: none; border: none; color: var(--text); cursor: pointer; padding: 0;
+    }
+    .rail-icon {
+      width: 44px; height: 44px; border-radius: 50%;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 17px; font-weight: 700;
+      background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16);
+    }
+    .rail-btn.orange .rail-icon { background: rgba(255,122,47,0.2); border-color: rgba(255,122,47,0.48); color: #ffad7a; }
+    .rail-btn.cyan .rail-icon { background: rgba(56,189,248,0.18); border-color: rgba(56,189,248,0.45); color: #7dd3fc; }
+    .rail-btn.yellow .rail-icon { background: rgba(245,158,11,0.18); border-color: rgba(245,158,11,0.45); color: #fcd34d; }
+    .rail-lbl { font-size: 10px; font-weight: 700; color: rgba(238,242,248,0.85); }
+    .rail-nav-btn {
+      width: 34px; height: 34px; border-radius: 50%;
+      background: rgba(255,255,255,0.07); border: 1px solid var(--border);
+      color: var(--muted); font-size: 13px; cursor: pointer;
+    }
+    .reels-zero {
+      flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; padding: 28px 20px; gap: 12px;
+    }
+    .reels-zero-icon { font-size: 46px; color: var(--ok); }
+    #reels-toast {
+      position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%);
+      background: rgba(15, 22, 36, 0.95); border: 1px solid rgba(34,197,94,0.45);
+      color: var(--text); padding: 8px 14px; border-radius: 999px;
+      font-size: 12.5px; font-weight: 700; display: none; z-index: 20;
+      max-width: calc(100% - 28px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    #reels-toast.err { border-color: rgba(239,68,68,0.55); color: #fecaca; }
+    #reels-toast.show { display: block; }
+    .qp-discuss-btn {
+      background: rgba(255,122,47,0.18); color: #ffad7a;
+      border: 1px solid rgba(255,122,47,0.45); border-radius: 9px;
+      padding: 7px 10px; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    #discuss-backdrop, #curated-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.62);
+      display: none; align-items: flex-end; justify-content: center; z-index: 65;
+    }
+    #discuss-backdrop.show, #curated-backdrop.show { display: flex; }
+    .discuss-mode-bar {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+      padding: 8px 14px; border-bottom: 1px solid var(--border); flex-shrink: 0;
+    }
+    .discuss-mode-btn {
+      background: rgba(255,255,255,0.06); color: var(--muted);
+      border: 1px solid var(--border); border-radius: 9px;
+      padding: 6px 8px; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    .discuss-mode-btn.active {
+      background: rgba(255,122,47,0.2); border-color: rgba(255,122,47,0.5); color: #ffad7a;
+    }
   </style>
 </head>
 <body>
@@ -734,6 +933,10 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
   </section>
 
   <section id="chat-view">
+    <div id="chat-inbox-banner" role="button" tabindex="0">
+      <span id="chat-inbox-banner-text">0 Inbox items waiting</span>
+      <span class="cta">Swipe Reels ›</span>
+    </div>
     <div id="pending-bar"></div>
     <div id="timeline">
       <button id="load-older" type="button">Load earlier messages</button>
@@ -748,6 +951,76 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       <button id="send-btn" type="submit" aria-label="Send">↑</button>
     </form>
   </section>
+
+  <section id="inbox-view">
+    <div class="reels-topbar">
+      <div class="reels-topbar-row">
+        <div class="reels-title-wrap">
+          <span class="reels-title">Inbox Reels</span>
+          <span id="reels-pos" class="reels-pos-pill" style="display:none;">0/0</span>
+          <span id="reels-cleared" class="reels-cleared-pill">✓ 0</span>
+        </div>
+        <div class="reels-tools">
+          <button id="reels-curated-btn" class="reels-tool-btn purple" type="button" style="display:none;">✦ 0</button>
+          <button id="reels-curate-btn" class="reels-tool-btn purple" type="button" title="Run Inbox Steward curation">Curate</button>
+          <button id="reels-notify-btn" class="reels-tool-btn" type="button" title="Toggle browser inbox notifications">🔔</button>
+          <button id="reels-refresh-btn" class="reels-tool-btn" type="button" title="Refresh Inbox">↻</button>
+        </div>
+      </div>
+      <div id="reels-filters" class="reels-filters"></div>
+    </div>
+    <div id="reels-scroller"></div>
+    <div id="reels-toast"></div>
+  </section>
+
+  <nav id="mobile-tabs" aria-label="Navigation">
+    <button id="tab-inbox-btn" class="tab-btn" type="button">
+      <span>Inbox Reels</span>
+      <span id="tab-inbox-badge" class="tab-badge" style="display:none;">0</span>
+    </button>
+    <button id="tab-chat-btn" class="tab-btn active" type="button">
+      <span>Chat</span>
+    </button>
+  </nav>
+</div>
+
+<div id="discuss-backdrop">
+  <div class="aside-sheet" role="dialog" aria-label="Discuss Inbox Card">
+    <div class="aside-sheet-head">
+      <div class="aside-sheet-title">
+        <div class="aside-sheet-title-row">
+          <span id="discuss-title">Discuss Card</span>
+          <span class="aside-ro-pill" style="background:rgba(255,122,47,0.2);color:#ffad7a;">Card Stays Open</span>
+        </div>
+        <div id="discuss-sub" class="aside-sheet-sub">Ask the owning agent directly before deciding</div>
+      </div>
+      <button id="discuss-close-btn" class="icon-btn" type="button" style="padding:5px 9px;font-size:12px;">Done</button>
+    </div>
+    <div class="discuss-mode-bar">
+      <button id="discuss-mode-direct" class="discuss-mode-btn active" type="button">Direct Agent</button>
+      <button id="discuss-mode-aside" class="discuss-mode-btn" type="button">Aside Advisor (Read-Only)</button>
+    </div>
+    <div id="discuss-anchor-box" class="aside-anchor-box" style="display:block;"></div>
+    <div id="discuss-body" style="flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px;"></div>
+    <div id="discuss-error" style="display:none;margin:0 14px 8px;padding:8px 10px;border-radius:10px;background:rgba(239,68,68,0.16);color:#fecaca;font-size:12px;"></div>
+    <form id="discuss-composer" style="display:flex;gap:8px;align-items:flex-end;padding:8px 12px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--border);background:var(--surface);" autocomplete="off">
+      <textarea id="discuss-input" rows="1" placeholder="Ask about this card…" style="flex:1;background:var(--bg);color:var(--text);border:1px solid rgba(255,122,47,0.38);border-radius:18px;padding:9px 12px;font-size:15px;font-family:inherit;resize:none;outline:none;max-height:110px;"></textarea>
+      <button id="discuss-send" type="submit" aria-label="Ask" style="background:var(--accent);color:#111;border:none;border-radius:50%;width:38px;height:38px;font-size:17px;font-weight:800;cursor:pointer;flex-shrink:0;">↑</button>
+    </form>
+  </div>
+</div>
+
+<div id="curated-backdrop">
+  <div class="aside-sheet" role="dialog" aria-label="Steward Curated Items">
+    <div class="aside-sheet-head">
+      <div class="aside-sheet-title">
+        <div class="aside-sheet-title-row"><span>Steward Curated</span></div>
+        <div id="curated-sub" class="aside-sheet-sub">Hidden or merged items you can restore in 1 tap</div>
+      </div>
+      <button id="curated-close-btn" class="icon-btn" type="button" style="padding:5px 9px;font-size:12px;">Done</button>
+    </div>
+    <div id="curated-body" style="flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:8px;"></div>
+  </div>
 </div>
 
 <div id="handoff-backdrop">
@@ -862,6 +1135,19 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     activeAsideThreadId: null,
     asideAnchor: { kind: "chat" },
     asideBusy: false,
+    activeSurface: "chat", // "chat" | "inbox"
+    inbox: null,
+    inboxFilter: "all",
+    inboxAddressedCount: 0,
+    inboxBusyId: null,
+    inboxCurating: false,
+    inboxFocusedEntryId: null,
+    inboxToastTimer: null,
+    notifiedInboxKeys: new Set(),
+    hasSeededInboxNotifs: false,
+    discussCtx: null,
+    discussTurnsByEntry: new Map(),
+    discussBusy: false,
     phase: "disconnected",
   };
 
@@ -920,8 +1206,24 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
   }
 
   function setView(mode) {
-    $("pair-view").classList.toggle("active", mode === "pair");
-    $("chat-view").classList.toggle("active", mode === "chat");
+    const isPairedView = mode !== "pair";
+    $("pair-view").classList.toggle("active", !isPairedView);
+    $("mobile-tabs").classList.toggle("show", isPairedView);
+    if (!isPairedView) {
+      $("chat-view").classList.remove("active");
+      $("inbox-view").classList.remove("active");
+      return;
+    }
+    const surface = mode === "inbox" ? "inbox" : "chat";
+    state.activeSurface = surface;
+    $("chat-view").classList.toggle("active", surface === "chat");
+    $("inbox-view").classList.toggle("active", surface === "inbox");
+    $("tab-chat-btn").classList.toggle("active", surface === "chat");
+    $("tab-inbox-btn").classList.toggle("active", surface === "inbox");
+    if (surface === "inbox") {
+      renderInboxReels();
+      refreshExecutionInbox();
+    }
   }
 
   function setPhase(phase) {
@@ -1497,6 +1799,12 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       const actions = document.createElement("div");
       actions.className = "qp-actions";
       actions.appendChild(submitBtn);
+      const discussBtn = document.createElement("button");
+      discussBtn.type = "button";
+      discussBtn.className = "qp-discuss-btn";
+      discussBtn.textContent = "Discuss";
+      discussBtn.onclick = () => openDirectDiscussForPrompt(prompt);
+      actions.appendChild(discussBtn);
       const asideBtn = document.createElement("button");
       asideBtn.type = "button";
       asideBtn.className = "qp-aside-btn";
@@ -1545,6 +1853,9 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
           const data = await res.json().catch(() => ({}));
           if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
           if (data.prompt) applyQuestionPromptUpdate(data.prompt);
+          state.inboxAddressedCount += 1;
+          showReelsToast("Answer submitted.");
+          refreshExecutionInbox();
         } catch (err) {
           busy = false;
           submitBtn.textContent = prompt.source === "builder_harness" ? "Send to builder" : "Submit answer";
@@ -1571,6 +1882,9 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
           const data = await res.json().catch(() => ({}));
           if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
           if (data.prompt) applyQuestionPromptUpdate(data.prompt);
+          state.inboxAddressedCount += 1;
+          showReelsToast("Question dismissed.");
+          refreshExecutionInbox();
         } catch (err) {
           busy = false;
           dismissBtn.textContent = "Dismiss";
@@ -2141,7 +2455,10 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       });
       setActivity({ state: "idle" });
       renderTimeline(true);
-      if (ev.requires_reply) refreshPending();
+      if (ev.requires_reply) {
+        refreshPending();
+        scheduleInboxRefresh();
+      }
     } else if (ev.event === "chat_activity_changed") {
       setActivity(ev.activity);
     } else if (ev.event === "message_processing_failed") {
@@ -2157,6 +2474,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         }
       }
       renderTimeline(false);
+      scheduleInboxRefresh();
     } else if (ev.event === "message_processing_retrying") {
       const entry = state.entries.get(ev.message_id);
       if (entry) {
@@ -2169,11 +2487,20 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     } else if (ev.event === "pending_reply_resolved") {
       state.pendingReplies = state.pendingReplies.filter((p) => p.message_id !== ev.message_id);
       renderPending();
+      scheduleInboxRefresh();
     } else if (ev.event === "question_prompt_updated") {
       if (ev.prompt) applyQuestionPromptUpdate(ev.prompt);
+      scheduleInboxRefresh();
     } else if (ev.event === "goal_dispatch_updated" && ev.dispatch && ev.dispatch.id) {
       state.goalDispatches.set(ev.dispatch.id, ev.dispatch);
       renderTimeline(false);
+      scheduleInboxRefresh();
+    } else if (
+      ev.event === "work_item_changed" ||
+      ev.event === "workspace_sync_conflict_detected" ||
+      ev.event === "inbox_steward_config_updated"
+    ) {
+      scheduleInboxRefresh();
     } else if (ev.event === "runtime_state_loaded") {
       const inp = $("msg-input");
       if (inp) state.draftsByProfile.set(state.activeProfileId, inp.value || "");
@@ -2271,6 +2598,7 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     } else if (ev.event === "browser_handoff_updated" && ev.session) {
       state.handoffs.set(ev.session.session_id, ev.session);
       renderHandoffs();
+      scheduleInboxRefresh();
     } else if (ev.event === "peer_status_changed" || ev.event === "leadership_changed") {
       apiGet("/v1/cluster").then((c) => { state.cluster = c; renderTopology(); }).catch(() => {});
     } else if (ev.event === "runtime_reset") {
@@ -2332,13 +2660,14 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     setPhase("connecting");
 
     try {
-      const [health, cluster, page, pending, handoffsResp, goalsResp] = await Promise.all([
+      const [health, cluster, page, pending, handoffsResp, goalsResp, inboxResp] = await Promise.all([
         apiGet("/v1/health"),
         apiGet("/v1/cluster"),
         apiGet(`/v1/chat/timeline?destination=${encodeURIComponent(DEST)}&limit=50`),
         apiGet(`/v1/chat/pending?destination=${encodeURIComponent(DEST)}`),
         apiGet("/v1/browser/handoffs").catch(() => ({ sessions: [] })),
         apiGet("/v1/goals").catch(() => ({ dispatches: [] })),
+        apiGet("/v1/inbox").catch(() => ({ inbox: null })),
       ]);
       state.health = health;
       state.cluster = cluster;
@@ -2368,6 +2697,9 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         if (d && d.id) state.goalDispatches.set(d.id, d);
       }
       state.pendingReplies = pending.items || [];
+      if (inboxResp && inboxResp.inbox) {
+        applyExecutionInbox(inboxResp.inbox);
+      }
       renderTopology();
       renderHandoffs();
       renderPending();
@@ -2922,6 +3254,887 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       sendMobileAside();
     }
   });
+
+  // -------------------------------------------------------------------------
+  // Mobile Web Reels Inbox + Direct Discuss (owning agent) + Aside Advisor
+  // -------------------------------------------------------------------------
+  const REELS_CATEGORIES = [
+    { id: "all", label: "All" },
+    { id: "question_awaiting_answer", label: "Questions" },
+    { id: "blocked_agent", label: "Blocked" },
+    { id: "failed_task", label: "Failed" },
+    { id: "conflicting_change", label: "Conflicts" },
+    { id: "decision_awaiting_approval", label: "Approvals" },
+    { id: "completed_awaiting_inspection", label: "Review" },
+    { id: "agent_waiting_resources", label: "Resources" },
+  ];
+  const PUSH_ACTION_CATEGORIES = new Set([
+    "question_awaiting_answer",
+    "blocked_agent",
+    "failed_task",
+    "conflicting_change",
+    "decision_awaiting_approval",
+  ]);
+  let inboxRefreshDebounce = null;
+
+  function scheduleInboxRefresh() {
+    clearTimeout(inboxRefreshDebounce);
+    inboxRefreshDebounce = setTimeout(() => { refreshExecutionInbox(); }, 350);
+  }
+
+  function showReelsToast(text, isError) {
+    const el = $("reels-toast");
+    if (!el) return;
+    clearTimeout(state.inboxToastTimer);
+    el.textContent = text;
+    el.className = isError ? "err show" : "show";
+    state.inboxToastTimer = setTimeout(() => { el.classList.remove("show"); }, 3400);
+  }
+
+  function catShortLabel(cat) {
+    return (REELS_CATEGORIES.find((c) => c.id === cat) || {}).label || String(cat || "item").replace(/_/g, " ");
+  }
+
+  function formatRelAge(iso) {
+    const ms = Date.parse(iso || "");
+    if (!Number.isFinite(ms)) return "";
+    const secs = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (secs < 60) return "just now";
+    if (secs < 3600) return `${Math.floor(secs / 60)}m ago`;
+    if (secs < 86400) return `${Math.floor(secs / 3600)}h ago`;
+    return `${Math.floor(secs / 86400)}d ago`;
+  }
+
+  function resolveDiscussTargetForPrompt(prompt) {
+    const h = String(prompt?.harness || "").trim().toLowerCase();
+    if (prompt?.source === "anvil_agent") {
+      if (h === "quota_strategist" || h === "quota-strategist" || String(prompt.prompt_id || "").startsWith("qp-qs-")) {
+        return { entityId: "quota_strategist", label: "Quota Strategist" };
+      }
+      if (h === "system_ops" || h === "system-ops") return { entityId: "system_ops", label: "System Ops" };
+      if (h === "goal_director" || h === "goal-director") return { entityId: "goal_director", label: "Goal Director" };
+      if (h === "efficiency_architect" || h === "efficiency-architect" || String(prompt.prompt_id || "").startsWith("qp-eff-")) {
+        return { entityId: "efficiency_architect", label: "Efficiency Architect" };
+      }
+      if (h === "inbox_steward" || h === "inbox-steward") return { entityId: "inbox_steward", label: "Inbox Steward" };
+    }
+    if (prompt?.project_id) return { entityId: `project_manager:${prompt.project_id}`, label: `${prompt.project_id} PM` };
+    return { entityId: "system_ops", label: "System Ops" };
+  }
+
+  function resolveDiscussTargetForEntry(entry, synthesizedPrompt) {
+    if (synthesizedPrompt) return resolveDiscussTargetForPrompt(synthesizedPrompt);
+    if (entry.category === "decision_awaiting_approval") return { entityId: "goal_director", label: "Goal Director" };
+    if (entry.category === "agent_waiting_resources" && !entry.project_id) return { entityId: "quota_strategist", label: "Quota Strategist" };
+    if (entry.project_id) return { entityId: `project_manager:${entry.project_id}`, label: `${entry.project_id} PM` };
+    return { entityId: "system_ops", label: "System Ops" };
+  }
+
+  function synthesizePromptFromInboxEntry(entry) {
+    const md = entry.metadata || {};
+    const answerAct = (entry.actions || []).find((a) => a.kind === "answer_question");
+    if (entry.category !== "question_awaiting_answer" || !answerAct) return null;
+    const promptId = String(md.prompt_id || answerAct.payload?.prompt_id || "").trim() || String(entry.id || "").replace(/^question:/, "");
+    if (!promptId) return null;
+    const matched = (state.pendingReplies || []).find((pr) => pr.question_prompt?.prompt_id === promptId);
+    if (matched?.question_prompt && matched.question_prompt.status === "pending") return matched.question_prompt;
+    const rawQs = Array.isArray(md.questions) ? md.questions : [];
+    const questions = rawQs.length > 0
+      ? rawQs.map((q, idx) => ({
+          id: q?.id || `q${idx + 1}`,
+          header: q?.header || null,
+          question: q?.question || entry.summary || "",
+          options: Array.isArray(q?.options) ? q.options.map((o) => ({
+            label: String(o?.label || o?.id || ""),
+            description: o?.description || null,
+            recommended: Boolean(o?.recommended),
+          })).filter((o) => o.label) : [],
+          multi_select: Boolean(q?.multi_select || q?.allow_multiple),
+          allow_other: q?.allow_other === undefined ? true : Boolean(q.allow_other),
+          is_secret: Boolean(q?.is_secret),
+        }))
+      : [{ id: "q1", header: null, question: entry.summary || "", options: [], multi_select: false, allow_other: true, is_secret: false }];
+    return {
+      prompt_id: promptId,
+      source: md.source === "builder_harness" ? "builder_harness" : "anvil_agent",
+      title: entry.title,
+      summary: entry.detail || null,
+      project_id: entry.project_id || null,
+      harness: md.harness || null,
+      destination: md.destination || answerAct.payload?.destination || DEST,
+      questions,
+      status: "pending",
+      answers: [],
+    };
+  }
+
+  function applyExecutionInbox(inbox) {
+    state.inbox = inbox;
+    const entries = inbox?.entries || [];
+    const total = Number(inbox?.total_count ?? entries.length) || 0;
+    const badge = $("tab-inbox-badge");
+    if (badge) {
+      badge.textContent = String(total);
+      badge.style.display = total > 0 ? "inline-block" : "none";
+    }
+    const banner = $("chat-inbox-banner");
+    if (banner) {
+      $("chat-inbox-banner-text").textContent = `${total} Inbox item${total === 1 ? "" : "s"} waiting`;
+      banner.classList.toggle("show", total > 0);
+    }
+
+    // Optional browser notification fallback for newly arrived action-needed items
+    const keys = entries.map((e) => `${e.id}::${e.fingerprint || e.title}`);
+    if (!state.hasSeededInboxNotifs) {
+      state.hasSeededInboxNotifs = true;
+      keys.forEach((k) => state.notifiedInboxKeys.add(k));
+    } else if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+      const fresh = [];
+      for (const e of entries) {
+        const k = `${e.id}::${e.fingerprint || e.title}`;
+        if (state.notifiedInboxKeys.has(k)) continue;
+        state.notifiedInboxKeys.add(k);
+        if (PUSH_ACTION_CATEGORIES.has(e.category)) fresh.push(e);
+      }
+      if (fresh.length > 0 && (document.hidden || state.activeSurface !== "inbox")) {
+        const top = fresh[0];
+        const title = fresh.length === 1
+          ? `${catShortLabel(top.category)}${top.project_id ? ` · ${top.project_id}` : ""}`
+          : `${fresh.length} Inbox Items Need You`;
+        const body = fresh.length === 1
+          ? `${top.title} — ${top.summary}`
+          : fresh.slice(0, 3).map((x) => x.title).join(" · ");
+        try {
+          const n = new Notification(title, { body, tag: "anvil-inbox" });
+          n.onclick = () => {
+            window.focus();
+            state.inboxFocusedEntryId = top.id;
+            setView("inbox");
+          };
+        } catch {}
+      }
+    }
+
+    if (state.activeSurface === "inbox") {
+      renderInboxReels();
+    }
+  }
+
+  async function refreshExecutionInbox() {
+    try {
+      const res = await apiGet("/v1/inbox");
+      if (res && res.inbox) applyExecutionInbox(res.inbox);
+    } catch {}
+  }
+
+  async function executeMobileInboxAction(entry, action, note) {
+    if (state.inboxBusyId === entry.id) return;
+    state.inboxBusyId = entry.id;
+    const p = action.payload || {};
+    try {
+      let msg = "Done.";
+      switch (action.kind) {
+        case "approve_work":
+          await callMobileRpc("acknowledge_work_review", {
+            project_id: p.project_id || entry.project_id,
+            work_item_id: p.work_item_id || entry.work_item_id,
+            accepted: true,
+            note: note || "Approved from Mobile Reels",
+          });
+          msg = `Approved ${p.work_item_id || entry.work_item_id}.`;
+          break;
+        case "approve_bundle": {
+          const items = Array.isArray(p.items) ? p.items : [];
+          let n = 0;
+          for (const it of items) {
+            if (!it?.project_id || !it?.work_item_id) continue;
+            await callMobileRpc("acknowledge_work_review", {
+              project_id: it.project_id,
+              work_item_id: it.work_item_id,
+              accepted: true,
+              note: "Bundle approved from Mobile Reels",
+            });
+            n += 1;
+          }
+          msg = `Approved ${n} bundled item${n === 1 ? "" : "s"}.`;
+          break;
+        }
+        case "reopen_work":
+          await callMobileRpc("reopen_work", {
+            project_id: p.project_id || entry.project_id,
+            work_item_id: p.work_item_id || entry.work_item_id,
+            reason: note || "Evidence did not satisfy original request",
+          });
+          msg = `Reopened ${p.work_item_id || entry.work_item_id}.`;
+          break;
+        case "cancel_work":
+          await callMobileRpc("cancel_work", {
+            project_id: p.project_id || entry.project_id,
+            work_item_id: p.work_item_id || entry.work_item_id || null,
+            reason: "Cancelled from Mobile Reels",
+          });
+          msg = "Work item cancelled.";
+          break;
+        case "dismiss_inbox_entry":
+          await callMobileRpc("dismiss_inbox_entry", {
+            entry_id: p.entry_id || entry.id,
+            fingerprint: p.fingerprint || entry.fingerprint || null,
+            snooze_secs: typeof p.snooze_secs === "number" ? p.snooze_secs : null,
+          });
+          msg = p.snooze_secs ? "Snoozed for 2h." : "Dismissed.";
+          break;
+        case "dismiss_bundle": {
+          const ids = Array.isArray(p.entry_ids) ? p.entry_ids : [];
+          for (const eid of ids) {
+            await callMobileRpc("dismiss_inbox_entry", { entry_id: String(eid), fingerprint: null, snooze_secs: null });
+          }
+          msg = `Dismissed ${ids.length} bundled item${ids.length === 1 ? "" : "s"}.`;
+          break;
+        }
+        case "unbundle_entries": {
+          const ids = Array.isArray(p.entry_ids) ? p.entry_ids : [];
+          for (const eid of ids) {
+            await callMobileRpc("restore_inbox_curation", { entry_id: String(eid) });
+          }
+          msg = `Expanded ${ids.length} bundled item${ids.length === 1 ? "" : "s"}.`;
+          break;
+        }
+        case "resolve_pending_reply":
+          await callMobileRpc("resolve_pending_reply", { message_id: p.message_id || entry.metadata?.message_id || "" });
+          msg = "Marked resolved.";
+          break;
+        case "retry_message":
+          await callMobileRpc("retry_message_processing", {
+            message_id: p.message_id || entry.metadata?.message_id || "",
+            destination: p.destination || entry.metadata?.destination || DEST,
+          });
+          msg = "Retry requested.";
+          break;
+        case "resume_checkpoint":
+          await callMobileRpc("resume_from_checkpoint", {
+            checkpoint_id: p.checkpoint_id || "",
+            extra_instructions: "Resumed from Mobile Reels",
+          });
+          msg = "Checkpoint resumed.";
+          break;
+        case "resolve_conflict":
+          await callMobileRpc("resolve_workspace_sync_conflict", {
+            conflict_id: p.conflict_id || "",
+            resolution: p.resolution || "keep_destination",
+          });
+          msg = "Conflict resolved.";
+          break;
+        case "reconcile_cluster":
+          await callMobileRpc("reconcile_cluster", {
+            strategy: p.strategy === "acknowledge_local" ? "acknowledge" : (p.strategy || "backup_and_adopt_leader"),
+          });
+          msg = "Cluster reconciled.";
+          break;
+        case "approve_goal_dispatch":
+          await callMobileRpc("execute_goal_dispatch_now", { dispatch_id: p.dispatch_id || "" });
+          msg = "Goal dispatch approved.";
+          break;
+        case "veto_goal_dispatch":
+          await callMobileRpc("veto_goal_dispatch", { dispatch_id: p.dispatch_id || "", reason: "Vetoed from Mobile Reels" });
+          msg = "Goal dispatch vetoed.";
+          break;
+        case "unpause_builder":
+          await callMobileRpc("set_builder_paused", { project_id: p.project_id || entry.project_id, paused: false });
+          msg = `Resumed builder on ${p.project_id || entry.project_id}.`;
+          break;
+        case "trigger_feeder":
+          await callMobileRpc("trigger_feeder", { project_id: p.project_id || entry.project_id });
+          msg = `Nudged PM on ${p.project_id || entry.project_id}.`;
+          break;
+        case "complete_browser_handoff":
+          await callMobileRpc("complete_browser_handoff", {
+            session_id: p.session_id || entry.metadata?.session_id || "",
+            note: "Completed from Mobile Reels",
+          });
+          msg = "Browser handoff completed.";
+          break;
+        case "close_browser_handoff":
+          await callMobileRpc("close_browser_handoff", { session_id: p.session_id || entry.metadata?.session_id || "" });
+          msg = "Browser handoff closed.";
+          break;
+        case "open_browser_handoff": {
+          const sid = p.session_id || entry.metadata?.session_id;
+          if (sid && state.handoffs.has(sid)) {
+            openHandoffModal(sid);
+            return;
+          }
+          showReelsToast("Handoff session no longer active.", true);
+          return;
+        }
+        case "ask_ops_disk_cleanup": {
+          const nl = p.node_label || "local";
+          await sendOptimistic(`Please run safe regenerable disk cache & untouched target/ cleanup on ${nl} and report before/after free GiB.`);
+          await callMobileRpc("dismiss_inbox_entry", { entry_id: entry.id, fingerprint: null, snooze_secs: 7200 });
+          msg = `Asked System Ops for cleanup on ${nl}.`;
+          break;
+        }
+        default:
+          showReelsToast(`Action '${action.kind}' is available in Desktop/Studio.`, true);
+          return;
+      }
+      state.inboxAddressedCount += 1;
+      showReelsToast(msg);
+      await refreshExecutionInbox();
+    } catch (err) {
+      showReelsToast(String(err.message || err), true);
+    } finally {
+      state.inboxBusyId = null;
+    }
+  }
+
+  function updateReelsPositionBadge() {
+    const scroller = $("reels-scroller");
+    const slides = scroller ? scroller.querySelectorAll(".reel-slide") : [];
+    const posEl = $("reels-pos");
+    if (!posEl) return;
+    if (!slides.length) {
+      posEl.style.display = "none";
+      return;
+    }
+    const h = scroller.clientHeight || 1;
+    const idx = Math.max(0, Math.min(slides.length - 1, Math.round(scroller.scrollTop / h)));
+    posEl.textContent = `${idx + 1}/${slides.length}`;
+    posEl.style.display = "inline-block";
+  }
+
+  function renderInboxReels() {
+    const allEntries = state.inbox?.entries || [];
+    const curated = state.inbox?.curated_entries || [];
+    const filtered = state.inboxFilter === "all"
+      ? allEntries
+      : allEntries.filter((e) => e.category === state.inboxFilter);
+
+    const clearedEl = $("reels-cleared");
+    if (clearedEl) {
+      clearedEl.textContent = `✓ ${state.inboxAddressedCount}`;
+      clearedEl.style.display = state.inboxAddressedCount > 0 ? "inline-block" : "none";
+    }
+    const curBtn = $("reels-curated-btn");
+    if (curBtn) {
+      curBtn.textContent = `✦ ${curated.length}`;
+      curBtn.style.display = curated.length > 0 ? "inline-block" : "none";
+    }
+    const notifyBtn = $("reels-notify-btn");
+    if (notifyBtn) {
+      const on = typeof Notification !== "undefined" && Notification.permission === "granted";
+      notifyBtn.classList.toggle("active", on);
+      notifyBtn.textContent = on ? "🔔 On" : "🔔";
+    }
+
+    // Filter pills
+    const filterBar = $("reels-filters");
+    filterBar.innerHTML = "";
+    for (const cat of REELS_CATEGORIES) {
+      const cnt = cat.id === "all" ? allEntries.length : allEntries.filter((e) => e.category === cat.id).length;
+      if (cat.id !== "all" && cnt === 0 && state.inboxFilter !== cat.id) continue;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "reels-filter-pill" + (state.inboxFilter === cat.id ? " active" : "");
+      btn.textContent = cnt > 0 ? `${cat.label} (${cnt})` : cat.label;
+      btn.onclick = () => {
+        state.inboxFilter = cat.id;
+        renderInboxReels();
+      };
+      filterBar.appendChild(btn);
+    }
+
+    const scroller = $("reels-scroller");
+    const prevTop = scroller.scrollTop;
+    scroller.innerHTML = "";
+
+    if (!filtered.length) {
+      const z = document.createElement("div");
+      z.className = "reels-zero";
+      z.innerHTML = `
+        <div class="reels-zero-icon">✓</div>
+        <div style="font-size:20px;font-weight:800;">${state.inboxFilter === "all" ? "Inbox Zero" : "Category Clear"}</div>
+        <div style="font-size:13.5px;color:var(--muted);max-width:290px;">
+          ${state.inboxAddressedCount > 0
+            ? `You addressed ${state.inboxAddressedCount} item${state.inboxAddressedCount === 1 ? "" : "s"} this session.`
+            : "Nothing across your cluster needs your attention right now."}
+        </div>
+      `;
+      if (state.inboxFilter !== "all" && allEntries.length > 0) {
+        const showAll = document.createElement("button");
+        showAll.type = "button";
+        showAll.className = "primary-btn";
+        showAll.textContent = `Show All (${allEntries.length})`;
+        showAll.onclick = () => { state.inboxFilter = "all"; renderInboxReels(); };
+        z.appendChild(showAll);
+      }
+      scroller.appendChild(z);
+      updateReelsPositionBadge();
+      return;
+    }
+
+    filtered.forEach((entry, idx) => {
+      const slide = document.createElement("div");
+      slide.className = `reel-slide sev-${entry.severity || "normal"}`;
+      slide.dataset.entryId = entry.id;
+
+      const card = document.createElement("div");
+      card.className = "reel-card";
+
+      // Badges
+      const badges = document.createElement("div");
+      badges.className = "reel-badges";
+      badges.innerHTML = `
+        <span class="reel-sev ${escapeHtml(entry.severity || "normal")}">${escapeHtml(entry.severity || "normal")}</span>
+        <span class="reel-cat">${escapeHtml(catShortLabel(entry.category))}</span>
+        ${(entry.bundled_entry_ids || []).length > 0 ? `<span class="reel-steward">Bundle · ${entry.bundled_entry_ids.length}</span>` : ""}
+        ${(entry.superseded_entry_ids || []).length > 0 ? `<span class="reel-steward">Merged +${entry.superseded_entry_ids.length}</span>` : ""}
+        <span class="reel-age">${escapeHtml(formatRelAge(entry.created_at))}</span>
+      `;
+      card.appendChild(badges);
+
+      if (entry.project_id) {
+        const proj = document.createElement("div");
+        proj.className = "reel-proj";
+        proj.textContent = entry.work_item_id ? `${entry.project_id} · ${entry.work_item_id}` : entry.project_id;
+        card.appendChild(proj);
+      }
+
+      const title = document.createElement("div");
+      title.className = "reel-title";
+      title.textContent = entry.title || entry.id;
+      card.appendChild(title);
+
+      const prompt = synthesizePromptFromInboxEntry(entry);
+      const isPendingReply = !prompt && String(entry.id || "").startsWith("pending_reply:");
+
+      if (!prompt && entry.summary) {
+        const sum = document.createElement("div");
+        sum.className = "reel-summary";
+        sum.textContent = entry.summary;
+        card.appendChild(sum);
+      }
+      if (entry.curation_note) {
+        const note = document.createElement("div");
+        note.className = "reel-note";
+        note.textContent = `✦ ${entry.curation_note}`;
+        card.appendChild(note);
+      }
+      if (!prompt && entry.detail) {
+        const det = document.createElement("details");
+        const sm = document.createElement("summary");
+        sm.style.cssText = "font-size:12px;color:var(--muted);cursor:pointer;font-weight:700;";
+        sm.textContent = "More details";
+        const body = document.createElement("div");
+        body.className = "reel-detail-box";
+        body.style.marginTop = "6px";
+        body.textContent = entry.detail;
+        det.appendChild(sm);
+        det.appendChild(body);
+        card.appendChild(det);
+      }
+
+      if (prompt) {
+        card.appendChild(renderQuestionPromptNode(prompt));
+      } else if (isPendingReply) {
+        const md = entry.metadata || {};
+        const mid = String(md.message_id || "").trim() || String(entry.id).replace(/^pending_reply:/, "");
+        const choices = Array.isArray(md.choices) ? md.choices.map(String).filter(Boolean) : [];
+        const acts = document.createElement("div");
+        acts.className = "reel-actions";
+        choices.forEach((choice, cIdx) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "reel-act-btn" + (cIdx === 0 ? " primary" : "");
+          b.textContent = choice;
+          b.onclick = async () => {
+            await sendOptimistic(choice);
+            await callMobileRpc("resolve_pending_reply", { message_id: mid }).catch(() => {});
+            state.inboxAddressedCount += 1;
+            showReelsToast("Reply sent.");
+            await refreshExecutionInbox();
+          };
+          acts.appendChild(b);
+        });
+        const row = document.createElement("div");
+        row.className = "reel-inline-row";
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.placeholder = choices.length ? "Or type custom answer…" : "Type your reply…";
+        const send = document.createElement("button");
+        send.type = "button";
+        send.className = "primary-btn";
+        send.style.padding = "9px 14px";
+        send.textContent = "Send";
+        const doReply = async () => {
+          const txt = inp.value.trim();
+          if (!txt) return;
+          inp.value = "";
+          await sendOptimistic(txt);
+          await callMobileRpc("resolve_pending_reply", { message_id: mid }).catch(() => {});
+          state.inboxAddressedCount += 1;
+          showReelsToast("Reply sent.");
+          await refreshExecutionInbox();
+        };
+        send.onclick = doReply;
+        inp.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); doReply(); } });
+        row.appendChild(inp);
+        row.appendChild(send);
+        acts.appendChild(row);
+        card.appendChild(acts);
+      } else {
+        const acts = document.createElement("div");
+        acts.className = "reel-actions";
+        const visibleActs = (entry.actions || []).filter((a) => a.kind !== "dismiss_inbox_entry" && a.kind !== "focus_iso_node");
+        for (const act of visibleActs) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "reel-act-btn " + (act.style === "primary" ? "primary" : act.style === "danger" ? "danger" : "");
+          btn.textContent = act.label || act.kind;
+          btn.onclick = () => {
+            if (act.kind === "reopen_work") {
+              const reason = window.prompt("Why reopen this work item?", "Evidence did not satisfy original request");
+              if (reason !== null) executeMobileInboxAction(entry, act, reason);
+            } else {
+              executeMobileInboxAction(entry, act, null);
+            }
+          };
+          acts.appendChild(btn);
+        }
+        card.appendChild(acts);
+      }
+
+      slide.appendChild(card);
+
+      // Right-hand Reels vertical thumb action rail
+      const rail = document.createElement("div");
+      rail.className = "reel-rail";
+
+      if (idx > 0) {
+        const up = document.createElement("button");
+        up.type = "button";
+        up.className = "rail-nav-btn";
+        up.textContent = "▲";
+        up.title = "Previous";
+        up.onclick = () => scroller.scrollBy({ top: -scroller.clientHeight, behavior: "smooth" });
+        rail.appendChild(up);
+      }
+
+      const discussTurns = (state.discussTurnsByEntry.get(entry.id) || []).length;
+      const discussRail = document.createElement("button");
+      discussRail.type = "button";
+      discussRail.className = "rail-btn orange";
+      discussRail.innerHTML = `<span class="rail-icon">💬</span><span class="rail-lbl">${discussTurns > 0 ? `Discuss (${discussTurns})` : "Discuss"}</span>`;
+      discussRail.onclick = () => openDirectDiscussForEntry(entry, prompt);
+      rail.appendChild(discussRail);
+
+      const asideRail = document.createElement("button");
+      asideRail.type = "button";
+      asideRail.className = "rail-btn cyan";
+      asideRail.innerHTML = `<span class="rail-icon">✦</span><span class="rail-lbl">Aside</span>`;
+      asideRail.onclick = () => openMobileAside({
+        kind: entry.category === "conflicting_change" ? "conflict" : prompt ? "question" : "inbox_entry",
+        entry_id: entry.id,
+        prompt_id: prompt?.prompt_id || null,
+        project_id: entry.project_id || null,
+        title: entry.title,
+        excerpt: [entry.summary, entry.detail].filter(Boolean).join("\n\n").slice(0, 800),
+      });
+      rail.appendChild(asideRail);
+
+      const snoozeRail = document.createElement("button");
+      snoozeRail.type = "button";
+      snoozeRail.className = "rail-btn yellow";
+      snoozeRail.innerHTML = `<span class="rail-icon">⏰</span><span class="rail-lbl">Snooze</span>`;
+      snoozeRail.onclick = () => executeMobileInboxAction(entry, {
+        kind: "dismiss_inbox_entry",
+        label: "Snooze",
+        payload: { entry_id: entry.id, fingerprint: entry.fingerprint || null, snooze_secs: 7200 },
+      }, null);
+      rail.appendChild(snoozeRail);
+
+      const dismissRail = document.createElement("button");
+      dismissRail.type = "button";
+      dismissRail.className = "rail-btn";
+      dismissRail.innerHTML = `<span class="rail-icon">✕</span><span class="rail-lbl">Dismiss</span>`;
+      dismissRail.onclick = async () => {
+        if (prompt) {
+          await apiPostJson(`/v1/chat/questions/${encodeURIComponent(prompt.prompt_id)}/dismiss`, { reason: "Dismissed from Mobile Reels" }).catch(() => {});
+          state.inboxAddressedCount += 1;
+          showReelsToast("Question dismissed.");
+          await refreshExecutionInbox();
+        } else if (isPendingReply) {
+          const mid = String(entry.metadata?.message_id || "").trim() || String(entry.id).replace(/^pending_reply:/, "");
+          executeMobileInboxAction(entry, { kind: "resolve_pending_reply", label: "Dismiss", payload: { message_id: mid } }, null);
+        } else {
+          executeMobileInboxAction(entry, { kind: "dismiss_inbox_entry", label: "Dismiss", payload: { entry_id: entry.id, fingerprint: entry.fingerprint || null } }, null);
+        }
+      };
+      rail.appendChild(dismissRail);
+
+      if (idx + 1 < filtered.length) {
+        const dn = document.createElement("button");
+        dn.type = "button";
+        dn.className = "rail-nav-btn";
+        dn.textContent = "▼";
+        dn.title = "Next";
+        dn.onclick = () => scroller.scrollBy({ top: scroller.clientHeight, behavior: "smooth" });
+        rail.appendChild(dn);
+      }
+
+      slide.appendChild(rail);
+      scroller.appendChild(slide);
+    });
+
+    if (state.inboxFocusedEntryId) {
+      const target = scroller.querySelector(`.reel-slide[data-entry-id="${CSS.escape(state.inboxFocusedEntryId)}"]`);
+      state.inboxFocusedEntryId = null;
+      if (target) target.scrollIntoView({ behavior: "smooth" });
+    } else if (prevTop > 0) {
+      scroller.scrollTop = Math.min(prevTop, scroller.scrollHeight);
+    }
+    updateReelsPositionBadge();
+  }
+
+  function openDirectDiscussForPrompt(prompt) {
+    const target = resolveDiscussTargetForPrompt(prompt);
+    const qCtx = (prompt.questions || []).map((q) => {
+      const opts = (q.options || []).map((o) => `  - ${o.label}${o.description ? `: ${o.description}` : ""}`).join("\n");
+      return `Question: ${q.question}${opts ? `\nOptions:\n${opts}` : ""}`;
+    }).join("\n\n");
+    openDirectDiscussSheet({
+      entryId: `question:${prompt.prompt_id}`,
+      promptId: prompt.prompt_id,
+      projectId: prompt.project_id || null,
+      anchorKind: "question",
+      title: prompt.title || "Question Card",
+      summary: prompt.summary || prompt.questions?.[0]?.question || "",
+      cardContext: [prompt.summary ? `Card Summary: ${prompt.summary}` : "", qCtx].filter(Boolean).join("\n"),
+      targetEntityId: target.entityId,
+      targetLabel: target.label,
+    });
+  }
+
+  function openDirectDiscussForEntry(entry, prompt) {
+    if (prompt) {
+      openDirectDiscussForPrompt(prompt);
+      return;
+    }
+    const target = resolveDiscussTargetForEntry(entry, null);
+    openDirectDiscussSheet({
+      entryId: entry.id,
+      promptId: null,
+      projectId: entry.project_id || null,
+      anchorKind: entry.category === "conflicting_change" ? "conflict" : "inbox_entry",
+      title: entry.title || entry.id,
+      summary: entry.summary || "",
+      cardContext: [entry.summary ? `Summary: ${entry.summary}` : "", entry.detail ? `Detail: ${entry.detail}` : ""].filter(Boolean).join("\n"),
+      targetEntityId: target.entityId,
+      targetLabel: target.label,
+    });
+  }
+
+  function openDirectDiscussSheet(ctx) {
+    state.discussCtx = ctx;
+    $("discuss-title").textContent = `Discuss · ${ctx.targetLabel}`;
+    $("discuss-sub").textContent = `Talking directly with ${ctx.targetLabel} (card stays open)`;
+    $("discuss-mode-direct").textContent = `Direct · ${ctx.targetLabel}`;
+    $("discuss-anchor-box").innerHTML = `<strong>${escapeHtml(ctx.targetLabel.toUpperCase())}</strong>${ctx.projectId ? ` · <code>${escapeHtml(ctx.projectId)}</code>` : ""} · ${escapeHtml(ctx.title)}<div class="aside-anchor-excerpt">${escapeHtml(ctx.summary)}</div>`;
+    $("discuss-error").style.display = "none";
+    $("discuss-backdrop").classList.add("show");
+    renderDirectDiscussBody();
+    setTimeout(() => { try { $("discuss-input").focus(); } catch {} }, 60);
+  }
+
+  function renderDirectDiscussBody() {
+    const ctx = state.discussCtx;
+    const body = $("discuss-body");
+    if (!ctx || !body) return;
+    body.innerHTML = "";
+    const turns = state.discussTurnsByEntry.get(ctx.entryId) || [];
+    if (!turns.length && !state.discussBusy) {
+      const starters = [
+        "Why are you recommending this?",
+        ...(ctx.targetEntityId === "quota_strategist"
+          ? ["How does temporary revert work?", "What if I unlock it, keep code on xhigh, and let other stuff flex?"]
+          : ["What are the exact trade-offs of each option?", "What happens right after I approve or answer?"]),
+      ];
+      const list = document.createElement("div");
+      list.className = "aside-starters";
+      for (const s of starters) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "aside-starter";
+        b.textContent = s;
+        b.onclick = () => sendDirectDiscuss(s);
+        list.appendChild(b);
+      }
+      body.appendChild(list);
+    } else {
+      for (const t of turns) {
+        const el = document.createElement("div");
+        el.className = "aside-turn " + (t.role === "user" ? "user" : "assistant");
+        el.innerHTML = `<div class="aside-turn-meta"><span class="aside-turn-author">${escapeHtml(t.author)}</span></div>`;
+        const c = document.createElement("div");
+        if (t.role === "agent") { c.className = "md"; c.innerHTML = renderMarkdown(t.text); }
+        else { c.textContent = t.text; }
+        el.appendChild(c);
+        body.appendChild(el);
+      }
+      if (state.discussBusy) {
+        const wait = document.createElement("div");
+        wait.className = "aside-turn assistant";
+        wait.innerHTML = `<div class="aside-turn-meta"><span class="aside-turn-author">${escapeHtml(ctx.targetLabel)}</span></div><div style="color:var(--muted);font-style:italic;">Thinking…</div>`;
+        body.appendChild(wait);
+      }
+    }
+    body.scrollTop = body.scrollHeight;
+  }
+
+  async function sendDirectDiscuss(rawText) {
+    const ctx = state.discussCtx;
+    if (!ctx || state.discussBusy) return;
+    const inp = $("discuss-input");
+    const text = String(rawText != null ? rawText : inp.value).trim();
+    if (!text) return;
+    if (rawText == null) inp.value = "";
+    const turns = [...(state.discussTurnsByEntry.get(ctx.entryId) || []), { role: "user", author: "You", text }];
+    state.discussTurnsByEntry.set(ctx.entryId, turns);
+    state.discussBusy = true;
+    $("discuss-send").disabled = true;
+    $("discuss-error").style.display = "none";
+    renderDirectDiscussBody();
+    try {
+      const transcript = turns.slice(-6).map((t) => `${t.author}: ${t.text}`).join("\n");
+      const cardRef = ctx.promptId || ctx.entryId;
+      const res = await callMobileRpc("route_inter_agent_message", {
+        request: {
+          from_entity_id: "operator",
+          target_entity_id: ctx.targetEntityId,
+          subject: `Discuss pending inbox card (${cardRef}): ${ctx.title}`,
+          message:
+            `The operator clicked DISCUSS on your open Inbox / Question Card (\`${cardRef}\`) BEFORE submitting a final answer.\n` +
+            `Do NOT close the card or make unrequested mutations unless explicitly instructed — just answer their question honestly, verify live numbers/quotas if relevant, and explain exact options or trade-offs concisely.\n\n` +
+            `Card Title: ${ctx.title}\n` +
+            (ctx.projectId ? `Project: ${ctx.projectId}\n` : "") +
+            `${ctx.cardContext}\n\nDiscussion transcript:\n${transcript}`,
+          project_id: ctx.projectId || null,
+          wait_for_reply: true,
+        },
+      });
+      const msg = res?.message || res;
+      const reply = String(msg?.response_summary || "").trim() || "No response returned.";
+      state.discussTurnsByEntry.set(ctx.entryId, [...turns, { role: "agent", author: ctx.targetLabel, text: reply }]);
+      if (state.activeSurface === "inbox") renderInboxReels();
+    } catch (err) {
+      $("discuss-error").textContent = String(err.message || err);
+      $("discuss-error").style.display = "block";
+    } finally {
+      state.discussBusy = false;
+      $("discuss-send").disabled = false;
+      renderDirectDiscussBody();
+    }
+  }
+
+  function openCuratedSheet() {
+    const curated = state.inbox?.curated_entries || [];
+    const body = $("curated-body");
+    body.innerHTML = "";
+    if (!curated.length) {
+      body.innerHTML = `<div style="color:var(--muted);font-size:13px;">No Steward-curated entries right now.</div>`;
+    } else {
+      for (const rec of curated) {
+        const row = document.createElement("div");
+        row.className = "aside-turn assistant";
+        row.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <span class="reel-steward">${escapeHtml(String(rec.decision_kind || "").replace(/_/g, " "))}</span>
+            <button type="button" class="icon-btn" style="padding:4px 9px;font-size:11.5px;">Restore</button>
+          </div>
+          <div style="font-weight:700;font-size:13.5px;">${escapeHtml(rec.original_title || rec.entry_id)}</div>
+          <div style="font-size:12px;color:var(--muted);">${escapeHtml(rec.reason || "")}</div>
+        `;
+        row.querySelector("button").onclick = async () => {
+          try {
+            const res = await apiPostJson("/v1/inbox/restore", { entry_id: rec.entry_id });
+            if (res?.inbox) applyExecutionInbox(res.inbox);
+            openCuratedSheet();
+            showReelsToast("Restored item to Inbox Reels.");
+          } catch (err) {
+            showReelsToast(String(err.message || err), true);
+          }
+        };
+        body.appendChild(row);
+      }
+    }
+    $("curated-backdrop").classList.add("show");
+  }
+
+  $("tab-inbox-btn").onclick = () => setView("inbox");
+  $("tab-chat-btn").onclick = () => setView("chat");
+  $("chat-inbox-banner").onclick = () => setView("inbox");
+  $("reels-refresh-btn").onclick = () => refreshExecutionInbox();
+  $("reels-curated-btn").onclick = () => openCuratedSheet();
+  $("reels-curate-btn").onclick = async () => {
+    if (state.inboxCurating) return;
+    state.inboxCurating = true;
+    $("reels-curate-btn").textContent = "Curating…";
+    try {
+      const res = await apiPostJson("/v1/inbox/curate", { force: true });
+      if (res?.inbox) applyExecutionInbox(res.inbox);
+      showReelsToast(res?.inbox?.steward_status?.last_summary || "Inbox Steward pass complete.");
+    } catch (err) {
+      showReelsToast(String(err.message || err), true);
+    } finally {
+      state.inboxCurating = false;
+      $("reels-curate-btn").textContent = "Curate";
+    }
+  };
+  $("reels-notify-btn").onclick = async () => {
+    if (typeof Notification === "undefined") {
+      showReelsToast("Browser notifications unavailable; use the native iOS app for APNs push.", true);
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    renderInboxReels();
+    showReelsToast(perm === "granted" ? "Browser inbox alerts enabled." : "Notifications not granted.", perm !== "granted");
+  };
+  $("reels-scroller").addEventListener("scroll", () => updateReelsPositionBadge(), { passive: true });
+  document.addEventListener("keydown", (ev) => {
+    if (state.activeSurface !== "inbox") return;
+    const tag = (ev.target && ev.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    const sc = $("reels-scroller");
+    if (!sc) return;
+    if (ev.key === "ArrowDown" || ev.key === "j") {
+      ev.preventDefault();
+      sc.scrollBy({ top: sc.clientHeight, behavior: "smooth" });
+    } else if (ev.key === "ArrowUp" || ev.key === "k") {
+      ev.preventDefault();
+      sc.scrollBy({ top: -sc.clientHeight, behavior: "smooth" });
+    }
+  });
+  $("discuss-close-btn").onclick = () => $("discuss-backdrop").classList.remove("show");
+  $("discuss-backdrop").onclick = (e) => { if (e.target === $("discuss-backdrop")) $("discuss-backdrop").classList.remove("show"); };
+  $("discuss-mode-aside").onclick = () => {
+    const ctx = state.discussCtx;
+    $("discuss-backdrop").classList.remove("show");
+    if (ctx) {
+      openMobileAside({
+        kind: ctx.anchorKind,
+        entry_id: ctx.entryId,
+        prompt_id: ctx.promptId,
+        project_id: ctx.projectId,
+        title: ctx.title,
+        excerpt: ctx.summary,
+      });
+    }
+  };
+  $("discuss-composer").onsubmit = (e) => { e.preventDefault(); sendDirectDiscuss(); };
+  $("discuss-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendDirectDiscuss(); }
+  });
+  $("curated-close-btn").onclick = () => $("curated-backdrop").classList.remove("show");
+  $("curated-backdrop").onclick = (e) => { if (e.target === $("curated-backdrop")) $("curated-backdrop").classList.remove("show"); };
   $("close-sheet").onclick = () => $("sheet-backdrop").classList.remove("show");
   $("sheet-backdrop").onclick = (e) => { if (e.target === $("sheet-backdrop")) $("sheet-backdrop").classList.remove("show"); };
   $("reconnect-btn").onclick = () => { $("sheet-backdrop").classList.remove("show"); hydrateAndConnect(); };
@@ -2932,6 +4145,11 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     clearCreds();
     state.entries.clear();
     state.pendingReplies = [];
+    state.inbox = null;
+    state.discussTurnsByEntry.clear();
+    state.inboxAddressedCount = 0;
+    state.hasSeededInboxNotifs = false;
+    state.notifiedInboxKeys.clear();
     setPhase("disconnected");
     setView("pair");
   };

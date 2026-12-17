@@ -5,21 +5,27 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anvil_protocol::{
-    ClientRequest, ClientResponsePayload, ClientSurface, DaemonWireFrame, QuestionAnswerDto,
+    ApnsEnvironment, ClientRequest, ClientResponsePayload, ClientSurface, DaemonWireFrame,
+    InterAgentMessageDto, InterAgentRouteRequestDto, InterventionActionDto, PushPlatform,
+    QuestionAnswerDto, ReconciliationStrategy, WorkspaceSyncResolution,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use crate::state::MobileChatStore;
+use crate::state::{
+    MobileChatStore, is_inbox_affecting_event, map_push_prefs_from_mobile, map_push_status,
+};
 use crate::transport::{
-    build_http_client, connect_ws_chat_stream, fetch_cluster, fetch_health, fetch_pending,
-    fetch_timeline, normalize_base_url, pair_with_code_http, rpc_call,
+    build_http_client, connect_ws_chat_stream, fetch_cluster, fetch_execution_inbox, fetch_health,
+    fetch_pending, fetch_push_status, fetch_timeline, normalize_base_url, pair_with_code_http,
+    rpc_call,
 };
 use crate::types::{
     MobileChatObserver, MobileChatSnapshot, MobileClientError, MobileConnectionPhase,
-    MobileCredentials, MobileQuestionAnswer,
+    MobileCredentials, MobileDiscussReply, MobilePushPreferences, MobilePushStatus,
+    MobileQuestionAnswer,
 };
 
 struct ActiveSession {
@@ -328,6 +334,8 @@ impl AnvilMobileClient {
         );
 
         let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
         self.rt.spawn(async move {
             let _ = rpc_call(
                 &http,
@@ -339,6 +347,14 @@ impl AnvilMobileClient {
                 None,
             )
             .await;
+            if let Ok(inbox) = fetch_execution_inbox(&http, &base_url, &token).await {
+                let snap = {
+                    let mut st = store.lock().expect("mobile store lock");
+                    st.set_execution_inbox(inbox);
+                    st.snapshot()
+                };
+                notify_observer(&observer, snap);
+            }
         });
     }
 
@@ -381,9 +397,18 @@ impl AnvilMobileClient {
                         let mut st = store.lock().expect("mobile store lock");
                         let dest = prompt.destination.as_deref().unwrap_or(&destination);
                         st.apply_question_prompt_update(dest, &prompt);
+                        st.remove_inbox_entry_local(&format!("question:{}", prompt.prompt_id));
                         st.snapshot()
                     };
                     notify_observer(&observer, snap);
+                    if let Ok(inbox) = fetch_execution_inbox(&http, &base_url, &token).await {
+                        let snap = {
+                            let mut st = store.lock().expect("mobile store lock");
+                            st.set_execution_inbox(inbox);
+                            st.snapshot()
+                        };
+                        notify_observer(&observer, snap);
+                    }
                 }
                 Ok(DaemonWireFrame::Response { error, .. }) => {
                     let msg = error
@@ -436,9 +461,18 @@ impl AnvilMobileClient {
                         let mut st = store.lock().expect("mobile store lock");
                         let dest = prompt.destination.as_deref().unwrap_or(&destination);
                         st.apply_question_prompt_update(dest, &prompt);
+                        st.remove_inbox_entry_local(&format!("question:{}", prompt.prompt_id));
                         st.snapshot()
                     };
                     notify_observer(&observer, snap);
+                    if let Ok(inbox) = fetch_execution_inbox(&http, &base_url, &token).await {
+                        let snap = {
+                            let mut st = store.lock().expect("mobile store lock");
+                            st.set_execution_inbox(inbox);
+                            st.snapshot()
+                        };
+                        notify_observer(&observer, snap);
+                    }
                 }
                 Err(err) => {
                     let snap = {
@@ -646,7 +680,8 @@ impl AnvilMobileClient {
         });
     }
 
-    /// Refresh health, cluster topology (leader/follower state), and unresolved pending replies.
+    /// Refresh health, cluster topology (leader/follower state), unresolved pending replies,
+    /// Execution Inbox, and push registration status.
     pub fn refresh_status(&self) {
         let Some((base_url, token, destination)) = self.active_target() else {
             return;
@@ -660,16 +695,971 @@ impl AnvilMobileClient {
             let pending = fetch_pending(&http, &base_url, &token, &destination)
                 .await
                 .ok();
+            let inbox = fetch_execution_inbox(&http, &base_url, &token).await.ok();
+            let push = fetch_push_status(&http, &base_url, &token).await.ok();
             let snap = {
                 let mut st = store.lock().expect("mobile store lock");
                 st.set_health_and_cluster(health, cluster);
                 if let Some(items) = pending {
                     st.set_pending_replies(items);
                 }
+                if let Some(ib) = inbox {
+                    st.set_execution_inbox(ib);
+                }
+                if let Some((apns, dev)) = push {
+                    st.set_push_status(apns, dev);
+                }
                 st.snapshot()
             };
             notify_observer(&observer, snap);
         });
+    }
+
+    /// Refresh the curated Execution Inbox snapshot asynchronously.
+    pub fn refresh_inbox(&self) {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return;
+        };
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+        self.rt.spawn(async move {
+            if let Ok(inbox) = fetch_execution_inbox(&http, &base_url, &token).await {
+                let snap = {
+                    let mut st = store.lock().expect("mobile store lock");
+                    st.set_execution_inbox(inbox);
+                    st.snapshot()
+                };
+                notify_observer(&observer, snap);
+            }
+        });
+    }
+
+    /// Trigger an immediate Inbox Steward curation pass and refresh the mobile inbox snapshot.
+    pub fn curate_inbox(&self, force: bool) -> Result<String, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::TriggerInboxCuration { force },
+                None,
+            )
+            .await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::ExecutionInbox(inbox)),
+                    ..
+                } => {
+                    let summary = inbox
+                        .steward_status
+                        .as_ref()
+                        .and_then(|s| s.last_summary.clone())
+                        .unwrap_or_else(|| "Inbox Steward curation pass complete.".to_string());
+                    let snap = {
+                        let mut st = store.lock().expect("mobile store lock");
+                        st.set_execution_inbox(inbox);
+                        st.snapshot()
+                    };
+                    notify_observer(&observer, snap);
+                    Ok(summary)
+                }
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(MobileClientError::Protocol {
+                    message: err.message,
+                }),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected curate_inbox reply: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    /// Restore a Steward-curated inbox entry back into the active Reels feed.
+    pub fn restore_inbox_curation(&self, entry_id: String) -> Result<(), MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::RestoreInboxCuration { entry_id },
+                None,
+            )
+            .await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::ExecutionInbox(inbox)),
+                    ..
+                } => {
+                    let snap = {
+                        let mut st = store.lock().expect("mobile store lock");
+                        st.set_execution_inbox(inbox);
+                        st.snapshot()
+                    };
+                    notify_observer(&observer, snap);
+                    Ok(())
+                }
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(MobileClientError::Protocol {
+                    message: err.message,
+                }),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected restore_inbox_curation reply: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    /// Execute any canonical Execution Inbox action from mobile Reels and immediately refresh the inbox.
+    pub fn execute_inbox_action(
+        &self,
+        entry_id: String,
+        action_kind: String,
+        payload_json: String,
+        note: Option<String>,
+    ) -> Result<String, MobileClientError> {
+        let Some((base_url, token, destination)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(&payload_json).unwrap_or_else(|_| serde_json::json!({}));
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+
+        self.rt.block_on(async move {
+            let str_field = |key: &str| -> String {
+                payload
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+
+            let summary = match action_kind.as_str() {
+                "approve_work" => {
+                    let pid = str_field("project_id");
+                    let wid = str_field("work_item_id");
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::AcknowledgeWorkReview {
+                                project_id: pid,
+                                work_item_id: wid.clone(),
+                                accepted: true,
+                                note: Some(
+                                    note.filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| "Approved from iOS Reels".to_string()),
+                                ),
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    format!("Approved {wid}.")
+                }
+                "approve_bundle" => {
+                    let items = payload
+                        .get("items")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut count = 0usize;
+                    for item in items {
+                        let pid = item.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let wid = item.get("work_item_id").and_then(|v| v.as_str()).unwrap_or("");
+                        if pid.is_empty() || wid.is_empty() {
+                            continue;
+                        }
+                        ensure_rpc_ok(
+                            rpc_call(
+                                &http,
+                                &base_url,
+                                &token,
+                                ClientRequest::AcknowledgeWorkReview {
+                                    project_id: pid.to_string(),
+                                    work_item_id: wid.to_string(),
+                                    accepted: true,
+                                    note: Some("Bundle approved from iOS Reels".to_string()),
+                                },
+                                None,
+                            )
+                            .await?,
+                        )?;
+                        count += 1;
+                    }
+                    format!("Approved {count} bundled item{}.", if count == 1 { "" } else { "s" })
+                }
+                "reopen_work" => {
+                    let pid = str_field("project_id");
+                    let wid = str_field("work_item_id");
+                    let reason = note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Evidence did not satisfy original request")
+                        .to_string();
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::ReopenWork {
+                                project_id: pid,
+                                work_item_id: wid.clone(),
+                                reason,
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    format!("Reopened {wid}.")
+                }
+                "cancel_work" => {
+                    let pid = str_field("project_id");
+                    let wid = str_field("work_item_id");
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::CancelWork {
+                                project_id: pid,
+                                work_item_id: (!wid.is_empty()).then_some(wid.clone()),
+                                reason: "Cancelled from iOS Reels".to_string(),
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    format!("Cancelled {wid}.")
+                }
+                "dismiss_inbox_entry" => {
+                    let target_id = {
+                        let p_id = str_field("entry_id");
+                        if p_id.is_empty() { entry_id.clone() } else { p_id }
+                    };
+                    let fp = {
+                        let f = str_field("fingerprint");
+                        (!f.is_empty()).then_some(f)
+                    };
+                    let snooze = payload.get("snooze_secs").and_then(|v| v.as_u64());
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::DismissInboxEntry {
+                                entry_id: target_id,
+                                fingerprint: fp,
+                                snooze_secs: snooze,
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    if snooze.is_some() {
+                        "Snoozed for 2h.".to_string()
+                    } else {
+                        "Dismissed.".to_string()
+                    }
+                }
+                "dismiss_bundle" => {
+                    let ids: Vec<String> = payload
+                        .get("entry_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let count = ids.len();
+                    for eid in ids {
+                        ensure_rpc_ok(
+                            rpc_call(
+                                &http,
+                                &base_url,
+                                &token,
+                                ClientRequest::DismissInboxEntry {
+                                    entry_id: eid,
+                                    fingerprint: None,
+                                    snooze_secs: None,
+                                },
+                                None,
+                            )
+                            .await?,
+                        )?;
+                    }
+                    format!("Dismissed {count} bundled item{}.", if count == 1 { "" } else { "s" })
+                }
+                "unbundle_entries" => {
+                    let ids: Vec<String> = payload
+                        .get("entry_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let count = ids.len();
+                    for eid in ids {
+                        ensure_rpc_ok(
+                            rpc_call(
+                                &http,
+                                &base_url,
+                                &token,
+                                ClientRequest::RestoreInboxCuration { entry_id: eid },
+                                None,
+                            )
+                            .await?,
+                        )?;
+                    }
+                    format!("Expanded {count} bundled item{}.", if count == 1 { "" } else { "s" })
+                }
+                "resolve_pending_reply" => {
+                    let mid = str_field("message_id");
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::ResolvePendingReply { message_id: mid },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    "Marked resolved.".to_string()
+                }
+                "retry_message" => {
+                    let mid = str_field("message_id");
+                    let dest = {
+                        let d = str_field("destination");
+                        if d.is_empty() { Some(destination.clone()) } else { Some(d) }
+                    };
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::RetryMessageProcessing {
+                                message_id: mid,
+                                destination: dest,
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    "Message retry requested.".to_string()
+                }
+                "resume_checkpoint" => {
+                    let cid = str_field("checkpoint_id");
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::ResumeFromCheckpoint {
+                                checkpoint_id: cid,
+                                target_worker_id: None,
+                                target_harness: None,
+                                target_model: None,
+                                extra_instructions: Some("Resumed from iOS Reels".to_string()),
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    "Checkpoint resumed.".to_string()
+                }
+                "resolve_conflict" => {
+                    let cid = str_field("conflict_id");
+                    let res_str = str_field("resolution");
+                    let resolution = match res_str.as_str() {
+                        "backup_target_and_apply_source" => {
+                            WorkspaceSyncResolution::BackupTargetAndApplySource
+                        }
+                        "overwrite_target_with_source" => {
+                            WorkspaceSyncResolution::OverwriteTargetWithSource
+                        }
+                        "sync_destination_to_source" => {
+                            WorkspaceSyncResolution::SyncDestinationToSource
+                        }
+                        _ => WorkspaceSyncResolution::KeepDestination,
+                    };
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::ResolveWorkspaceSyncConflict {
+                                conflict_id: cid,
+                                resolution,
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    "Workspace sync conflict resolved.".to_string()
+                }
+                "reconcile_cluster" => {
+                    let strat_str = str_field("strategy");
+                    let strategy = match strat_str.as_str() {
+                        "adopt_leader" => ReconciliationStrategy::AdoptLeader,
+                        "acknowledge" | "acknowledge_local" => ReconciliationStrategy::Acknowledge,
+                        _ => ReconciliationStrategy::BackupAndAdoptLeader,
+                    };
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::ReconcileCluster { strategy },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    "Cluster reconciliation applied.".to_string()
+                }
+                "approve_goal_dispatch" => {
+                    let did = str_field("dispatch_id");
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::ExecuteGoalDispatchNow { dispatch_id: did },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    "Goal dispatch approved and running.".to_string()
+                }
+                "veto_goal_dispatch" => {
+                    let did = str_field("dispatch_id");
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::VetoGoalDispatch {
+                                dispatch_id: did,
+                                reason: Some("Vetoed from iOS Reels".to_string()),
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    "Goal dispatch vetoed.".to_string()
+                }
+                "unpause_builder" => {
+                    let pid = str_field("project_id");
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::SetBuilderPaused {
+                                project_id: pid.clone(),
+                                paused: false,
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    format!("Resumed builder on {pid}.")
+                }
+                "trigger_feeder" => {
+                    let pid = str_field("project_id");
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::TriggerFeeder {
+                                project_id: pid.clone(),
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    format!("Nudged PM on {pid}.")
+                }
+                "reassign_machine" => {
+                    let pid = str_field("project_id");
+                    let target = str_field("target_worker_id");
+                    let harness = {
+                        let h = str_field("harness");
+                        (!h.is_empty()).then_some(h)
+                    };
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::ExecuteIntervention {
+                                action: InterventionActionDto::ReassignMachine {
+                                    project_id: pid.clone(),
+                                    work_item_id: None,
+                                    target_worker_id: target.clone(),
+                                    harness,
+                                },
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    format!("Reassigned {pid} to {target}.")
+                }
+                "complete_browser_handoff" => {
+                    let sid = str_field("session_id");
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::CompleteBrowserHandoff {
+                                session_id: sid,
+                                note: Some("Completed from iOS Reels".to_string()),
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    "Browser handoff marked complete.".to_string()
+                }
+                "close_browser_handoff" => {
+                    let sid = str_field("session_id");
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::CloseBrowserHandoff { session_id: sid },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    "Browser handoff closed.".to_string()
+                }
+                "ask_ops_disk_cleanup" => {
+                    let node_label = {
+                        let l = str_field("node_label");
+                        if l.is_empty() { "local".to_string() } else { l }
+                    };
+                    ensure_rpc_ok(
+                        rpc_call(
+                            &http,
+                            &base_url,
+                            &token,
+                            ClientRequest::SendMessage {
+                                content: format!(
+                                    "Please run safe regenerable disk cache & untouched target/ cleanup on {node_label} and report before/after free GiB."
+                                ),
+                                sender: None,
+                                destination: Some(destination.clone()),
+                                source_surface: Some(ClientSurface::Mobile),
+                                target_worker: None,
+                                reply_context: None,
+                            },
+                            None,
+                        )
+                        .await?,
+                    )?;
+                    let _ = rpc_call(
+                        &http,
+                        &base_url,
+                        &token,
+                        ClientRequest::DismissInboxEntry {
+                            entry_id: entry_id.clone(),
+                            fingerprint: None,
+                            snooze_secs: Some(7200),
+                        },
+                        None,
+                    )
+                    .await;
+                    format!("Asked System Ops for disk cleanup on {node_label}.")
+                }
+                other => {
+                    return Err(MobileClientError::InvalidInput {
+                        message: format!("action '{other}' requires Desktop or Studio"),
+                    });
+                }
+            };
+
+            // Refresh Execution Inbox immediately so the Reels deck advances cleanly.
+            if let Ok(inbox) = fetch_execution_inbox(&http, &base_url, &token).await {
+                let snap = {
+                    let mut st = store.lock().expect("mobile store lock");
+                    st.set_execution_inbox(inbox);
+                    st.snapshot()
+                };
+                notify_observer(&observer, snap);
+            } else {
+                let snap = {
+                    let mut st = store.lock().expect("mobile store lock");
+                    st.remove_inbox_entry_local(&entry_id);
+                    st.snapshot()
+                };
+                notify_observer(&observer, snap);
+            }
+
+            Ok(summary)
+        })
+    }
+
+    /// Direct Discuss: send an interactive question directly to the owning agent (e.g.
+    /// `quota_strategist`, `project_manager:<pid>`, `system_ops`, `goal_director`) via
+    /// `RouteInterAgentMessage` without closing or resolving the open Question / Inbox card.
+    #[allow(clippy::too_many_arguments)]
+    pub fn discuss_inbox_item(
+        &self,
+        entry_id: String,
+        target_entity_id: String,
+        target_label: String,
+        prompt_id: Option<String>,
+        project_id: Option<String>,
+        card_title: String,
+        card_context: String,
+        transcript: String,
+        message: String,
+    ) -> Result<MobileDiscussReply, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let card_ref = prompt_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(entry_id.as_str());
+        let subject = format!("Discuss pending inbox card ({card_ref}): {card_title}");
+        let mut full_message = format!(
+            "The operator clicked DISCUSS on your open Inbox / Question Card (`{card_ref}`) BEFORE submitting a final answer or action.\n\
+             Do NOT close the card or make unrequested mutations unless explicitly instructed — just answer their question honestly, verify live numbers/quotas/state if relevant, and explain exact options or trade-offs concisely.\n\n\
+             Card Title: {card_title}\n"
+        );
+        if let Some(ref pid) = project_id
+            && !pid.trim().is_empty()
+        {
+            full_message.push_str(&format!("Project: {pid}\n"));
+        }
+        if !card_context.trim().is_empty() {
+            full_message.push_str(&format!("{card_context}\n"));
+        }
+        if !transcript.trim().is_empty() {
+            full_message.push_str(&format!("\nDiscussion transcript:\n{transcript}\n"));
+        } else {
+            full_message.push_str(&format!("\nOperator: {message}\n"));
+        }
+
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            let req = InterAgentRouteRequestDto {
+                from_entity_id: "operator".to_string(),
+                target_entity_id: Some(target_entity_id.clone()),
+                capability_query: None,
+                subject,
+                message: full_message,
+                project_id,
+                hop_depth: 0,
+                visited_chain: Vec::new(),
+                wait_for_reply: true,
+            };
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::RouteInterAgentMessage { request: req },
+                None,
+            )
+            .await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::Json(val)),
+                    ..
+                } => {
+                    let msg_val = val.get("message").cloned().unwrap_or(val);
+                    let dto: InterAgentMessageDto =
+                        serde_json::from_value(msg_val).map_err(|e| {
+                            MobileClientError::Protocol {
+                                message: format!("decode inter-agent discuss reply: {e}"),
+                            }
+                        })?;
+                    let response_text = dto
+                        .response_summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("No response returned.")
+                        .to_string();
+                    Ok(MobileDiscussReply {
+                        target_entity_id: dto.to_entity_id,
+                        target_label,
+                        response_text,
+                        status: dto.status,
+                    })
+                }
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(MobileClientError::Protocol {
+                    message: err.message,
+                }),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected discuss_inbox_item reply: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    /// Register or refresh the native iOS APNs push device token on the Leader daemon.
+    pub fn register_push_token(
+        &self,
+        push_token: String,
+        environment: String,
+        bundle_id: Option<String>,
+        preferences: Option<MobilePushPreferences>,
+    ) -> Result<MobilePushStatus, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let device_label = self.store.lock().expect("mobile store lock").device_label.clone();
+        let env = ApnsEnvironment::parse_loose(&environment).unwrap_or(ApnsEnvironment::Production);
+        let prefs = preferences.map(map_push_prefs_from_mobile);
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::RegisterPushToken {
+                    push_token,
+                    platform: PushPlatform::Apns,
+                    bundle_id,
+                    environment: Some(env),
+                    device_label,
+                    preferences: prefs,
+                },
+                None,
+            )
+            .await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::PushRegistration(reg)),
+                    ..
+                } => {
+                    let status = match fetch_push_status(&http, &base_url, &token).await {
+                        Ok((apns, dev)) => {
+                            let s = map_push_status(apns.clone(), dev.clone());
+                            let snap = {
+                                let mut st = store.lock().expect("mobile store lock");
+                                st.set_push_status(apns, dev);
+                                st.snapshot()
+                            };
+                            notify_observer(&observer, snap);
+                            s
+                        }
+                        Err(_) => {
+                            let snap = {
+                                let mut st = store.lock().expect("mobile store lock");
+                                st.apply_push_registration(reg);
+                                st.snapshot()
+                            };
+                            let s = snap.push_status.clone().expect("push status just set");
+                            notify_observer(&observer, snap);
+                            s
+                        }
+                    };
+                    Ok(status)
+                }
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(MobileClientError::Protocol {
+                    message: err.message,
+                }),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected register_push_token reply: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    /// Update per-device push notification category/severity preferences on the Leader daemon.
+    pub fn update_push_preferences(
+        &self,
+        preferences: MobilePushPreferences,
+    ) -> Result<MobilePushStatus, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let proto_prefs = map_push_prefs_from_mobile(preferences);
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::UpdatePushPreferences {
+                    device_id: None,
+                    preferences: proto_prefs,
+                },
+                None,
+            )
+            .await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::PushRegistration(reg)),
+                    ..
+                } => {
+                    let snap = {
+                        let mut st = store.lock().expect("mobile store lock");
+                        st.apply_push_registration(reg);
+                        st.snapshot()
+                    };
+                    let status = snap.push_status.clone().expect("push status just set");
+                    notify_observer(&observer, snap);
+                    Ok(status)
+                }
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(MobileClientError::Protocol {
+                    message: err.message,
+                }),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected update_push_preferences reply: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    /// Unregister the current device's APNs push token on the Leader daemon.
+    pub fn unregister_push_token(&self) -> Result<(), MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Ok(());
+        };
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            let _ = rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::UnregisterPushToken {
+                    device_id: None,
+                    push_token: None,
+                },
+                None,
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    /// Refresh daemon APNs configuration status and current device registration asynchronously.
+    pub fn refresh_push_status(&self) {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return;
+        };
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let observer = Arc::clone(&self.observer);
+        self.rt.spawn(async move {
+            if let Ok((apns, dev)) = fetch_push_status(&http, &base_url, &token).await {
+                let snap = {
+                    let mut st = store.lock().expect("mobile store lock");
+                    st.set_push_status(apns, dev);
+                    st.snapshot()
+                };
+                notify_observer(&observer, snap);
+            }
+        });
+    }
+
+    /// Request a test APNs push notification for this device from the Leader daemon.
+    pub fn send_test_push(&self) -> Result<String, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::SendTestPush {
+                    device_id: None,
+                    title: None,
+                    body: None,
+                },
+                None,
+            )
+            .await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::PushTestResult(res)),
+                    ..
+                } => {
+                    if res.delivered > 0 {
+                        Ok(format!("Test push sent ({}/{} delivered).", res.delivered, res.attempted))
+                    } else if let Some(first_err) = res.errors.first() {
+                        Err(MobileClientError::Protocol {
+                            message: first_err.clone(),
+                        })
+                    } else {
+                        Err(MobileClientError::Protocol {
+                            message: "Test push was not delivered.".into(),
+                        })
+                    }
+                }
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(MobileClientError::Protocol {
+                    message: err.message,
+                }),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected send_test_push reply: {other:?}"),
+                }),
+            }
+        })
     }
 }
 
@@ -833,6 +1823,8 @@ async fn run_connection_loop(
         }
 
         let pending = fetch_pending(&http, &base_url, &token, &destination).await;
+        let inbox = fetch_execution_inbox(&http, &base_url, &token).await;
+        let push_status = fetch_push_status(&http, &base_url, &token).await;
 
         let since_cursor = {
             let mut st = store.lock().expect("mobile store lock");
@@ -842,6 +1834,12 @@ async fn run_connection_loop(
             }
             if let Ok(items) = pending {
                 st.set_pending_replies(items);
+            }
+            if let Ok(ib) = inbox {
+                st.set_execution_inbox(ib);
+            }
+            if let Ok((apns, dev)) = push_status {
+                st.set_push_status(apns, dev);
             }
             st.head_cursor
         };
@@ -886,6 +1884,7 @@ async fn run_connection_loop(
                                     if let Ok(frame) = serde_json::from_str::<DaemonWireFrame>(&raw) {
                                         let mut changed = false;
                                         let mut needs_rehydrate = false;
+                                        let mut needs_inbox_refresh = false;
                                         let mut gap_after_seq: Option<u64> = None;
                                         match frame {
                                             DaemonWireFrame::Event { envelope } => {
@@ -894,6 +1893,9 @@ async fn run_connection_loop(
                                                     anvil_protocol::DaemonEvent::RuntimeStateLoaded { .. }
                                                         | anvil_protocol::DaemonEvent::RuntimeReset
                                                 );
+                                                if is_inbox_affecting_event(&envelope.event) {
+                                                    needs_inbox_refresh = true;
+                                                }
                                                 let mut st = store.lock().expect("mobile store lock");
                                                 changed = st.apply_event(&envelope);
                                                 if is_state_swap {
@@ -940,6 +1942,28 @@ async fn run_connection_loop(
                                         if changed {
                                             let snap = store.lock().expect("mobile store lock").snapshot();
                                             notify_observer(&observer, snap);
+                                        }
+                                        if needs_inbox_refresh && !needs_rehydrate {
+                                            let http_c = http.clone();
+                                            let base_c = base_url.clone();
+                                            let tok_c = token.clone();
+                                            let store_c = Arc::clone(&store);
+                                            let obs_c = Arc::clone(&observer);
+                                            tokio::spawn(async move {
+                                                if let Ok(inbox) =
+                                                    fetch_execution_inbox(&http_c, &base_c, &tok_c)
+                                                        .await
+                                                {
+                                                    let snap = {
+                                                        let mut st = store_c
+                                                            .lock()
+                                                            .expect("mobile store lock");
+                                                        st.set_execution_inbox(inbox);
+                                                        st.snapshot()
+                                                    };
+                                                    notify_observer(&obs_c, snap);
+                                                }
+                                            });
                                         }
                                         if let Some(mut after) = gap_after_seq {
                                             // ANV-08: Paginate any remaining missed events via FetchEventsPage.
@@ -1096,5 +2120,19 @@ fn map_aside_thread_to_mobile(
             .collect(),
         created_at_ms: dto.created_at.timestamp_millis(),
         updated_at_ms: dto.updated_at.timestamp_millis(),
+    }
+}
+
+fn ensure_rpc_ok(frame: DaemonWireFrame) -> Result<(), MobileClientError> {
+    match frame {
+        DaemonWireFrame::Response { ok: true, .. } => Ok(()),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => Err(MobileClientError::Protocol {
+            message: err.message,
+        }),
+        other => Err(MobileClientError::Protocol {
+            message: format!("unexpected RPC reply: {other:?}"),
+        }),
     }
 }

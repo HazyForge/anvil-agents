@@ -2610,6 +2610,87 @@ impl DaemonClient {
         Ok(val.get("removed").and_then(|v| v.as_bool()).unwrap_or(false))
     }
 
+    pub async fn get_push_status(
+        &self,
+    ) -> Result<
+        (
+            anvil_protocol::ApnsStatusDto,
+            Option<anvil_protocol::DevicePushRegistrationDto>,
+        ),
+        String,
+    > {
+        self.call_expect(
+            ClientRequest::GetPushStatus,
+            None,
+            "get_push_status",
+            true,
+            |p| match p {
+                ClientResponsePayload::PushStatus {
+                    apns,
+                    current_device,
+                } => Ok((apns, current_device)),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn list_push_devices(
+        &self,
+    ) -> Result<Vec<anvil_protocol::DevicePushRegistrationDto>, String> {
+        self.call_expect(
+            ClientRequest::ListPushDevices,
+            None,
+            "list_push_devices",
+            true,
+            |p| match p {
+                ClientResponsePayload::PushDevices { devices } => Ok(devices),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn configure_apns(
+        &self,
+        config: anvil_protocol::ApnsConfigInputDto,
+    ) -> Result<anvil_protocol::ApnsStatusDto, String> {
+        self.call_expect(
+            ClientRequest::ConfigureApns { config },
+            None,
+            "configure_apns",
+            true,
+            |p| match p {
+                ClientResponsePayload::PushStatus { apns, .. } => Ok(apns),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn send_test_push(
+        &self,
+        device_id: Option<String>,
+        title: Option<String>,
+        body: Option<String>,
+    ) -> Result<anvil_protocol::PushTestResultDto, String> {
+        self.call_expect(
+            ClientRequest::SendTestPush {
+                device_id,
+                title,
+                body,
+            },
+            None,
+            "send_test_push",
+            true,
+            |p| match p {
+                ClientResponsePayload::PushTestResult(res) => Ok(res),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
     pub async fn collect_next_event(
         stream: &mut EventStreamHandle,
         timeout: Duration,

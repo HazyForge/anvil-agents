@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct AnvilMobileApp: App {
+    @UIApplicationDelegateAdaptor(AnvilAppDelegate.self) private var appDelegate
     @State private var store = ChatStore()
 
     var body: some Scene {
@@ -13,13 +14,93 @@ struct AnvilMobileApp: App {
 }
 
 private struct RootContainerView: View {
+    @Bindable var store: ChatStore
+
+    var body: some View {
+        Group {
+            if store.isPaired {
+                PairedTabsContainerView(store: store)
+                    .sheet(item: $store.discussContext) { ctx in
+                        InboxDiscussSheetView(store: store, context: ctx)
+                    }
+                    .sheet(isPresented: $store.showPushSettingsSheet) {
+                        PushSettingsSheetView(store: store)
+                    }
+                    .task {
+                        await PushNotificationManager.shared.ensureRegisteredOnLaunch()
+                    }
+            } else {
+                PairingView(store: store)
+            }
+        }
+    }
+}
+
+private struct PairedTabsContainerView: View {
+    @Bindable var store: ChatStore
+
+    var body: some View {
+        if #available(iOS 18.0, *) {
+            TabView(selection: $store.selectedTab) {
+                Tab("Inbox", systemImage: "rectangle.stack.fill", value: MobileAppTab.inbox) {
+                    InboxReelsView(store: store)
+                }
+                .badge(store.inboxTotalCount)
+
+                Tab("Chat", systemImage: "bubble.left.and.bubble.right.fill", value: MobileAppTab.chat) {
+                    ChatView(store: store)
+                }
+
+                Tab("Live Iso", systemImage: "cube.transparent", value: MobileAppTab.liveIso) {
+                    LiveIsoTabView(store: store)
+                }
+            }
+            .tint(.orange)
+        } else {
+            TabView(selection: $store.selectedTab) {
+                InboxReelsView(store: store)
+                    .tabItem {
+                        Label("Inbox", systemImage: "rectangle.stack.fill")
+                    }
+                    .badge(store.inboxTotalCount)
+                    .tag(MobileAppTab.inbox)
+
+                ChatView(store: store)
+                    .tabItem {
+                        Label("Chat", systemImage: "bubble.left.and.bubble.right.fill")
+                    }
+                    .tag(MobileAppTab.chat)
+
+                LiveIsoTabView(store: store)
+                    .tabItem {
+                        Label("Live Iso", systemImage: "cube.transparent")
+                    }
+                    .tag(MobileAppTab.liveIso)
+            }
+            .tint(.orange)
+        }
+    }
+}
+
+private struct LiveIsoTabView: View {
     let store: ChatStore
 
     var body: some View {
-        if store.isPaired {
-            ChatView(store: store)
-        } else {
-            PairingView(store: store)
+        NavigationStack {
+            Group {
+                if let isoURL = store.liveIsoURL {
+                    LiveIsoWebView(url: isoURL)
+                } else {
+                    ContentUnavailableView(
+                        "Live Iso Unavailable",
+                        systemImage: "cube.transparent",
+                        description: Text("Connect to a daemon endpoint to open the live isometric factory view.")
+                    )
+                }
+            }
+            .background(Color(red: 0.04, green: 0.055, blue: 0.08))
+            .navigationTitle("Live Iso")
+            .navigationBarTitleDisplayMode(.inline)
         }
     }
 }

@@ -1,6 +1,59 @@
 import Foundation
 import Observation
 
+enum MobileAppTab: String, Hashable, Sendable {
+    case chat
+    case inbox
+    case liveIso
+}
+
+enum InboxDiscussMode: String, Hashable, Sendable {
+    case direct
+    case aside
+}
+
+struct InboxDiscussTurn: Identifiable, Equatable, Sendable {
+    let id: String
+    let isUser: Bool
+    let author: String
+    let text: String
+    let createdAt: Date
+
+    init(id: String = UUID().uuidString, isUser: Bool, author: String, text: String, createdAt: Date = Date()) {
+        self.id = id
+        self.isUser = isUser
+        self.author = author
+        self.text = text
+        self.createdAt = createdAt
+    }
+}
+
+struct InboxDiscussContext: Identifiable, Equatable, Sendable {
+    let id: String
+    let entryId: String
+    let promptId: String?
+    let projectId: String?
+    let anchorKind: String
+    let title: String
+    let summary: String
+    let cardContext: String
+    let targetEntityId: String
+    let targetLabel: String
+    let initialMode: InboxDiscussMode
+}
+
+struct InboxToastMessage: Equatable, Sendable {
+    let id: String
+    let text: String
+    let isError: Bool
+
+    init(id: String = UUID().uuidString, text: String, isError: Bool = false) {
+        self.id = id
+        self.text = text
+        self.isError = isError
+    }
+}
+
 /// Pure thin bridge between Rust (`AnvilMobileClient` via UniFFI) and SwiftUI.
 ///
 /// Holds granular `Equatable` stored properties so SwiftUI's Observation tracking only
@@ -9,6 +62,7 @@ import Observation
 @Observable
 @MainActor
 final class ChatStore {
+    var selectedTab: MobileAppTab = .chat
     var isPaired: Bool = false
     var isPairing: Bool = false
     var pairingError: String? = nil
@@ -32,6 +86,27 @@ final class ChatStore {
     var isLoadingHistory: Bool = false
     var lastError: String? = nil
 
+    // Execution Inbox (Reels vertical swipe triage)
+    var executionInbox: MobileExecutionInbox? = nil
+    var focusedInboxEntryId: String? = nil
+    var inboxAddressedCount: Int = 0
+    var inboxBusyEntryId: String? = nil
+    var inboxCurating: Bool = false
+    var inboxToast: InboxToastMessage? = nil
+
+    // Push notifications (Direct APNs + local fallback)
+    var pushStatus: MobilePushStatus? = nil
+    var showPushSettingsSheet: Bool = false
+    var pushBusy: Bool = false
+    var pushFeedback: String? = nil
+    var pushFeedbackIsError: Bool = false
+
+    // Direct Discuss (inter-agent Q&A keeping open Question / Inbox cards alive)
+    var discussContext: InboxDiscussContext? = nil
+    var discussTurnsByEntry: [String: [InboxDiscussTurn]] = [:]
+    var discussBusy: Bool = false
+    var discussError: String? = nil
+
     // In-chat Aside Advisor (omniscient read-only side thread persisted in daemon.db)
     var asideThreads: [MobileChatAsideThread] = []
     var activeAsideThreadId: String? = nil
@@ -52,6 +127,8 @@ final class ChatStore {
     @ObservationIgnored private var observerBridge: ObserverBridge?
     @ObservationIgnored private var stateEpoch: UInt64 = 0
     @ObservationIgnored private var hasAppliedSnapshot: Bool = false
+    @ObservationIgnored private var lastRegisteredPushToken: String? = nil
+    @ObservationIgnored private var toastDismissTask: Task<Void, Never>? = nil
 
     init(core: AnvilMobileClient = AnvilMobileClient(destination: nil), autoRestoreCredentials: Bool = true) {
         self.core = core
@@ -74,6 +151,509 @@ final class ChatStore {
                 deviceLabel: saved.deviceLabel
             )
         }
+        configurePushBridge()
+    }
+
+    var inboxTotalCount: Int {
+        Int(executionInbox?.totalCount ?? 0)
+    }
+
+    var liveIsoURL: URL? {
+        guard let components = URLComponents(string: serverURL),
+              let host = components.host, !host.isEmpty else {
+            return nil
+        }
+        var iso = URLComponents()
+        iso.scheme = components.scheme ?? "http"
+        iso.host = host
+        iso.port = 4177
+        iso.path = "/live"
+        return iso.url
+    }
+
+    func configurePushBridge() {
+        let pm = PushNotificationManager.shared
+        pm.onDeviceTokenReceived = { [weak self] tokenHex, env in
+            self?.registerPushTokenOnDaemon(tokenHex: tokenHex, environment: env)
+        }
+        pm.onDeepLinkTapped = { [weak self] link in
+            self?.handlePushDeepLink(link)
+        }
+        if let pending = pm.consumePendingDeepLink() {
+            handlePushDeepLink(pending)
+        }
+    }
+
+    func handlePushDeepLink(_ link: PushDeepLink) {
+        guard isPaired else { return }
+        if link.surface == "chat" {
+            selectedTab = .chat
+            return
+        }
+        selectedTab = .inbox
+        if let entryId = link.entryId, !entryId.isEmpty {
+            focusedInboxEntryId = entryId
+        }
+        refreshInbox()
+    }
+
+    func openInboxReels(focusEntryId: String? = nil) {
+        if let focusEntryId, !focusEntryId.isEmpty {
+            focusedInboxEntryId = focusEntryId
+        }
+        selectedTab = .inbox
+        refreshInbox()
+    }
+
+    func showInboxToast(_ text: String, isError: Bool = false) {
+        toastDismissTask?.cancel()
+        let toast = InboxToastMessage(text: text, isError: isError)
+        inboxToast = toast
+        let toastId = toast.id
+        toastDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3.5))
+            if self?.inboxToast?.id == toastId {
+                self?.inboxToast = nil
+            }
+        }
+    }
+
+    func refreshInbox() {
+        core.refreshInbox()
+    }
+
+    func curateInbox(force: Bool = true) {
+        guard !inboxCurating else { return }
+        inboxCurating = true
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            do {
+                let summary = try coreRef.curateInbox(force: force)
+                await MainActor.run {
+                    self.inboxCurating = false
+                    self.showInboxToast(summary)
+                }
+            } catch {
+                await MainActor.run {
+                    self.inboxCurating = false
+                    self.showInboxToast(Self.describe(error), isError: true)
+                }
+            }
+        }
+    }
+
+    func restoreInboxCuration(entryId: String) {
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            do {
+                try coreRef.restoreInboxCuration(entryId: entryId)
+                await MainActor.run {
+                    self.showInboxToast("Restored item to Inbox Reels.")
+                }
+            } catch {
+                await MainActor.run {
+                    self.showInboxToast(Self.describe(error), isError: true)
+                }
+            }
+        }
+    }
+
+    func executeInboxAction(
+        entryId: String,
+        actionKind: String,
+        payloadJson: String,
+        note: String? = nil
+    ) {
+        guard inboxBusyEntryId == nil else { return }
+        inboxBusyEntryId = entryId
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            do {
+                let summary = try coreRef.executeInboxAction(
+                    entryId: entryId,
+                    actionKind: actionKind,
+                    payloadJson: payloadJson,
+                    note: note
+                )
+                await MainActor.run {
+                    self.inboxBusyEntryId = nil
+                    self.inboxAddressedCount += 1
+                    self.showInboxToast(summary)
+                }
+            } catch {
+                await MainActor.run {
+                    self.inboxBusyEntryId = nil
+                    self.showInboxToast(Self.describe(error), isError: true)
+                }
+            }
+        }
+    }
+
+    func snoozeInboxEntry(_ entry: MobileInboxEntry, seconds: UInt64 = 7200) {
+        var dict: [String: Any] = [
+            "entry_id": entry.id,
+            "snooze_secs": seconds,
+        ]
+        if let fp = entry.fingerprint, !fp.isEmpty {
+            dict["fingerprint"] = fp
+        }
+        let jsonData = try? JSONSerialization.data(withJSONObject: dict)
+        let payloadJson = jsonData.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        executeInboxAction(
+            entryId: entry.id,
+            actionKind: "dismiss_inbox_entry",
+            payloadJson: payloadJson
+        )
+    }
+
+    func dismissInboxEntry(_ entry: MobileInboxEntry) {
+        if let qp = entry.questionPrompt, qp.status == "pending" {
+            dismissQuestion(promptID: qp.promptId, reason: "Dismissed from iOS Reels")
+            inboxAddressedCount += 1
+            showInboxToast("Question dismissed.")
+            return
+        }
+        if let pr = entry.pendingReply {
+            let jsonData = try? JSONSerialization.data(withJSONObject: ["message_id": pr.messageId])
+            let payload = jsonData.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            executeInboxAction(
+                entryId: entry.id,
+                actionKind: "resolve_pending_reply",
+                payloadJson: payload
+            )
+            return
+        }
+        var dict: [String: Any] = ["entry_id": entry.id]
+        if let fp = entry.fingerprint, !fp.isEmpty {
+            dict["fingerprint"] = fp
+        }
+        let jsonData = try? JSONSerialization.data(withJSONObject: dict)
+        let payloadJson = jsonData.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        executeInboxAction(
+            entryId: entry.id,
+            actionKind: "dismiss_inbox_entry",
+            payloadJson: payloadJson
+        )
+    }
+
+    func answerInboxQuestion(promptID: String, answers: [MobileQuestionAnswer]) {
+        answerQuestion(promptID: promptID, answers: answers)
+        inboxAddressedCount += 1
+        showInboxToast("Answer submitted.")
+    }
+
+    func replyToInboxPending(entry: MobileInboxEntry, replyText: String) {
+        guard let pr = entry.pendingReply else { return }
+        replyToPending(messageID: pr.messageId, replyText: replyText)
+        inboxAddressedCount += 1
+        showInboxToast("Reply sent.")
+    }
+
+    func openDiscussForInboxEntry(_ entry: MobileInboxEntry, mode: InboxDiscussMode = .direct) {
+        var contextLines: [String] = []
+        if !entry.summary.isEmpty {
+            contextLines.append("Summary: \(entry.summary)")
+        }
+        if let detail = entry.detail, !detail.isEmpty {
+            contextLines.append("Detail: \(detail)")
+        }
+        if let qp = entry.questionPrompt {
+            for q in qp.questions {
+                contextLines.append("Question: \(q.question)")
+                for opt in q.options {
+                    let desc = opt.description.map { ": \($0)" } ?? ""
+                    contextLines.append("  - \(opt.label)\(desc)")
+                }
+            }
+        }
+        let anchorKind: String = {
+            if entry.category == "conflicting_change" { return "conflict" }
+            if entry.questionPrompt != nil || entry.category == "question_awaiting_answer" {
+                return "question"
+            }
+            return "inbox_entry"
+        }()
+
+        let excerpt = [entry.summary, entry.detail]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+        prepareAsideAnchor(
+            MobileChatAsideAnchor(
+                kind: anchorKind,
+                messageId: entry.pendingReply?.messageId,
+                promptId: entry.questionPrompt?.promptId,
+                entryId: entry.id,
+                projectId: entry.projectId,
+                title: entry.title,
+                excerpt: String(excerpt.prefix(800))
+            )
+        )
+
+        discussError = nil
+        discussContext = InboxDiscussContext(
+            id: "\(entry.id)-\(UUID().uuidString)",
+            entryId: entry.id,
+            promptId: entry.questionPrompt?.promptId,
+            projectId: entry.projectId,
+            anchorKind: anchorKind,
+            title: entry.title,
+            summary: entry.summary,
+            cardContext: contextLines.joined(separator: "\n"),
+            targetEntityId: entry.discussTargetEntityId,
+            targetLabel: entry.discussTargetLabel,
+            initialMode: mode
+        )
+    }
+
+    func openDiscussForQuestionPrompt(
+        _ prompt: MobileQuestionPrompt,
+        messageId: String? = nil,
+        mode: InboxDiscussMode = .direct
+    ) {
+        let (targetId, targetLabel) = Self.resolveDiscussTarget(for: prompt)
+        var contextLines: [String] = []
+        if let sum = prompt.summary, !sum.isEmpty {
+            contextLines.append("Card Summary: \(sum)")
+        }
+        for q in prompt.questions {
+            contextLines.append("Question: \(q.question)")
+            for opt in q.options {
+                let desc = opt.description.map { ": \($0)" } ?? ""
+                contextLines.append("  - \(opt.label)\(desc)")
+            }
+        }
+        prepareAsideAnchor(
+            MobileChatAsideAnchor(
+                kind: "question",
+                messageId: messageId,
+                promptId: prompt.promptId,
+                entryId: "question:\(prompt.promptId)",
+                projectId: prompt.projectId,
+                title: prompt.title,
+                excerpt: String((prompt.summary ?? prompt.questions.first?.question ?? "").prefix(600))
+            )
+        )
+        discussError = nil
+        discussContext = InboxDiscussContext(
+            id: "question:\(prompt.promptId)-\(UUID().uuidString)",
+            entryId: "question:\(prompt.promptId)",
+            promptId: prompt.promptId,
+            projectId: prompt.projectId,
+            anchorKind: "question",
+            title: prompt.title,
+            summary: prompt.summary ?? prompt.questions.first?.question ?? "",
+            cardContext: contextLines.joined(separator: "\n"),
+            targetEntityId: targetId,
+            targetLabel: targetLabel,
+            initialMode: mode
+        )
+    }
+
+    func sendDirectDiscussMessage(_ rawText: String, context: InboxDiscussContext) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !discussBusy else { return }
+
+        discussBusy = true
+        discussError = nil
+        var history = discussTurnsByEntry[context.entryId] ?? []
+        history.append(InboxDiscussTurn(isUser: true, author: "You", text: trimmed))
+        discussTurnsByEntry[context.entryId] = history
+
+        let transcript = history
+            .suffix(6)
+            .map { "\($0.author): \($0.text)" }
+            .joined(separator: "\n")
+
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            do {
+                let reply = try coreRef.discussInboxItem(
+                    entryId: context.entryId,
+                    targetEntityId: context.targetEntityId,
+                    targetLabel: context.targetLabel,
+                    promptId: context.promptId,
+                    projectId: context.projectId,
+                    cardTitle: context.title,
+                    cardContext: context.cardContext,
+                    transcript: transcript,
+                    message: trimmed
+                )
+                await MainActor.run {
+                    var updated = self.discussTurnsByEntry[context.entryId] ?? []
+                    updated.append(
+                        InboxDiscussTurn(
+                            isUser: false,
+                            author: reply.targetLabel,
+                            text: reply.responseText
+                        )
+                    )
+                    self.discussTurnsByEntry[context.entryId] = updated
+                    self.discussBusy = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.discussBusy = false
+                    self.discussError = Self.describe(error)
+                }
+            }
+        }
+    }
+
+    func registerPushTokenOnDaemon(tokenHex: String, environment: String) {
+        guard isPaired, connectionPhase == .connected else { return }
+        let bundleId = Bundle.main.bundleIdentifier ?? "io.hazyforge.anvilchat"
+        let dedupKey = "\(serverURL)|\(tokenHex)|\(environment)"
+        if lastRegisteredPushToken == dedupKey && pushStatus?.registeredOnDaemon == true {
+            return
+        }
+        let coreRef = self.core
+        Task.detached(priority: .utility) {
+            do {
+                let status = try coreRef.registerPushToken(
+                    pushToken: tokenHex,
+                    environment: environment,
+                    bundleId: bundleId,
+                    preferences: nil
+                )
+                await MainActor.run {
+                    self.lastRegisteredPushToken = dedupKey
+                    self.pushStatus = status
+                }
+            } catch {
+                await MainActor.run {
+                    self.pushFeedback = Self.describe(error)
+                    self.pushFeedbackIsError = true
+                }
+            }
+        }
+    }
+
+    func syncCurrentDevicePushTokenIfReady() {
+        let pm = PushNotificationManager.shared
+        if let token = pm.deviceTokenHex, !token.isEmpty {
+            registerPushTokenOnDaemon(tokenHex: token, environment: pm.detectedEnvironment)
+        } else if pm.isAuthorized {
+            pm.refreshAuthorizationStatus()
+        }
+    }
+
+    func updatePushPreferences(_ prefs: MobilePushPreferences) {
+        pushBusy = true
+        pushFeedback = nil
+        pushFeedbackIsError = false
+        let coreRef = self.core
+        let pm = PushNotificationManager.shared
+        let tokenHex = pm.deviceTokenHex
+        let env = pm.detectedEnvironment
+        let bundleId = Bundle.main.bundleIdentifier ?? "io.hazyforge.anvilchat"
+        let alreadyRegistered = pushStatus?.registeredOnDaemon == true
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                let status: MobilePushStatus
+                if !alreadyRegistered, let tokenHex, !tokenHex.isEmpty {
+                    status = try coreRef.registerPushToken(
+                        pushToken: tokenHex,
+                        environment: env,
+                        bundleId: bundleId,
+                        preferences: prefs
+                    )
+                } else {
+                    status = try coreRef.updatePushPreferences(preferences: prefs)
+                }
+                await MainActor.run {
+                    self.pushStatus = status
+                    self.pushBusy = false
+                    self.pushFeedback = "Push preferences saved."
+                    self.pushFeedbackIsError = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.pushBusy = false
+                    self.pushFeedback = Self.describe(error)
+                    self.pushFeedbackIsError = true
+                }
+            }
+        }
+    }
+
+    func sendTestPush() {
+        pushBusy = true
+        pushFeedback = nil
+        pushFeedbackIsError = false
+        let coreRef = self.core
+        Task.detached(priority: .userInitiated) {
+            do {
+                let msg = try coreRef.sendTestPush()
+                await MainActor.run {
+                    self.pushBusy = false
+                    self.pushFeedback = msg
+                    self.pushFeedbackIsError = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.pushBusy = false
+                    self.pushFeedback = Self.describe(error)
+                    self.pushFeedbackIsError = true
+                }
+            }
+        }
+    }
+
+    func refreshPushStatus() {
+        core.refreshPushStatus()
+    }
+
+    private func prepareAsideAnchor(_ nextAnchor: MobileChatAsideAnchor) {
+        asideAnchor = nextAnchor
+        asideError = nil
+        if let matched = asideThreads.first(where: { thread in
+            if let pid = nextAnchor.promptId, !pid.isEmpty, thread.anchor.promptId == pid {
+                return true
+            }
+            if let eid = nextAnchor.entryId, !eid.isEmpty, thread.anchor.entryId == eid {
+                return true
+            }
+            if let mid = nextAnchor.messageId, !mid.isEmpty, thread.anchor.messageId == mid {
+                return true
+            }
+            return false
+        }) {
+            activeAsideThreadId = matched.threadId
+        } else if nextAnchor.kind != "chat" {
+            activeAsideThreadId = nil
+        } else if activeAsideThreadId == nil, let first = asideThreads.first {
+            activeAsideThreadId = first.threadId
+        }
+        if asideThreads.isEmpty {
+            refreshAsideThreads()
+        }
+    }
+
+    private static func resolveDiscussTarget(for prompt: MobileQuestionPrompt) -> (String, String) {
+        let h = (prompt.harness ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if prompt.source == "anvil_agent" {
+            if h == "quota_strategist" || h == "quota-strategist" || prompt.promptId.hasPrefix("qp-qs-") {
+                return ("quota_strategist", "Quota Strategist")
+            }
+            if h == "system_ops" || h == "system-ops" {
+                return ("system_ops", "System Ops")
+            }
+            if h == "goal_director" || h == "goal-director" {
+                return ("goal_director", "Goal Director")
+            }
+            if h == "efficiency_architect" || h == "efficiency-architect" || prompt.promptId.hasPrefix("qp-eff-") {
+                return ("efficiency_architect", "Efficiency Architect")
+            }
+            if h == "inbox_steward" || h == "inbox-steward" {
+                return ("inbox_steward", "Inbox Steward")
+            }
+        }
+        if let pid = prompt.projectId, !pid.isEmpty {
+            return ("project_manager:\(pid)", "\(pid) PM")
+        }
+        return ("system_ops", "System Ops")
     }
 
     var activeEndpoint: SavedEndpoint? {
@@ -566,15 +1146,30 @@ final class ChatStore {
     }
 
     func unpair() {
+        let coreRef = self.core
+        Task.detached(priority: .utility) {
+            try? coreRef.unregisterPushToken()
+        }
         core.clearAndDisconnect()
         KeychainStore.delete()
+        PushNotificationManager.shared.resetLocalTracking()
+        lastRegisteredPushToken = nil
         draftText = ""
         savedEndpoints = []
         endpointError = nil
+        executionInbox = nil
+        pushStatus = nil
+        focusedInboxEntryId = nil
+        inboxAddressedCount = 0
+        inboxToast = nil
+        discussContext = nil
+        discussTurnsByEntry = [:]
         asideThreads = []
         activeAsideThreadId = nil
         asideError = nil
         showAsideSheet = false
+        showPushSettingsSheet = false
+        selectedTab = .chat
         isPaired = false
         pairingError = nil
     }
@@ -593,6 +1188,7 @@ final class ChatStore {
         }
         if becameConnected {
             refreshAsideThreads()
+            syncCurrentDevicePushTokenIfReady()
         }
         if activeProfileId != snapshot.activeProfileId {
             activeProfileId = snapshot.activeProfileId
@@ -629,6 +1225,17 @@ final class ChatStore {
         }
         if pendingReplies != snapshot.pendingReplies {
             pendingReplies = snapshot.pendingReplies
+        }
+        if pushStatus != snapshot.pushStatus {
+            pushStatus = snapshot.pushStatus
+        }
+        if executionInbox != snapshot.executionInbox {
+            executionInbox = snapshot.executionInbox
+            PushNotificationManager.shared.syncLocalFallbackNotifications(
+                inbox: snapshot.executionInbox,
+                apnsConfigured: pushStatus?.apnsConfigured ?? false,
+                preferences: pushStatus?.preferences
+            )
         }
         if hasMoreHistory != snapshot.hasMoreHistory {
             hasMoreHistory = snapshot.hasMoreHistory

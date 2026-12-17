@@ -4,6 +4,7 @@ struct QuestionPromptCardView: View {
     let prompt: MobileQuestionPrompt
     let onAnswer: (String, [MobileQuestionAnswer]) -> Void
     let onDismiss: (String, String?) -> Void
+    var onDiscussDirect: ((MobileQuestionPrompt) -> Void)? = nil
     var onDiscussAside: ((MobileQuestionPrompt) -> Void)? = nil
 
     @State private var selections: [String: [String]] = [:]
@@ -122,41 +123,61 @@ struct QuestionPromptCardView: View {
             }
 
             if isPending {
-                HStack(spacing: 8) {
-                    Button {
-                        submitAnswers()
-                    } label: {
-                        Text(
-                            submitting
-                                ? "Submitting…"
-                                : (isBuilderSource ? "Send to Builder" : "Submit Answer")
-                        )
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(isBuilderSource ? .orange : .indigo)
-                    .controlSize(.small)
-                    .disabled(!canSubmit)
-
-                    Button("Dismiss") {
-                        submitting = true
-                        onDismiss(prompt.promptId, "Dismissed from iOS")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(submitting)
-
-                    if let onDiscussAside {
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Button {
-                            onDiscussAside(prompt)
+                            submitAnswers()
                         } label: {
-                            Label("Aside", systemImage: "bubble.left.and.text.bubble.right")
-                                .font(.caption.weight(.semibold))
+                            Text(
+                                submitting
+                                    ? "Submitting…"
+                                    : (isBuilderSource ? "Send to Builder" : "Submit Answer")
+                            )
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(isBuilderSource ? Color.orange : Color.indigo)
+                        .controlSize(.small)
+                        .disabled(!canSubmit)
+
+                        Button("Dismiss") {
+                            submitting = true
+                            onDismiss(prompt.promptId, "Dismissed from iOS")
                         }
                         .buttonStyle(.bordered)
-                        .tint(.cyan)
                         .controlSize(.small)
+                        .disabled(submitting)
+                    }
+
+                    if onDiscussDirect != nil || onDiscussAside != nil {
+                        HStack(spacing: 8) {
+                            if let onDiscussDirect {
+                                Button {
+                                    onDiscussDirect(prompt)
+                                } label: {
+                                    Label("Discuss", systemImage: "text.bubble.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(.orange)
+                                .controlSize(.small)
+                            }
+
+                            if let onDiscussAside {
+                                Button {
+                                    onDiscussAside(prompt)
+                                } label: {
+                                    Label("Aside", systemImage: "bubble.left.and.text.bubble.right")
+                                        .font(.caption.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(.cyan)
+                                .controlSize(.small)
+                            }
+                        }
                     }
                 }
             } else if let resolvedBy = prompt.resolvedBy, !resolvedBy.isEmpty {

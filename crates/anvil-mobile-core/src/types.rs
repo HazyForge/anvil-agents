@@ -267,6 +267,10 @@ pub struct MobileChatSnapshot {
     pub sync_progress: Option<MobileSyncProgress>,
     pub messages: Vec<MobileChatMessage>,
     pub pending_replies: Vec<MobilePendingReply>,
+    #[serde(default)]
+    pub execution_inbox: Option<MobileExecutionInbox>,
+    #[serde(default)]
+    pub push_status: Option<MobilePushStatus>,
     pub has_more_history: bool,
     pub is_loading_history: bool,
     pub last_error: Option<String>,
@@ -316,4 +320,120 @@ pub struct MobileChatAsideThread {
     pub turns: Vec<MobileChatAsideTurn>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+/// One executable action button on an Execution Inbox card (payload stays opaque JSON for Rust).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileInboxAction {
+    pub kind: String,
+    pub label: String,
+    /// `"primary"`, `"danger"`, or `"secondary"`.
+    pub style: String,
+    pub payload_json: String,
+}
+
+/// One member inside a Steward-bundled Execution Inbox card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileInboxBundleMember {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+}
+
+/// One actionable Execution Inbox entry pre-shaped for mobile Reels swipe triage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileInboxEntry {
+    pub id: String,
+    pub category: String,
+    pub category_label: String,
+    pub severity: String,
+    pub title: String,
+    pub summary: String,
+    pub detail: Option<String>,
+    pub project_id: Option<String>,
+    pub work_item_id: Option<String>,
+    pub created_at_epoch_ms: i64,
+    pub curation_note: Option<String>,
+    pub bundled_count: u32,
+    pub superseded_count: u32,
+    pub bundle_members: Vec<MobileInboxBundleMember>,
+    pub actions: Vec<MobileInboxAction>,
+    pub question_prompt: Option<MobileQuestionPrompt>,
+    pub pending_reply: Option<MobilePendingReply>,
+    pub discuss_target_entity_id: String,
+    pub discuss_target_label: String,
+    pub supports_direct_discuss: bool,
+    pub can_reopen_work: bool,
+    pub fingerprint: Option<String>,
+}
+
+/// One Steward-curated (hidden/merged/snoozed) inbox record that the operator can restore in 1 tap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileInboxCuratedEntry {
+    pub entry_id: String,
+    pub decision_kind: String,
+    pub title: String,
+    pub reason: String,
+    pub law_id: Option<String>,
+}
+
+/// Concise status summary for the LLM Inbox Steward shown inside mobile Reels Inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileInboxStewardStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub active_model: Option<String>,
+    pub last_summary: Option<String>,
+    pub active_curations_count: u32,
+}
+
+/// Curated Execution Inbox snapshot pushed to SwiftUI/Kotlin clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileExecutionInbox {
+    pub total_count: u32,
+    pub critical_count: u32,
+    pub entries: Vec<MobileInboxEntry>,
+    pub curated_entries: Vec<MobileInboxCuratedEntry>,
+    pub steward_status: Option<MobileInboxStewardStatus>,
+    pub generated_at_epoch_ms: i64,
+}
+
+/// Per-device push notification preferences mirrored across UniFFI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobilePushPreferences {
+    pub enabled: bool,
+    pub categories: Vec<String>,
+    pub min_severity: String,
+    pub include_chat_messages: bool,
+}
+
+/// Combined daemon APNs status + calling device push registration state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobilePushStatus {
+    pub apns_configured: bool,
+    pub apns_environment: String,
+    pub bundle_id: String,
+    pub registered_on_daemon: bool,
+    pub token_suffix: Option<String>,
+    pub last_pushed_at_epoch_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub preferences: MobilePushPreferences,
+}
+
+/// Response from direct inter-agent Discuss on a Question Card / Inbox Reel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileDiscussReply {
+    pub target_entity_id: String,
+    pub target_label: String,
+    pub response_text: String,
+    pub status: String,
 }

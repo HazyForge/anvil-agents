@@ -3,16 +3,19 @@
 use std::collections::HashMap;
 
 use anvil_protocol::{
-    ChatActivityState, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClusterStatus,
-    DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, EventCursor, NodeRole, PendingReplyItem,
-    QuestionPromptDto, QuestionPromptSource,
+    ApnsStatusDto, ChatActivityState, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto,
+    ClusterStatus, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, DevicePushRegistrationDto,
+    EventCursor, ExecutionInboxDto, InboxCategory, InboxEntryDto, NodeRole, PendingReplyItem,
+    PushPreferencesDto, QuestionPromptDto, QuestionPromptSource,
 };
 use chrono::Utc;
 use uuid::Uuid;
 
 use crate::types::{
     MobileChatActivity, MobileChatMessage, MobileChatSnapshot, MobileClusterSummary,
-    MobileConnectionPhase, MobileDeliveryState, MobilePendingReply, MobileQuestionAnswer,
+    MobileConnectionPhase, MobileDeliveryState, MobileExecutionInbox, MobileInboxAction,
+    MobileInboxBundleMember, MobileInboxCuratedEntry, MobileInboxEntry, MobileInboxStewardStatus,
+    MobilePendingReply, MobilePushPreferences, MobilePushStatus, MobileQuestionAnswer,
     MobileQuestionOption, MobileQuestionPrompt, MobileQueueReceipt, MobileReceiptItem,
     MobileSenderKind, MobileStructuredQuestion, MobileSyncProgress, MobileWorkerHost,
 };
@@ -43,6 +46,8 @@ pub struct MobileChatStore {
     messages_by_id: HashMap<String, MobileChatMessage>,
     idempotency_to_id: HashMap<String, String>,
     pending_replies: HashMap<String, MobilePendingReply>,
+    execution_inbox: Option<MobileExecutionInbox>,
+    push_status: Option<MobilePushStatus>,
 }
 
 impl MobileChatStore {
@@ -76,6 +81,8 @@ impl MobileChatStore {
             messages_by_id: HashMap::new(),
             idempotency_to_id: HashMap::new(),
             pending_replies: HashMap::new(),
+            execution_inbox: None,
+            push_status: None,
         }
     }
 
@@ -100,6 +107,7 @@ impl MobileChatStore {
         self.active_profile_name = "Main".to_string();
         self.state_epoch = 0;
         self.drafts_by_profile.clear();
+        self.push_status = None;
     }
 
     /// Clear all conversation/timeline state for the current profile while preserving per-profile
@@ -116,6 +124,7 @@ impl MobileChatStore {
         self.messages_by_id.clear();
         self.idempotency_to_id.clear();
         self.pending_replies.clear();
+        self.execution_inbox = None;
     }
 
     pub fn set_draft(&mut self, text: String) {
@@ -285,6 +294,64 @@ impl MobileChatStore {
 
     pub fn resolve_pending_local(&mut self, message_id: &str) {
         self.pending_replies.remove(message_id);
+        if let Some(ref mut inbox) = self.execution_inbox {
+            let key = format!("pending_reply:{message_id}");
+            let before = inbox.entries.len();
+            inbox.entries.retain(|e| e.id != key);
+            if inbox.entries.len() != before {
+                inbox.total_count = inbox.entries.len() as u32;
+                inbox.critical_count = inbox
+                    .entries
+                    .iter()
+                    .filter(|e| e.severity == "critical" || e.severity == "high")
+                    .count() as u32;
+            }
+        }
+    }
+
+    pub fn set_execution_inbox(&mut self, dto: ExecutionInboxDto) {
+        self.execution_inbox = Some(map_execution_inbox(dto, &self.pending_replies));
+    }
+
+    pub fn remove_inbox_entry_local(&mut self, entry_id: &str) {
+        if let Some(ref mut inbox) = self.execution_inbox {
+            let before = inbox.entries.len();
+            inbox.entries.retain(|e| e.id != entry_id);
+            if inbox.entries.len() != before {
+                inbox.total_count = inbox.entries.len() as u32;
+                inbox.critical_count = inbox
+                    .entries
+                    .iter()
+                    .filter(|e| e.severity == "critical" || e.severity == "high")
+                    .count() as u32;
+            }
+        }
+    }
+
+    pub fn set_push_status(
+        &mut self,
+        apns: ApnsStatusDto,
+        current_device: Option<DevicePushRegistrationDto>,
+    ) {
+        self.push_status = Some(map_push_status(apns, current_device));
+    }
+
+    pub fn apply_push_registration(&mut self, reg: DevicePushRegistrationDto) {
+        let base_apns_configured = self
+            .push_status
+            .as_ref()
+            .map(|s| s.apns_configured)
+            .unwrap_or(false);
+        self.push_status = Some(MobilePushStatus {
+            apns_configured: base_apns_configured,
+            apns_environment: reg.environment.as_str().to_string(),
+            bundle_id: reg.bundle_id,
+            registered_on_daemon: !reg.invalidated,
+            token_suffix: Some(reg.token_suffix),
+            last_pushed_at_epoch_ms: reg.last_pushed_at.map(|t| t.timestamp_millis()),
+            last_error: reg.last_error,
+            preferences: map_push_prefs_to_mobile(&reg.preferences),
+        });
     }
 
     pub fn apply_question_prompt_update(
@@ -712,6 +779,8 @@ impl MobileChatStore {
             sync_progress: self.sync_progress.clone(),
             messages,
             pending_replies: pending,
+            execution_inbox: self.execution_inbox.clone(),
+            push_status: self.push_status.clone(),
             has_more_history: self.has_more_history,
             is_loading_history: self.is_loading_history,
             last_error: self.last_error.clone(),
@@ -1064,6 +1133,464 @@ fn map_pending_reply(item: PendingReplyItem) -> MobilePendingReply {
         question_prompt: item.question_prompt.as_ref().map(map_question_prompt),
         created_at_epoch_ms: item.created_at.timestamp_millis(),
     }
+}
+
+pub fn is_inbox_affecting_event(ev: &DaemonEvent) -> bool {
+    matches!(
+        ev,
+        DaemonEvent::QuestionPromptUpdated { .. }
+            | DaemonEvent::OutboundDelivered {
+                requires_reply: true,
+                ..
+            }
+            | DaemonEvent::PendingReplyResolved { .. }
+            | DaemonEvent::WorkItemChanged { .. }
+            | DaemonEvent::GoalDispatchUpdated { .. }
+            | DaemonEvent::WorkspaceSyncConflictDetected { .. }
+            | DaemonEvent::BrowserHandoffUpdated { .. }
+            | DaemonEvent::InboxStewardConfigUpdated { .. }
+            | DaemonEvent::MessageProcessingFailed { .. }
+            | DaemonEvent::MessageProcessingRetrying { .. }
+            | DaemonEvent::RuntimeStateLoaded { .. }
+            | DaemonEvent::RuntimeReset
+    )
+}
+
+pub fn map_push_prefs_to_mobile(prefs: &PushPreferencesDto) -> MobilePushPreferences {
+    MobilePushPreferences {
+        enabled: prefs.enabled,
+        categories: prefs
+            .categories
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect(),
+        min_severity: prefs.min_severity.as_str().to_string(),
+        include_chat_messages: prefs.include_chat_messages,
+    }
+}
+
+pub fn map_push_prefs_from_mobile(prefs: MobilePushPreferences) -> PushPreferencesDto {
+    let categories: Vec<InboxCategory> = prefs
+        .categories
+        .iter()
+        .filter_map(|s| InboxCategory::parse_loose(s))
+        .collect();
+    PushPreferencesDto {
+        enabled: prefs.enabled,
+        categories,
+        min_severity: anvil_protocol::InboxSeverity::parse_loose(&prefs.min_severity)
+            .unwrap_or(anvil_protocol::InboxSeverity::Low),
+        include_chat_messages: prefs.include_chat_messages,
+    }
+}
+
+pub fn map_push_status(
+    apns: ApnsStatusDto,
+    current_device: Option<DevicePushRegistrationDto>,
+) -> MobilePushStatus {
+    match current_device {
+        Some(dev) => MobilePushStatus {
+            apns_configured: apns.configured,
+            apns_environment: dev.environment.as_str().to_string(),
+            bundle_id: dev.bundle_id,
+            registered_on_daemon: !dev.invalidated,
+            token_suffix: Some(dev.token_suffix),
+            last_pushed_at_epoch_ms: dev.last_pushed_at.map(|t| t.timestamp_millis()),
+            last_error: dev.last_error.or(apns.last_delivery_error),
+            preferences: map_push_prefs_to_mobile(&dev.preferences),
+        },
+        None => MobilePushStatus {
+            apns_configured: apns.configured,
+            apns_environment: apns.default_environment.as_str().to_string(),
+            bundle_id: apns.bundle_id,
+            registered_on_daemon: false,
+            token_suffix: None,
+            last_pushed_at_epoch_ms: apns.last_delivery_at.map(|t| t.timestamp_millis()),
+            last_error: apns.last_delivery_error,
+            preferences: map_push_prefs_to_mobile(&PushPreferencesDto::default()),
+        },
+    }
+}
+
+fn map_execution_inbox(
+    dto: ExecutionInboxDto,
+    pending_replies: &HashMap<String, MobilePendingReply>,
+) -> MobileExecutionInbox {
+    let entries = dto
+        .entries
+        .into_iter()
+        .map(|entry| map_inbox_entry(entry, pending_replies))
+        .collect();
+    let curated_entries = dto
+        .curated_entries
+        .into_iter()
+        .map(|rec| MobileInboxCuratedEntry {
+            entry_id: rec.entry_id.clone(),
+            decision_kind: rec.decision_kind.as_str().to_string(),
+            title: rec.original_title.unwrap_or(rec.entry_id),
+            reason: rec.reason,
+            law_id: rec.law_id,
+        })
+        .collect();
+    let steward_status = dto.steward_status.map(|st| MobileInboxStewardStatus {
+        enabled: st.enabled,
+        running: st.running,
+        active_model: st.active_model,
+        last_summary: st.last_summary,
+        active_curations_count: st.active_curations_count as u32,
+    });
+    MobileExecutionInbox {
+        total_count: dto.total_count as u32,
+        critical_count: dto.critical_count as u32,
+        entries,
+        curated_entries,
+        steward_status,
+        generated_at_epoch_ms: dto.generated_at.timestamp_millis(),
+    }
+}
+
+fn map_inbox_entry(
+    entry: InboxEntryDto,
+    pending_replies: &HashMap<String, MobilePendingReply>,
+) -> MobileInboxEntry {
+    let is_structured_question = entry.category == InboxCategory::QuestionAwaitingAnswer
+        && entry.actions.iter().any(|a| a.kind == "answer_question");
+    let question_prompt = if is_structured_question {
+        synthesize_inbox_question_prompt(&entry, pending_replies)
+    } else {
+        None
+    };
+    let pending_reply = if !is_structured_question && entry.id.starts_with("pending_reply:") {
+        Some(synthesize_inbox_pending_reply(&entry, pending_replies))
+    } else {
+        None
+    };
+
+    let (discuss_target_entity_id, discuss_target_label, supports_direct_discuss) =
+        resolve_inbox_discuss_target(&entry, question_prompt.as_ref());
+
+    let bundle_members = entry
+        .metadata
+        .get("bundle_members")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(idx, m)| {
+                    let id = m
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                        .or_else(|| entry.bundled_entry_ids.get(idx).cloned())
+                        .unwrap_or_else(|| format!("member-{idx}"));
+                    let title = m
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| id.clone());
+                    let summary = m
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    MobileInboxBundleMember { id, title, summary }
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let can_reopen_work = entry.actions.iter().any(|a| a.kind == "reopen_work");
+    let actions = entry
+        .actions
+        .iter()
+        .map(|a| MobileInboxAction {
+            kind: a.kind.clone(),
+            label: a.label.clone(),
+            style: a.style.clone(),
+            payload_json: serde_json::to_string(&a.payload).unwrap_or_else(|_| "{}".to_string()),
+        })
+        .collect();
+
+    MobileInboxEntry {
+        id: entry.id,
+        category: entry.category.as_str().to_string(),
+        category_label: entry.category.short_label().to_string(),
+        severity: entry.severity.as_str().to_string(),
+        title: entry.title,
+        summary: entry.summary,
+        detail: entry.detail,
+        project_id: entry.project_id,
+        work_item_id: entry.work_item_id,
+        created_at_epoch_ms: entry.created_at.timestamp_millis(),
+        curation_note: entry.curation_note,
+        bundled_count: entry.bundled_entry_ids.len() as u32,
+        superseded_count: entry.superseded_entry_ids.len() as u32,
+        bundle_members,
+        actions,
+        question_prompt,
+        pending_reply,
+        discuss_target_entity_id,
+        discuss_target_label,
+        supports_direct_discuss,
+        can_reopen_work,
+        fingerprint: entry.fingerprint,
+    }
+}
+
+fn synthesize_inbox_question_prompt(
+    entry: &InboxEntryDto,
+    pending_replies: &HashMap<String, MobilePendingReply>,
+) -> Option<MobileQuestionPrompt> {
+    let answer_action = entry.actions.iter().find(|a| a.kind == "answer_question");
+    let prompt_id = entry
+        .metadata
+        .get("prompt_id")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            answer_action
+                .and_then(|a| a.payload.get("prompt_id"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| entry.id.trim_start_matches("question:").to_string());
+    if prompt_id.is_empty() {
+        return None;
+    }
+
+    if let Some(live) = pending_replies.values().find_map(|pr| {
+        pr.question_prompt
+            .as_ref()
+            .filter(|qp| qp.prompt_id == prompt_id && qp.status == "pending")
+            .cloned()
+    }) {
+        return Some(live);
+    }
+
+    let raw_questions = entry
+        .metadata
+        .get("questions")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let questions: Vec<MobileStructuredQuestion> = if !raw_questions.is_empty() {
+        raw_questions
+            .iter()
+            .enumerate()
+            .map(|(idx, q)| {
+                let id = q
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("q{}", idx + 1));
+                let header = q.get("header").and_then(|v| v.as_str()).map(ToString::to_string);
+                let question = q
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| entry.summary.clone());
+                let options = q
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|o| {
+                                let label = o
+                                    .get("label")
+                                    .or_else(|| o.get("id"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())?
+                                    .to_string();
+                                Some(MobileQuestionOption {
+                                    label,
+                                    description: o
+                                        .get("description")
+                                        .and_then(|v| v.as_str())
+                                        .map(ToString::to_string),
+                                    recommended: o
+                                        .get("recommended")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false),
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let multi_select = q
+                    .get("multi_select")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| q.get("allow_multiple").and_then(|v| v.as_bool()))
+                    .unwrap_or(false);
+                let allow_other = q
+                    .get("allow_other")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let is_secret = q
+                    .get("is_secret")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                MobileStructuredQuestion {
+                    id,
+                    header,
+                    question,
+                    options,
+                    multi_select,
+                    allow_other,
+                    is_secret,
+                }
+            })
+            .collect()
+    } else {
+        vec![MobileStructuredQuestion {
+            id: "q1".to_string(),
+            header: None,
+            question: entry.summary.clone(),
+            options: Vec::new(),
+            multi_select: false,
+            allow_other: true,
+            is_secret: false,
+        }]
+    };
+
+    let source = match entry.metadata.get("source").and_then(|v| v.as_str()) {
+        Some("builder_harness") => "builder_harness".to_string(),
+        _ => "anvil_agent".to_string(),
+    };
+    let destination = entry
+        .metadata
+        .get("destination")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            answer_action
+                .and_then(|a| a.payload.get("destination"))
+                .and_then(|v| v.as_str())
+        })
+        .map(ToString::to_string);
+
+    Some(MobileQuestionPrompt {
+        prompt_id,
+        source,
+        title: entry.title.clone(),
+        summary: entry.detail.clone(),
+        project_id: entry.project_id.clone(),
+        harness: entry
+            .metadata
+            .get("harness")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string),
+        worker_id: entry
+            .metadata
+            .get("worker_id")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string),
+        thread_id: entry
+            .metadata
+            .get("thread_id")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string),
+        destination,
+        questions,
+        status: "pending".to_string(),
+        answers: Vec::new(),
+        resolved_by: None,
+        created_at_epoch_ms: entry.created_at.timestamp_millis(),
+        resolved_at_epoch_ms: None,
+    })
+}
+
+fn synthesize_inbox_pending_reply(
+    entry: &InboxEntryDto,
+    pending_replies: &HashMap<String, MobilePendingReply>,
+) -> MobilePendingReply {
+    let message_id = entry
+        .metadata
+        .get("message_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| entry.id.trim_start_matches("pending_reply:").to_string());
+    if let Some(matched) = pending_replies.get(&message_id) {
+        return matched.clone();
+    }
+    let choices = entry
+        .metadata
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    MobilePendingReply {
+        message_id,
+        seq: 0,
+        project_id: entry.project_id.clone(),
+        kind: entry
+            .metadata
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("clarify")
+            .to_string(),
+        title: Some(entry.title.clone()),
+        content: entry.detail.clone().unwrap_or_else(|| entry.summary.clone()),
+        question: entry
+            .metadata
+            .get("question")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .or_else(|| Some(entry.summary.clone())),
+        choices,
+        question_prompt: None,
+        created_at_epoch_ms: entry.created_at.timestamp_millis(),
+    }
+}
+
+fn resolve_inbox_discuss_target(
+    entry: &InboxEntryDto,
+    prompt: Option<&MobileQuestionPrompt>,
+) -> (String, String, bool) {
+    if let Some(p) = prompt {
+        let h = p.harness.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+        if p.source == "anvil_agent" {
+            if h == "quota_strategist" || h == "quota-strategist" || p.prompt_id.starts_with("qp-qs-") {
+                return ("quota_strategist".to_string(), "Quota Strategist".to_string(), true);
+            }
+            if h == "system_ops" || h == "system-ops" {
+                return ("system_ops".to_string(), "System Ops".to_string(), true);
+            }
+            if h == "goal_director" || h == "goal-director" {
+                return ("goal_director".to_string(), "Goal Director".to_string(), true);
+            }
+            if h == "efficiency_architect" || h == "efficiency-architect" || p.prompt_id.starts_with("qp-eff-") {
+                return ("efficiency_architect".to_string(), "Efficiency Architect".to_string(), true);
+            }
+            if h == "inbox_steward" || h == "inbox-steward" {
+                return ("inbox_steward".to_string(), "Inbox Steward".to_string(), true);
+            }
+        }
+        if let Some(pid) = p.project_id.as_deref().filter(|s| !s.is_empty()) {
+            return (format!("project_manager:{pid}"), format!("{pid} PM"), true);
+        }
+        return ("system_ops".to_string(), "System Ops".to_string(), true);
+    }
+
+    if entry.category == InboxCategory::DecisionAwaitingApproval {
+        return ("goal_director".to_string(), "Goal Director".to_string(), true);
+    }
+    if entry.category == InboxCategory::AgentWaitingResources && entry.project_id.is_none() {
+        return ("quota_strategist".to_string(), "Quota Strategist".to_string(), true);
+    }
+    if let Some(pid) = entry.project_id.as_deref().filter(|s| !s.is_empty()) {
+        return (format!("project_manager:{pid}"), format!("{pid} PM"), true);
+    }
+    ("system_ops".to_string(), "System Ops".to_string(), true)
 }
 
 #[cfg(test)]
