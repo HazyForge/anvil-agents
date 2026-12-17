@@ -46,6 +46,18 @@ use tokio::task::JoinHandle;
 
 pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 90;
 
+/// Optional policy fields forwarded alongside `set_builder_harness_with_policy`.
+#[derive(Debug, Clone, Default)]
+pub struct SetBuilderPolicyOpts {
+    pub strict_model_lock: Option<bool>,
+    pub coding_min_tier: Option<String>,
+    pub non_coding_flexible: Option<bool>,
+    pub temporary_ttl_mins: Option<u64>,
+    pub revert_on_pool_reset: Option<String>,
+    pub temporary_reason: Option<String>,
+    pub clear_temporary_override: bool,
+}
+
 fn default_checkpoint_interval_secs() -> u64 {
     DEFAULT_CHECKPOINT_INTERVAL_SECS
 }
@@ -6434,6 +6446,13 @@ impl LiveBridge {
                             project_id: id.to_string(),
                             harness: "pi".to_string(),
                             model: Some(anvil_projects::DEFAULT_BUILDER_MODEL.to_string()),
+                            strict_model_lock: None,
+                            coding_min_tier: None,
+                            non_coding_flexible: None,
+                            temporary_ttl_mins: None,
+                            revert_on_pool_reset: None,
+                            temporary_reason: None,
+                            clear_temporary_override: false,
                         },
                         None,
                     )
@@ -7435,6 +7454,24 @@ impl LiveBridge {
         harness: String,
         model: Option<String>,
     ) -> Result<ProjectProperties, String> {
+        self.set_builder_harness_with_policy(
+            project_id,
+            harness,
+            model,
+            SetBuilderPolicyOpts::default(),
+        )
+        .await
+    }
+
+    /// Switch a project's coding builder harness/model and/or update its tier-floor lock & temporary
+    /// override policy cleanly.
+    pub async fn set_builder_harness_with_policy(
+        &self,
+        project_id: String,
+        harness: String,
+        model: Option<String>,
+        opts: SetBuilderPolicyOpts,
+    ) -> Result<ProjectProperties, String> {
         let kind = HarnessKind::parse_loose(&harness).ok_or_else(|| {
             format!("unsupported harness '{harness}' (supported: pi, codex, claude, agy, master)")
         })?;
@@ -7445,6 +7482,13 @@ impl LiveBridge {
                         project_id: project_id.clone(),
                         harness,
                         model: model.clone(),
+                        strict_model_lock: opts.strict_model_lock,
+                        coding_min_tier: opts.coding_min_tier.clone(),
+                        non_coding_flexible: opts.non_coding_flexible,
+                        temporary_ttl_mins: opts.temporary_ttl_mins,
+                        revert_on_pool_reset: opts.revert_on_pool_reset.clone(),
+                        temporary_reason: opts.temporary_reason.clone(),
+                        clear_temporary_override: opts.clear_temporary_override,
                     },
                     None,
                 )
@@ -7456,6 +7500,13 @@ impl LiveBridge {
             let mut props = ProjectProperties::default();
             props.preferred_harness = kind;
             props.preferred_model = model.unwrap_or_else(|| kind.default_model().to_string());
+            if let Some(lock) = opts.strict_model_lock {
+                props.strict_model_lock = lock;
+            }
+            props.coding_min_tier = opts.coding_min_tier;
+            if let Some(flex) = opts.non_coding_flexible {
+                props.non_coding_flexible = flex;
+            }
             return Ok(props);
         }
         let (reg, workers) = {
@@ -7493,9 +7544,56 @@ impl LiveBridge {
             }),
             None => None,
         };
+        let coding_min_tier_update = match opts.coding_min_tier.as_deref().map(str::trim) {
+            None => None,
+            Some("") | Some("none") | Some("clear") | Some("any") => Some(None),
+            Some(raw) => {
+                let tier = anvil_protocol::ModelIntelligenceTier::parse_loose(raw)
+                    .ok_or_else(|| {
+                        format!(
+                            "unsupported coding_min_tier '{raw}' (use frontier_xhigh, frontier_high, balanced, fast_router, or none)"
+                        )
+                    })?;
+                Some(Some(tier.as_str().to_string()))
+            }
+        };
+        let mut policy = anvil_projects::BuilderPolicyUpdate {
+            harness: None,
+            model: None,
+            strict_model_lock: opts.strict_model_lock,
+            coding_min_tier: coding_min_tier_update,
+            non_coding_flexible: opts.non_coding_flexible,
+            temporary_model_override: None,
+        };
+        if let Some(ttl_mins) = opts.temporary_ttl_mins.filter(|m| *m > 0) {
+            let now = chrono::Utc::now();
+            let resolved = normalized_model
+                .clone()
+                .unwrap_or_else(|| kind.default_model().to_string());
+            policy.temporary_model_override = Some(Some(anvil_projects::TemporaryModelOverride {
+                harness: kind,
+                model: resolved,
+                reason: opts
+                    .temporary_reason
+                    .unwrap_or_else(|| "Operator temporary builder override".to_string()),
+                created_at: now,
+                expires_at: now + chrono::Duration::minutes(ttl_mins.min(10_080) as i64),
+                revert_on_pool_reset: opts
+                    .revert_on_pool_reset
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                approved_by: "operator".to_string(),
+            }));
+        } else {
+            policy.harness = Some(kind);
+            policy.model = normalized_model;
+            if opts.clear_temporary_override {
+                policy.temporary_model_override = Some(None);
+            }
+        }
         workers.shutdown_all_for_project(&pid).await;
         let updated = reg
-            .set_preferred_builder(&pid, kind, normalized_model)
+            .set_preferred_builder_policy(&pid, policy)
             .await
             .map_err(|e| e.to_string())?;
 

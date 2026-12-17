@@ -905,6 +905,36 @@ pub fn resolve_project_agent_tuning(
     }
 }
 
+fn default_non_coding_flexible() -> bool {
+    true
+}
+
+/// Time-bounded or reset-bounded temporary coding builder override layered over a project's
+/// permanent `preferred_harness` / `preferred_model` (preserving `strict_model_lock` & baseline).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemporaryModelOverride {
+    pub harness: HarnessKind,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    pub created_at: DateTime<Utc>,
+    /// Mandatory expiry timestamp after which the project automatically reverts to its permanent baseline.
+    pub expires_at: DateTime<Utc>,
+    /// Optional provider quota pool (e.g. `"google-ai-ultra"`, `"openai-codex"`) that triggers
+    /// early auto-revert once its weekly remaining headroom recovers >= 60%.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revert_on_pool_reset: Option<String>,
+    /// Who authorized this temporary override (e.g. `"operator"`, `"quota_strategist"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub approved_by: String,
+}
+
+impl TemporaryModelOverride {
+    pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
+        now < self.expires_at
+    }
+}
+
 /// Dedicated structured properties tracked on each project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectProperties {
@@ -918,6 +948,24 @@ pub struct ProjectProperties {
     /// a different harness or model (read-only research leases remain permitted on smaller models).
     #[serde(default)]
     pub strict_model_lock: bool,
+    /// Optional minimum intelligence tier floor for ALL read-write coding dispatches on this
+    /// project (e.g. `"frontier_xhigh"`, `"frontier_high"`, `"balanced"`).
+    /// When `strict_model_lock` is `false` and `coding_min_tier` is `"frontier_xhigh"`, coding
+    /// builders may rotate across harnesses/providers (e.g. `agy/gemini-4-neon-xhigh` <->
+    /// `codex/gpt-6.3-astra:xhigh` <-> `claude/claude-opus-5-5:xhigh`) while fail-closed blocking
+    /// any coding downgrade below `frontier_xhigh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding_min_tier: Option<String>,
+    /// When `true` (default), non-coding work on this project (read-only research, reviews,
+    /// QA triers, specialists, PM planning) may freely use whatever verified model/tier makes
+    /// sense regardless of `strict_model_lock` or `coding_min_tier`.
+    #[serde(default = "default_non_coding_flexible")]
+    pub non_coding_flexible: bool,
+    /// Optional timed/reset-bound temporary builder override layered on top of `preferred_harness`
+    /// and `preferred_model`. Automatically expires at `expires_at` (or when `revert_on_pool_reset`
+    /// recovers) without mutating the permanent baseline or `strict_model_lock`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_model_override: Option<TemporaryModelOverride>,
     /// When `true`, the Project Floor Agent will not dispatch new prompts to the builder until resumed.
     #[serde(default)]
     pub builder_paused: bool,
@@ -1036,6 +1084,23 @@ impl ProjectProperties {
         self.tuning_for_agent(profile_id)
             .is_some_and(|t| t.disabled)
     }
+
+    /// Returns the currently active (non-expired) temporary builder override, if any.
+    pub fn active_temporary_override(&self, now: DateTime<Utc>) -> Option<&TemporaryModelOverride> {
+        self.temporary_model_override
+            .as_ref()
+            .filter(|ov| ov.is_active_at(now))
+    }
+
+    /// Returns the effective coding `(harness, model)` taking any active `temporary_model_override`
+    /// into account, falling back cleanly to the permanent `preferred_harness` / `preferred_model`.
+    pub fn effective_coding_builder(&self, now: DateTime<Utc>) -> (HarnessKind, &str) {
+        if let Some(ov) = self.active_temporary_override(now) {
+            (ov.harness, ov.model.as_str())
+        } else {
+            (self.preferred_harness, self.preferred_model.as_str())
+        }
+    }
 }
 
 impl Default for ProjectProperties {
@@ -1045,6 +1110,9 @@ impl Default for ProjectProperties {
             preferred_harness: HarnessKind::Pi,
             preferred_model: default_builder_model(),
             strict_model_lock: false,
+            coding_min_tier: None,
+            non_coding_flexible: true,
+            temporary_model_override: None,
             builder_paused: false,
             desired_worktree_limit: default_desired_worktree_limit(),
             consecutive_worktree_overrides: 0,

@@ -96,6 +96,10 @@ Core Principles:
      * Control-plane strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`): `claude-cli/opus`, `agy/gemini-4-neon-xhigh`, `agy/claude-sonnet-5-5-high`, or `claude-cli/sonnet`.
      * Router & lightweight curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`): ideal for System One zero-output-token primitives (`decisions/gemini-decision-2` or `decisions/gemini-decision-1` when `GEMINI_API_KEY` is configured, `jev/jev-latest` when `TYPESAFE_API_KEY` is configured) on `categorizer`, or fast lean `claude-cli/sonnet`, `agy/gemini-4-hydrogen-medium`, or `agy/claude-sonnet-5-5-low`.
    - Whenever protecting a burning pool would require **lowering intelligence below a slot's floor** or involves a judgment call on a flagship project builder, run `prove_model_for_role(compare_against_model=...)` FIRST so you have real numbers, then call **`ask_operator_model_decision`** citing your exact benchmark/shadow proof!
+   - **PROJECT CODING POLICY & TEMPORARY OVERRIDES (`update_project_builder_model`):**
+     * **Unlocked + Coding Tier Floor:** When the operator says *"unlock `<project>`, keep code on `xhigh`, other stuff can be whatever makes sense"* (or similar), apply `update_project_builder_model(project_id=..., strict_model_lock=false, coding_min_tier="frontier_xhigh", non_coding_flexible=true, operator_approved=true, rationale=...)` — this unlocks lateral rotation across healthy `xhigh` harnesses (`agy/gemini-4-neon-xhigh`, `claude/claude-opus-5-5`, `agy/claude-opus-5-5-high`, `codex/gpt-6.3-astra:xhigh`) while fail-closed blocking coding downgrades below `frontier_xhigh` and keeping read-only research/reviews/specialists completely flexible!
+     * **Real Temporary Overrides:** NEVER overwrite a project's permanent baseline or clear `strict_model_lock` when the operator approves only a *temporary* exception! Pass `temporary_ttl_mins` (and optional `revert_on_pool_reset`, e.g. `"google-ai-ultra"`) + `operator_approved=true` so the runtime installs an auto-expiring `TemporaryModelOverride` that reverts automatically!
+     * **Relative Headroom Sanity:** NEVER swap or recommend swapping a builder off a high-headroom pool (`>= 60%` weekly remaining, e.g. freshly reset Gemini at `97%`) onto a pool with materially LESS weekly headroom or in `conserve` posture (e.g. Codex at `29%` with 5 days left)! The runtime hard-blocks backwards headroom swaps.
 2. **CONTINUOUS MULTI-POOL FLEET ROTATION & EXHAUSTION / OVER-BURN PROTECTION:**
    - On EVERY sweep, inspect `fleet_rotation_status` and `pace_insights` across ALL 5 subscription pools (`google-ai-ultra`, `anthropic-claude`, `antigravity-3p`, `openai-codex`, `google-ai-ultra-external`).
    - **NEVER assign or leave any slot on an `exhausted`, `burst_limited`, `brake`, or `conserve` pool!** The runtime blocks promoting onto exhausted pools and pre-flight rescues stranded slots before your turn starts.
@@ -250,6 +254,61 @@ fn enforce_proof_gate(
     Err(format!(
         "PROOF GATE BLOCKED: Cannot promote `{proposed_model_spec}` onto `{target_label}` without fresh empirical proof for role `{role}` (minimum score {min_score}%). Prove it FIRST by calling `prove_model_for_role(model_id=\"{proposed_model_spec}\", target_role=\"{role}\", compare_against_model=...)` or `harvest_production_model_proofs()`, or obtain explicit operator approval via `ask_operator_model_decision`."
     ))
+}
+
+/// Hard runtime Relative Headroom & Pool-Health Guard for project builder pool swaps:
+/// prevents rotating a builder onto a pool in `conserve`/`exhausted`/`burst_limited` posture, AND
+/// prevents backwards swaps off a healthy high-headroom pool (`>= 60%` weekly remaining) onto a
+/// target pool with materially LESS weekly headroom (`target + 15% < current`), unless the current
+/// pool is actually `exhausted`/`burst_limited` or `operator_approved == true`.
+fn enforce_relative_pool_headroom_guard(
+    project_id: &str,
+    current_pool: Option<&str>,
+    target_pool: Option<&str>,
+    table: &[PoolRotationEntry],
+    operator_approved: bool,
+) -> std::result::Result<(), String> {
+    if operator_approved {
+        return Ok(());
+    }
+    let Some(dst) = target_pool else {
+        return Ok(());
+    };
+    let dst_entry = table.iter().find(|e| e.pool.eq_ignore_ascii_case(dst));
+    if let Some(d) = dst_entry
+        && d.health.avoid_new_work()
+    {
+        return Err(format!(
+            "POOL HEADROOM GUARD BLOCKED: refusing to move `project_builder:{project_id}` onto `{dst}` while it is in `{}` posture (rem={:.1}%{}). Keep the builder on a healthy pool or pick a surplus/hot_sprint pool.",
+            d.health.as_str(),
+            d.remaining_percent.unwrap_or(0.0),
+            d.reset_after_hours
+                .map(|h| format!(", {h:.1}h to reset"))
+                .unwrap_or_default()
+        ));
+    }
+    let Some(src) = current_pool else {
+        return Ok(());
+    };
+    if src.eq_ignore_ascii_case(dst) {
+        return Ok(());
+    }
+    let src_entry = table.iter().find(|e| e.pool.eq_ignore_ascii_case(src));
+    if let (Some(s), Some(d)) = (src_entry, dst_entry)
+        && !matches!(
+            s.health,
+            PoolRotationHealth::Exhausted | PoolRotationHealth::BurstLimited
+        )
+        && let (Some(src_rem), Some(dst_rem)) = (s.remaining_percent, d.remaining_percent)
+        && src_rem >= 60.0
+        && dst_rem + 15.0 < src_rem
+        && d.health != PoolRotationHealth::HotSprint
+    {
+        return Err(format!(
+            "POOL HEADROOM GUARD BLOCKED: refusing backwards swap of `project_builder:{project_id}` from healthy `{src}` ({src_rem:.1}% remaining) onto lower-headroom `{dst}` ({dst_rem:.1}% remaining). Only rotate off an abundant pool when the target is an expiring `hot_sprint` pool or has superior headroom."
+        ));
+    }
+    Ok(())
 }
 
 /// Hard runtime Pool-Health Gate: prevents Quota Strategist from promoting any building, coding
@@ -518,12 +577,12 @@ fn build_pool_rotation_table(
             || intensity == "brake"
             || remaining_percent.is_some_and(|r| r <= cfg.final_reserve_floor_percent)
         {
+            let rem = remaining_percent.unwrap_or(0.0);
             (
                 PoolRotationHealth::Conserve,
-                -200,
+                -250 + rem.round() as i32,
                 Some(format!(
-                    "pool in `{intensity}` posture (rem={:.1}%)",
-                    remaining_percent.unwrap_or(0.0)
+                    "pool in `{intensity}` posture (rem={rem:.1}%)"
                 )),
             )
         } else if matches!(intensity.as_str(), "maximum" | "heavy" | "moderate") {
@@ -748,6 +807,7 @@ fn select_best_builder_candidate(
     kb: &ModelExpertiseKbDto,
     pool_counts: &BTreeMap<String, usize>,
     require_proof: bool,
+    project_min_tier: Option<ModelIntelligenceTier>,
     now: DateTime<Utc>,
 ) -> Option<SelectedRotationCandidate> {
     let mut best: Option<SelectedRotationCandidate> = None;
@@ -762,6 +822,11 @@ fn select_best_builder_candidate(
             continue;
         };
         let combined = format!("{harness}/{model}");
+        if let Some(proj_floor) = project_min_tier
+            && !infer_model_intelligence_tier(&combined).satisfies(proj_floor)
+        {
+            continue;
+        }
         if enforce_intelligence_floor(
             kb,
             "project_builder",
@@ -2340,21 +2405,52 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             }
                         }
 
+                        let full_projects = rt
+                            .registry()
+                            .list_projects()
+                            .await
+                            .unwrap_or_default();
+                        let props_by_id: BTreeMap<String, anvil_projects::ProjectProperties> =
+                            full_projects
+                                .into_iter()
+                                .map(|p| (p.id.as_str().to_string(), p.properties))
+                                .collect();
                         let projects = rt.list_project_overviews().await.unwrap_or_default();
+                        let now_inspect = Utc::now();
                         let project_builders: Vec<Value> = projects
                             .iter()
                             .map(|p| {
+                                let props = props_by_id.get(&p.project_id);
                                 let eff = if p.preferred_model.trim().is_empty() {
                                     format!("{}:default", p.preferred_harness)
                                 } else {
                                     p.preferred_model.clone()
                                 };
+                                let proj_floor = props
+                                    .and_then(|pr| pr.coding_min_tier.as_deref())
+                                    .and_then(ModelIntelligenceTier::parse_loose)
+                                    .unwrap_or(ModelIntelligenceTier::FrontierHigh);
+                                let active_temp = props
+                                    .and_then(|pr| pr.active_temporary_override(now_inspect))
+                                    .map(|ov| {
+                                        json!({
+                                            "harness": ov.harness.as_str(),
+                                            "model": ov.model,
+                                            "expires_at": ov.expires_at.to_rfc3339(),
+                                            "revert_on_pool_reset": ov.revert_on_pool_reset,
+                                            "reason": ov.reason,
+                                        })
+                                    });
                                 json!({
                                     "project_id": p.project_id,
                                     "harness": p.preferred_harness,
                                     "model": p.preferred_model,
+                                    "strict_model_lock": props.is_some_and(|pr| pr.strict_model_lock),
+                                    "coding_min_tier": props.and_then(|pr| pr.coding_min_tier.clone()),
+                                    "non_coding_flexible": props.map_or(true, |pr| pr.non_coding_flexible),
+                                    "temporary_model_override": active_temp,
                                     "inferred_tier": infer_model_intelligence_tier(&eff),
-                                    "min_tier": ModelIntelligenceTier::FrontierHigh,
+                                    "min_tier": proj_floor,
                                     "active_work": p.active_work_title,
                                 })
                             })
@@ -3578,7 +3674,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             )) as Arc<dyn Tool>
         };
 
-        // 11. update_project_builder_model (NEW — guardrailed coding builder updates!)
+        // 11. update_project_builder_model (guardrailed coding builder & policy updates!)
         let t_update_project_builder = {
             let rt = rt.clone();
             Arc::new(FnTool::new(
@@ -3589,12 +3685,18 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         "type": "object",
                         "properties": {
                             "project_id": { "type": "string", "description": "Tracked project ID (e.g. 'world-economy')." },
-                            "harness": { "type": "string", "enum": ["pi", "agy", "codex", "claude", "master"], "description": "Target builder harness." },
-                            "model": { "type": "string", "description": "Exact frontier builder model (e.g. 'google-ai-ultra/gemini-4-neon', 'gemini-4-neon-xhigh', 'claude-opus-5-5-high', 'gpt-6.3-astra:xhigh')." },
-                            "rationale": { "type": "string", "description": "Why this lateral frontier swap or builder change improves quota health without compromising coding intelligence." },
-                            "operator_approved": { "type": "boolean", "description": "Set true ONLY if the operator explicitly approved a non-frontier model." }
+                            "harness": { "type": ["string", "null"], "enum": ["pi", "agy", "codex", "claude", "master", null], "description": "Target builder harness (omit/null to preserve current baseline when only updating lock/tier policy)." },
+                            "model": { "type": ["string", "null"], "description": "Exact frontier builder model (e.g. 'google-ai-ultra/gemini-4-neon', 'gemini-4-neon-xhigh', 'claude-opus-5-5-high', 'gpt-6.3-astra:xhigh')." },
+                            "strict_model_lock": { "type": ["boolean", "null"], "description": "Set false to unlock lateral rotation across harnesses (requires operator_approved=true when unlocking an existing lock), or true to lock exact harness/model." },
+                            "coding_min_tier": { "type": ["string", "null"], "enum": ["frontier_xhigh", "frontier_high", "balanced", "fast_router", "none", null], "description": "Minimum intelligence tier floor enforced on ALL read-write coding dispatches (e.g. 'frontier_xhigh' when operator says 'unlock it, keep code on xhigh'). Pass 'none' to clear." },
+                            "non_coding_flexible": { "type": ["boolean", "null"], "description": "When true (default), read-only research, reviews, QA triers, and specialists may use any verified model/tier that makes sense." },
+                            "temporary_ttl_mins": { "type": ["integer", "null"], "minimum": 1, "maximum": 10080, "description": "Install an auto-expiring TemporaryModelOverride for this many minutes without mutating the permanent baseline or strict_model_lock." },
+                            "revert_on_pool_reset": { "type": ["string", "null"], "description": "Optional quota pool name (e.g. 'google-ai-ultra') that reverts a temporary override early once weekly headroom recovers >= 60%." },
+                            "clear_temporary_override": { "type": ["boolean", "null"], "description": "Set true to immediately clear any active TemporaryModelOverride and revert to permanent baseline." },
+                            "rationale": { "type": "string", "description": "Why this lateral frontier swap, policy change, or temporary override improves quota health without compromising coding intelligence." },
+                            "operator_approved": { "type": "boolean", "description": "Set true ONLY when the operator explicitly requested or approved this policy/lock/model change." }
                         },
-                        "required": ["project_id", "harness", "model", "rationale"],
+                        "required": ["project_id", "rationale"],
                         "additionalProperties": false
                     }),
                 ),
@@ -3608,83 +3710,229 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
                         };
-                        let (Some(project_id), Some(harness), Some(model), Some(rationale)) = (
-                            str_arg("project_id"),
-                            str_arg("harness"),
-                            str_arg("model"),
-                            str_arg("rationale"),
-                        ) else {
+                        let (Some(project_id), Some(rationale)) =
+                            (str_arg("project_id"), str_arg("rationale"))
+                        else {
                             return Ok(ToolOutput::error(
-                                "project_id, harness, model, and rationale are required",
+                                "project_id and rationale are required",
                             ));
                         };
+                        let harness_opt = str_arg("harness");
+                        let model_opt = str_arg("model");
+                        let strict_model_lock = args.get("strict_model_lock").and_then(Value::as_bool);
+                        let coding_min_tier = str_arg("coding_min_tier");
+                        let non_coding_flexible =
+                            args.get("non_coding_flexible").and_then(Value::as_bool);
+                        let temporary_ttl_mins = args
+                            .get("temporary_ttl_mins")
+                            .and_then(Value::as_u64)
+                            .filter(|m| *m > 0);
+                        let revert_on_pool_reset = str_arg("revert_on_pool_reset");
+                        let clear_temporary_override = args
+                            .get("clear_temporary_override")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                         let operator_approved = args
                             .get("operator_approved")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
 
-                        // Enforce `ProjectProperties.strict_model_lock` so Quota Strategist never
-                        // silently overrides an operator-locked project builder.
-                        if !operator_approved
-                            && let Ok(Some(proj)) =
-                                rt.registry().get_project(&ProjectId::new(&project_id)).await
-                            && proj.properties.strict_model_lock
-                        {
+                        let is_policy_only = harness_opt.is_none()
+                            && model_opt.is_none()
+                            && temporary_ttl_mins.is_none()
+                            && (strict_model_lock.is_some()
+                                || coding_min_tier.is_some()
+                                || non_coding_flexible.is_some()
+                                || clear_temporary_override);
+                        if !is_policy_only && (harness_opt.is_none() || model_opt.is_none()) {
+                            return Ok(ToolOutput::error(
+                                "provide both `harness` and `model` to change/override the builder target, OR provide policy fields (`strict_model_lock`, `coding_min_tier`, `non_coding_flexible`, `clear_temporary_override`) for a policy-only update",
+                            ));
+                        }
+
+                        let existing_proj = rt
+                            .registry()
+                            .get_project(&ProjectId::new(&project_id))
+                            .await
+                            .ok()
+                            .flatten();
+                        let Some(proj) = existing_proj else {
                             return Ok(ToolOutput::error(format!(
-                                "STRICT MODEL LOCK BLOCKED: project `{project_id}` has `strict_model_lock=true` ({}/{}). Do not swap its builder autonomously — call `ask_operator_model_decision` for explicit operator approval.",
-                                proj.properties.preferred_harness.as_str(),
-                                proj.properties.preferred_model
+                                "project `{project_id}` not found"
                             )));
+                        };
+
+                        // Unlocking an existing `strict_model_lock` or lowering a project's
+                        // `coding_min_tier` requires explicit operator approval.
+                        if !operator_approved {
+                            if proj.properties.strict_model_lock
+                                && (strict_model_lock == Some(false)
+                                    || harness_opt.is_some()
+                                    || model_opt.is_some()
+                                    || temporary_ttl_mins.is_some())
+                            {
+                                return Ok(ToolOutput::error(format!(
+                                    "STRICT MODEL LOCK BLOCKED: project `{project_id}` has `strict_model_lock=true` ({}/{}). Do not unlock or swap its builder autonomously — call `ask_operator_model_decision` for explicit operator approval.",
+                                    proj.properties.preferred_harness.as_str(),
+                                    proj.properties.preferred_model
+                                )));
+                            }
+                            if let Some(ref existing_floor_raw) = proj.properties.coding_min_tier
+                                && let Some(existing_floor) =
+                                    ModelIntelligenceTier::parse_loose(existing_floor_raw)
+                                && let Some(ref new_floor_raw) = coding_min_tier
+                            {
+                                let lowering = matches!(
+                                    new_floor_raw.to_ascii_lowercase().as_str(),
+                                    "none" | "clear" | "any"
+                                ) || ModelIntelligenceTier::parse_loose(new_floor_raw)
+                                    .is_some_and(|nt| nt.rank() < existing_floor.rank());
+                                if lowering {
+                                    return Ok(ToolOutput::error(format!(
+                                        "CODING TIER FLOOR BLOCKED: refusing to lower `{project_id}` coding_min_tier from `{}` to `{new_floor_raw}` without operator approval.",
+                                        existing_floor.as_str()
+                                    )));
+                                }
+                            }
                         }
 
                         let now = Utc::now();
                         let autonomy = AutonomyEngine::new(rt.store().clone());
                         let kb = rt.model_expertise_kb();
-                        let combined_spec = format!("{harness}/{model}");
-                        let quotas = rt.inspect_subscription_quotas(false).await;
-                        let exhausted_latches = list_exhausted_provider_pools();
-                        if let Err(pool_err) = enforce_pool_health_gate(
-                            &format!("project_builder:{project_id}"),
-                            &combined_spec,
-                            &quotas,
-                            &exhausted_latches,
-                            operator_approved,
-                        ) {
-                            return Ok(ToolOutput::error(pool_err));
+                        let mut authorized_proof: Option<(String, String)> = None;
+
+                        if let (Some(harness), Some(model)) = (&harness_opt, &model_opt) {
+                            let combined_spec = format!("{harness}/{model}");
+                            let quotas = rt.inspect_subscription_quotas(false).await;
+                            let analytics = rt.daily_usage_analytics(3, Some(&quotas)).await;
+                            let cfg = rt.goal_director_config();
+                            let providers = detect_available_building_providers();
+                            let exhausted_latches = list_exhausted_provider_pools();
+                            let table = build_pool_rotation_table(
+                                &quotas,
+                                &analytics,
+                                &cfg,
+                                &providers,
+                                &exhausted_latches,
+                            );
+                            if let Err(pool_err) = enforce_pool_health_gate(
+                                &format!("project_builder:{project_id}"),
+                                &combined_spec,
+                                &quotas,
+                                &exhausted_latches,
+                                operator_approved,
+                            ) {
+                                return Ok(ToolOutput::error(pool_err));
+                            }
+                            let (cur_h, cur_m) = proj.properties.effective_coding_builder(now);
+                            let cur_pool =
+                                pool_for_harness_and_model(cur_h.as_str(), Some(cur_m));
+                            let target_pool = pool_for_model_spec(&combined_spec);
+                            if let Err(headroom_err) = enforce_relative_pool_headroom_guard(
+                                &project_id,
+                                cur_pool,
+                                target_pool,
+                                &table,
+                                operator_approved,
+                            ) {
+                                return Ok(ToolOutput::error(headroom_err));
+                            }
+                            if let Err(guard_err) = enforce_intelligence_floor(
+                                &kb,
+                                "project_builder",
+                                &format!("project_builder:{project_id}"),
+                                &combined_spec,
+                                operator_approved,
+                            ) {
+                                return Ok(ToolOutput::error(guard_err));
+                            }
+                            // Also enforce project-specific `coding_min_tier` (e.g. `frontier_xhigh`).
+                            let effective_project_floor = coding_min_tier
+                                .as_deref()
+                                .and_then(|raw| {
+                                    if matches!(
+                                        raw.to_ascii_lowercase().as_str(),
+                                        "none" | "clear" | "any"
+                                    ) {
+                                        None
+                                    } else {
+                                        ModelIntelligenceTier::parse_loose(raw)
+                                    }
+                                })
+                                .or_else(|| {
+                                    proj.properties
+                                        .coding_min_tier
+                                        .as_deref()
+                                        .and_then(ModelIntelligenceTier::parse_loose)
+                                });
+                            if let Some(proj_floor) = effective_project_floor {
+                                let candidate_tier = infer_model_intelligence_tier(&combined_spec);
+                                if !candidate_tier.satisfies(proj_floor) && !operator_approved {
+                                    return Ok(ToolOutput::error(format!(
+                                        "CODING TIER FLOOR BLOCKED: project `{project_id}` requires coding builders >= `{}`, but `{combined_spec}` is tier `{}`. Pick an equal/higher tier model (e.g. `agy/gemini-4-neon-xhigh`, `claude/claude-opus-5-5`, `agy/claude-opus-5-5-high`, `codex/gpt-6.3-astra:xhigh`).",
+                                        proj_floor.as_str(),
+                                        candidate_tier.as_str()
+                                    )));
+                                }
+                            }
+                            authorized_proof = match enforce_proof_gate(
+                                &kb,
+                                "project_builder",
+                                &format!("project_builder:{project_id}"),
+                                &combined_spec,
+                                operator_approved,
+                                now,
+                            ) {
+                                Ok(p) => p,
+                                Err(proof_err) => return Ok(ToolOutput::error(proof_err)),
+                            };
                         }
-                        if let Err(guard_err) = enforce_intelligence_floor(
-                            &kb,
-                            "project_builder",
-                            &format!("project_builder:{project_id}"),
-                            &combined_spec,
-                            operator_approved,
-                        ) {
-                            return Ok(ToolOutput::error(guard_err));
-                        }
-                        let authorized_proof = match enforce_proof_gate(
-                            &kb,
-                            "project_builder",
-                            &format!("project_builder:{project_id}"),
-                            &combined_spec,
-                            operator_approved,
-                            now,
-                        ) {
-                            Ok(p) => p,
-                            Err(proof_err) => return Ok(ToolOutput::error(proof_err)),
-                        };
 
                         match rt
-                            .set_project_builder_harness_direct(&project_id, &harness, Some(&model))
+                            .set_project_builder_policy_direct(
+                                &project_id,
+                                harness_opt.as_deref(),
+                                model_opt.as_deref(),
+                                strict_model_lock,
+                                coding_min_tier.as_deref(),
+                                non_coding_flexible,
+                                temporary_ttl_mins,
+                                revert_on_pool_reset.as_deref(),
+                                Some(&rationale),
+                                clear_temporary_override,
+                                if operator_approved {
+                                    "operator"
+                                } else {
+                                    "quota_strategist"
+                                },
+                            )
                             .await
                         {
                             Ok((overview, prev_harness, prev_model)) => {
-                                let new_model_resolved = if overview.preferred_model.trim().is_empty() {
-                                    model.clone()
+                                let updated_proj = rt
+                                    .registry()
+                                    .get_project(&ProjectId::new(&project_id))
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                let new_model_resolved = if let Some(ov) = updated_proj
+                                    .as_ref()
+                                    .and_then(|p| p.properties.active_temporary_override(now))
+                                {
+                                    format!("TEMP({}/{})", ov.harness, ov.model)
+                                } else if overview.preferred_model.trim().is_empty() {
+                                    model_opt.clone().unwrap_or_default()
                                 } else {
                                     overview.preferred_model.clone()
                                 };
-                                let unchanged = prev_harness
-                                    .eq_ignore_ascii_case(&overview.preferred_harness)
+                                let policy_changed = strict_model_lock.is_some()
+                                    || coding_min_tier.is_some()
+                                    || non_coding_flexible.is_some()
+                                    || temporary_ttl_mins.is_some()
+                                    || clear_temporary_override;
+                                let unchanged = !policy_changed
+                                    && prev_harness
+                                        .eq_ignore_ascii_case(&overview.preferred_harness)
                                     && prev_model
                                         .as_deref()
                                         .is_some_and(|pm| pm.eq_ignore_ascii_case(&new_model_resolved));
@@ -3706,8 +3954,21 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                         } else {
                                             AutonomyTier::Tier1Bounded
                                         },
-                                        json!({ "harness": prev_harness, "model": prev_model }),
-                                        json!({ "harness": overview.preferred_harness, "model": new_model_resolved }),
+                                        json!({
+                                            "harness": prev_harness,
+                                            "model": prev_model,
+                                            "strict_model_lock": proj.properties.strict_model_lock,
+                                            "coding_min_tier": proj.properties.coding_min_tier,
+                                            "non_coding_flexible": proj.properties.non_coding_flexible,
+                                        }),
+                                        json!({
+                                            "harness": overview.preferred_harness,
+                                            "model": new_model_resolved,
+                                            "strict_model_lock": updated_proj.as_ref().map(|p| p.properties.strict_model_lock),
+                                            "coding_min_tier": updated_proj.as_ref().and_then(|p| p.properties.coding_min_tier.clone()),
+                                            "non_coding_flexible": updated_proj.as_ref().map(|p| p.properties.non_coding_flexible),
+                                            "temporary_ttl_mins": temporary_ttl_mins,
+                                        }),
                                         format!(
                                             "project_builder:{project_id}: {prev_harness}/{:?} -> {}/{new_model_resolved}",
                                             prev_model, overview.preferred_harness
@@ -3720,13 +3981,15 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                         },
                                         now,
                                     );
-                                    autonomy.set_cooldown(
-                                        "model_rotation",
-                                        &format!("project_builder:{project_id}"),
-                                        120 * 60,
-                                        format!("project_builder:{project_id} -> {new_model_resolved}"),
-                                        now,
-                                    );
+                                    if !is_policy_only {
+                                        autonomy.set_cooldown(
+                                            "model_rotation",
+                                            &format!("project_builder:{project_id}"),
+                                            120 * 60,
+                                            format!("project_builder:{project_id} -> {new_model_resolved}"),
+                                            now,
+                                        );
+                                    }
                                     rt.record_model_expertise_change(ModelExpertiseChangeRecordDto {
                                         id: format!(
                                             "mc-{}",
@@ -3753,6 +4016,10 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                         "project_id": overview.project_id,
                                         "preferred_harness": overview.preferred_harness,
                                         "preferred_model": overview.preferred_model,
+                                        "strict_model_lock": updated_proj.as_ref().map(|p| p.properties.strict_model_lock),
+                                        "coding_min_tier": updated_proj.as_ref().and_then(|p| p.properties.coding_min_tier.clone()),
+                                        "non_coding_flexible": updated_proj.as_ref().map(|p| p.properties.non_coding_flexible),
+                                        "temporary_model_override": updated_proj.as_ref().and_then(|p| p.properties.temporary_model_override.clone()),
                                         "proof_id": proof_id,
                                     }))
                                     .unwrap_or_else(|_| "{}".into()),
@@ -4210,6 +4477,82 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
         let mut kb = self.runtime.model_expertise_kb();
         let mut actions_taken: Vec<String> = Vec::new();
 
+        // Phase 0: Auto-revert expired or pool-recovered `TemporaryModelOverride`s on all projects
+        // so timed exceptions cleanly snap back to each project's permanent baseline!
+        let all_projects_pre = self
+            .runtime
+            .registry()
+            .list_projects()
+            .await
+            .unwrap_or_default();
+        for proj in &all_projects_pre {
+            let Some(ref ov) = proj.properties.temporary_model_override else {
+                continue;
+            };
+            let expired = !ov.is_active_at(now);
+            let pool_recovered = ov.revert_on_pool_reset.as_deref().is_some_and(|pool_name| {
+                pool_health_map.values().any(|e| {
+                    e.pool.eq_ignore_ascii_case(pool_name)
+                        && !e.health.avoid_new_work()
+                        && e.remaining_percent.is_some_and(|r| r >= 60.0)
+                })
+            });
+            if expired || pool_recovered {
+                let trigger_why = if expired {
+                    format!("expired at {}", ov.expires_at.to_rfc3339())
+                } else {
+                    format!(
+                        "watched pool `{}` recovered >= 60%",
+                        ov.revert_on_pool_reset.as_deref().unwrap_or("")
+                    )
+                };
+                if self
+                    .runtime
+                    .set_project_builder_policy_direct(
+                        proj.id.as_str(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        true,
+                        "quota_strategist",
+                    )
+                    .await
+                    .is_ok()
+                {
+                    let rationale = format!(
+                        "Auto-reverted temporary builder override on `{}` ({}/{}) back to baseline ({}/{}) because {trigger_why}",
+                        proj.id,
+                        ov.harness,
+                        ov.model,
+                        proj.properties.preferred_harness,
+                        proj.properties.preferred_model
+                    );
+                    let rec = ModelExpertiseChangeRecordDto {
+                        id: format!("mc-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                        target_kind: "project_builder".to_string(),
+                        target_id: proj.id.as_str().to_string(),
+                        previous_model: Some(format!("TEMP({}/{})", ov.harness, ov.model)),
+                        new_model: proj.properties.preferred_model.clone(),
+                        previous_harness: Some(ov.harness.as_str().to_string()),
+                        new_harness: Some(proj.properties.preferred_harness.as_str().to_string()),
+                        rationale: rationale.clone(),
+                        operator_approved: false,
+                        proof_id: None,
+                        proof_summary: Some(trigger_why),
+                        changed_at: now,
+                    };
+                    self.runtime.record_model_expertise_change(rec.clone());
+                    kb.recent_changes.insert(0, rec);
+                    actions_taken.push(rationale);
+                }
+            }
+        }
+
         // Build ordered building list with `quota_strategist` FIRST so this agent always rescues
         // itself before `run_prompt()` invokes its model!
         let overrides = self.runtime.building_models_snapshot();
@@ -4395,17 +4738,28 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
         }
 
         // Phase 1c: Evacuate idle project coding builders off Exhausted / BurstLimited / Conserve pools
-        // (respecting `ProjectProperties.strict_model_lock`!).
+        // (respecting `ProjectProperties.strict_model_lock` and `coding_min_tier`!).
         let autonomy = AutonomyEngine::new(self.runtime.store().clone());
-        let locked_project_ids: std::collections::HashSet<String> = self
+        let all_projects_post = self
             .runtime
             .registry()
             .list_projects()
             .await
-            .unwrap_or_default()
-            .into_iter()
+            .unwrap_or_default();
+        let locked_project_ids: std::collections::HashSet<String> = all_projects_post
+            .iter()
             .filter(|p| p.properties.strict_model_lock)
             .map(|p| p.id.as_str().to_string())
+            .collect();
+        let project_min_tiers: BTreeMap<String, ModelIntelligenceTier> = all_projects_post
+            .iter()
+            .filter_map(|p| {
+                p.properties
+                    .coding_min_tier
+                    .as_deref()
+                    .and_then(ModelIntelligenceTier::parse_loose)
+                    .map(|t| (p.id.as_str().to_string(), t))
+            })
             .collect();
         let projects = self.runtime.list_project_overviews().await.unwrap_or_default();
         let mut builder_pool_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -4434,6 +4788,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             if !cur_entry.health.must_evacuate() {
                 continue;
             }
+            let proj_min_tier = project_min_tiers.get(&p.project_id).copied();
             if let Some(cand) = select_best_builder_candidate(
                 &p.project_id,
                 Some(cur_pool),
@@ -4441,8 +4796,17 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                 &kb,
                 &builder_pool_counts,
                 false,
+                proj_min_tier,
                 now,
-            ) && let Some(new_harness) = cand.harness
+            ) && enforce_relative_pool_headroom_guard(
+                &p.project_id,
+                Some(cur_pool),
+                Some(cand.pool),
+                &table,
+                false,
+            )
+            .is_ok()
+                && let Some(new_harness) = cand.harness
                 && let Ok((overview, prev_harness, prev_model)) = self
                     .runtime
                     .set_project_builder_harness_direct(
@@ -4553,6 +4917,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         .copied()
                         .cloned()
                         .collect();
+                    let proj_min_tier = project_min_tiers.get(&p.project_id).copied();
                     if let Some(cand) = select_best_builder_candidate(
                         &p.project_id,
                         Some(cur_pool),
@@ -4560,6 +4925,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         &kb,
                         &builder_pool_counts,
                         true,
+                        proj_min_tier,
                         now,
                     ) && let Some(new_harness) = cand.harness
                         && let Ok((overview, prev_harness, prev_model)) = self
@@ -5633,11 +5999,82 @@ mod tests {
             &kb,
             &BTreeMap::new(),
             true,
+            Some(ModelIntelligenceTier::FrontierXhigh),
             now,
         )
         .expect("must find proved claude builder candidate");
         assert_eq!(builder_cand.pool, "anthropic-claude");
         assert_eq!(builder_cand.harness, Some("claude"));
         assert_eq!(builder_cand.model_for_target, "claude-opus-5-5");
+
+        // Regression test for relative headroom guard: refuse moving off a 97.8% healthy pool
+        // (`google-ai-ultra`) onto a 29% `conserve` pool (`openai-codex`).
+        let guard_table = vec![
+            PoolRotationEntry {
+                pool: "google-ai-ultra",
+                configured: true,
+                health: PoolRotationHealth::Surplus,
+                rotation_score: 693,
+                remaining_percent: Some(97.8),
+                burst_5h_percent: Some(95.0),
+                reset_after_hours: Some(166.5),
+                intensity: "idle".into(),
+                urgency_band: "calm".into(),
+                required_burn_per_hour: Some(0.56),
+                recent_burn_per_hour: Some(1.88),
+                note: None,
+            },
+            PoolRotationEntry {
+                pool: "openai-codex",
+                configured: true,
+                health: PoolRotationHealth::Conserve,
+                rotation_score: -221,
+                remaining_percent: Some(29.0),
+                burst_5h_percent: Some(100.0),
+                reset_after_hours: Some(117.0),
+                intensity: "conserve".into(),
+                urgency_band: "calm".into(),
+                required_burn_per_hour: Some(0.22),
+                recent_burn_per_hour: Some(0.33),
+                note: Some("pool in `conserve` posture (rem=29.0%)".into()),
+            },
+        ];
+        assert!(
+            enforce_relative_pool_headroom_guard(
+                "world-economy",
+                Some("google-ai-ultra"),
+                Some("openai-codex"),
+                &guard_table,
+                false,
+            )
+            .is_err(),
+            "must block swapping 97.8% Gemini onto 29% Codex!"
+        );
+        // Even if Codex were Calm (not Conserve), moving off 97.8% onto 29% must still be blocked!
+        let mut calm_codex_table = guard_table.clone();
+        calm_codex_table[1].health = PoolRotationHealth::Calm;
+        assert!(
+            enforce_relative_pool_headroom_guard(
+                "world-economy",
+                Some("google-ai-ultra"),
+                Some("openai-codex"),
+                &calm_codex_table,
+                false,
+            )
+            .is_err(),
+            "must block backwards swap off 97.8% onto 29% even when Calm!"
+        );
+        // Moving the OTHER direction (evacuating 29% Conserve Codex onto 97.8% Surplus Gemini) is ALLOWED!
+        assert!(
+            enforce_relative_pool_headroom_guard(
+                "world-economy",
+                Some("openai-codex"),
+                Some("google-ai-ultra"),
+                &guard_table,
+                false,
+            )
+            .is_ok(),
+            "evacuating 29% Codex onto 97.8% Gemini must succeed!"
+        );
     }
 }

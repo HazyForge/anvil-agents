@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { desktopApi } from "../ipc";
 import type {
   QuestionAnswerDto,
   QuestionPromptDto,
@@ -34,6 +35,45 @@ function statusBadgeLabel(status: QuestionPromptStatus): string {
   }
 }
 
+function resolveDiscussTarget(prompt: QuestionPromptDto): {
+  entityId: string;
+  label: string;
+  isControlPlane: boolean;
+} {
+  const h = (prompt.harness ?? "").trim().toLowerCase();
+  if (prompt.source === "anvil_agent") {
+    if (h === "quota_strategist" || h === "quota-strategist" || prompt.prompt_id.startsWith("qp-qs-")) {
+      return { entityId: "quota_strategist", label: "Quota Strategist", isControlPlane: true };
+    }
+    if (h === "system_ops" || h === "system-ops") {
+      return { entityId: "system_ops", label: "System Ops", isControlPlane: true };
+    }
+    if (h === "goal_director" || h === "goal-director") {
+      return { entityId: "goal_director", label: "Goal Director", isControlPlane: true };
+    }
+    if (h === "efficiency_architect" || h === "efficiency-architect" || prompt.prompt_id.startsWith("qp-eff-")) {
+      return { entityId: "efficiency_architect", label: "Efficiency Architect", isControlPlane: true };
+    }
+    if (h === "inbox_steward" || h === "inbox-steward") {
+      return { entityId: "inbox_steward", label: "Inbox Steward", isControlPlane: true };
+    }
+  }
+  if (prompt.project_id) {
+    return {
+      entityId: `project_manager:${prompt.project_id}`,
+      label: `${prompt.project_id} PM`,
+      isControlPlane: false,
+    };
+  }
+  return { entityId: "system_ops", label: "System Ops", isControlPlane: true };
+}
+
+interface DiscussTurn {
+  role: "user" | "agent";
+  author: string;
+  text: string;
+}
+
 export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
   prompt,
   onAnswer,
@@ -41,12 +81,18 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
   onSelectProject,
 }) => {
   const isPending = prompt.status === "pending";
+  const discussTarget = resolveDiscussTarget(prompt);
   const [selections, setSelections] = useState<Record<string, string[]>>({});
   const [otherInputs, setOtherInputs] = useState<Record<string, string>>({});
   const [otherActive, setOtherActive] = useState<Record<string, boolean>>({});
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [busyAction, setBusyAction] = useState<"submit" | "dismiss" | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [discussOpen, setDiscussOpen] = useState(false);
+  const [discussInput, setDiscussInput] = useState("");
+  const [discussBusy, setDiscussBusy] = useState(false);
+  const [discussError, setDiscussError] = useState<string | null>(null);
+  const [discussTurns, setDiscussTurns] = useState<DiscussTurn[]>([]);
 
   const toggleOption = (q: StructuredQuestionDto, label: string) => {
     if (!isPending || busyAction !== null) return;
@@ -139,6 +185,54 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
     }
   };
 
+  const handleDiscussSend = async (rawText?: string) => {
+    const text = (rawText ?? discussInput).trim();
+    if (!text || discussBusy) return;
+    setDiscussOpen(true);
+    setDiscussBusy(true);
+    setDiscussError(null);
+    const nextTurns: DiscussTurn[] = [...discussTurns, { role: "user", author: "You", text }];
+    setDiscussTurns(nextTurns);
+    if (!rawText) setDiscussInput("");
+    try {
+      const questionContext = (prompt.questions ?? [])
+        .map((q) => {
+          const opts = (q.options ?? [])
+            .map((o) => `  - ${o.label}${o.description ? `: ${o.description}` : ""}`)
+            .join("\n");
+          return `Question: ${q.question}${opts ? `\nOptions:\n${opts}` : ""}`;
+        })
+        .join("\n\n");
+      const transcript = nextTurns
+        .slice(-6)
+        .map((t) => `${t.author}: ${t.text}`)
+        .join("\n");
+      const res = await desktopApi.routeInterAgentMessage({
+        from_entity_id: "operator",
+        target_entity_id: discussTarget.entityId,
+        subject: `Discuss pending question (${prompt.prompt_id}): ${prompt.title}`,
+        message:
+          `The operator clicked DISCUSS on your open Question Card (\`${prompt.prompt_id}\`) BEFORE submitting a final answer.\n` +
+          `Do NOT close the card or make unrequested mutations unless explicitly instructed — just answer their question honestly, verify live numbers/quotas if relevant, and explain exact options or trade-offs concisely.\n\n` +
+          `Card Title: ${prompt.title}\n` +
+          (prompt.summary ? `Card Summary: ${prompt.summary}\n` : "") +
+          (prompt.project_id ? `Project: ${prompt.project_id}\n` : "") +
+          `${questionContext}\n\nDiscussion transcript:\n${transcript}`,
+        project_id: prompt.project_id ?? null,
+        wait_for_reply: true,
+      });
+      const reply = res.response_summary?.trim() || "No response returned.";
+      setDiscussTurns((prev) => [
+        ...prev,
+        { role: "agent", author: discussTarget.label, text: reply },
+      ]);
+    } catch (err) {
+      setDiscussError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiscussBusy(false);
+    }
+  };
+
   const resolvedMap = new Map<string, QuestionAnswerDto>();
   for (const ans of prompt.answers ?? []) {
     resolvedMap.set(ans.question_id, ans);
@@ -147,7 +241,9 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
   const sourceTitle =
     prompt.source === "builder_harness"
       ? `${(prompt.harness || "Builder").toUpperCase()} · Live Question`
-      : "Anvil Question";
+      : discussTarget.isControlPlane
+        ? discussTarget.label
+        : "Anvil Question";
 
   return (
     <form
@@ -334,27 +430,111 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
       {errorText && <div className="qp-error">{errorText}</div>}
 
       {isPending ? (
-        <div className="qp-actions">
-          <button type="submit" className="btn-primary-sm" disabled={!canSubmit}>
-            {busyAction === "submit"
-              ? "Submitting…"
-              : prompt.source === "builder_harness"
-                ? "Send to Builder"
-                : "Submit Answer"}
-          </button>
-          <button
-            type="button"
-            className="btn-ghost-sm"
-            disabled={busyAction !== null}
-            onClick={() => void handleDismiss()}
-          >
-            {busyAction === "dismiss" ? "Dismissing…" : "Dismiss"}
-          </button>
-          {draftAnswers.some((a) => (a.selected ?? []).length > 0 || a.other_text) &&
-            missingCount > 0 && (
-              <span className="qp-remaining">{missingCount} remaining</span>
-            )}
-        </div>
+        <>
+          <div className="qp-actions">
+            <button type="submit" className="btn-primary-sm" disabled={!canSubmit}>
+              {busyAction === "submit"
+                ? "Submitting…"
+                : prompt.source === "builder_harness"
+                  ? "Send to Builder"
+                  : "Submit Answer"}
+            </button>
+            <button
+              type="button"
+              className={`qp-discuss-btn${discussOpen ? " active" : ""}`}
+              disabled={busyAction !== null}
+              onClick={() => setDiscussOpen((v) => !v)}
+            >
+              {discussOpen
+                ? "Hide Discuss"
+                : discussTurns.length > 0
+                  ? `Discuss (${discussTurns.length})`
+                  : "Discuss"}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost-sm"
+              disabled={busyAction !== null}
+              onClick={() => void handleDismiss()}
+            >
+              {busyAction === "dismiss" ? "Dismissing…" : "Dismiss"}
+            </button>
+            {draftAnswers.some((a) => (a.selected ?? []).length > 0 || a.other_text) &&
+              missingCount > 0 && (
+                <span className="qp-remaining">{missingCount} remaining</span>
+              )}
+          </div>
+
+          {discussOpen && (
+            <div className="qp-discuss-panel">
+              <div className="qp-discuss-head">
+                <span>
+                  Discussing with <strong>{discussTarget.label}</strong>
+                </span>
+                <span className="qp-discuss-note">Card stays open until you submit</span>
+              </div>
+              {discussTurns.length === 0 && (
+                <div className="qp-discuss-starters">
+                  {[
+                    "Why are you recommending this?",
+                    ...(discussTarget.entityId === "quota_strategist"
+                      ? [
+                          "How does temporary revert work?",
+                          "What if I unlock it, keep code on xhigh, and let other stuff flex?",
+                        ]
+                      : ["What are the exact trade-offs of each option?"]),
+                  ].map((starter) => (
+                    <button
+                      key={starter}
+                      type="button"
+                      className="qp-discuss-chip"
+                      disabled={discussBusy}
+                      onClick={() => void handleDiscussSend(starter)}
+                    >
+                      {starter}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {discussTurns.length > 0 && (
+                <div className="qp-discuss-thread">
+                  {discussTurns.map((t, idx) => (
+                    <div key={idx} className={`qp-discuss-turn role-${t.role}`}>
+                      <span className="qp-discuss-author">{t.author}</span>
+                      <div className="qp-discuss-body">{t.text}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {discussError && <div className="qp-error">{discussError}</div>}
+              <div className="qp-discuss-input-row">
+                <input
+                  type="text"
+                  className="qp-other-input"
+                  placeholder={`Ask ${discussTarget.label} about this question…`}
+                  value={discussInput}
+                  disabled={discussBusy}
+                  onChange={(ev) => setDiscussInput(ev.target.value)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === "Enter" && !ev.shiftKey) {
+                      ev.preventDefault();
+                      ev.stopPropagation();
+                      void handleDiscussSend();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn-primary-sm"
+                  disabled={discussBusy || !discussInput.trim()}
+                  onClick={() => void handleDiscussSend()}
+                >
+                  {discussBusy ? "Asking…" : "Ask"}
+                </button>
+              </div>
+            </div>
+          )}
+        </>
       ) : (
         prompt.resolved_by && (
           <div className="qp-foot">

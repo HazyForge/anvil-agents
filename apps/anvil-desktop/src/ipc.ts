@@ -14,6 +14,8 @@ import type {
   GlobalGoalDto,
   GoalDirectorConfigDto,
   GoalDispatchDto,
+  InterAgentMessageDto,
+  InterAgentRouteRequestDto,
   InterventionActionDto,
   PeerFsDiffResponse,
   PeerFsTreeResponse,
@@ -241,6 +243,9 @@ export const desktopApi = {
       promptId,
       reason: reason ?? null,
     }),
+
+  routeInterAgentMessage: (request: InterAgentRouteRequestDto) =>
+    invoke<InterAgentMessageDto>("route_inter_agent_message", { request }),
 
   discoverMeshPeers: () => invoke<DiscoveredMeshPeer[]>("discover_mesh_peers"),
 

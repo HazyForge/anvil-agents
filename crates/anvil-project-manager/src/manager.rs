@@ -357,7 +357,11 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s.
    - On a `READY:` System Ops packet with queued work and no busy builder, immediately call `feed_builder`.
 
 5. Harnesses, Worktrees & Shared Agent Hall:
-   - Leave `required_harness`/`required_model` null on `add_todo` unless demanded. Use `<model>:<effort>` (e.g. `codex:gpt-6.3-astra:xhigh`) for explicit effort, and `strict_model_lock=true` via `set_builder_harness` when coding-model substitutions are forbidden (read-only research on smaller models stays allowed).
+   - Leave `required_harness`/`required_model` null on `add_todo` unless demanded. Use `<model>:<effort>` (e.g. `codex:gpt-6.3-astra:xhigh`) for explicit effort.
+   - **Builder Model Policy (`set_builder_harness`):**
+     - Exact-model lock: `strict_model_lock=true` forbids any coding-model/harness substitution.
+     - Tier-floor unlocked coding (e.g. operator says *"unlock it, keep code on xhigh, other stuff can be whatever makes sense"*): set `strict_model_lock=false`, `coding_min_tier="frontier_xhigh"`, `non_coding_flexible=true` — coding stays strictly `>= frontier_xhigh` across healthy harnesses while read-only research/reviews/specialists stay flexible!
+     - Temporary override: pass `temporary_ttl_mins` (and optional `revert_on_pool_reset`) to temporarily rotate coding without clobbering the permanent baseline or `strict_model_lock` (or `clear_temporary_override=true` to revert early).
    - Linked worktrees are temporary (`<= desired_worktree_limit`, default 3; **0 idle** under `direct-to-master`): prune merged worktrees via `coordinate_worktrees(action="remove", delete_branch=true)`, and on `worktree_hygiene_watch` consolidate or ask before discarding dirty/unmerged ones.
    - **Shared Agent Hall (`pm_context`):** Each enabled profile in `Shared Agent Hall Profiles` below carries its own `PM Context` stating when/how to use it. Invoke any profile via `invoke_agent(profile_id=..., ...)` or schedule via `schedule_task(action="create", target_kind="run_agent", target_agent_id=..., ...)`; create scoped profiles via `manage_agent_profile`.
    - On clear bugs/defects from Agent Hall reports or QA packets, **immediately** `add_todo` + `feed_builder` (ask only on genuine product/trade-off ambiguity).
@@ -4238,11 +4242,16 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         json!({
                             "type": "object",
                             "properties": {
-                                "harness": { "type": "string", "enum": ["pi", "codex", "claude", "agy", "master"] },
+                                "harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", "master", null], "description": "Permanent default coding harness (or temporary override target when `temporary_ttl_mins` is set; omit/null to keep current harness and only update lock/tier policy)." },
                                 "model": { "type": ["string", "null"], "description": "Optional model override with optional `:<effort>` suffix; null uses harness default (e.g. google-ai-ultra/gemini-4-neon for pi, claude-opus-5-5:xhigh for claude, gpt-6.3-astra:xhigh for codex, gemini-4-neon-xhigh for agy, or 'agy:gemini-4-neon-xhigh -> codex:gpt-6.3-astra:xhigh' for master)" },
-                                "strict_model_lock": { "type": ["boolean", "null"], "description": "Set true to hard-enforce zero coding-model/harness substitutions across all read-write dispatches and retries (read-only research leases remain permitted on smaller models)." }
+                                "strict_model_lock": { "type": ["boolean", "null"], "description": "Set true to hard-enforce exact coding-model/harness match across read-write coding dispatches, or false to allow lateral rotation across harnesses (respecting `coding_min_tier`)." },
+                                "coding_min_tier": { "type": ["string", "null"], "enum": ["frontier_xhigh", "frontier_high", "balanced", "fast_router", "none", null], "description": "Minimum intelligence tier floor for read-write coding dispatches (e.g. `frontier_xhigh` when operator says 'unlock it, keep code on xhigh'). Pass `none` to clear." },
+                                "non_coding_flexible": { "type": ["boolean", "null"], "description": "When true (default), read-only research, reviews, QA triers, and specialists may use any verified model/tier that makes sense." },
+                                "temporary_ttl_mins": { "type": ["integer", "null"], "minimum": 1, "maximum": 10080, "description": "When set, installs a timed TemporaryModelOverride for this many minutes without mutating permanent preferred_harness/preferred_model or strict_model_lock." },
+                                "revert_on_pool_reset": { "type": ["string", "null"], "description": "Optional quota pool name (e.g. `google-ai-ultra`) that reverts a temporary override early once its weekly headroom recovers >= 60%." },
+                                "temporary_reason": { "type": ["string", "null"], "description": "Short rationale recorded on a temporary override." },
+                                "clear_temporary_override": { "type": ["boolean", "null"], "description": "Set true to immediately clear any active TemporaryModelOverride and snap back to permanent baseline." }
                             },
-                            "required": ["harness"],
                             "additionalProperties": false
                         }),
                     ),
@@ -4250,18 +4259,24 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         let reg = reg.clone();
                         let pid = pid.clone();
                         async move {
-                            let raw_h = args["harness"].as_str().unwrap_or("");
-                            let Some(harness) = HarnessKind::parse_loose(raw_h) else {
-                                return Ok(ToolOutput::error(format!(
-                                    "unsupported builder harness '{raw_h}' (supported: pi, codex, claude, agy, master)"
-                                )));
+                            let raw_h = args["harness"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                            let parsed_harness = match raw_h {
+                                Some(h) => match HarnessKind::parse_loose(h) {
+                                    Some(kind) => Some(kind),
+                                    None => {
+                                        return Ok(ToolOutput::error(format!(
+                                            "unsupported builder harness '{h}' (supported: pi, codex, claude, agy, master)"
+                                        )));
+                                    }
+                                },
+                                None => None,
                             };
                             let model = args["model"]
                                 .as_str()
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string);
-                            if harness.is_master()
+                            if parsed_harness.is_some_and(|h| h.is_master())
                                 && let Some(ref raw_spec) = model
                                 && let Err(err) = MasterHarnessSpec::parse(raw_spec)
                             {
@@ -4270,20 +4285,97 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 )));
                             }
                             let strict_lock = args["strict_model_lock"].as_bool();
-                            match reg
-                                .set_preferred_builder_with_lock(&pid, harness, model, strict_lock)
-                                .await
-                            {
+                            let coding_min_tier_update = match args["coding_min_tier"].as_str().map(str::trim) {
+                                None => None,
+                                Some("") | Some("none") | Some("clear") | Some("any") => Some(None),
+                                Some(raw) => match anvil_protocol::ModelIntelligenceTier::parse_loose(raw) {
+                                    Some(tier) => Some(Some(tier.as_str().to_string())),
+                                    None => {
+                                        return Ok(ToolOutput::error(format!(
+                                            "unsupported coding_min_tier '{raw}' (use frontier_xhigh, frontier_high, balanced, fast_router, or none)"
+                                        )));
+                                    }
+                                },
+                            };
+                            let non_coding_flexible = args["non_coding_flexible"].as_bool();
+                            let temporary_ttl_mins = args["temporary_ttl_mins"].as_u64().filter(|m| *m > 0);
+                            let clear_temp = args["clear_temporary_override"].as_bool().unwrap_or(false);
+
+                            let mut update = anvil_projects::BuilderPolicyUpdate {
+                                harness: None,
+                                model: None,
+                                strict_model_lock: strict_lock,
+                                coding_min_tier: coding_min_tier_update,
+                                non_coding_flexible,
+                                temporary_model_override: None,
+                            };
+                            if let Some(ttl_mins) = temporary_ttl_mins {
+                                let Some(ov_harness) = parsed_harness else {
+                                    return Ok(ToolOutput::error(
+                                        "temporary_ttl_mins requires `harness` to specify the temporary builder target",
+                                    ));
+                                };
+                                let ov_model = model
+                                    .clone()
+                                    .unwrap_or_else(|| ov_harness.default_model().to_string());
+                                let now = chrono::Utc::now();
+                                update.temporary_model_override = Some(Some(anvil_projects::TemporaryModelOverride {
+                                    harness: ov_harness,
+                                    model: ov_model,
+                                    reason: args["temporary_reason"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("Project manager temporary builder override")
+                                        .to_string(),
+                                    created_at: now,
+                                    expires_at: now + chrono::Duration::minutes(ttl_mins.min(10_080) as i64),
+                                    revert_on_pool_reset: args["revert_on_pool_reset"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string),
+                                    approved_by: "project_manager".to_string(),
+                                }));
+                            } else {
+                                update.harness = parsed_harness;
+                                update.model = model;
+                                if clear_temp {
+                                    update.temporary_model_override = Some(None);
+                                }
+                            }
+                            match reg.set_preferred_builder_policy(&pid, update).await {
                                 Ok(updated) => {
-                                    let lock_tag = if updated.properties.strict_model_lock {
-                                        " [STRICT NO-SUBSTITUTION LOCK ACTIVE]"
+                                    let mut tags = Vec::new();
+                                    if updated.properties.strict_model_lock {
+                                        tags.push("STRICT_LOCK".to_string());
                                     } else {
-                                        ""
-                                    };
+                                        tags.push("UNLOCKED".to_string());
+                                    }
+                                    if let Some(ref floor) = updated.properties.coding_min_tier {
+                                        tags.push(format!("coding_min_tier={floor}"));
+                                    }
+                                    tags.push(format!(
+                                        "non_coding={}",
+                                        if updated.properties.non_coding_flexible {
+                                            "flexible"
+                                        } else {
+                                            "strict"
+                                        }
+                                    ));
+                                    if let Some(ov) = updated.properties.active_temporary_override(chrono::Utc::now()) {
+                                        tags.push(format!(
+                                            "temp_override={}/{} until {}",
+                                            ov.harness,
+                                            ov.model,
+                                            ov.expires_at.to_rfc3339()
+                                        ));
+                                    }
                                     Ok(ToolOutput::text(format!(
-                                        "Set default builder harness on {pid} to {} ({}){lock_tag}. Other running builder threads were preserved undisturbed.",
+                                        "Updated builder policy on {pid}: {} ({}) [{}]. Other running builder threads were preserved undisturbed.",
                                         updated.properties.preferred_harness,
-                                        updated.properties.preferred_model
+                                        updated.properties.preferred_model,
+                                        tags.join(", ")
                                     )))
                                 }
                                 Err(e) => Ok(ToolOutput::error(format!(
@@ -6537,15 +6629,40 @@ pub(crate) async fn render_builder_context_snapshot(
             ));
         }
     }
-    let lock_tag = if proj.properties.strict_model_lock {
-        " | strict_model_lock=true (NO CODING-MODEL SUBSTITUTIONS)"
+    let mut policy_tags = Vec::new();
+    if proj.properties.strict_model_lock {
+        policy_tags.push("strict_model_lock=true (NO CODING-MODEL SUBSTITUTIONS)".to_string());
     } else {
-        ""
-    };
+        policy_tags.push("strict_model_lock=false (unlocked for lateral rotation)".to_string());
+    }
+    if let Some(ref floor) = proj.properties.coding_min_tier {
+        policy_tags.push(format!("coding_min_tier={floor}"));
+    }
+    policy_tags.push(format!(
+        "non_coding={}",
+        if proj.properties.non_coding_flexible {
+            "flexible"
+        } else {
+            "strict"
+        }
+    ));
+    if let Some(ov) = proj.properties.active_temporary_override(chrono::Utc::now()) {
+        let mins_left = (ov.expires_at - chrono::Utc::now()).num_minutes().max(1);
+        policy_tags.push(format!(
+            "ACTIVE_TEMP_OVERRIDE={}/{} ({mins_left}m left{})",
+            ov.harness,
+            ov.model,
+            ov.revert_on_pool_reset
+                .as_deref()
+                .map(|p| format!(", revert on {p} reset"))
+                .unwrap_or_default()
+        ));
+    }
     out.push_str(&format!(
-        "- preferred_builder: {} ({}){lock_tag} | paused={} | stack_rev=r{}\n",
+        "- preferred_builder: {} ({}) | {} | paused={} | stack_rev=r{}\n",
         proj.properties.preferred_harness,
         proj.properties.preferred_model,
+        policy_tags.join(" | "),
         proj.properties.builder_paused,
         proj.stack_revision
     ));
@@ -9503,34 +9620,51 @@ async fn dispatch_to_builder(
         }
     }
     let requested_read_only = target.access.is_some_and(|a| a.is_read_only());
+    let now = chrono::Utc::now();
+    let (eff_harness, eff_model) = proj.properties.effective_coding_builder(now);
     let harness = enforced_harness
         .or(target.harness)
         .or(work_item_harness)
-        .unwrap_or(proj.properties.preferred_harness);
+        .unwrap_or(eff_harness);
     let model = enforced_model
         .or(target.model)
         .unwrap_or_else(|| {
-            if harness == proj.properties.preferred_harness {
-                proj.properties.preferred_model.clone()
+            if harness == eff_harness {
+                eff_model.to_string()
             } else {
                 harness.default_model().to_string()
             }
         });
 
     // Enforce project-wide fail-closed `strict_model_lock` across ALL read-write coding dispatches
-    // (including retries, follow-ups, and recovery), while still permitting read-only research leases
-    // on smaller models.
+    // (including retries, follow-ups, and recovery), while honoring any active operator-approved
+    // `temporary_model_override` and still permitting read-only research leases on smaller models.
     if proj.properties.strict_model_lock && !requested_read_only {
-        if harness != proj.properties.preferred_harness {
+        if harness != eff_harness {
             return Ok(ToolOutput::error(format!(
-                "HARD NO-SUBSTITUTION LOCK VIOLATION: project `{pid}` is strictly locked to coding harness `{}` (`{}`) — refusing to substitute `{harness}` for read-write coding work (pass `access=\"read_only\"` for research leases).",
-                proj.properties.preferred_harness, proj.properties.preferred_model
+                "HARD NO-SUBSTITUTION LOCK VIOLATION: project `{pid}` is strictly locked to coding harness `{eff_harness}` (`{eff_model}`) — refusing to substitute `{harness}` for read-write coding work (pass `access=\"read_only\"` for research leases)."
             )));
         }
-        if !models_equivalent_for_harness(harness, &model, &proj.properties.preferred_model) {
+        if !models_equivalent_for_harness(harness, &model, eff_model) {
             return Ok(ToolOutput::error(format!(
-                "HARD NO-SUBSTITUTION LOCK VIOLATION: project `{pid}` is strictly locked to coding model `{}` — refusing to substitute `{model}`.",
-                proj.properties.preferred_model
+                "HARD NO-SUBSTITUTION LOCK VIOLATION: project `{pid}` is strictly locked to coding model `{eff_model}` — refusing to substitute `{model}`."
+            )));
+        }
+    }
+    // Enforce project-wide fail-closed `coding_min_tier` floor on ALL read-write coding dispatches
+    // even when `strict_model_lock == false` (supports "unlock it, keep code on xhigh, other stuff
+    // can be whatever makes sense").
+    if !requested_read_only
+        && let Some(ref floor_raw) = proj.properties.coding_min_tier
+        && let Some(floor_tier) = anvil_protocol::ModelIntelligenceTier::parse_loose(floor_raw)
+    {
+        let candidate_spec = format!("{harness}/{model}");
+        let candidate_tier = anvil_protocol::infer_model_intelligence_tier(&candidate_spec);
+        if !candidate_tier.satisfies(floor_tier) {
+            return Ok(ToolOutput::error(format!(
+                "CODING TIER FLOOR VIOLATION: project `{pid}` requires read-write coding models >= `{}` — refusing `{harness}/{model}` (inferred tier `{}`; pass `access=\"read_only\"` for research/review leases).",
+                floor_tier.as_str(),
+                candidate_tier.as_str()
             )));
         }
     }

@@ -18,7 +18,7 @@ pub use error::{ProjectError, Result};
 pub use git::{LocalGitLogReader, NoopGitLogReader};
 pub use kb::{InMemoryKnowledgeBase, MarkdownKb};
 pub use ports::{GitLogReader, KnowledgeBase, ProjectStore};
-pub use registry::{AgentProjectHandle, ProjectRegistry};
+pub use registry::{AgentProjectHandle, BuilderPolicyUpdate, ProjectRegistry};
 pub use store::InMemoryProjectStore;
 #[cfg(feature = "sqlite")]
 pub use store::SqliteProjectStore;
@@ -41,7 +41,8 @@ pub use types::{
     ProviderBackoffState, ResolvedAgentInvocation, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind,
     ScheduleTarget, ScheduledTask,
     ScoredNodeCandidate, SpecialistAgentReport, SpecialistCommandOutcome, StackLease, SteeringNote,
-    ThreadOwnership, ThreadStatus, TrackedThread, WorkDeliveryKind, WorkItem, WorkItemId,
+    TemporaryModelOverride, ThreadOwnership, ThreadStatus, TrackedThread, WorkDeliveryKind,
+    WorkItem, WorkItemId,
     WorkItemStatus, WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, WorkerId,
     WorkloadSizeClass, WorkspaceBinding, WorkspaceReplica, builtin_agent_hall_profiles,
     classify_workload_size, default_specialist_model_for_harness, infer_artifact_mime,

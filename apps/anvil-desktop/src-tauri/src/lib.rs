@@ -93,6 +93,7 @@ pub fn run() {
             commands::execute_goal_dispatch_now,
             commands::answer_question,
             commands::dismiss_question,
+            commands::route_inter_agent_message,
             commands::discover_mesh_peers,
             commands::capture_handoff_frame,
             commands::dispatch_handoff_input,

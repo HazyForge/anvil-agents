@@ -1246,6 +1246,85 @@ async fn dispatch_to_target_entity(
 
     if let Some(pid_str) = tid.strip_prefix("project_manager:") {
         let pid = ProjectId::new(pid_str);
+        // When the operator opens an interactive `Discuss` turn against a Project Manager question
+        // card (`wait_for_reply=true`), answer conversationally from live project state without
+        // mutating the stack or closing the question card!
+        if wait_for_reply && from_id.eq_ignore_ascii_case("operator") {
+            let mut ctx = String::new();
+            if let Ok(Some(proj)) = runtime.registry().get_project(&pid).await {
+                let props = &proj.properties;
+                let active_ov = props
+                    .active_temporary_override(Utc::now())
+                    .map(|ov| {
+                        format!(
+                            "active temp override: {}/{} until {} (revert_on_pool_reset={:?})",
+                            ov.harness,
+                            ov.model,
+                            ov.expires_at.to_rfc3339(),
+                            ov.revert_on_pool_reset
+                        )
+                    })
+                    .unwrap_or_else(|| "none".to_string());
+                ctx.push_str(&format!(
+                    "Project: `{}` ({})\nSummary: {}\nBuilder: {}/{} | strict_model_lock={} | coding_min_tier={:?} | non_coding_flexible={} | {active_ov}\n",
+                    proj.id,
+                    proj.name,
+                    proj.summary,
+                    props.preferred_harness,
+                    props.preferred_model,
+                    props.strict_model_lock,
+                    props.coding_min_tier,
+                    props.non_coding_flexible,
+                ));
+            }
+            if let Ok(plinth) = runtime.registry().project_plinth(&pid, 1800, 5).await {
+                ctx.push_str("\nLive Stack & Threads:\n");
+                ctx.push_str(&plinth.snapshot.render_compact());
+                if !plinth.kb_summary.trim().is_empty() {
+                    ctx.push_str("\n\nProject KB Summary:\n");
+                    ctx.push_str(plinth.kb_summary.trim());
+                }
+            }
+            if let Some(models) = runtime.building_models_registry() {
+                let slot = project_manager_slot(pid_str);
+                let active_model = models.resolve_model_for_slot(&slot);
+                let sys_prompt = format!(
+                    "You are the Project Manager for `{pid_str}` answering an operator's interactive \
+                     discussion question about an open Question Card BEFORE they submit their final answer. \
+                     Be crisp, direct, honest, and grounded strictly in the live project state below. \
+                     Explain trade-offs, options, and exact effects clearly in 2-5 concise sentences."
+                );
+                let user_prompt = format!("{ctx}\n\n## Operator Discussion Question\nSubject: {subject}\n{message}");
+                if let Ok(h) = harness::Harness::builder(active_model)
+                    .system_prompt(sys_prompt)
+                    .max_turns(1)
+                    .build()
+                {
+                    match h.run(user_prompt).await {
+                        Ok(out) if !out.final_message.content.trim().is_empty() => {
+                            return (
+                                "answered".to_string(),
+                                out.final_message.content.trim().to_string(),
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            return (
+                                "failed".to_string(),
+                                format!("Project Manager discussion reply failed: {err}"),
+                            );
+                        }
+                    }
+                }
+            }
+            return (
+                "answered".to_string(),
+                format!(
+                    "Live LLM offline — here is the current state of `{pid_str}`:\n{}",
+                    ctx.trim()
+                ),
+            );
+        }
         let signal_id = format!("sig-iam-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let packet = ProjectSignalPacket::new(
             signal_id.clone(),

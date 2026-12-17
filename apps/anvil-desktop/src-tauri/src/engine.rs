@@ -9,7 +9,8 @@ use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
     ClientRequest, ClientResponsePayload, ClientSurface, ContextCompositionReportDto, DaemonEvent,
     DaemonWireFrame, DiscoveredMeshPeer, ExecutionInboxDto, GlobalGoalDto, GoalDirectorConfigDto,
-    GoalDirectorOverviewDto, GoalDispatchDto, InterventionActionDto, PeerFsDiffResponse,
+    GoalDirectorOverviewDto, GoalDispatchDto, InterAgentMessageDto, InterAgentRouteRequestDto,
+    InterventionActionDto, PeerFsDiffResponse,
     PeerFsTreeResponse, QuestionAnswerDto, QuestionPromptDto, ReconciliationStrategy,
     SystemPromptCatalogDto, WorkspaceSyncResolution,
 };
@@ -1372,6 +1373,29 @@ impl DesktopEngine {
         let _ = self.refresh_execution_inbox_inner(&conn).await;
         self.emit_and_sync_tray(app);
         Ok(self.snapshot())
+    }
+
+    pub async fn route_inter_agent_message(
+        &self,
+        request: InterAgentRouteRequestDto,
+    ) -> Result<InterAgentMessageDto, String> {
+        let conn = self.active_connection()?;
+        match transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::RouteInterAgentMessage { request },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            ClientResponsePayload::Json(val) => serde_json::from_value(val)
+                .map_err(|e| format!("failed decoding inter-agent message: {e}")),
+            other => Err(format!(
+                "unexpected route_inter_agent_message response: {other:?}"
+            )),
+        }
     }
 
     pub async fn discover_mesh_peers(&self) -> Result<Vec<DiscoveredMeshPeer>, String> {

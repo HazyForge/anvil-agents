@@ -1100,3 +1100,31 @@ export interface SystemPromptCatalogDto {
   total_estimated_tokens: number;
   generated_at: string;
 }
+
+export interface InterAgentRouteRequestDto {
+  from_entity_id: string;
+  target_entity_id?: string | null;
+  capability_query?: string | null;
+  subject: string;
+  message: string;
+  project_id?: string | null;
+  wait_for_reply?: boolean;
+  hop_depth?: number;
+  visited_chain?: string[];
+}
+
+export interface InterAgentMessageDto {
+  msg_id: string;
+  from_entity_id: string;
+  to_entity_id: string;
+  routing_mode: string;
+  routing_reason: string;
+  subject: string;
+  payload: string;
+  project_id?: string | null;
+  response_summary?: string | null;
+  hop_depth: number;
+  status: string;
+  created_at: string;
+  completed_at?: string | null;
+}

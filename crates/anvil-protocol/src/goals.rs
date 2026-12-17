@@ -836,14 +836,31 @@ pub fn evaluate_weekly_landing_velocity(
     let burst_ample =
         burst_guard_remaining_percent.is_none_or(|b| b >= (base_floor + 30.0));
 
-    // Proactive weekly over-burn conservation: detect pools burning far faster than their
-    // sustainable weekly runway (e.g., Codex burning 7%/h with 5+ days left -> projected 0%!)
-    // so Quota Strategist shifts control-plane buildings & builders laterally onto healthy pools
-    // BEFORE the subscription runs dry.
-    let weekly_overburn_risk = reset_hours > 24.0
+    // Proactive weekly over-burn conservation anchored to true linear weekly headroom balance
+    // (`expected_linear_remaining`). Fresh/abundant pools (>= 75% left and >= 85% of their linear
+    // weekly budget intact, e.g. 97.8% Gemini right after reset burning 1.88%/h) must NOT falsely
+    // panic into `conserve` from a short burst, while genuinely depleted mid-week pools (e.g. 29%
+    // Codex with 5 days left -> headroom_ratio ~0.41) MUST reliably enter `conserve` so Quota
+    // Strategist protects them instead of piling new builders onto them.
+    let expected_linear_remaining =
+        landing_target + (100.0 - landing_target) * (reset_hours / 168.0).clamp(0.0, 1.0);
+    let headroom_ratio = remaining_percent / expected_linear_remaining.max(1.0);
+    let abundant_early_headroom = remaining_percent >= 75.0 && headroom_ratio >= 0.85;
+    let severe_midweek_depletion =
+        reset_hours > 60.0 && remaining_percent < 40.0 && headroom_ratio < 0.55;
+    let midweek_overburn = reset_hours > 48.0
+        && remaining_percent < 55.0
+        && headroom_ratio < 0.65
+        && recent_per_hr >= 0.15;
+    let runaway_velocity = reset_hours > 24.0
         && recent_per_hr >= 0.25
-        && ((velocity_ratio >= 2.0 && projected_at_landing < landing_target)
-            || (remaining_percent < 50.0 && reset_hours > 60.0 && velocity_ratio >= 1.5));
+        && projected_at_landing < landing_target
+        && if abundant_early_headroom {
+            recent_per_hr >= 5.0 && velocity_ratio >= 4.0
+        } else {
+            velocity_ratio >= 2.0
+        };
+    let weekly_overburn_risk = severe_midweek_depletion || midweek_overburn || runaway_velocity;
 
     let ramp_scale = if cfg.ramp_speed_multiplier.is_finite() {
         cfg.ramp_speed_multiplier.clamp(0.25, 2.0)
@@ -1529,6 +1546,17 @@ pub fn infer_model_intelligence_tier(model_spec: &str) -> ModelIntelligenceTier 
     let m = model_spec.trim().to_ascii_lowercase();
     if m.is_empty() {
         return ModelIntelligenceTier::Balanced;
+    }
+    // Master harness pairs (`driver -> worker`): conservatively take the minimum tier across legs
+    // so a weak worker leg can never bypass a project's `coding_min_tier` floor.
+    if let Some((driver, worker)) = m.split_once("->") {
+        let d_tier = infer_model_intelligence_tier(driver);
+        let w_tier = infer_model_intelligence_tier(worker);
+        return if d_tier.rank() <= w_tier.rank() {
+            d_tier
+        } else {
+            w_tier
+        };
     }
     if m.starts_with("decisions/")
         || m.starts_with("jev/")
@@ -2460,6 +2488,55 @@ mod tests {
         .expect("codex overburn velocity");
         assert_eq!(codex_vel.recommended_intensity, "conserve");
         assert_eq!(codex_vel.projected_remaining_at_landing_percent, 0.0);
+
+        // Regression guard: freshly reset Antigravity Gemini at 97.8% remaining with 166.5h left
+        // burning a brief 1.88%/h burst (only 2.2% used total, healthy 5h guard) must NOT falsely
+        // panic into `conserve`!
+        let gemini_fresh_pacing =
+            evaluate_weekly_window_pacing(97.8, Some((166.5 * 3600.0) as u64), 2.2, &cfg);
+        let gemini_fresh_vel = evaluate_weekly_landing_velocity(
+            97.8,
+            Some((166.5 * 3600.0) as u64),
+            1.88,
+            Some(95.0),
+            &gemini_fresh_pacing,
+            &cfg,
+        )
+        .expect("fresh gemini velocity");
+        assert_ne!(
+            gemini_fresh_vel.recommended_intensity, "conserve",
+            "97.8% freshly reset pool must not falsely enter conserve"
+        );
+        assert_eq!(gemini_fresh_vel.recommended_intensity, "idle");
+
+        // Regression guard: mid-week heavily depleted Codex at 29% remaining with 117h (~5d) left
+        // burning 0.33%/h (headroom_ratio ~0.41 vs linear weekly budget) MUST enter `conserve`
+        // so Quota Strategist protects it instead of recommending moving builders onto it!
+        let codex_midweek_pacing =
+            evaluate_weekly_window_pacing(29.0, Some((117.0 * 3600.0) as u64), 5.0, &cfg);
+        let codex_midweek_vel = evaluate_weekly_landing_velocity(
+            29.0,
+            Some((117.0 * 3600.0) as u64),
+            0.33,
+            Some(100.0),
+            &codex_midweek_pacing,
+            &cfg,
+        )
+        .expect("codex midweek velocity");
+        assert_eq!(codex_midweek_vel.recommended_intensity, "conserve");
+
+        // Even when temporarily quiet (0.0%/h), 29% left with 117h left is severely depleted mid-week
+        // and must remain in `conserve` so builders are not moved onto it.
+        let codex_quiet_vel = evaluate_weekly_landing_velocity(
+            29.0,
+            Some((117.0 * 3600.0) as u64),
+            0.0,
+            Some(100.0),
+            &codex_midweek_pacing,
+            &cfg,
+        )
+        .expect("codex quiet depleted velocity");
+        assert_eq!(codex_quiet_vel.recommended_intensity, "conserve");
     }
 
     #[test]

@@ -1178,12 +1178,41 @@ impl AnvilRuntime {
         harness: &str,
         model: Option<&str>,
     ) -> Result<(ProjectOverviewDto, String, Option<String>)> {
+        self.set_project_builder_policy_direct(
+            project_id,
+            Some(harness),
+            model,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            "operator",
+        )
+        .await
+    }
+
+    /// Update a tracked project's coding builder harness/model and/or structured policy
+    /// (`strict_model_lock`, `coding_min_tier`, `non_coding_flexible`, or timed
+    /// `TemporaryModelOverride`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_project_builder_policy_direct(
+        &self,
+        project_id: &str,
+        harness: Option<&str>,
+        model: Option<&str>,
+        strict_model_lock: Option<bool>,
+        coding_min_tier: Option<&str>,
+        non_coding_flexible: Option<bool>,
+        temporary_ttl_mins: Option<u64>,
+        revert_on_pool_reset: Option<&str>,
+        temporary_reason: Option<&str>,
+        clear_temporary_override: bool,
+        approved_by: &str,
+    ) -> Result<(ProjectOverviewDto, String, Option<String>)> {
         let pid = ProjectId::new(project_id.trim());
-        let Some(kind) = HarnessKind::parse_loose(harness) else {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "unsupported harness '{harness}'"
-            )));
-        };
         let prev = self
             .registry()
             .get_project(&pid)
@@ -1195,11 +1224,22 @@ impl AnvilRuntime {
             .map(|p| p.properties.preferred_harness.to_string())
             .unwrap_or_default();
         let prev_model = prev
-            .map(|p| p.properties.preferred_model)
+            .as_ref()
+            .map(|p| p.properties.preferred_model.clone())
             .filter(|s| !s.trim().is_empty());
 
+        let parsed_kind = match harness.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(HarnessKind::parse_loose(raw).ok_or_else(|| {
+                RuntimeError::InvalidArgument(format!("unsupported harness '{raw}'"))
+            })?),
+            None => None,
+        };
+        let target_kind = parsed_kind
+            .or_else(|| prev.as_ref().map(|p| p.properties.preferred_harness))
+            .ok_or_else(|| RuntimeError::InvalidArgument(format!("project `{pid}` not found")))?;
+
         let resolved_model = match model.map(str::trim).filter(|m| !m.is_empty()) {
-            Some(raw) => match kind {
+            Some(raw) => Some(match target_kind {
                 HarnessKind::Pi => normalize_pi_model(raw),
                 HarnessKind::Codex => normalize_codex_model(raw),
                 HarnessKind::Claude => normalize_claude_model(raw),
@@ -1208,19 +1248,78 @@ impl AnvilRuntime {
                 HarnessKind::Master => MasterHarnessSpec::parse(raw)
                     .map_err(RuntimeError::InvalidArgument)?
                     .canonical_spec(),
-            },
-            None => kind.default_model().to_string(),
+            }),
+            None => parsed_kind.map(|k| k.default_model().to_string()),
         };
-        let already_same = prev_harness.eq_ignore_ascii_case(kind.as_str())
-            && prev_model
-                .as_deref()
-                .is_some_and(|pm| pm.eq_ignore_ascii_case(&resolved_model));
+
+        let coding_min_tier_update = match coding_min_tier.map(str::trim) {
+            None => None,
+            Some("") | Some("none") | Some("clear") | Some("any") => Some(None),
+            Some(raw) => {
+                let parsed = anvil_protocol::ModelIntelligenceTier::parse_loose(raw).ok_or_else(
+                    || {
+                        RuntimeError::InvalidArgument(format!(
+                            "unsupported coding_min_tier '{raw}' (use frontier_xhigh, frontier_high, balanced, fast_router, or none)"
+                        ))
+                    },
+                )?;
+                Some(Some(parsed.as_str().to_string()))
+            }
+        };
+
+        let mut update = anvil_projects::BuilderPolicyUpdate {
+            harness: None,
+            model: None,
+            strict_model_lock,
+            coding_min_tier: coding_min_tier_update,
+            non_coding_flexible,
+            temporary_model_override: None,
+        };
+
+        let effective_target_changed = if let Some(ttl_mins) = temporary_ttl_mins.filter(|m| *m > 0)
+        {
+            let now = Utc::now();
+            let ov_model = resolved_model
+                .clone()
+                .unwrap_or_else(|| target_kind.default_model().to_string());
+            update.temporary_model_override = Some(Some(anvil_projects::TemporaryModelOverride {
+                harness: target_kind,
+                model: ov_model,
+                reason: temporary_reason
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Temporary coding builder override")
+                    .to_string(),
+                created_at: now,
+                expires_at: now + chrono::Duration::minutes(ttl_mins.min(10_080) as i64),
+                revert_on_pool_reset: revert_on_pool_reset
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                approved_by: approved_by.trim().to_string(),
+            }));
+            true
+        } else {
+            update.harness = parsed_kind;
+            update.model = resolved_model.clone();
+            if clear_temporary_override {
+                update.temporary_model_override = Some(None);
+            }
+            let same_baseline = parsed_kind.is_none_or(|k| prev_harness.eq_ignore_ascii_case(k.as_str()))
+                && resolved_model.as_deref().is_none_or(|rm| {
+                    prev_model
+                        .as_deref()
+                        .is_some_and(|pm| pm.eq_ignore_ascii_case(rm))
+                });
+            !same_baseline || clear_temporary_override
+        };
+
         let saved = self
             .registry()
-            .set_preferred_builder(&pid, kind, Some(resolved_model))
+            .set_preferred_builder_policy(&pid, update)
             .await
             .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?;
-        if !already_same {
+        if effective_target_changed {
             self.workers().shutdown_all_for_project(&pid).await;
         }
         Ok((self.project_overview(&saved).await, prev_harness, prev_model))
@@ -12379,50 +12478,35 @@ impl AnvilRuntime {
                 project_id,
                 harness,
                 model,
+                strict_model_lock,
+                coding_min_tier,
+                non_coding_flexible,
+                temporary_ttl_mins,
+                revert_on_pool_reset,
+                temporary_reason,
+                clear_temporary_override,
             } => {
-                let pid = ProjectId::new(project_id);
-                let Some(kind) = HarnessKind::parse_loose(&harness) else {
-                    return DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(
-                            WireErrorCode::InvalidRequest,
-                            format!("unsupported harness '{harness}'"),
-                        ),
-                    );
-                };
-                let resolved_model = match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                    Some(raw) => match kind {
-                        HarnessKind::Pi => normalize_pi_model(raw),
-                        HarnessKind::Codex => normalize_codex_model(raw),
-                        HarnessKind::Claude => normalize_claude_model(raw),
-                        HarnessKind::Agy => normalize_agy_model(raw),
-                        HarnessKind::OpenCode => raw.to_string(),
-                        HarnessKind::Master => match MasterHarnessSpec::parse(raw) {
-                            Ok(spec) => spec.canonical_spec(),
-                            Err(err) => {
-                                return DaemonWireFrame::err(
-                                    req_id,
-                                    WireError::new(WireErrorCode::InvalidRequest, err),
-                                );
-                            }
-                        },
-                    },
-                    None => kind.default_model().to_string(),
-                };
+                let harness_opt = (!harness.trim().is_empty()).then_some(harness.as_str());
                 match self
-                    .registry()
-                    .set_preferred_builder(&pid, kind, Some(resolved_model))
+                    .set_project_builder_policy_direct(
+                        &project_id,
+                        harness_opt,
+                        model.as_deref(),
+                        strict_model_lock,
+                        coding_min_tier.as_deref(),
+                        non_coding_flexible,
+                        temporary_ttl_mins,
+                        revert_on_pool_reset.as_deref(),
+                        temporary_reason.as_deref(),
+                        clear_temporary_override,
+                        "operator",
+                    )
                     .await
                 {
-                    Ok(saved) => {
-                        // ANV-11: Shut down incompatible idle workers for this project so the next
-                        // dispatch launches cleanly with the newly selected harness & model.
-                        self.workers().shutdown_all_for_project(&pid).await;
-                        DaemonWireFrame::ok(
-                            req_id,
-                            ClientResponsePayload::Project(self.project_overview(&saved).await),
-                        )
-                    }
+                    Ok((overview, _, _)) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Project(overview),
+                    ),
                     Err(err) => DaemonWireFrame::err(
                         req_id,
                         WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
@@ -23016,6 +23100,128 @@ impl AnvilRuntime {
                     reply_context: Some(reply_ctx),
                 });
             }
+        } else if let Some(cp_target) = resolve_control_plane_question_target(&prompt) {
+            // Control-plane agent question (e.g. `quota_strategist`, `system_ops`, `goal_director`,
+            // `efficiency_architect`) — even when scoped to a `project_id`, ALWAYS route the
+            // operator's answer back to the asking control-plane agent instead of the project PM!
+            let msg = attach_reply_context_metadata(
+                InboundMessage::new(Sender::User, formatted_visible)
+                    .with_metadata("destination", json!(&dest))
+                    .with_metadata("origin_node", json!(self.identity.node_id.as_str()))
+                    .with_metadata("answered_prompt_id", json!(prompt_id))
+                    .with_metadata("target_entity_id", json!(cp_target)),
+                &reply_ctx,
+            );
+            if let Ok(stored) = self.history().append(msg).await {
+                let _ = self.emit_event(DaemonEvent::UserMessageAccepted {
+                    message_id: stored.id.to_string(),
+                    history_seq: stored.seq,
+                    sender: stored.sender.to_string(),
+                    destination: dest.clone(),
+                    content: stored.content,
+                    idempotency_key: None,
+                    source_surface: None,
+                    bypasses_burst_crate: true,
+                    reply_context: Some(reply_ctx),
+                });
+            }
+            let rt_clone = self.clone();
+            let prompt_clone = prompt.clone();
+            let answer_payload = formatted_agent.clone();
+            let dest_clone = dest.clone();
+            tokio::spawn(async move {
+                let summary_line = prompt_clone
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("Original summary: {s}\n"))
+                    .unwrap_or_default();
+                let proj_line = prompt_clone
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("Project: `{s}`\n"))
+                    .unwrap_or_default();
+                let full_message = format!(
+                    "The operator answered your interactive Question Card (`{}` — \"{}\").\n\
+                     {proj_line}{summary_line}\
+                     Operator's answer:\n{answer_payload}\n\n\
+                     You have explicit `operator_approved=true` authority for the exact policy, \
+                     unlock/tier-floor, or temporary-override change the operator specified above. \
+                     Apply their requested change cleanly via your tools now (do NOT silently swap \
+                     to a lower-headroom pool unless they explicitly asked for it), then reply \
+                     crisply confirming what was applied.",
+                    prompt_clone.prompt_id, prompt_clone.title
+                );
+                let routed = crate::agent_router::route_inter_agent_message(
+                    &rt_clone,
+                    anvil_protocol::InterAgentRouteRequestDto {
+                        from_entity_id: "operator".to_string(),
+                        target_entity_id: Some(cp_target.to_string()),
+                        capability_query: None,
+                        subject: format!(
+                            "Operator answer to `{}`: {}",
+                            prompt_clone.prompt_id, prompt_clone.title
+                        ),
+                        message: full_message,
+                        project_id: prompt_clone.project_id.clone(),
+                        wait_for_reply: true,
+                        hop_depth: 0,
+                        visited_chain: Vec::new(),
+                    },
+                )
+                .await;
+                if let Some(reply_text) = routed
+                    .response_summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let label = match cp_target {
+                        "quota_strategist" => "Quota Strategist",
+                        "system_ops" => "System Ops",
+                        "goal_director" => "Goal Director",
+                        "efficiency_architect" => "Efficiency Architect",
+                        "inbox_steward" => "Inbox Steward",
+                        other => other,
+                    };
+                    let content = format!("**{label}**\n{reply_text}");
+                    let reply_msg = InboundMessage::new(Sender::Assistant, content.clone())
+                        .with_metadata("destination", json!(&dest_clone))
+                        .with_metadata("lane", json!(cp_target))
+                        .with_metadata("answered_prompt_id", json!(&prompt_clone.prompt_id));
+                    let (msg_id, hist_seq) = match rt_clone.history().append(reply_msg).await {
+                        Ok(stored) => (stored.id.to_string(), stored.seq),
+                        Err(_) => (
+                            format!("cp-ans-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                            rt_clone.head_cursor().seq + 1,
+                        ),
+                    };
+                    let _ = rt_clone.emit_event(DaemonEvent::OutboundDelivered {
+                        delivery_id: format!(
+                            "del-cp-{}",
+                            &uuid::Uuid::new_v4().simple().to_string()[..8]
+                        ),
+                        message_id: msg_id,
+                        history_seq: hist_seq,
+                        destination: dest_clone,
+                        project_id: prompt_clone.project_id.clone(),
+                        lane: cp_target.to_string(),
+                        content,
+                        widgets: Vec::new(),
+                        items: Vec::new(),
+                        requires_reply: false,
+                        composed: false,
+                        fallback_used: false,
+                        model: rt_clone.effective_building_model_name(cp_target),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        metadata_json: None,
+                    });
+                }
+            });
         } else if let Some(ref pid_str) = prompt.project_id
             && let pid = ProjectId::new(pid_str)
             && self.registry().get_project(&pid).await.ok().flatten().is_some()
@@ -26534,4 +26740,74 @@ mod builder_error_tests {
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn control_plane_question_target_routes_quota_strategist_even_with_project_id() {
+        let now = Utc::now();
+        let qs_prompt = QuestionPromptDto {
+            prompt_id: "qp-qs-1234567890".into(),
+            source: QuestionPromptSource::AnvilAgent,
+            title: "World Economy builder lock exception".into(),
+            summary: Some("Gemini vs Codex".into()),
+            project_id: Some("world-economy".into()),
+            harness: Some("quota_strategist".into()),
+            worker_id: None,
+            thread_id: None,
+            destination: Some("local_chat".into()),
+            topic_key: Some("quota_model_decision:world-economy".into()),
+            fingerprint: None,
+            superseded_by: None,
+            questions: Vec::new(),
+            status: QuestionPromptStatus::Pending,
+            answers: Vec::new(),
+            resolved_by: None,
+            created_at: now,
+            resolved_at: None,
+        };
+        assert_eq!(
+            resolve_control_plane_question_target(&qs_prompt),
+            Some("quota_strategist")
+        );
+
+        let mut pm_prompt = qs_prompt.clone();
+        pm_prompt.prompt_id = "qprompt-abc123".into();
+        pm_prompt.harness = None;
+        assert_eq!(resolve_control_plane_question_target(&pm_prompt), None);
+
+        let mut legacy_qs_prompt = qs_prompt;
+        legacy_qs_prompt.harness = None;
+        assert_eq!(
+            resolve_control_plane_question_target(&legacy_qs_prompt),
+            Some("quota_strategist")
+        );
+    }
+}
+
+/// Resolve the asking control-plane entity ID for an [`QuestionPromptSource::AnvilAgent`] prompt
+/// so operator answers route directly back to `quota_strategist` / `system_ops` / `goal_director`
+/// / `efficiency_architect` / `inbox_steward` even when `prompt.project_id` is set.
+pub(crate) fn resolve_control_plane_question_target(
+    prompt: &QuestionPromptDto,
+) -> Option<&'static str> {
+    if prompt.source != QuestionPromptSource::AnvilAgent {
+        return None;
+    }
+    if let Some(raw) = prompt.harness.as_deref() {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "quota_strategist" | "quota-strategist" => return Some("quota_strategist"),
+            "system_ops" | "system-ops" => return Some("system_ops"),
+            "goal_director" | "goal-director" => return Some("goal_director"),
+            "efficiency_architect" | "efficiency-architect" => return Some("efficiency_architect"),
+            "inbox_steward" | "inbox-steward" => return Some("inbox_steward"),
+            _ => {}
+        }
+    }
+    let pid = prompt.prompt_id.trim();
+    if pid.starts_with("qp-qs-") {
+        return Some("quota_strategist");
+    }
+    if pid.starts_with("qp-eff-") {
+        return Some("efficiency_architect");
+    }
+    None
 }

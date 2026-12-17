@@ -5,7 +5,8 @@ use std::sync::Arc;
 use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatStackSummaryDto,
     ContextCompositionReportDto, DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto,
-    GoalDispatchDto, InterventionActionDto, PeerFsDiffResponse, PeerFsTreeResponse,
+    GoalDispatchDto, InterAgentMessageDto, InterAgentRouteRequestDto, InterventionActionDto,
+    PeerFsDiffResponse, PeerFsTreeResponse,
     QuestionAnswerDto, ReconciliationStrategy, ReplyContextDto, SystemPromptCatalogDto,
     WorkspaceSyncResolution,
 };
@@ -458,6 +459,14 @@ pub async fn dismiss_question(
     reason: Option<String>,
 ) -> Result<DesktopSnapshot, String> {
     engine.dismiss_question(&app, prompt_id, reason).await
+}
+
+#[tauri::command]
+pub async fn route_inter_agent_message(
+    engine: State<'_, Arc<DesktopEngine>>,
+    request: InterAgentRouteRequestDto,
+) -> Result<InterAgentMessageDto, String> {
+    engine.route_inter_agent_message(request).await
 }
 
 #[tauri::command]

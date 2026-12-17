@@ -6421,6 +6421,133 @@ label.field-label {
   color: #0f172a;
 }
 
+.question-discuss-btn {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid #c7d2fe;
+  background: #eef2ff;
+  color: #3730a3;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.question-discuss-btn:hover:not(:disabled),
+.question-discuss-btn.active {
+  background: #e0e7ff;
+  border-color: #818cf8;
+  color: #1e1b4b;
+}
+
+.question-discuss-panel {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #c7d2fe;
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.question-discuss-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #334155;
+}
+
+.question-discuss-note {
+  font-size: 10px;
+  color: #64748b;
+}
+
+.question-discuss-starters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.question-discuss-chip {
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.question-discuss-chip:hover:not(:disabled) {
+  border-color: #818cf8;
+  color: #3730a3;
+  background: #eef2ff;
+}
+
+.question-discuss-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.question-discuss-turn {
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.question-discuss-turn.role-user {
+  background: #e0e7ff;
+  color: #1e1b4b;
+  align-self: flex-end;
+  max-width: 92%;
+}
+
+.question-discuss-turn.role-agent {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  color: #0f172a;
+}
+
+.question-discuss-author {
+  display: block;
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.72;
+  margin-bottom: 2px;
+}
+
+.question-discuss-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.question-discuss-send-btn {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid #4f46e5;
+  background: #4f46e5;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.question-discuss-send-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .question-prompt-remaining {
   font-size: 10.5px;
   color: #64748b;

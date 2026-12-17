@@ -712,6 +712,25 @@ pub enum ClientRequest {
         harness: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strict_model_lock: Option<bool>,
+        /// Minimum intelligence tier for read-write coding dispatches (e.g. `"frontier_xhigh"`,
+        /// `"frontier_high"`, `"balanced"`, or `"none"` to clear).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coding_min_tier: Option<String>,
+        /// Whether non-coding tasks (research/reviews/specialists) remain flexible (`true` by default).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        non_coding_flexible: Option<bool>,
+        /// When set (> 0), installs a timed `TemporaryModelOverride` for this many minutes instead
+        /// of overwriting the permanent baseline `preferred_harness`/`preferred_model`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temporary_ttl_mins: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revert_on_pool_reset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temporary_reason: Option<String>,
+        #[serde(default)]
+        clear_temporary_override: bool,
     },
     ListHarnesses,
     SetHarnessPersistSessions {

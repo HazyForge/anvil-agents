@@ -45,7 +45,8 @@ pub use worker::{
     HarnessEventRecord, HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseConflict, LeaseState,
     MasterAccessMode, MasterHarnessSpec, MasterPairPreset, NewHarnessEvent, PairedHarnessState,
     ProjectAgentTuning, ProjectProperties, PropertyState, ProviderBackoffState,
-    ResolvedAgentInvocation, StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkerId,
+    ResolvedAgentInvocation, StackLease, TemporaryModelOverride, ThreadOwnership, ThreadStatus,
+    TrackedThread, WorkerId,
     WorkspaceBinding, WorkspaceReplica, is_valid_reasoning_effort, lease_scope_paths_overlap,
     normalize_lease_scope_path, resolve_project_agent_tuning, split_model_and_effort,
 };

@@ -153,6 +153,7 @@ dependencies = [
  "anvil-cli-runtime",
  "anvil-messages",
  "anvil-projects",
+ "anvil-protocol",
  "anvil-tools",
  "anvil-workers",
  "async-trait",

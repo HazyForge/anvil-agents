@@ -753,13 +753,57 @@ function formatQuestionSourceLabel(prompt: QuestionPromptWidget): string {
     const h = prompt.harness ? prompt.harness.toUpperCase() : "BUILDER";
     return prompt.project_id ? `${h} · ${prompt.project_id}` : h;
   }
+  const cp = resolveQuestionDiscussTarget(prompt);
+  if (cp.isControlPlane) {
+    return prompt.project_id ? `${cp.label} · ${prompt.project_id}` : cp.label;
+  }
   return prompt.project_id ? `Anvil · ${prompt.project_id}` : "Anvil Question";
+}
+
+function resolveQuestionDiscussTarget(prompt: QuestionPromptWidget): {
+  entityId: string;
+  label: string;
+  isControlPlane: boolean;
+} {
+  const h = (prompt.harness ?? "").trim().toLowerCase();
+  if (prompt.source === "anvil_agent") {
+    if (h === "quota_strategist" || h === "quota-strategist" || prompt.prompt_id.startsWith("qp-qs-")) {
+      return { entityId: "quota_strategist", label: "Quota Strategist", isControlPlane: true };
+    }
+    if (h === "system_ops" || h === "system-ops") {
+      return { entityId: "system_ops", label: "System Ops", isControlPlane: true };
+    }
+    if (h === "goal_director" || h === "goal-director") {
+      return { entityId: "goal_director", label: "Goal Director", isControlPlane: true };
+    }
+    if (h === "efficiency_architect" || h === "efficiency-architect" || prompt.prompt_id.startsWith("qp-eff-")) {
+      return { entityId: "efficiency_architect", label: "Efficiency Architect", isControlPlane: true };
+    }
+    if (h === "inbox_steward" || h === "inbox-steward") {
+      return { entityId: "inbox_steward", label: "Inbox Steward", isControlPlane: true };
+    }
+  }
+  if (prompt.project_id) {
+    return {
+      entityId: `project_manager:${prompt.project_id}`,
+      label: `${prompt.project_id} PM`,
+      isControlPlane: false,
+    };
+  }
+  return { entityId: "system_ops", label: "System Ops", isControlPlane: true };
+}
+
+interface DiscussTurn {
+  role: "user" | "agent";
+  author: string;
+  text: string;
 }
 
 const QuestionPromptCard: React.FC<QuestionPromptCardProps> = React.memo(
   ({ prompt, livePrompt, onAnswer, onDismiss }) => {
     const active = livePrompt ?? prompt;
     const isPending = active.status === "pending";
+    const discussTarget = resolveQuestionDiscussTarget(active);
 
     const [selections, setSelections] = useState<Record<string, string[]>>({});
     const [otherInputs, setOtherInputs] = useState<Record<string, string>>({});
@@ -767,6 +811,11 @@ const QuestionPromptCard: React.FC<QuestionPromptCardProps> = React.memo(
     const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
     const [busyAction, setBusyAction] = useState<"submit" | "dismiss" | null>(null);
     const [submitError, setSubmitError] = useState<string | null>(null);
+    const [discussOpen, setDiscussOpen] = useState(false);
+    const [discussInput, setDiscussInput] = useState("");
+    const [discussBusy, setDiscussBusy] = useState(false);
+    const [discussError, setDiscussError] = useState<string | null>(null);
+    const [discussTurns, setDiscussTurns] = useState<DiscussTurn[]>([]);
 
     const toggleOption = (q: StructuredQuestion, label: string) => {
       if (!isPending || busyAction !== null) return;
@@ -853,6 +902,52 @@ const QuestionPromptCard: React.FC<QuestionPromptCardProps> = React.memo(
         setSubmitError(err instanceof Error ? err.message : String(err));
       } finally {
         setBusyAction(null);
+      }
+    };
+
+    const handleDiscussSend = async (rawText?: string) => {
+      const text = (rawText ?? discussInput).trim();
+      if (!text || discussBusy) return;
+      setDiscussOpen(true);
+      setDiscussBusy(true);
+      setDiscussError(null);
+      const nextTurns: DiscussTurn[] = [...discussTurns, { role: "user", author: "You", text }];
+      setDiscussTurns(nextTurns);
+      if (!rawText) setDiscussInput("");
+      try {
+        const questionContext = active.questions
+          .map((q) => {
+            const opts = q.options.map((o) => `  - ${o.label}${o.description ? `: ${o.description}` : ""}`).join("\n");
+            return `Question: ${q.question}${opts ? `\nOptions:\n${opts}` : ""}`;
+          })
+          .join("\n\n");
+        const transcript = nextTurns
+          .slice(-6)
+          .map((t) => `${t.author}: ${t.text}`)
+          .join("\n");
+        const res = await bridgeApi.routeInterAgentMessage({
+          from_entity_id: "operator",
+          target_entity_id: discussTarget.entityId,
+          subject: `Discuss pending question (${active.prompt_id}): ${active.title}`,
+          message:
+            `The operator clicked DISCUSS on your open Question Card (\`${active.prompt_id}\`) BEFORE submitting a final answer.\n` +
+            `Do NOT close the card or make unrequested mutations unless explicitly instructed — just answer their question honestly, verify live numbers/quotas if relevant, and explain exact options or trade-offs concisely.\n\n` +
+            `Card Title: ${active.title}\n` +
+            (active.summary ? `Card Summary: ${active.summary}\n` : "") +
+            (active.project_id ? `Project: ${active.project_id}\n` : "") +
+            `${questionContext}\n\nDiscussion transcript:\n${transcript}`,
+          project_id: active.project_id ?? null,
+          wait_for_reply: true,
+        });
+        const reply = res.message?.response_summary?.trim() || "No response returned.";
+        setDiscussTurns((prev) => [
+          ...prev,
+          { role: "agent", author: discussTarget.label, text: reply },
+        ]);
+      } catch (err) {
+        setDiscussError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setDiscussBusy(false);
       }
     };
 
@@ -1036,31 +1131,113 @@ const QuestionPromptCard: React.FC<QuestionPromptCardProps> = React.memo(
         {submitError && <div className="question-prompt-error">{submitError}</div>}
 
         {isPending ? (
-          <div className="question-prompt-actions">
-            <button type="submit" className="question-submit-btn" disabled={!canSubmit}>
-              {busyAction === "submit"
-                ? "Submitting…"
-                : active.source === "builder_harness"
-                  ? "Send to builder"
-                  : "Submit answer"}
-            </button>
-            {onDismiss && (
+          <>
+            <div className="question-prompt-actions">
+              <button type="submit" className="question-submit-btn" disabled={!canSubmit}>
+                {busyAction === "submit"
+                  ? "Submitting…"
+                  : active.source === "builder_harness"
+                    ? "Send to builder"
+                    : "Submit answer"}
+              </button>
               <button
                 type="button"
-                className="question-dismiss-btn"
+                className={`question-discuss-btn${discussOpen ? " active" : ""}`}
                 disabled={busyAction !== null}
-                onClick={() => void handleDismiss()}
+                onClick={() => setDiscussOpen((v) => !v)}
               >
-                {busyAction === "dismiss" ? "Dismissing…" : "Dismiss"}
+                {discussOpen
+                  ? "Hide Discuss"
+                  : discussTurns.length > 0
+                    ? `Discuss (${discussTurns.length})`
+                    : "Discuss"}
               </button>
-            )}
-            {draftAnswers.some((a) => a.selected.length > 0 || a.other_text) &&
-              missingCount > 0 && (
-                <span className="question-prompt-remaining">
-                  {missingCount} remaining
-                </span>
+              {onDismiss && (
+                <button
+                  type="button"
+                  className="question-dismiss-btn"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleDismiss()}
+                >
+                  {busyAction === "dismiss" ? "Dismissing…" : "Dismiss"}
+                </button>
               )}
-          </div>
+              {draftAnswers.some((a) => a.selected.length > 0 || a.other_text) &&
+                missingCount > 0 && (
+                  <span className="question-prompt-remaining">
+                    {missingCount} remaining
+                  </span>
+                )}
+            </div>
+
+            {discussOpen && (
+              <div className="question-discuss-panel">
+                <div className="question-discuss-head">
+                  <span>Discussing with <strong>{discussTarget.label}</strong></span>
+                  <span className="question-discuss-note">Card stays open until you submit</span>
+                </div>
+                {discussTurns.length === 0 && (
+                  <div className="question-discuss-starters">
+                    {[
+                      "Why are you recommending this?",
+                      ...(discussTarget.entityId === "quota_strategist"
+                        ? [
+                            "How does temporary revert work?",
+                            "What if I unlock it, keep code on xhigh, and let other stuff flex?",
+                          ]
+                        : ["What are the exact trade-offs of each option?"]),
+                    ].map((starter) => (
+                      <button
+                        key={starter}
+                        type="button"
+                        className="question-discuss-chip"
+                        disabled={discussBusy}
+                        onClick={() => void handleDiscussSend(starter)}
+                      >
+                        {starter}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {discussTurns.length > 0 && (
+                  <div className="question-discuss-thread">
+                    {discussTurns.map((t, idx) => (
+                      <div key={idx} className={`question-discuss-turn role-${t.role}`}>
+                        <span className="question-discuss-author">{t.author}</span>
+                        <div className="question-discuss-body">{t.text}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {discussError && <div className="question-prompt-error">{discussError}</div>}
+                <div className="question-discuss-input-row">
+                  <input
+                    type="text"
+                    className="question-other-input"
+                    placeholder={`Ask ${discussTarget.label} about this question…`}
+                    value={discussInput}
+                    disabled={discussBusy}
+                    onChange={(ev) => setDiscussInput(ev.target.value)}
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Enter" && !ev.shiftKey) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        void handleDiscussSend();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="question-discuss-send-btn"
+                    disabled={discussBusy || !discussInput.trim()}
+                    onClick={() => void handleDiscussSend()}
+                  >
+                    {discussBusy ? "Asking…" : "Ask"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         ) : (
           active.resolved_by && (
             <div className="question-prompt-foot">

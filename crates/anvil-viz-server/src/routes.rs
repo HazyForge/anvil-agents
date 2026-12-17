@@ -1675,6 +1675,20 @@ struct SetHarnessReq {
     harness: String,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    strict_model_lock: Option<bool>,
+    #[serde(default)]
+    coding_min_tier: Option<String>,
+    #[serde(default)]
+    non_coding_flexible: Option<bool>,
+    #[serde(default)]
+    temporary_ttl_mins: Option<u64>,
+    #[serde(default)]
+    revert_on_pool_reset: Option<String>,
+    #[serde(default)]
+    temporary_reason: Option<String>,
+    #[serde(default)]
+    clear_temporary_override: bool,
 }
 
 async fn set_builder_harness(
@@ -1682,7 +1696,20 @@ async fn set_builder_harness(
     Json(req): Json<SetHarnessReq>,
 ) -> impl IntoResponse {
     match bridge
-        .set_builder_harness(req.project_id, req.harness, req.model)
+        .set_builder_harness_with_policy(
+            req.project_id,
+            req.harness,
+            req.model,
+            crate::bridge::SetBuilderPolicyOpts {
+                strict_model_lock: req.strict_model_lock,
+                coding_min_tier: req.coding_min_tier,
+                non_coding_flexible: req.non_coding_flexible,
+                temporary_ttl_mins: req.temporary_ttl_mins,
+                revert_on_pool_reset: req.revert_on_pool_reset,
+                temporary_reason: req.temporary_reason,
+                clear_temporary_override: req.clear_temporary_override,
+            },
+        )
         .await
     {
         Ok(properties) => (

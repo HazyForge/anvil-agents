@@ -10,9 +10,30 @@ use crate::types::{
     AgentProfile, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE, GitRepoSnapshot, GlobalProjectContext,
     HarnessEventRecord, HarnessKind, KbDoc, LeaseState, NewHarnessEvent, NewWorkItem, Project,
     ProjectEvent, ProjectId, ProjectPlinthContext, ProjectProperties, ProjectSnapshot,
-    ProjectStack, PropertyState, ScheduledTask, StackLease, SteeringNote, TrackedThread, WorkItem,
+    ProjectStack, PropertyState, ScheduledTask, StackLease, SteeringNote, TemporaryModelOverride,
+    TrackedThread, WorkItem,
     WorkItemId, WorkItemStatus, WorkReviewStatus, WorkVerificationEvidence, WorkspaceBinding,
 };
+
+/// Partial update applied to a project's coding builder policy via
+/// [`ProjectRegistry::set_preferred_builder_policy`].
+#[derive(Debug, Clone, Default)]
+pub struct BuilderPolicyUpdate {
+    /// Permanent default coding harness (omit to keep current baseline).
+    pub harness: Option<HarnessKind>,
+    /// Permanent default coding model (omit to keep current baseline or harness default when `harness` changes).
+    pub model: Option<String>,
+    /// Optional toggle for exact-model no-substitution lock.
+    pub strict_model_lock: Option<bool>,
+    /// `Some(Some(tier))` sets a minimum coding intelligence tier (e.g. `"frontier_xhigh"`),
+    /// `Some(None)` clears it, `None` leaves unchanged.
+    pub coding_min_tier: Option<Option<String>>,
+    /// Optional toggle for whether non-coding tasks (research/reviews/specialists) stay flexible.
+    pub non_coding_flexible: Option<bool>,
+    /// `Some(Some(ov))` installs/replaces a timed temporary builder override (preserving baseline),
+    /// `Some(None)` clears any temporary override, `None` leaves unchanged.
+    pub temporary_model_override: Option<Option<TemporaryModelOverride>>,
+}
 
 /// Globally accessible project & job-stack registry.
 ///
@@ -366,19 +387,64 @@ impl ProjectRegistry {
         model: Option<String>,
         strict_model_lock: Option<bool>,
     ) -> Result<Project> {
+        self.set_preferred_builder_policy(
+            project_id,
+            BuilderPolicyUpdate {
+                harness: Some(harness),
+                model,
+                strict_model_lock,
+                coding_min_tier: None,
+                non_coding_flexible: None,
+                temporary_model_override: None,
+            },
+        )
+        .await
+    }
+
+    /// Update a project's coding builder policy (permanent harness/model, `strict_model_lock`,
+    /// `coding_min_tier` floor, `non_coding_flexible`, and/or timed `temporary_model_override`),
+    /// emitting [`ProjectEvent::ProjectPropertiesUpdated`].
+    pub async fn set_preferred_builder_policy(
+        &self,
+        project_id: &ProjectId,
+        update: BuilderPolicyUpdate,
+    ) -> Result<Project> {
         let project = self
             .store
             .get_project(project_id)
             .await?
             .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
         let mut props = project.properties;
-        props.preferred_harness = harness;
-        props.preferred_model = model
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| harness.default_model().to_string());
-        if let Some(lock) = strict_model_lock {
+        let permanent_target_changed = update.harness.is_some() || update.model.is_some();
+        if let Some(harness) = update.harness {
+            props.preferred_harness = harness;
+            props.preferred_model = update
+                .model
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| harness.default_model().to_string());
+        } else if let Some(model) = update.model {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                props.preferred_model = trimmed.to_string();
+            }
+        }
+        if let Some(lock) = update.strict_model_lock {
             props.strict_model_lock = lock;
+        }
+        if let Some(min_tier) = update.coding_min_tier {
+            props.coding_min_tier = min_tier
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty() && t != "none" && t != "clear" && t != "any");
+        }
+        if let Some(flex) = update.non_coding_flexible {
+            props.non_coding_flexible = flex;
+        }
+        if let Some(temp_override) = update.temporary_model_override {
+            props.temporary_model_override = temp_override;
+        } else if permanent_target_changed {
+            // Permanent baseline update supersedes any stale temporary override unless explicitly supplied.
+            props.temporary_model_override = None;
         }
         self.update_properties(project_id, props).await
     }
