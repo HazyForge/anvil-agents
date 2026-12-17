@@ -19,7 +19,7 @@ final class PushNotificationManager {
 
     var authorizationStatus: UNAuthorizationStatus = .notDetermined
     var deviceTokenHex: String? = nil
-    var detectedEnvironment: String = Self.detectApnsEnvironment()
+    var detectedEnvironment: String = PushNotificationManager.detectApnsEnvironment()
     var registrationError: String? = nil
     var activeForegroundEntryId: String? = nil
 
