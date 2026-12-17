@@ -9159,6 +9159,24 @@ impl AnvilRuntime {
                 return Some("target is authoritative primary and source has no newer committed generation");
             }
         }
+        // A returning-peer uncommitted-file conflict with no HEAD divergence and a missing
+        // `target_tree_oid` (`None`) while `baseline_tree_oid` is set is a false positive caused
+        // by a transient `working_tree_oid` capture failure (for example a peer shutting down
+        // mid-inspection) rather than proven offline edits.
+        if conflict.destination_commits_ahead == 0
+            && conflict.baseline_head.is_some()
+            && conflict.target_head == conflict.baseline_head
+            && conflict.baseline_tree_oid.is_some()
+            && conflict.target_tree_oid.is_none()
+            && conflict
+                .reason
+                .contains("local uncommitted file change(s) made while offline")
+            && !conflict.reason.contains("staged")
+        {
+            return Some(
+                "returning-peer conflict lacked a live working_tree_oid snapshot to prove offline divergence",
+            );
+        }
         None
     }
 
@@ -10081,12 +10099,22 @@ impl AnvilRuntime {
             if !live_state.exists || !live_state.is_git_repo {
                 continue;
             }
-            let head_changed =
-                peer_rep.head_commit.is_some() && live_state.head_commit != peer_rep.head_commit;
+            let head_changed = match (
+                live_state.head_commit.as_deref(),
+                peer_rep.head_commit.as_deref(),
+            ) {
+                (Some(live_head), Some(baseline_head)) => live_head != baseline_head,
+                _ => false,
+            };
             let tree_changed = live_state.has_staged_changes
                 || (live_state.is_dirty
-                    && peer_rep.working_tree_oid.is_some()
-                    && live_state.working_tree_oid != peer_rep.working_tree_oid);
+                    && match (
+                        live_state.working_tree_oid.as_deref(),
+                        peer_rep.working_tree_oid.as_deref(),
+                    ) {
+                        (Some(live_oid), Some(baseline_oid)) => live_oid != baseline_oid,
+                        _ => false,
+                    });
             if !head_changed && !tree_changed {
                 continue;
             }
@@ -10128,8 +10156,9 @@ impl AnvilRuntime {
                 });
             let other_diverged = other_rep.is_some_and(|o| {
                 o.sync_generation > peer_rep.sync_generation
-                    || o.head_commit != live_state.head_commit
-                    || o.working_tree_oid != live_state.working_tree_oid
+                    || (live_state.head_commit.is_some() && o.head_commit != live_state.head_commit)
+                    || (live_state.working_tree_oid.is_some()
+                        && o.working_tree_oid != live_state.working_tree_oid)
             });
             if !other_diverged {
                 continue;
@@ -25964,6 +25993,38 @@ mod builder_error_tests {
         let remaining = rt.list_workspace_sync_conflicts(Some("world-economy"));
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].conflict_id, "sc-valid-1");
+
+        // 2b. Pruning must also clear a false-positive returning-peer conflict whose live
+        //     `target_tree_oid` failed to capture (`None`) while HEAD remained unchanged.
+        let mut bogus_missing_oid = mk_conflict(
+            "sc-missing-oid",
+            "node-ubuntu",
+            "ubuntu-wsl",
+            Some("b7b9ca0"),
+            "node-arch",
+            "archlinux",
+            Some("b7b9ca0"),
+        );
+        bogus_missing_oid.baseline_head = Some("b7b9ca0".into());
+        bogus_missing_oid.baseline_tree_oid = Some("abc8eae2".into());
+        bogus_missing_oid.source_tree_oid = Some("abc8eae2".into());
+        bogus_missing_oid.target_tree_oid = None;
+        bogus_missing_oid.reason =
+            "returning peer has 4 local uncommitted file change(s) made while offline".into();
+        bogus_missing_oid.destination_commits_ahead = 0;
+        assert!(
+            AnvilRuntime::workspace_sync_conflict_invalidation_reason(
+                &bogus_missing_oid,
+                rt.registry()
+                    .get_project(&pid)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                rt.identity().node_id.as_str(),
+            )
+            .is_some(),
+            "returning-peer conflict without live target_tree_oid must be rejected as invalid"
+        );
 
         // 3. Execution Inbox card must display human-readable node labels (`ubuntu-wsl → archlinux`)
         //    instead of raw UUIDs and default safely to `Keep archlinux`.

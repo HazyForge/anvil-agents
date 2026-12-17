@@ -81,8 +81,8 @@ pub fn is_generic_blocker_question(q: &str) -> bool {
     )
 }
 
-/// Canonical per-RPC HTTP timeout override shared by [`DaemonClient::call`] and
-/// follower-to-leader RPC forwarding (`PeerMeshManager::forward_to_leader`).
+/// Canonical per-RPC HTTP timeout override shared by [`DaemonClient::call`], Desktop/Mobile
+/// clients, and follower-to-leader RPC forwarding (`PeerMeshManager::forward_to_leader`).
 pub fn request_http_timeout(req: &ClientRequest) -> Option<Duration> {
     match req {
         ClientRequest::RunOpsCode { request } => {
@@ -93,15 +93,63 @@ pub fn request_http_timeout(req: &ClientRequest) -> Option<Duration> {
                 .clamp(20, 620);
             Some(Duration::from_secs(secs))
         }
-        ClientRequest::GetClusterDoctor => Some(Duration::from_secs(35)),
-        ClientRequest::TriggerGoalDirectorSweep { .. }
-        | ClientRequest::SyncProjectWorkspace { .. }
-        | ClientRequest::RouteInterAgentMessage { .. } => Some(Duration::from_secs(90)),
-        ClientRequest::InvokeEfficiencyArchitect { .. } => Some(Duration::from_secs(120)),
+        ClientRequest::GetClusterDoctor
+        | ClientRequest::InspectSubscriptionQuotas { .. }
+        | ClientRequest::InspectNodeResources { .. }
+        | ClientRequest::GetClusterCapacityReport { .. } => Some(Duration::from_secs(35)),
+        ClientRequest::InspectReplicaRecovery { .. }
+        | ClientRequest::PromoteReplicaForRecovery { .. }
+        | ClientRequest::CaptureExecutionCheckpoint { .. }
+        | ClientRequest::AssessCheckpointRecovery { .. }
+        | ClientRequest::ResumeFromCheckpoint { .. }
+        | ClientRequest::InspectWorkspaceFsTree { .. }
+        | ClientRequest::InspectWorkspaceFileDiff { .. } => Some(Duration::from_secs(45)),
         ClientRequest::CaptureBrowserHandoffFrame { .. }
         | ClientRequest::DispatchBrowserHandoffInput { .. }
-        | ClientRequest::RelayBrowserOAuthCallback { .. } => Some(Duration::from_secs(60)),
+        | ClientRequest::RelayBrowserOAuthCallback { .. }
+        | ClientRequest::CreateProfile { .. }
+        | ClientRequest::SwitchProfile { .. }
+        | ClientRequest::CaptureSnapshot { .. }
+        | ClientRequest::RestoreSnapshot { .. }
+        | ClientRequest::BranchFromHistory { .. } => Some(Duration::from_secs(60)),
+        ClientRequest::TriggerGoalDirectorSweep { .. }
+        | ClientRequest::SyncProjectWorkspace { .. }
+        | ClientRequest::ResolveWorkspaceSyncConflict { .. }
+        | ClientRequest::RouteInterAgentMessage { .. }
+        | ClientRequest::TriggerInboxCuration { .. }
+        | ClientRequest::TriggerClusterUpdateRollout { .. }
+        | ClientRequest::RollbackPeerUpdate { .. } => Some(Duration::from_secs(90)),
+        ClientRequest::InvokeEfficiencyArchitect { .. }
+        | ClientRequest::SendChatAside { .. } => Some(Duration::from_secs(180)),
         _ => None,
+    }
+}
+
+/// Format a `reqwest::Error` with explicit timeout and root-cause details so operators never
+/// see a bare `"error sending request for url (...)"` hiding whether it timed out or failed
+/// to connect.
+pub fn format_http_error(err: &reqwest::Error, timeout: Option<Duration>) -> String {
+    if err.is_timeout() {
+        return match (err.url(), timeout) {
+            (Some(url), Some(t)) => format!("timed out after {}s contacting {url}", t.as_secs()),
+            (Some(url), None) => format!("request timed out contacting {url}"),
+            (None, Some(t)) => format!("timed out after {}s: {err}", t.as_secs()),
+            (None, None) => format!("request timed out: {err}"),
+        };
+    }
+    use std::error::Error as _;
+    let mut root: Option<String> = None;
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        root = Some(src.to_string());
+        cur = src.source();
+    }
+    let rendered = err.to_string();
+    match root {
+        Some(detail) if !detail.is_empty() && !rendered.contains(&detail) => {
+            format!("{rendered}: {detail}")
+        }
+        _ => rendered,
     }
 }
 
@@ -233,17 +281,21 @@ impl DaemonClient {
                 bearer_token,
             } => {
                 let url = format!("{base_url}/v1/rpc");
+                let req_timeout = request_http_timeout(&frame.request);
+                let effective_timeout = req_timeout.unwrap_or(Duration::from_secs(30));
                 let mut req = self.http.post(&url).json(&frame);
-                if let Some(timeout) = request_http_timeout(&frame.request) {
+                if let Some(timeout) = req_timeout {
                     req = req.timeout(timeout);
                 }
                 if let Some(tok) = bearer_token {
                     req = req.bearer_auth(tok);
                 }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| format!("POST {url} failed: {e}"))?;
+                let resp = req.send().await.map_err(|e| {
+                    format!(
+                        "POST {url} failed: {}",
+                        format_http_error(&e, Some(effective_timeout))
+                    )
+                })?;
                 if !resp.status().is_success() {
                     let status = resp.status();
                     let body = resp.text().await.unwrap_or_default();
@@ -2731,6 +2783,26 @@ mod tests {
             request_http_timeout(&ClientRequest::GetClusterDoctor),
             Some(Duration::from_secs(35))
         );
+        assert_eq!(
+            request_http_timeout(&ClientRequest::SendChatAside {
+                destination: Some("local_chat".into()),
+                thread_id: None,
+                anchor: None,
+                message: "why?".into(),
+            }),
+            Some(Duration::from_secs(180))
+        );
+        assert_eq!(
+            request_http_timeout(&ClientRequest::ResolveWorkspaceSyncConflict {
+                conflict_id: "sc-1".into(),
+                resolution: anvil_protocol::WorkspaceSyncResolution::BackupTargetAndApplySource,
+            }),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            request_http_timeout(&ClientRequest::TriggerInboxCuration { force: true }),
+            Some(Duration::from_secs(90))
+        );
         assert_eq!(request_http_timeout(&ClientRequest::GetHealth), None);
     }
 
@@ -2820,5 +2892,59 @@ mod tests {
             cancelled.load(std::sync::atomic::Ordering::SeqCst),
             "dropping EventStreamHandle without calling .close() must abort background task"
         );
+    }
+
+    #[tokio::test]
+    async fn format_http_error_surfaces_timeout_and_per_request_timeout_overrides_client_default() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        let body = r#"{"ok":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(60))
+            .build()
+            .unwrap();
+
+        // 1. Default 60ms timeout triggers clear timeout wording instead of bare reqwest wrapper.
+        let err = client
+            .get(format!("http://{addr}/slow"))
+            .send()
+            .await
+            .expect_err("60ms default must time out against 250ms handler");
+        let rendered = format_http_error(&err, Some(Duration::from_secs(5)));
+        assert!(
+            rendered.contains("timed out after 5s") && rendered.contains("/slow"),
+            "expected explicit timeout detail, got: {rendered}"
+        );
+
+        // 2. Per-request `.timeout(2s)` overrides client's 60ms timeout and succeeds.
+        let ok_resp = client
+            .get(format!("http://{addr}/slow"))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .expect("per-request 2s timeout must override 60ms client timeout");
+        assert!(ok_resp.status().is_success());
+        let _ = srv.await;
     }
 }

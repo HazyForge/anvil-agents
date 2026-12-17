@@ -398,7 +398,18 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
     let has_staged_changes = !staged_files.is_empty() || real_index.differs_from_head;
     let is_dirty = !dirty_files.is_empty() || has_staged_changes;
     let changed_files_count = dirty_files.len();
-    let working_tree_oid = capture_working_tree_oid_readonly(&p, head_commit.is_some()).await.ok();
+    let working_tree_oid = match capture_working_tree_oid_readonly(&p, head_commit.is_some()).await
+    {
+        Ok(oid) => Some(oid),
+        Err(err) => {
+            tracing::warn!(
+                path = %p.display(),
+                error = %err,
+                "Failed to capture read-only working_tree_oid during repo state inspection"
+            );
+            None
+        }
+    };
     let integrity_issues = inspect_repo_integrity_issues(&p, head_commit.is_some()).await;
 
     let mut known_set: BTreeSet<String> = BTreeSet::new();

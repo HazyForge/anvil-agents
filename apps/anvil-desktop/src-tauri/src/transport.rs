@@ -92,7 +92,7 @@ pub fn build_http_client() -> reqwest::Client {
 }
 
 pub use anvil_client::to_ws_base_url;
-use anvil_client::{request_http_timeout, url_encode};
+use anvil_client::{format_http_error, request_http_timeout, url_encode};
 
 fn apply_bearer(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
     if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
@@ -565,14 +565,18 @@ pub async fn call_rpc(
         request,
     };
     let url = format!("{base_url}/v1/rpc");
+    let req_timeout = request_http_timeout(&frame.request);
+    let effective_timeout = req_timeout.unwrap_or(Duration::from_secs(25));
     let mut req = apply_bearer(http.post(&url).json(&frame), token);
-    if let Some(timeout) = request_http_timeout(&frame.request) {
+    if let Some(timeout) = req_timeout {
         req = req.timeout(timeout);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| TransportError::Network(format!("POST /v1/rpc failed: {e}")))?;
+    let resp = req.send().await.map_err(|e| {
+        TransportError::Network(format!(
+            "POST /v1/rpc failed: {}",
+            format_http_error(&e, Some(effective_timeout))
+        ))
+    })?;
     check_status(resp.status(), "/v1/rpc")?;
     let wire: DaemonWireFrame = resp
         .json()

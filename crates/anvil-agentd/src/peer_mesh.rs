@@ -457,6 +457,7 @@ impl PeerMeshManager {
         caller_scopes: &[anvil_protocol::AuthScope],
         caller_device_id: Option<&str>,
     ) -> Result<DaemonWireFrame, String> {
+        const DEFAULT_FORWARD_TIMEOUT: Duration = Duration::from_secs(25);
         let leader_id = self
             .runtime
             .leadership()
@@ -465,7 +466,8 @@ impl PeerMeshManager {
         let primary_base = self
             .resolve_reachable_peer_addr(leader_id.as_deref(), leader_addr)
             .await;
-        let req_timeout = crate::client::request_http_timeout(&frame.request);
+        let effective_timeout = crate::client::request_http_timeout(&frame.request)
+            .unwrap_or(DEFAULT_FORWARD_TIMEOUT);
         let payload = PeerForwardRequest {
             origin_peer: self.runtime.identity().node_id.clone(),
             frame,
@@ -474,10 +476,11 @@ impl PeerMeshManager {
         };
         let try_send = |base: &str| {
             let url = format!("{}/v1/peer/forward", base.trim_end_matches('/'));
-            let mut req = self.http.post(&url).json(&payload);
-            if let Some(t) = req_timeout {
-                req = req.timeout(t);
-            }
+            let mut req = self
+                .long_http
+                .post(&url)
+                .json(&payload)
+                .timeout(effective_timeout);
             if let Some(tok) = &self.cluster_token {
                 req = req.header(CLUSTER_TOKEN_HEADER, tok);
             }
@@ -487,22 +490,31 @@ impl PeerMeshManager {
         let resp = match try_send(&primary_base).await {
             Ok(r) => r,
             Err(primary_err) => {
-                if let Some(fallback_base) = self
-                    .discover_fallback_peer_addr(leader_id.as_deref(), &primary_base)
-                    .await
-                {
-                    try_send(&fallback_base)
+                // Only fall back to alternate peer addresses on connect/DNS failures — never
+                // re-send a request that already reached the leader and timed out mid-execution.
+                if !primary_err.is_timeout()
+                    && let Some(fallback_base) = self
+                        .discover_fallback_peer_addr(leader_id.as_deref(), &primary_base)
                         .await
-                        .map_err(|e| e.to_string())?
+                {
+                    try_send(&fallback_base).await.map_err(|e| {
+                        crate::client::format_http_error(&e, Some(effective_timeout))
+                    })?
                 } else {
-                    return Err(primary_err.to_string());
+                    return Err(crate::client::format_http_error(
+                        &primary_err,
+                        Some(effective_timeout),
+                    ));
                 }
             }
         };
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status()));
         }
-        let parsed: PeerForwardResponse = resp.json().await.map_err(|e| e.to_string())?;
+        let parsed: PeerForwardResponse = resp
+            .json()
+            .await
+            .map_err(|e| crate::client::format_http_error(&e, Some(effective_timeout)))?;
         Ok(parsed.response)
     }
 

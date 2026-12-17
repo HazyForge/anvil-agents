@@ -265,16 +265,18 @@ pub async fn rpc_call(
         idempotency_key,
         request,
     };
+    let req_timeout = anvil_client::request_http_timeout(&frame.request);
+    let effective_timeout = req_timeout.unwrap_or(Duration::from_secs(20));
     let mut req = apply_bearer(http.post(&url), token).json(&frame);
-    if let Some(timeout) = anvil_client::request_http_timeout(&frame.request) {
+    if let Some(timeout) = req_timeout {
         req = req.timeout(timeout);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| MobileClientError::Network {
-            message: format!("POST /v1/rpc failed: {e}"),
-        })?;
+    let resp = req.send().await.map_err(|e| MobileClientError::Network {
+        message: format!(
+            "POST /v1/rpc failed: {}",
+            anvil_client::format_http_error(&e, Some(effective_timeout))
+        ),
+    })?;
     check_auth_status(resp.status(), "/v1/rpc")?;
     resp.json::<DaemonWireFrame>()
         .await
