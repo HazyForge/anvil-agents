@@ -4613,6 +4613,8 @@ impl AnvilRuntime {
 
         // Per-project scan for Blocked Agents, Failed Tasks, Completed awaiting inspection, and Waiting on Resources
         let checkpoints = self.store().list_execution_checkpoints(None).unwrap_or_default();
+        let mut active_builder_harnesses: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for snap in &global_ctx.projects {
             let pid = &snap.project.id;
             let pid_str = pid.to_string();
@@ -4624,46 +4626,56 @@ impl AnvilRuntime {
                 .leadership()
                 .workspace_host_status(binding.map(|b| &b.worker_id));
             if let WorkspaceHostStatus::HostOffline { host_id, reason } = &host_status {
-                let mut actions = Vec::new();
-                if let Some((alt_id, alt_label)) = online_peers
-                    .iter()
-                    .find(|(nid, _)| !nid.eq_ignore_ascii_case(host_id.as_str()))
-                {
+                let entry_id = format!("host_offline:{pid_str}");
+                let fp = host_id.to_string();
+                if !is_dismissed(&entry_id, &fp) {
+                    let mut actions = Vec::new();
+                    if let Some((alt_id, alt_label)) = online_peers
+                        .iter()
+                        .find(|(nid, _)| !nid.eq_ignore_ascii_case(host_id.as_str()))
+                    {
+                        actions.push(InboxActionDto {
+                            kind: "reassign_machine".to_string(),
+                            label: format!("Reassign to {alt_label}"),
+                            style: "primary".to_string(),
+                            payload: json!({
+                                "project_id": pid_str,
+                                "target_worker_id": alt_id,
+                            }),
+                        });
+                    }
                     actions.push(InboxActionDto {
-                        kind: "reassign_machine".to_string(),
-                        label: format!("Reassign to {alt_label}"),
-                        style: "primary".to_string(),
-                        payload: json!({
-                            "project_id": pid_str,
-                            "target_worker_id": alt_id,
-                        }),
+                        kind: "focus_iso_node".to_string(),
+                        label: "Inspect Project".to_string(),
+                        style: if actions.is_empty() { "primary" } else { "secondary" }.to_string(),
+                        payload: json!({ "node_id": iso_node }),
+                    });
+                    actions.push(InboxActionDto {
+                        kind: "dismiss_inbox_entry".to_string(),
+                        label: "Dismiss".to_string(),
+                        style: "secondary".to_string(),
+                        payload: json!({ "entry_id": entry_id, "fingerprint": fp }),
+                    });
+                    entries.push(InboxEntryDto {
+                        id: entry_id,
+                        category: InboxCategory::AgentWaitingResources,
+                        severity: InboxSeverity::High,
+                        title: format!("Host `{host_id}` offline for {}", snap.project.name),
+                        summary: reason.clone(),
+                        detail: Some("Work is waiting for this machine to reconnect or be reassigned.".to_string()),
+                        project_id: Some(pid_str.clone()),
+                        work_item_id: None,
+                        iso_node_id: iso_node.clone(),
+                        created_at: snap.project.updated_at,
+                        metadata: json!({ "host_id": host_id.to_string() }),
+                        actions,
+                        topic_key: Some(format!("host_offline:{pid_str}")),
+                        fingerprint: Some(fp),
+                        bundled_entry_ids: Vec::new(),
+                        superseded_entry_ids: Vec::new(),
+                        curation_note: None,
                     });
                 }
-                actions.push(InboxActionDto {
-                    kind: "focus_iso_node".to_string(),
-                    label: "Inspect Project".to_string(),
-                    style: if actions.is_empty() { "primary" } else { "secondary" }.to_string(),
-                    payload: json!({ "node_id": iso_node }),
-                });
-                entries.push(InboxEntryDto {
-                    id: format!("host_offline:{pid_str}"),
-                    category: InboxCategory::AgentWaitingResources,
-                    severity: InboxSeverity::High,
-                    title: format!("Host `{host_id}` offline for {}", snap.project.name),
-                    summary: reason.clone(),
-                    detail: Some("Work is waiting for this machine to reconnect or be reassigned.".to_string()),
-                    project_id: Some(pid_str.clone()),
-                    work_item_id: None,
-                    iso_node_id: iso_node.clone(),
-                    created_at: snap.project.updated_at,
-                    metadata: json!({ "host_id": host_id.to_string() }),
-                    actions,
-                    topic_key: Some(format!("host_offline:{pid_str}")),
-                    fingerprint: Some(host_id.to_string()),
-                    bundled_entry_ids: Vec::new(),
-                    superseded_entry_ids: Vec::new(),
-                    curation_note: None,
-                });
             }
 
             // WaitingForUser leases -> BlockedAgent
@@ -4712,9 +4724,12 @@ impl AnvilRuntime {
                 }
             }
 
-            // Threads in Error state -> FailedTask
+            // Threads in Error/Waiting state -> FailedTask / AgentWaitingResources
             let threads = self.registry().list_threads(pid).await.unwrap_or_default();
             for t in &threads {
+                if matches!(t.status, ThreadStatus::Busy | ThreadStatus::Waiting) {
+                    active_builder_harnesses.insert(t.harness_kind.to_string().to_ascii_lowercase());
+                }
                 if t.status == ThreadStatus::Error {
                     let entry_id = format!("thread_error:{pid_str}:{}", t.thread_id);
                     let fp = t.updated_at.to_rfc3339();
@@ -4767,6 +4782,11 @@ impl AnvilRuntime {
                         curation_note: None,
                     });
                 } else if t.status == ThreadStatus::Waiting {
+                    let entry_id = format!("thread_backoff:{pid_str}:{}", t.thread_id);
+                    let fp = t.updated_at.to_rfc3339();
+                    if is_dismissed(&entry_id, &fp) {
+                        continue;
+                    }
                     let backoff_summary = t
                         .provider_backoff
                         .as_ref()
@@ -4806,8 +4826,14 @@ impl AnvilRuntime {
                             payload: json!({ "checkpoint_id": cp.checkpoint_id }),
                         });
                     }
+                    actions.push(InboxActionDto {
+                        kind: "dismiss_inbox_entry".to_string(),
+                        label: "Dismiss".to_string(),
+                        style: "secondary".to_string(),
+                        payload: json!({ "entry_id": entry_id, "fingerprint": fp }),
+                    });
                     entries.push(InboxEntryDto {
-                        id: format!("thread_backoff:{pid_str}:{}", t.thread_id),
+                        id: entry_id,
                         category: InboxCategory::AgentWaitingResources,
                         severity: InboxSeverity::High,
                         title: format!("Builder {} waiting on provider backoff ({})", t.harness_kind, snap.project.name),
@@ -4820,7 +4846,7 @@ impl AnvilRuntime {
                         metadata: json!({ "thread_id": t.thread_id, "harness": t.harness_kind.to_string() }),
                         actions,
                         topic_key: Some(format!("thread_backoff:{pid_str}:{}", t.harness_kind)),
-                        fingerprint: Some(t.updated_at.to_rfc3339()),
+                        fingerprint: Some(fp),
                         bundled_entry_ids: Vec::new(),
                         superseded_entry_ids: Vec::new(),
                         curation_note: None,
@@ -4835,30 +4861,42 @@ impl AnvilRuntime {
                 .filter(|w| w.status == WorkItemStatus::Queued)
                 .count();
             if snap.project.properties.builder_paused && queued_count > 0 {
-                entries.push(InboxEntryDto {
-                    id: format!("paused_queue:{pid_str}"),
-                    category: InboxCategory::AgentWaitingResources,
-                    severity: InboxSeverity::Normal,
-                    title: format!("{} queued item(s) paused on {}", queued_count, snap.project.name),
-                    summary: "Builder feeding is paused for this project.".to_string(),
-                    detail: None,
-                    project_id: Some(pid_str.clone()),
-                    work_item_id: None,
-                    iso_node_id: iso_node.clone(),
-                    created_at: snap.project.updated_at,
-                    metadata: json!({ "queued_count": queued_count }),
-                    actions: vec![InboxActionDto {
-                        kind: "unpause_builder".to_string(),
-                        label: "Resume Builder".to_string(),
-                        style: "primary".to_string(),
-                        payload: json!({ "project_id": pid_str }),
-                    }],
-                    topic_key: Some(format!("paused_queue:{pid_str}")),
-                    fingerprint: Some(queued_count.to_string()),
-                    bundled_entry_ids: Vec::new(),
-                    superseded_entry_ids: Vec::new(),
-                    curation_note: None,
-                });
+                let entry_id = format!("paused_queue:{pid_str}");
+                let fp = queued_count.to_string();
+                if !is_dismissed(&entry_id, &fp) {
+                    entries.push(InboxEntryDto {
+                        id: entry_id.clone(),
+                        category: InboxCategory::AgentWaitingResources,
+                        severity: InboxSeverity::Normal,
+                        title: format!("{} queued item(s) paused on {}", queued_count, snap.project.name),
+                        summary: "Builder feeding is paused for this project.".to_string(),
+                        detail: None,
+                        project_id: Some(pid_str.clone()),
+                        work_item_id: None,
+                        iso_node_id: iso_node.clone(),
+                        created_at: snap.project.updated_at,
+                        metadata: json!({ "queued_count": queued_count }),
+                        actions: vec![
+                            InboxActionDto {
+                                kind: "unpause_builder".to_string(),
+                                label: "Resume Builder".to_string(),
+                                style: "primary".to_string(),
+                                payload: json!({ "project_id": pid_str }),
+                            },
+                            InboxActionDto {
+                                kind: "dismiss_inbox_entry".to_string(),
+                                label: "Dismiss".to_string(),
+                                style: "secondary".to_string(),
+                                payload: json!({ "entry_id": entry_id, "fingerprint": fp }),
+                            },
+                        ],
+                        topic_key: Some(format!("paused_queue:{pid_str}")),
+                        fingerprint: Some(fp),
+                        bundled_entry_ids: Vec::new(),
+                        superseded_entry_ids: Vec::new(),
+                        curation_note: None,
+                    });
+                }
             }
 
             // Failed work items, blocked-on-failed dependencies & Completed work awaiting inspection
@@ -5045,6 +5083,19 @@ impl AnvilRuntime {
             10.0
         };
         let quotas = self.inspect_subscription_quotas_nonblocking().await;
+        let healthy_metered_providers: std::collections::HashSet<&str> = quotas
+            .subscriptions
+            .iter()
+            .filter(|s| {
+                s.status == "ok"
+                    && s.windows.iter().any(|w| w.metered)
+                    && s.windows
+                        .iter()
+                        .filter(|w| w.metered)
+                        .all(|w| w.remaining_percent >= quota_warn_pct)
+            })
+            .map(|s| s.provider.as_str())
+            .collect();
         for sub in &quotas.subscriptions {
             if sub.status == "error" {
                 let err_msg = sub.error.as_deref().unwrap_or("Subscription telemetry error");
@@ -5056,7 +5107,8 @@ impl AnvilRuntime {
                     || err_low.contains("cooling down");
                 if !is_transient {
                     let entry_id = format!("quota_error:{}", sub.provider);
-                    if !is_dismissed(&entry_id, "") {
+                    let err_fp = truncate_preview(err_msg, 64);
+                    if !is_dismissed(&entry_id, &err_fp) {
                         entries.push(InboxEntryDto {
                             id: entry_id.clone(),
                             category: InboxCategory::AgentWaitingResources,
@@ -5082,13 +5134,19 @@ impl AnvilRuntime {
                                 },
                                 InboxActionDto {
                                     kind: "dismiss_inbox_entry".to_string(),
+                                    label: "Dismiss".to_string(),
+                                    style: "secondary".to_string(),
+                                    payload: json!({ "entry_id": entry_id, "fingerprint": err_fp }),
+                                },
+                                InboxActionDto {
+                                    kind: "dismiss_inbox_entry".to_string(),
                                     label: "Snooze 2h".to_string(),
                                     style: "secondary".to_string(),
                                     payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
                                 },
                             ],
                             topic_key: Some(format!("quota_error:{}", sub.provider)),
-                            fingerprint: Some(truncate_preview(err_msg, 64)),
+                            fingerprint: Some(err_fp),
                             bundled_entry_ids: Vec::new(),
                             superseded_entry_ids: Vec::new(),
                             curation_note: None,
@@ -5107,10 +5165,33 @@ impl AnvilRuntime {
                 .min_by(|a, b| a.remaining_percent.total_cmp(&b.remaining_percent))
             {
                 let entry_id = format!("low_quota:{}:{}", sub.provider, low.id);
-                if is_dismissed(&entry_id, "") {
+                let resets_trimmed = low
+                    .resets_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let cycle_fp = match resets_trimmed {
+                    Some(r) => format!("reset:{r}"),
+                    None => format!("depleted:{}:{}", sub.provider, low.id),
+                };
+                if is_dismissed(&entry_id, &cycle_fp) {
                     continue;
                 }
-                let summary = if low.is_short_burst_window() {
+                let has_healthy_other_pool = healthy_metered_providers
+                    .iter()
+                    .any(|p| *p != sub.provider.as_str());
+                let actively_using_harness = sub
+                    .harnesses
+                    .iter()
+                    .any(|h| active_builder_harnesses.contains(&h.to_ascii_lowercase()));
+                let is_non_blocking = has_healthy_other_pool && !actively_using_harness;
+
+                let summary = if is_non_blocking {
+                    format!(
+                        "Window '{}' is at {:.0}% left. Quota Strategist routes around exhausted pools while other providers have headroom.",
+                        low.label, low.remaining_percent
+                    )
+                } else if low.is_short_burst_window() {
                     format!(
                         "Short-window rate limit '{}' is running low — switch to another provider/harness until reset (affects [{}]).",
                         low.label,
@@ -5118,21 +5199,78 @@ impl AnvilRuntime {
                     )
                 } else {
                     format!(
-                        "Window '{}' is nearly exhausted; agents on [{}] may stall.",
+                        "Window '{}' is nearly exhausted; active agents on [{}] may stall.",
                         low.label,
                         sub.harnesses.join(", ")
                     )
                 };
+                let detail = resets_trimmed.map(|r| {
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(r) {
+                        let secs = (dt.with_timezone(&Utc) - now).num_seconds();
+                        if secs >= 86_400 {
+                            format!("Resets in {}d ({r})", (secs + 43_200) / 86_400)
+                        } else if secs >= 3_600 {
+                            format!("Resets in {}h ({r})", (secs + 1_800) / 3_600)
+                        } else if secs > 60 {
+                            format!("Resets in {}m ({r})", (secs + 30) / 60)
+                        } else {
+                            format!("Resets soon ({r})")
+                        }
+                    } else {
+                        format!("Resets at {r}")
+                    }
+                });
+                let dismiss_action = InboxActionDto {
+                    kind: "dismiss_inbox_entry".to_string(),
+                    label: if resets_trimmed.is_some() {
+                        "Dismiss Until Reset".to_string()
+                    } else {
+                        "Noted · Dismiss".to_string()
+                    },
+                    style: if is_non_blocking {
+                        "primary".to_string()
+                    } else {
+                        "secondary".to_string()
+                    },
+                    payload: json!({
+                        "entry_id": entry_id,
+                        "fingerprint": cycle_fp,
+                        "dismiss_label": if resets_trimmed.is_some() {
+                            "Dismissed until quota resets."
+                        } else {
+                            "Quota notice dismissed."
+                        },
+                    }),
+                };
+                let inspect_action = InboxActionDto {
+                    kind: "open_resources_view".to_string(),
+                    label: "Inspect Capacity & Quotas".to_string(),
+                    style: if is_non_blocking {
+                        "secondary".to_string()
+                    } else {
+                        "primary".to_string()
+                    },
+                    payload: json!({}),
+                };
+                let actions = if is_non_blocking {
+                    vec![dismiss_action, inspect_action]
+                } else {
+                    vec![inspect_action, dismiss_action]
+                };
                 entries.push(InboxEntryDto {
-                    id: entry_id.clone(),
+                    id: entry_id,
                     category: InboxCategory::AgentWaitingResources,
-                    severity: InboxSeverity::High,
+                    severity: if is_non_blocking {
+                        InboxSeverity::Low
+                    } else {
+                        InboxSeverity::High
+                    },
                     title: format!(
                         "{} quota low ({:.0}% left)",
                         sub.display_name, low.remaining_percent
                     ),
                     summary,
-                    detail: low.resets_at.as_ref().map(|r| format!("Resets at {r}")),
+                    detail,
                     project_id: None,
                     work_item_id: None,
                     iso_node_id: Some("cluster_mesh".to_string()),
@@ -5142,23 +5280,12 @@ impl AnvilRuntime {
                         "window_id": low.id,
                         "window_kind": low.window,
                         "remaining_percent": low.remaining_percent,
+                        "resets_at": resets_trimmed,
+                        "non_blocking": is_non_blocking,
                     }),
-                    actions: vec![
-                        InboxActionDto {
-                            kind: "open_resources_view".to_string(),
-                            label: "Inspect Capacity & Quotas".to_string(),
-                            style: "primary".to_string(),
-                            payload: json!({}),
-                        },
-                        InboxActionDto {
-                            kind: "dismiss_inbox_entry".to_string(),
-                            label: "Snooze 2h".to_string(),
-                            style: "secondary".to_string(),
-                            payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
-                        },
-                    ],
+                    actions,
                     topic_key: Some(format!("low_quota:{}:{}", sub.provider, low.id)),
-                    fingerprint: Some(format!("{:.0}", low.remaining_percent)),
+                    fingerprint: Some(cycle_fp),
                     bundled_entry_ids: Vec::new(),
                     superseded_entry_ids: Vec::new(),
                     curation_note: None,
@@ -5196,16 +5323,18 @@ impl AnvilRuntime {
                     && free_exact < watch_cfg.disk_free_warn_percent
                 {
                     let entry_id = format!("low_disk:{}", node.node_id);
-                    if !is_dismissed(&entry_id, "") {
+                    let severity = if free_exact < 4.0 {
+                        InboxSeverity::Critical
+                    } else {
+                        InboxSeverity::High
+                    };
+                    let disk_fp = format!("disk:{}", severity.as_str());
+                    if !is_dismissed(&entry_id, &disk_fp) {
                         let free_disp = node.canonical_disk_available_percent().unwrap_or(free_exact);
                         entries.push(InboxEntryDto {
                             id: entry_id.clone(),
                             category: InboxCategory::AgentWaitingResources,
-                            severity: if free_exact < 4.0 {
-                                InboxSeverity::Critical
-                            } else {
-                                InboxSeverity::High
-                            },
+                            severity,
                             title: format!(
                                 "Disk space low on `{}` ({:.1}% free)",
                                 node.node_label, free_disp
@@ -5243,13 +5372,19 @@ impl AnvilRuntime {
                                 },
                                 InboxActionDto {
                                     kind: "dismiss_inbox_entry".to_string(),
+                                    label: "Dismiss".to_string(),
+                                    style: "secondary".to_string(),
+                                    payload: json!({ "entry_id": entry_id, "fingerprint": disk_fp }),
+                                },
+                                InboxActionDto {
+                                    kind: "dismiss_inbox_entry".to_string(),
                                     label: "Snooze 2h".to_string(),
                                     style: "secondary".to_string(),
                                     payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
                                 },
                             ],
                             topic_key: Some(format!("low_disk:{}", node.node_id)),
-                            fingerprint: Some(format!("{:.0}", free_disp)),
+                            fingerprint: Some(disk_fp),
                             bundled_entry_ids: Vec::new(),
                             superseded_entry_ids: Vec::new(),
                             curation_note: None,
@@ -5263,7 +5398,8 @@ impl AnvilRuntime {
                     && seen_mem_hosts.insert(host_key.clone())
                 {
                     let entry_id = format!("memory_high:{host_key}");
-                    if !is_dismissed(&entry_id, "") {
+                    let mem_fp = "mem:high".to_string();
+                    if !is_dismissed(&entry_id, &mem_fp) {
                         entries.push(InboxEntryDto {
                             id: entry_id.clone(),
                             category: InboxCategory::AgentWaitingResources,
@@ -5293,13 +5429,19 @@ impl AnvilRuntime {
                                 },
                                 InboxActionDto {
                                     kind: "dismiss_inbox_entry".to_string(),
+                                    label: "Dismiss".to_string(),
+                                    style: "secondary".to_string(),
+                                    payload: json!({ "entry_id": entry_id, "fingerprint": mem_fp }),
+                                },
+                                InboxActionDto {
+                                    kind: "dismiss_inbox_entry".to_string(),
                                     label: "Snooze 2h".to_string(),
                                     style: "secondary".to_string(),
                                     payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
                                 },
                             ],
                             topic_key: Some(format!("memory_high:{host_key}")),
-                            fingerprint: Some(format!("{:.0}", node.mem_used_percent)),
+                            fingerprint: Some(mem_fp),
                             bundled_entry_ids: Vec::new(),
                             superseded_entry_ids: Vec::new(),
                             curation_note: None,
@@ -5313,7 +5455,8 @@ impl AnvilRuntime {
                     && seen_cpu_hosts.insert(host_key.clone())
                 {
                     let entry_id = format!("cpu_high:{host_key}");
-                    if !is_dismissed(&entry_id, "") {
+                    let cpu_fp = "cpu:normal".to_string();
+                    if !is_dismissed(&entry_id, &cpu_fp) {
                         entries.push(InboxEntryDto {
                             id: entry_id.clone(),
                             category: InboxCategory::AgentWaitingResources,
@@ -5338,13 +5481,19 @@ impl AnvilRuntime {
                                 },
                                 InboxActionDto {
                                     kind: "dismiss_inbox_entry".to_string(),
+                                    label: "Dismiss".to_string(),
+                                    style: "secondary".to_string(),
+                                    payload: json!({ "entry_id": entry_id, "fingerprint": cpu_fp }),
+                                },
+                                InboxActionDto {
+                                    kind: "dismiss_inbox_entry".to_string(),
                                     label: "Snooze 2h".to_string(),
                                     style: "secondary".to_string(),
                                     payload: json!({ "entry_id": entry_id, "snooze_secs": 7200 }),
                                 },
                             ],
                             topic_key: Some(format!("cpu_high:{host_key}")),
-                            fingerprint: Some(format!("{:.0}", cpu_pct)),
+                            fingerprint: Some(cpu_fp),
                             bundled_entry_ids: Vec::new(),
                             superseded_entry_ids: Vec::new(),
                             curation_note: None,

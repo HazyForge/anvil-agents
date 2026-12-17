@@ -3478,10 +3478,14 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         case "dismiss_inbox_entry":
           await callMobileRpc("dismiss_inbox_entry", {
             entry_id: p.entry_id || entry.id,
-            fingerprint: p.fingerprint || entry.fingerprint || null,
+            fingerprint: p.fingerprint || (typeof p.snooze_secs === "number" ? null : entry.fingerprint || null),
             snooze_secs: typeof p.snooze_secs === "number" ? p.snooze_secs : null,
           });
-          msg = p.snooze_secs ? "Snoozed for 2h." : "Dismissed.";
+          msg = p.dismiss_label
+            ? String(p.dismiss_label)
+            : p.snooze_secs
+              ? `Snoozed for ${Math.max(1, Math.round(p.snooze_secs / 3600))}h.`
+              : "Dismissed.";
           break;
         case "dismiss_bundle": {
           const ids = Array.isArray(p.entry_ids) ? p.entry_ids : [];
@@ -3784,7 +3788,9 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       } else {
         const acts = document.createElement("div");
         acts.className = "reel-actions";
-        const visibleActs = (entry.actions || []).filter((a) => a.kind !== "dismiss_inbox_entry" && a.kind !== "focus_iso_node");
+        const visibleActs = (entry.actions || []).filter(
+          (a) => a.kind !== "focus_iso_node" && (a.kind !== "dismiss_inbox_entry" || a.style === "primary")
+        );
         for (const act of visibleActs) {
           const btn = document.createElement("button");
           btn.type = "button";

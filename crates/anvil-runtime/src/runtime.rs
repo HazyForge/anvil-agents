@@ -25150,7 +25150,18 @@ mod builder_error_tests {
         assert_eq!(ld.category, InboxCategory::AgentWaitingResources);
         assert_eq!(ld.severity, InboxSeverity::Critical);
         assert!(ld.actions.iter().any(|a| a.kind == "ask_ops_disk_cleanup"));
-        assert!(ld.actions.iter().any(|a| a.kind == "dismiss_inbox_entry"));
+        assert!(ld.actions.iter().any(|a| a.kind == "dismiss_inbox_entry" && a.label == "Dismiss"));
+        rt.daemon_store
+            .dismiss_inbox_entry(&ld.id, ld.fingerprint.as_deref(), None, Utc::now())
+            .unwrap();
+        let inbox_after_disk_dismiss = rt.get_execution_inbox().await.expect("after disk dismiss");
+        assert!(
+            !inbox_after_disk_dismiss
+                .entries
+                .iter()
+                .any(|e| e.id == ld.id),
+            "low_disk must stay hidden after fingerprint dismissal"
+        );
 
         // Verify browser_handoff appears (with close_browser_handoff) and duplicate pending_reply is hidden
         let bh = inbox
@@ -25173,6 +25184,125 @@ mod builder_error_tests {
             .await
             .expect("retrying a failed goal dispatch should succeed");
         assert_ne!(retried.status, GoalDispatchStatus::Failed);
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execution_inbox_low_quota_dismiss_until_reset_and_rollover() {
+        use anvil_protocol::{InboxSeverity, SubscriptionQuotasSnapshot};
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-low-quota-dismiss-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-quota-dismiss".into()),
+            node_label: Some("ubuntu-wsl".into()),
+            advertise_addr: Some("http://127.0.0.1:4197".into()),
+            mesh_provider: MeshProviderKind::Static,
+            checkpoint_interval_secs: 0,
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        };
+        let rt = AnvilRuntime::start(cfg).await.expect("start runtime");
+
+        let make_snap = |resets_at: &str| -> SubscriptionQuotasSnapshot {
+            serde_json::from_value(json!({
+                "fetched_at": Utc::now().to_rfc3339(),
+                "cached": true,
+                "subscriptions": [
+                    {
+                        "provider": "google-ai-ultra-external",
+                        "display_name": "Google AI Ultra · External Harnesses",
+                        "harnesses": ["pi"],
+                        "source_node": "ubuntu-wsl",
+                        "status": "ok",
+                        "fetched_at": Utc::now().to_rfc3339(),
+                        "windows": [{
+                            "id": "ultra-external-monthly",
+                            "label": "External Harnesses (Monthly Pool)",
+                            "window": "monthly",
+                            "used_percent": 100.0,
+                            "remaining_percent": 0.0,
+                            "resets_at": resets_at,
+                            "metered": true
+                        }]
+                    },
+                    {
+                        "provider": "google-ai-ultra",
+                        "display_name": "Antigravity · Gemini Models",
+                        "harnesses": ["agy"],
+                        "source_node": "ubuntu-wsl",
+                        "status": "ok",
+                        "fetched_at": Utc::now().to_rfc3339(),
+                        "windows": [{
+                            "id": "gemini-weekly",
+                            "label": "Gemini Models (Weekly)",
+                            "window": "weekly",
+                            "used_percent": 15.0,
+                            "remaining_percent": 85.0,
+                            "resets_at": "2026-12-23T22:21:18Z",
+                            "metered": true
+                        }]
+                    }
+                ]
+            }))
+            .expect("valid SubscriptionQuotasSnapshot json")
+        };
+
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), make_snap("2027-01-09T23:59:59Z")));
+
+        let inbox = rt.get_execution_inbox().await.expect("initial inbox");
+        let entry = inbox
+            .entries
+            .iter()
+            .find(|e| e.id == "low_quota:google-ai-ultra-external:ultra-external-monthly")
+            .expect("low_quota entry should be present");
+        assert_eq!(entry.severity, InboxSeverity::Low);
+        assert_eq!(entry.fingerprint.as_deref(), Some("reset:2027-01-09T23:59:59Z"));
+        let dismiss_act = entry
+            .actions
+            .iter()
+            .find(|a| a.kind == "dismiss_inbox_entry")
+            .expect("must provide Dismiss Until Reset action");
+        assert_eq!(dismiss_act.label, "Dismiss Until Reset");
+        assert_eq!(dismiss_act.style, "primary");
+        assert!(dismiss_act.payload.get("snooze_secs").is_none());
+        assert_eq!(
+            dismiss_act.payload.get("fingerprint").and_then(|v| v.as_str()),
+            Some("reset:2027-01-09T23:59:59Z")
+        );
+
+        // Dismiss for this reset cycle -> disappears cleanly without any 2h snooze expiry!
+        rt.daemon_store
+            .dismiss_inbox_entry(&entry.id, entry.fingerprint.as_deref(), None, Utc::now())
+            .unwrap();
+        let inbox_dismissed = rt.get_execution_inbox().await.expect("after dismiss");
+        assert!(
+            !inbox_dismissed
+                .entries
+                .iter()
+                .any(|e| e.id == "low_quota:google-ai-ultra-external:ultra-external-monthly"),
+            "low_quota must remain hidden for the dismissed reset cycle"
+        );
+
+        // Next month's reset cycle (new resets_at) re-surfaces cleanly if exhausted again.
+        *rt.quota_cache.write().await = Some((std::time::Instant::now(), make_snap("2027-02-09T23:59:59Z")));
+        let inbox_next_cycle = rt.get_execution_inbox().await.expect("next reset cycle");
+        let next_entry = inbox_next_cycle
+            .entries
+            .iter()
+            .find(|e| e.id == "low_quota:google-ai-ultra-external:ultra-external-monthly")
+            .expect("low_quota must re-surface when a new reset cycle hits 0%");
+        assert_eq!(
+            next_entry.fingerprint.as_deref(),
+            Some("reset:2027-02-09T23:59:59Z")
+        );
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

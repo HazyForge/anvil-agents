@@ -631,8 +631,18 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
             typeof p.snooze_secs === "number" && Number.isFinite(p.snooze_secs)
               ? p.snooze_secs
               : null;
+          const customLabel =
+            typeof p.dismiss_label === "string" && p.dismiss_label.trim()
+              ? p.dismiss_label.trim()
+              : null;
           updatedSnap = await desktopApi.dismissInboxEntry(entryId, fp, snooze);
-          setNotice({ text: snooze ? "Snoozed for 2h." : "Dismissed." });
+          setNotice({
+            text:
+              customLabel ??
+              (snooze
+                ? `Snoozed for ${Math.max(1, Math.round(snooze / 3600))}h.`
+                : "Dismissed."),
+          });
           break;
         }
         default: {

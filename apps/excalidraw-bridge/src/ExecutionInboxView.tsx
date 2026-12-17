@@ -528,8 +528,17 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
             typeof p.snooze_secs === "number" && Number.isFinite(p.snooze_secs)
               ? p.snooze_secs
               : undefined;
+          const customLabel =
+            typeof p.dismiss_label === "string" && p.dismiss_label.trim()
+              ? p.dismiss_label.trim()
+              : undefined;
           await bridgeApi.dismissInboxEntry(entryId, fp, snooze);
-          onNotify(snooze ? "Alert snoozed for 2h." : "Inbox item dismissed.");
+          onNotify(
+            customLabel ??
+              (snooze
+                ? `Alert snoozed for ${Math.max(1, Math.round(snooze / 3600))}h.`
+                : "Inbox item dismissed.")
+          );
           break;
         }
         case "resolve_conflict": {

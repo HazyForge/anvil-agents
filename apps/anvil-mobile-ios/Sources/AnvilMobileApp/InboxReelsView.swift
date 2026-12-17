@@ -439,7 +439,10 @@ private struct InboxReelCardPage: View {
             if entry.pendingReply != nil && (act.kind == "resolve_pending_reply" || act.kind == "open_chat_reply") {
                 return false
             }
-            return act.kind != "dismiss_inbox_entry" && act.kind != "focus_iso_node"
+            if act.kind == "dismiss_inbox_entry" && act.style != "primary" {
+                return false
+            }
+            return act.kind != "focus_iso_node"
         }
     }
 

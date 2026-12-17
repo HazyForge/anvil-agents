@@ -983,8 +983,11 @@ impl AnvilMobileClient {
                         )
                         .await?,
                     )?;
-                    if snooze.is_some() {
-                        "Snoozed for 2h.".to_string()
+                    let custom_label = str_field("dismiss_label");
+                    if !custom_label.is_empty() {
+                        custom_label
+                    } else if let Some(secs) = snooze {
+                        format!("Snoozed for {}h.", (secs.max(3600) + 1800) / 3600)
                     } else {
                         "Dismissed.".to_string()
                     }
