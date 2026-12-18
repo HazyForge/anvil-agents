@@ -791,16 +791,7 @@ impl DesktopEngine {
         {
             self.store.lock().unwrap().set_projects(projects);
         }
-        if let Ok(ov) = transport::fetch_goals_overview(
-            &self.http,
-            &conn.base_url,
-            conn.bearer_token.as_deref(),
-            7,
-        )
-        .await
-        {
-            self.store.lock().unwrap().set_goals_overview(ov);
-        }
+        let _ = self.refresh_goals_overview_inner(&conn, 7).await;
         self.emit_and_sync_tray(app);
         Ok(self.snapshot())
     }
