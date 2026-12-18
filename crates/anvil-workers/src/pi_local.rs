@@ -1170,12 +1170,15 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
     async fn abort(&self, project_id: &ProjectId) -> Result<()> {
         let proc_handle = self
             .processes
-            .read()
+            .write()
             .await
-            .get(project_id)
-            .cloned()
+            .remove(project_id)
             .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
-        let _ = proc_handle.send_rpc(json!({"type": "abort"})).await?;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            proc_handle.send_rpc(json!({"type": "abort"})),
+        )
+        .await;
         let (thread_id, last_text) = {
             let mut st = proc_handle.state.write().await;
             st.is_busy = false;
@@ -1183,6 +1186,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             st.push_note("aborted by operator/feeder".to_string());
             (st.thread_id.clone(), st.last_assistant_text.clone())
         };
+        proc_handle.shutdown().await;
         let _ = self.raw_events_tx.send(RawHarnessEmit {
             project_id: project_id.clone(),
             thread_id: thread_id.clone(),

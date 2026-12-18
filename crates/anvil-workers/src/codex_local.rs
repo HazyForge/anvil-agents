@@ -1336,10 +1336,9 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
     async fn abort(&self, project_id: &ProjectId) -> Result<()> {
         let proc_handle = self
             .processes
-            .read()
+            .write()
             .await
-            .get(project_id)
-            .cloned()
+            .remove(project_id)
             .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
 
         let (thread_id, active_turn_id) = {
@@ -1349,16 +1348,21 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             (st.thread_id.clone(), st.active_turn_id.clone())
         };
 
+        // Best-effort soft interrupt first so Codex can flush turn state, then tear down the
+        // managed process and its entire descendant tree (including any `setsid()` shell tools
+        // that survive `turn/interrupt`).
         if let Some(turn_id) = active_turn_id {
-            let _ = proc_handle
-                .send_rpc(
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                proc_handle.send_rpc(
                     "turn/interrupt",
                     json!({
                         "threadId": thread_id,
                         "turnId": turn_id,
                     }),
-                )
-                .await;
+                ),
+            )
+            .await;
         }
 
         let last_text = {
@@ -1370,6 +1374,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             st.push_note("aborted by operator/feeder".to_string());
             st.last_assistant_text.clone()
         };
+        proc_handle.shutdown().await;
         let _ = self.raw_events_tx.send(RawHarnessEmit {
             project_id: project_id.clone(),
             thread_id: thread_id.clone(),

@@ -1170,10 +1170,9 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
     async fn abort(&self, project_id: &ProjectId) -> Result<()> {
         let proc_handle = self
             .processes
-            .read()
+            .write()
             .await
-            .get(project_id)
-            .cloned()
+            .remove(project_id)
             .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
 
         let req_id = format!(
@@ -1194,13 +1193,16 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             (st.thread_id.clone(), st.last_assistant_text.clone())
         };
 
-        let _ = proc_handle
-            .write_json_line(&json!({
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            proc_handle.write_json_line(&json!({
                 "type": "control_request",
                 "request_id": req_id,
                 "request": { "subtype": "interrupt" }
-            }))
-            .await;
+            })),
+        )
+        .await;
+        proc_handle.shutdown().await;
 
         let _ = self.raw_events_tx.send(RawHarnessEmit {
             project_id: project_id.clone(),
