@@ -1,6 +1,11 @@
-//! Specialized System One / Decisions API routing adapter for the Anvil Categorizer (`SLOT_CATEGORIZER`).
+//! Specialized System One / Decisions API routing adapter for the Anvil Categorizer (`SLOT_CATEGORIZER`)
+//! and Execution Inbox Steward pre-triage gate.
 //!
-//! Supports BOTH:
+//! Supports:
+//! - **OpenAI Decisions API** (`openai-decisions/gpt-6-luna` via
+//!   `POST https://api.openai.com/v1/decisions`, authenticated by
+//!   `Authorization: Bearer <OPENAI_API_KEY>`) — evaluates parallel `choice`/`predicate` questions
+//!   over shared input in a single pass with **zero generated output tokens**.
 //! - **Google Gemini Decisions API** (`decisions/gemini-decision-2` & `decisions/gemini-decision-1`
 //!   via `POST https://generativelanguage.googleapis.com/v1beta/decisions`, authenticated by
 //!   `x-goog-api-key: <GEMINI_API_KEY | GOOGLE_API_KEY>`) — evaluates parallel `choice`/`noul`/`score`
@@ -32,18 +37,20 @@ use crate::providers::{
 };
 use crate::types::{ClauseConfidence, ClauseIntent, ClauseSubject, CutBurst, CutClause};
 
+const DEFAULT_OPENAI_DECISIONS_URL: &str = "https://api.openai.com/v1/decisions";
 const DEFAULT_GEMINI_DECISIONS_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/decisions";
 const DEFAULT_TYPESAFE_SYSTEMONE_URL: &str = "https://api.typesafe.ai/v1/systemone";
+const DEFAULT_OPENAI_DECISIONS_MODEL: &str = "gpt-6-luna";
 const MAX_CHOICE_PROJECTS: usize = 254; // 255 total options including `"none"`.
 
-/// Verbatim specification of the System One questions sent to Gemini Decisions API
-/// (`gemini-decision-2` / `gemini-decision-1`) and TypeSafe Jev (`jev-latest`) when configured on
-/// the Categorizer / Router building. Exposed in Anvil's System Prompts & Context Inspector so ZERO
-/// routing logic is hidden.
-pub const DECISIONS_ROUTER_PROMPT_SPEC: &str = r#"System One / Decisions API Router Specification (`decisions/gemini-decision-2` | `decisions/gemini-decision-1` | `jev/jev-latest`):
+/// Verbatim specification of the System One questions sent to OpenAI Decisions API (`gpt-6-luna`),
+/// Gemini Decisions API (`gemini-decision-2` / `gemini-decision-1`), and TypeSafe Jev
+/// (`jev-latest`) when configured on the Categorizer / Router building. Exposed in Anvil's System
+/// Prompts & Context Inspector so ZERO routing logic is hidden.
+pub const DECISIONS_ROUTER_PROMPT_SPEC: &str = r#"System One / Decisions API Router Specification (`openai-decisions/gpt-6-luna` | `decisions/gemini-decision-2` | `decisions/gemini-decision-1` | `jev/jev-latest`):
 
-Evaluates up to 5 parallel typed judgments over `{ incoming_messages, recent_chat_tail, registered_projects }` in one forward pass (0 generated output tokens on Gemini Decisions API):
+Evaluates up to 5 parallel typed judgments over `{ incoming_messages, recent_chat_tail, registered_projects }` in one forward pass (0 generated output tokens on OpenAI & Gemini Decisions APIs):
 
 1. `lane` (`choice`):
    - Checks specialized lanes first (`goal_director`, `quota_strategist`, `human_trier`, `system_ops`), then checks `registered_projects` so project names like `world-economy` or `wishlist` route to `project` (never `general`).
@@ -67,6 +74,7 @@ Escalation Policy (never degrades accuracy):
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecisionsBackend {
+    OpenAiDecisions { model: String },
     GeminiDecisions { model: String },
     TypeSafeJev { model: String },
 }
@@ -74,6 +82,7 @@ pub enum DecisionsBackend {
 impl DecisionsBackend {
     pub fn display_name(&self) -> String {
         match self {
+            Self::OpenAiDecisions { model } => format!("openai-decisions/{model}"),
             Self::GeminiDecisions { model } => format!("decisions/{model}"),
             Self::TypeSafeJev { model } => format!("jev/{model}"),
         }
@@ -81,6 +90,7 @@ impl DecisionsBackend {
 
     pub fn kind_label(&self) -> &'static str {
         match self {
+            Self::OpenAiDecisions { .. } => "openai-decisions-api",
             Self::GeminiDecisions { .. } => "gemini-decisions-api",
             Self::TypeSafeJev { .. } => "typesafe-jev-systemone",
         }
@@ -95,8 +105,26 @@ impl DecisionsBackend {
 pub fn parse_decisions_backend(model_spec: &str) -> Option<DecisionsBackend> {
     let trimmed = model_spec.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("decisions/") {
+    if lower == "openai-decisions" {
+        return Some(DecisionsBackend::OpenAiDecisions {
+            model: DEFAULT_OPENAI_DECISIONS_MODEL.to_string(),
+        });
+    }
+    if let Some(rest) = lower.strip_prefix("openai-decisions/") {
         let model = if rest.trim().is_empty() {
+            DEFAULT_OPENAI_DECISIONS_MODEL.to_string()
+        } else {
+            trimmed[trimmed.len() - rest.len()..].trim().to_string()
+        };
+        return Some(DecisionsBackend::OpenAiDecisions { model });
+    }
+    if let Some(rest) = lower.strip_prefix("decisions/") {
+        let rest_trimmed = rest.trim();
+        if rest_trimmed.starts_with("gpt-") {
+            let model = trimmed[trimmed.len() - rest.len()..].trim().to_string();
+            return Some(DecisionsBackend::OpenAiDecisions { model });
+        }
+        let model = if rest_trimmed.is_empty() {
             "gemini-decision-2".to_string()
         } else {
             trimmed[trimmed.len() - rest.len()..].trim().to_string()
@@ -180,10 +208,12 @@ fn sanitize_option_key(raw: &str) -> String {
 fn noul_criteria(backend: &DecisionsBackend, true_desc: &str, false_desc: &str) -> Value {
     match backend {
         // Google Gemini Decisions API (`POST /v1beta/decisions`) uses `true_description` / `false_description`.
-        DecisionsBackend::GeminiDecisions { .. } => json!({
-            "true_description": true_desc,
-            "false_description": false_desc,
-        }),
+        DecisionsBackend::GeminiDecisions { .. } | DecisionsBackend::OpenAiDecisions { .. } => {
+            json!({
+                "true_description": true_desc,
+                "false_description": false_desc,
+            })
+        }
         // TypeSafe Jev System One API (`POST /v1/systemone`) uses `true` / `false`.
         DecisionsBackend::TypeSafeJev { .. } => json!({
             "true": true_desc,
@@ -192,42 +222,144 @@ fn noul_criteria(backend: &DecisionsBackend, true_desc: &str, false_desc: &str) 
     }
 }
 
+fn format_choice_question(
+    backend: &DecisionsBackend,
+    name: &str,
+    instructions: &str,
+    options: &[(String, String)],
+) -> Value {
+    match backend {
+        // OpenAI Decisions API (`POST /v1/decisions`) uses array-based questions with
+        // `choices: [{ "value": ..., "description": ... }]`.
+        DecisionsBackend::OpenAiDecisions { .. } => {
+            let choices: Vec<Value> = options
+                .iter()
+                .map(|(val, desc)| json!({ "value": val, "description": desc }))
+                .collect();
+            json!({
+                "type": "choice",
+                "name": name,
+                "instructions": instructions,
+                "choices": choices,
+            })
+        }
+        DecisionsBackend::GeminiDecisions { .. } | DecisionsBackend::TypeSafeJev { .. } => {
+            let mut criteria = Map::new();
+            for (val, desc) in options {
+                criteria.insert(val.clone(), Value::String(desc.clone()));
+            }
+            json!({
+                "type": "choice",
+                "instructions": instructions,
+                "criteria": Value::Object(criteria),
+            })
+        }
+    }
+}
+
+fn format_boolean_question(
+    backend: &DecisionsBackend,
+    name: &str,
+    instructions: &str,
+    true_desc: &str,
+    false_desc: &str,
+) -> Value {
+    match backend {
+        // OpenAI Decisions API uses `type: "predicate"` with `name` + `instructions`.
+        DecisionsBackend::OpenAiDecisions { .. } => json!({
+            "type": "predicate",
+            "name": name,
+            "instructions": format!("{instructions} True when: {true_desc} False when: {false_desc}"),
+        }),
+        DecisionsBackend::GeminiDecisions { .. } | DecisionsBackend::TypeSafeJev { .. } => json!({
+            "type": "noul",
+            "instructions": instructions,
+            "criteria": noul_criteria(backend, true_desc, false_desc),
+        }),
+    }
+}
+
+fn assemble_questions(backend: &DecisionsBackend, named: Vec<(&str, Value)>) -> Value {
+    match backend {
+        DecisionsBackend::OpenAiDecisions { .. } => {
+            Value::Array(named.into_iter().map(|(_, q)| q).collect())
+        }
+        DecisionsBackend::GeminiDecisions { .. } | DecisionsBackend::TypeSafeJev { .. } => {
+            let mut map = Map::new();
+            for (name, q) in named {
+                map.insert(name.to_string(), q);
+            }
+            Value::Object(map)
+        }
+    }
+}
+
+/// Normalize both object-map (`answers: { name: {...} }`, Gemini/Jev) and array-shaped
+/// (`answers: [{ name: "...", ... }]`, OpenAI Decisions API) answer payloads.
+fn extract_answers_by_name<'a>(parsed: &'a Value) -> Option<BTreeMap<&'a str, &'a Value>> {
+    let raw = parsed.get("answers")?;
+    if let Some(obj) = raw.as_object() {
+        return Some(obj.iter().map(|(k, v)| (k.as_str(), v)).collect());
+    }
+    if let Some(arr) = raw.as_array() {
+        let mut map = BTreeMap::new();
+        for item in arr {
+            if let Some(name) = item
+                .get("name")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            {
+                map.insert(name, item);
+            }
+        }
+        if !map.is_empty() {
+            return Some(map);
+        }
+    }
+    None
+}
+
 fn build_questions_spec(
     backend: &DecisionsBackend,
     global_context: &GlobalProjectContext,
 ) -> (Value, BTreeMap<String, String>) {
-    let mut questions = Map::new();
+    let mut named: Vec<(&str, Value)> = Vec::new();
 
-    questions.insert(
-        "lane".to_string(),
-        json!({
-            "type": "choice",
-            "instructions": "Select the single best Anvil Agents routing lane for `incoming_messages`. Check specialized lanes first: requests about studio-wide Global Goals go to `goal_director` (even if a project is mentioned as a priority); requests about subscription quota pacing, cram mode, or changing/swapping models go to `quota_strategist`; requests for live exploratory QA go to `human_trier`; host/cluster ops go to `system_ops`. Otherwise, check `registered_projects`: if the message names or asks about any project in `registered_projects` (even if its name looks like a common phrase such as 'world-economy' or 'wishlist'), choose `project`, NEVER `general`.",
-            "criteria": {
-                "project": "Coding work, bug fix, feature request, status check, or question targeting one project listed in `registered_projects` (not global goals, quota/model swaps, or live QA).",
-                "general": "General knowledge question or casual chat that does NOT reference any project in `registered_projects`, host ops, global goals, or quota/model strategy.",
-                "system_ops": "Host/cluster health, node CPU/RAM/disk, subscription quota readout, daemon logs, services, or host operations.",
-                "goal_director": "Creating, editing, listing, or reprioritizing studio-wide Global Goals (even when naming a project to prioritize).",
-                "quota_strategist": "Subscription quota pacing, cram mode, model selection or swapping across buildings/builders, model expertise KB, or vetoing/running quota dispatches.",
-                "human_trier": "Requesting live black-box exploratory QA testing of a running app or UI.",
-                "new_project": "Asking to create a brand-new project or adopt/register an existing local repo path into Anvil.",
-                "discover_project": "Asking to search the machine/filesystem to find an untracked project.",
-                "unsure": "Ambiguous intent or unclear target."
-            }
-        }),
-    );
+    let lane_options: Vec<(String, String)> = [
+        ("project", "Coding work, bug fix, feature request, status check, or question targeting one project listed in `registered_projects` (not global goals, quota/model swaps, or live QA)."),
+        ("general", "General knowledge question or casual chat that does NOT reference any project in `registered_projects`, host ops, global goals, or quota/model strategy."),
+        ("system_ops", "Host/cluster health, node CPU/RAM/disk, subscription quota readout, daemon logs, services, or host operations."),
+        ("goal_director", "Creating, editing, listing, or reprioritizing studio-wide Global Goals (even when naming a project to prioritize)."),
+        ("quota_strategist", "Subscription quota pacing, cram mode, model selection or swapping across buildings/builders, model expertise KB, or vetoing/running quota dispatches."),
+        ("human_trier", "Requesting live black-box exploratory QA testing of a running app or UI."),
+        ("new_project", "Asking to create a brand-new project or adopt/register an existing local repo path into Anvil."),
+        ("discover_project", "Asking to search the machine/filesystem to find an untracked project."),
+        ("unsure", "Ambiguous intent or unclear target."),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+
+    named.push((
+        "lane",
+        format_choice_question(
+            backend,
+            "lane",
+            "Select the single best Anvil Agents routing lane for `incoming_messages`. Check specialized lanes first: requests about studio-wide Global Goals go to `goal_director` (even if a project is mentioned as a priority); requests about subscription quota pacing, cram mode, or changing/swapping models go to `quota_strategist`; requests for live exploratory QA go to `human_trier`; host/cluster ops go to `system_ops`. Otherwise, check `registered_projects`: if the message names or asks about any project in `registered_projects` (even if its name looks like a common phrase such as 'world-economy' or 'wishlist'), choose `project`, NEVER `general`.",
+            &lane_options,
+        ),
+    ));
 
     let mut project_key_map = BTreeMap::new();
-    // Gemini Decisions API strictly requires 2..=255 options on `choice` questions.
+    // Decisions APIs strictly require 2..=255 options on `choice` questions.
     // Omit `project_id` entirely when 0 projects are registered (code trivially treats project as `"none"`).
     if !global_context.projects.is_empty() {
-        let mut project_criteria = Map::new();
-        project_criteria.insert(
+        let mut seen_keys = std::collections::BTreeSet::new();
+        let mut project_options: Vec<(String, String)> = vec![(
             "none".to_string(),
-            Value::String(
-                "No specific project listed in `registered_projects` is referenced.".to_string(),
-            ),
-        );
+            "No specific project listed in `registered_projects` is referenced.".to_string(),
+        )];
+        seen_keys.insert("none".to_string());
         for (idx, p) in global_context
             .projects
             .iter()
@@ -236,11 +368,12 @@ fn build_questions_spec(
         {
             let raw_id = p.project.id.as_str();
             let base_key = sanitize_option_key(raw_id);
-            let opt_key = if project_criteria.contains_key(&base_key) {
+            let opt_key = if seen_keys.contains(&base_key) {
                 format!("{base_key}_{idx}")
             } else {
                 base_key
             };
+            seen_keys.insert(opt_key.clone());
             let desc = if p.project.summary.trim().is_empty() {
                 format!("Project '{}' ({})", p.project.name, raw_id)
             } else {
@@ -252,63 +385,66 @@ fn build_questions_spec(
                 )
             };
             project_key_map.insert(opt_key.clone(), raw_id.to_string());
-            project_criteria.insert(opt_key, Value::String(desc));
+            project_options.push((opt_key, desc));
         }
 
-        questions.insert(
-            "project_id".to_string(),
-            json!({
-                "type": "choice",
-                "instructions": "Which project from `registered_projects` (if any) does `incoming_messages` refer to?",
-                "criteria": Value::Object(project_criteria)
-            }),
-        );
+        named.push((
+            "project_id",
+            format_choice_question(
+                backend,
+                "project_id",
+                "Which project from `registered_projects` (if any) does `incoming_messages` refer to?",
+                &project_options,
+            ),
+        ));
     }
 
-    questions.insert(
-        "intent".to_string(),
-        json!({
-            "type": "choice",
-            "instructions": "What primary action intent best describes `incoming_messages`?",
-            "criteria": {
-                "new_work": "Requesting new implementation, fix, audit, model change, QA run, or concrete action.",
-                "steer": "Guiding, redirecting, or adjusting work that is already running.",
-                "amend": "Updating or modifying an existing queued task.",
-                "cancel": "Stopping, pausing, or cancelling work or a pending dispatch.",
-                "question": "Asking a conceptual or informational question expecting an explanation.",
-                "status_check": "Checking progress, current health, or recent results of a project or task.",
-                "fluff": "Pure acknowledgement, thanks, or greeting with no work requested."
-            }
-        }),
-    );
+    let intent_options: Vec<(String, String)> = [
+        ("new_work", "Requesting new implementation, fix, audit, model change, QA run, or concrete action."),
+        ("steer", "Guiding, redirecting, or adjusting work that is already running."),
+        ("amend", "Updating or modifying an existing queued task."),
+        ("cancel", "Stopping, pausing, or cancelling work or a pending dispatch."),
+        ("question", "Asking a conceptual or informational question expecting an explanation."),
+        ("status_check", "Checking progress, current health, or recent results of a project or task."),
+        ("fluff", "Pure acknowledgement, thanks, or greeting with no work requested."),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
 
-    questions.insert(
-        "multi_intent".to_string(),
-        json!({
-            "type": "noul",
-            "instructions": "Does `incoming_messages` ask for two or more distinct unrelated actions across different domains or target two or more different projects that must be split into separate tasks?",
-            "criteria": noul_criteria(
-                backend,
-                "Contains multiple separate unrelated requests or targets multiple different projects.",
-                "Single focused request, status check, or question (even if phrased with two closely related verbs for one lane)."
-            )
-        }),
-    );
+    named.push((
+        "intent",
+        format_choice_question(
+            backend,
+            "intent",
+            "What primary action intent best describes `incoming_messages`?",
+            &intent_options,
+        ),
+    ));
 
-    questions.insert(
-        "needs_deep_parsing".to_string(),
-        json!({
-            "type": "noul",
-            "instructions": "Does `incoming_messages` contain a concrete local filesystem path (e.g. /home/..., C:\\..., ~/...) or a specific work item ID (e.g. wi-12, ANV-42) that requires exact structured extraction?",
-            "criteria": noul_criteria(
-                backend,
-                "Explicitly includes a filesystem path or specific work item ID.",
-                "No filesystem path and no specific work item ID."
-            )
-        }),
-    );
+    named.push((
+        "multi_intent",
+        format_boolean_question(
+            backend,
+            "multi_intent",
+            "Does `incoming_messages` ask for two or more distinct unrelated actions across different domains or target two or more different projects that must be split into separate tasks?",
+            "Contains multiple separate unrelated requests or targets multiple different projects.",
+            "Single focused request, status check, or question (even if phrased with two closely related verbs for one lane).",
+        ),
+    ));
 
-    (Value::Object(questions), project_key_map)
+    named.push((
+        "needs_deep_parsing",
+        format_boolean_question(
+            backend,
+            "needs_deep_parsing",
+            "Does `incoming_messages` contain a concrete local filesystem path (e.g. /home/..., C:\\..., ~/...) or a specific work item ID (e.g. wi-12, ANV-42) that requires exact structured extraction?",
+            "Explicitly includes a filesystem path or specific work item ID.",
+            "No filesystem path and no specific work item ID.",
+        ),
+    ));
+
+    (assemble_questions(backend, named), project_key_map)
 }
 
 fn build_state_payload(
@@ -363,7 +499,8 @@ pub fn build_decisions_request_body(
     let (questions, project_key_map) = build_questions_spec(backend, global_context);
     let state_val = build_state_payload(burst, history_tail, global_context);
     let body = match backend {
-        DecisionsBackend::GeminiDecisions { model } => {
+        DecisionsBackend::OpenAiDecisions { model }
+        | DecisionsBackend::GeminiDecisions { model } => {
             let input_str = serde_json::to_string(&state_val).unwrap_or_else(|_| "{}".to_string());
             json!({
                 "model": model,
@@ -389,6 +526,8 @@ fn extract_http_error_summary(bytes: &[u8]) -> String {
         if let Some(err) = val.get("error").and_then(Value::as_object) {
             let code = err
                 .get("code")
+                .filter(|v| !v.is_null())
+                .or_else(|| err.get("type").filter(|v| !v.is_null()))
                 .map(|v| match v {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
@@ -504,6 +643,16 @@ async fn try_route_burst_with_decisions_inner(
     manage_latch: bool,
 ) -> DecisionsRouteOutcome {
     let (url, api_key) = match backend {
+        DecisionsBackend::OpenAiDecisions { .. } => {
+            let Some(api_key) = read_secret("OPENAI_API_KEY") else {
+                return DecisionsRouteOutcome::NotConfigured(
+                    "OPENAI_API_KEY not set in ~/.config/anvil-agents/secrets.env or env".into(),
+                );
+            };
+            let url = read_secret("OPENAI_DECISIONS_URL")
+                .unwrap_or_else(|| DEFAULT_OPENAI_DECISIONS_URL.to_string());
+            (url, api_key)
+        }
         DecisionsBackend::GeminiDecisions { .. } => {
             let Some(api_key) = read_secret("GEMINI_API_KEY")
                 .or_else(|| read_secret("GOOGLE_API_KEY"))
@@ -566,7 +715,9 @@ async fn try_route_burst_with_decisions_at_endpoint(
             .post(url)
             .header("x-goog-api-key", api_key)
             .json(&body),
-        DecisionsBackend::TypeSafeJev { .. } => client.post(url).bearer_auth(api_key).json(&body),
+        DecisionsBackend::OpenAiDecisions { .. } | DecisionsBackend::TypeSafeJev { .. } => {
+            client.post(url).bearer_auth(api_key).json(&body)
+        }
     };
 
     let (status, bytes) = match req.send().await {
@@ -662,9 +813,9 @@ fn interpret_decisions_response_with_map(
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    let Some(answers) = parsed.get("answers").and_then(Value::as_object) else {
+    let Some(answers) = extract_answers_by_name(parsed) else {
         return DecisionsRouteOutcome::Escalate {
-            reason: "System One response missing `answers` map".into(),
+            reason: "System One response missing `answers`".into(),
             input_tokens,
         };
     };
@@ -811,6 +962,7 @@ fn interpret_decisions_response_with_map(
             format!(
                 "{}/{}",
                 match backend {
+                    DecisionsBackend::OpenAiDecisions { .. } => "openai-decisions",
                     DecisionsBackend::GeminiDecisions { .. } => "decisions",
                     DecisionsBackend::TypeSafeJev { .. } => "jev",
                 },
@@ -852,11 +1004,13 @@ fn interpret_decisions_response_with_map(
 }
 
 // ============================================================================
-// System One / Decisions API — Execution Inbox Pre-Triage Gate (Jev & Gemini)
+// System One / Decisions API — Execution Inbox Pre-Triage Gate
+// (OpenAI Decisions API, TypeSafe Jev & Google Gemini Decisions API)
 // ============================================================================
 
-/// Compact input sent to a System One model (`jev/jev-latest` or `decisions/gemini-decision-2`)
-/// to fast-score an open Execution Inbox entry before the generative Inbox Steward runs.
+/// Compact input sent to a System One model (`openai-decisions/gpt-6-luna`, `jev/jev-latest`, or
+/// `decisions/gemini-decision-2`) to fast-score an open Execution Inbox entry before the
+/// generative Inbox Steward runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InboxPreTriageInput {
     pub entry_id: String,
@@ -894,10 +1048,12 @@ pub enum InboxPreTriageOutcome {
 
 /// Resolve the System One backend to use for Inbox Steward pre-triage.
 ///
-/// Honors an explicit `configured` model spec (`jev/...` or `decisions/...`); when `None`,
-/// auto-selects TypeSafe Jev (`jev/jev-latest`) if `TYPESAFE_API_KEY` is configured or Google
-/// Gemini Decisions API (`decisions/gemini-decision-2`) if `GEMINI_API_KEY`/`GOOGLE_API_KEY` is
-/// configured. Returns `None` cleanly when no System One credentials are present.
+/// Honors an explicit `configured` model spec (`openai-decisions/...`, `jev/...`, or
+/// `decisions/...`); when `None`, auto-selects TypeSafe Jev (`jev/jev-latest`) if
+/// `TYPESAFE_API_KEY` is configured, Google Gemini Decisions API (`decisions/gemini-decision-2`)
+/// if `GEMINI_API_KEY`/`GOOGLE_API_KEY` is configured, or OpenAI Decisions API
+/// (`openai-decisions/gpt-6-luna`) if `OPENAI_API_KEY` is configured. Returns `None` cleanly
+/// when no System One credentials are present.
 pub fn resolve_auto_inbox_pre_triage_backend(configured: Option<&str>) -> Option<DecisionsBackend> {
     if let Some(spec) = configured.map(str::trim).filter(|s| !s.is_empty()) {
         return parse_decisions_backend(spec);
@@ -912,6 +1068,11 @@ pub fn resolve_auto_inbox_pre_triage_backend(configured: Option<&str>) -> Option
             model: "gemini-decision-2".to_string(),
         });
     }
+    if read_secret("OPENAI_API_KEY").is_some() {
+        return Some(DecisionsBackend::OpenAiDecisions {
+            model: DEFAULT_OPENAI_DECISIONS_MODEL.to_string(),
+        });
+    }
     None
 }
 
@@ -920,59 +1081,67 @@ pub fn build_inbox_pre_triage_request_body(
     backend: &DecisionsBackend,
     input: &InboxPreTriageInput,
 ) -> Value {
-    let mut questions = Map::new();
+    let attention_options: Vec<(String, String)> = [
+        ("informational", "Routine completed engineering work, tests, or low-risk hygiene update with no unresolved defects or product choices."),
+        ("review_recommended", "Completed work with caveats/warnings, non-critical failure worth glancing at, or paused resource queue."),
+        ("decision_required", "Needs the human operator's product direction, taste/flavor choice, external authorization, credential/host intervention, or active blocker resolution."),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
 
-    questions.insert(
-        "attention_level".to_string(),
-        json!({
-            "type": "choice",
-            "instructions": "Classify how much human operator attention `entry` genuinely requires right now, considering `project_state`.",
-            "criteria": {
-                "informational": "Routine completed engineering work, tests, or low-risk hygiene update with no unresolved defects or product choices.",
-                "review_recommended": "Completed work with caveats/warnings, non-critical failure worth glancing at, or paused resource queue.",
-                "decision_required": "Needs the human operator's product direction, taste/flavor choice, external authorization, credential/host intervention, or active blocker resolution."
-            }
-        }),
-    );
+    let severity_options: Vec<(String, String)> = [
+        ("critical", "Live urgent blocker, active unanswered product decision blocking work, or critical host outage (e.g. disk full)."),
+        ("high", "Important active failure, conflict, or external blocker that needs operator input soon."),
+        ("normal", "Standard non-urgent review, paused queue, or informational update."),
+        ("low", "Minor routine completion or historical/low-impact noise."),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
 
-    questions.insert(
-        "recommended_severity".to_string(),
-        json!({
-            "type": "choice",
-            "instructions": "Select the appropriate operator-facing severity for `entry` based on real current urgency.",
-            "criteria": {
-                "critical": "Live urgent blocker, active unanswered product decision blocking work, or critical host outage (e.g. disk full).",
-                "high": "Important active failure, conflict, or external blocker that needs operator input soon.",
-                "normal": "Standard non-urgent review, paused queue, or informational update.",
-                "low": "Minor routine completion or historical/low-impact noise."
-            }
-        }),
-    );
-
-    questions.insert(
-        "likely_stale".to_string(),
-        json!({
-            "type": "noul",
-            "instructions": "Does `project_state` indicate that `entry` (e.g. an older failure, crash, or question) is likely already obsolete, superseded by newer completed work, or settled by recent operator answers?",
-            "criteria": noul_criteria(
-                backend,
-                "Entry is likely outdated, already superseded by newer completed work items, or settled by a recent operator answer.",
-                "Entry still represents a current live issue, active decision, or unaddressed completion."
-            )
-        }),
-    );
-
-    questions.insert(
-        "routine_completed_work".to_string(),
-        json!({
-            "type": "noul",
-            "instructions": "Is `entry` a routine completed engineering task with verified results and no unresolved product/direction choice for the operator?",
-            "criteria": noul_criteria(
-                backend,
-                "Routine completed work item with no open product decision or live defect.",
-                "Not a routine completed work item, OR contains unresolved caveats/decisions requiring operator judgment."
-            )
-        }),
+    let questions = assemble_questions(
+        backend,
+        vec![
+            (
+                "attention_level",
+                format_choice_question(
+                    backend,
+                    "attention_level",
+                    "Classify how much human operator attention `entry` genuinely requires right now, considering `project_state`.",
+                    &attention_options,
+                ),
+            ),
+            (
+                "recommended_severity",
+                format_choice_question(
+                    backend,
+                    "recommended_severity",
+                    "Select the appropriate operator-facing severity for `entry` based on real current urgency.",
+                    &severity_options,
+                ),
+            ),
+            (
+                "likely_stale",
+                format_boolean_question(
+                    backend,
+                    "likely_stale",
+                    "Does `project_state` indicate that `entry` (e.g. an older failure, crash, or question) is likely already obsolete, superseded by newer completed work, or settled by recent operator answers?",
+                    "Entry is likely outdated, already superseded by newer completed work items, or settled by a recent operator answer.",
+                    "Entry still represents a current live issue, active decision, or unaddressed completion.",
+                ),
+            ),
+            (
+                "routine_completed_work",
+                format_boolean_question(
+                    backend,
+                    "routine_completed_work",
+                    "Is `entry` a routine completed engineering task with verified results and no unresolved product/direction choice for the operator?",
+                    "Routine completed work item with no open product decision or live defect.",
+                    "Not a routine completed work item, OR contains unresolved caveats/decisions requiring operator judgment.",
+                ),
+            ),
+        ],
     );
 
     let state_val = json!({
@@ -993,19 +1162,20 @@ pub fn build_inbox_pre_triage_request_body(
     });
 
     match backend {
-        DecisionsBackend::GeminiDecisions { model } => {
+        DecisionsBackend::OpenAiDecisions { model }
+        | DecisionsBackend::GeminiDecisions { model } => {
             let input_str = serde_json::to_string(&state_val).unwrap_or_else(|_| "{}".to_string());
             json!({
                 "model": model,
                 "input": input_str,
-                "questions": Value::Object(questions),
+                "questions": questions,
             })
         }
         DecisionsBackend::TypeSafeJev { model } => {
             json!({
                 "model": model,
                 "state": state_val,
-                "questions": Value::Object(questions),
+                "questions": questions,
             })
         }
     }
@@ -1025,7 +1195,7 @@ pub fn interpret_inbox_pre_triage_response(
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    let Some(answers) = parsed.get("answers").and_then(Value::as_object) else {
+    let Some(answers) = extract_answers_by_name(parsed) else {
         return InboxPreTriageOutcome::Failed("System One inbox response missing `answers`".into());
     };
 
@@ -1074,6 +1244,7 @@ pub fn interpret_inbox_pre_triage_response(
             format!(
                 "{}/{}",
                 match backend {
+                    DecisionsBackend::OpenAiDecisions { .. } => "openai-decisions",
                     DecisionsBackend::GeminiDecisions { .. } => "decisions",
                     DecisionsBackend::TypeSafeJev { .. } => "jev",
                 },
@@ -1111,6 +1282,16 @@ pub async fn triage_inbox_entry_with_decisions(
     }
 
     let (url, api_key) = match backend {
+        DecisionsBackend::OpenAiDecisions { .. } => {
+            let Some(api_key) = read_secret("OPENAI_API_KEY") else {
+                return InboxPreTriageOutcome::NotConfigured(
+                    "OPENAI_API_KEY not set in ~/.config/anvil-agents/secrets.env or env".into(),
+                );
+            };
+            let url = read_secret("OPENAI_DECISIONS_URL")
+                .unwrap_or_else(|| DEFAULT_OPENAI_DECISIONS_URL.to_string());
+            (url, api_key)
+        }
         DecisionsBackend::GeminiDecisions { .. } => {
             let Some(api_key) =
                 read_secret("GEMINI_API_KEY").or_else(|| read_secret("GOOGLE_API_KEY"))
@@ -1160,7 +1341,9 @@ async fn triage_inbox_entry_with_decisions_at_endpoint(
             .post(url)
             .header("x-goog-api-key", api_key)
             .json(&body),
-        DecisionsBackend::TypeSafeJev { .. } => client.post(url).bearer_auth(api_key).json(&body),
+        DecisionsBackend::OpenAiDecisions { .. } | DecisionsBackend::TypeSafeJev { .. } => {
+            client.post(url).bearer_auth(api_key).json(&body)
+        }
     };
 
     let (status, bytes) = match req.send().await {
@@ -1359,6 +1542,30 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_decisions_backend("openai-decisions"),
+            Some(DecisionsBackend::OpenAiDecisions {
+                model: "gpt-6-luna".into()
+            })
+        );
+        assert_eq!(
+            parse_decisions_backend("openai-decisions/"),
+            Some(DecisionsBackend::OpenAiDecisions {
+                model: "gpt-6-luna".into()
+            })
+        );
+        assert_eq!(
+            parse_decisions_backend("openai-decisions/gpt-6-luna"),
+            Some(DecisionsBackend::OpenAiDecisions {
+                model: "gpt-6-luna".into()
+            })
+        );
+        assert_eq!(
+            parse_decisions_backend("decisions/gpt-6-luna"),
+            Some(DecisionsBackend::OpenAiDecisions {
+                model: "gpt-6-luna".into()
+            })
+        );
+        assert_eq!(
             parse_decisions_backend("pi/google-ai-ultra/gemini-4-neon"),
             None
         );
@@ -1407,6 +1614,29 @@ mod tests {
                 .get("true_description")
                 .is_none()
         );
+
+        // 3. OpenAI Decisions API: `input` string, array `questions` with `choices` + `predicate`.
+        let openai = DecisionsBackend::OpenAiDecisions {
+            model: "gpt-6-luna".into(),
+        };
+        let (oai_empty, _) = build_decisions_request_body(&openai, &burst, &[], &empty_ctx);
+        assert_eq!(oai_empty["model"], "gpt-6-luna");
+        assert!(oai_empty["input"].is_string());
+        let oai_empty_qs = oai_empty["questions"].as_array().unwrap();
+        assert!(!oai_empty_qs.iter().any(|q| q["name"] == "project_id"));
+        assert!(
+            oai_empty_qs
+                .iter()
+                .any(|q| q["name"] == "multi_intent" && q["type"] == "predicate")
+        );
+        let (oai_pop, _) = build_decisions_request_body(&openai, &burst, &[], &populated_ctx);
+        let oai_pop_qs = oai_pop["questions"].as_array().unwrap();
+        let proj_q = oai_pop_qs
+            .iter()
+            .find(|q| q["name"] == "project_id")
+            .unwrap();
+        assert_eq!(proj_q["type"], "choice");
+        assert!(proj_q["choices"].as_array().unwrap().len() >= 2);
     }
 
     #[test]
@@ -1588,7 +1818,82 @@ mod tests {
             other => panic!("expected Jev Routed, got {other:?}"),
         }
 
-        // 3. Gemini safety block HTTP 400 error parsing
+        // 3. OpenAI Decisions API mock HTTP wire test (exact live array `answers` format)
+        let oai_resp = json!({
+            "model": "gpt-6-luna",
+            "answers": [
+                {
+                    "type": "choice",
+                    "name": "lane",
+                    "choice": "project",
+                    "probabilities": [{ "value": "project", "probability": 0.91 }],
+                    "confidence": 0.89
+                },
+                {
+                    "type": "choice",
+                    "name": "project_id",
+                    "choice": "world-economy",
+                    "probabilities": [{ "value": "world-economy", "probability": 1.0 }],
+                    "confidence": 1.0
+                },
+                {
+                    "type": "choice",
+                    "name": "intent",
+                    "choice": "status_check",
+                    "probabilities": [{ "value": "status_check", "probability": 0.86 }],
+                    "confidence": 0.84
+                },
+                { "type": "predicate", "name": "multi_intent", "probability": 0.0 },
+                { "type": "predicate", "name": "needs_deep_parsing", "probability": 0.0 }
+            ],
+            "usage": {
+                "input_tokens": 893,
+                "output_tokens": 0,
+                "total_tokens": 893
+            }
+        })
+        .to_string();
+        let (url, handle) = spawn_mock_http_server("200 OK", oai_resp).await;
+        let oai = DecisionsBackend::OpenAiDecisions {
+            model: "gpt-6-luna".into(),
+        };
+        let burst = sample_burst("How is world-economy doing right now?");
+        let out = try_route_burst_with_decisions_at_endpoint(
+            &oai,
+            &burst,
+            &[],
+            &ctx,
+            &url,
+            "fake-openai-key",
+            false,
+        )
+        .await;
+        let raw_req = handle.await.unwrap();
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer fake-openai-key")
+        );
+        assert!(raw_req.contains("\"model\":\"gpt-6-luna\""));
+        assert!(raw_req.contains("\"type\":\"predicate\""));
+        assert!(raw_req.contains("\"choices\":["));
+        match out {
+            DecisionsRouteOutcome::Routed { cut_burst, .. } => {
+                assert_eq!(cut_burst.model, "openai-decisions/gpt-6-luna");
+                assert_eq!(cut_burst.input_tokens, 893);
+                assert_eq!(cut_burst.output_tokens, 0);
+                assert_eq!(
+                    cut_burst.clauses[0].subject,
+                    ClauseSubject::Project {
+                        label: "world-economy".into()
+                    }
+                );
+                assert_eq!(cut_burst.clauses[0].intent, ClauseIntent::StatusCheck);
+            }
+            other => panic!("expected OpenAI Decisions Routed, got {other:?}"),
+        }
+
+        // 4. Gemini safety block HTTP 400 error parsing
         let safety_err = json!({
             "error": {
                 "code": "safety",
@@ -1760,6 +2065,86 @@ mod tests {
                 assert_eq!(j.input_tokens, 185);
             }
             other => panic!("expected Judged outcome, got {other:?}"),
+        }
+
+        // 3. OpenAI Decisions API inbox pre-triage wire test (exact array format)
+        let oai = DecisionsBackend::OpenAiDecisions {
+            model: "gpt-6-luna".into(),
+        };
+        let oai_body = build_inbox_pre_triage_request_body(&oai, &input);
+        assert!(oai_body.get("input").and_then(Value::as_str).is_some());
+        let oai_qs = oai_body["questions"].as_array().unwrap();
+        assert_eq!(oai_qs.len(), 4);
+        assert!(
+            oai_qs
+                .iter()
+                .any(|q| q["name"] == "attention_level" && q["choices"].is_array())
+        );
+        assert!(
+            oai_qs
+                .iter()
+                .any(|q| q["name"] == "likely_stale" && q["type"] == "predicate")
+        );
+
+        let oai_mock_resp = json!({
+            "model": "gpt-6-luna",
+            "answers": [
+                {
+                    "type": "choice",
+                    "name": "attention_level",
+                    "choice": "informational",
+                    "probabilities": [
+                        { "value": "informational", "probability": 0.92 },
+                        { "value": "review_recommended", "probability": 0.06 },
+                        { "value": "decision_required", "probability": 0.02 }
+                    ],
+                    "confidence": 0.89
+                },
+                {
+                    "type": "choice",
+                    "name": "recommended_severity",
+                    "choice": "low",
+                    "probabilities": [
+                        { "value": "low", "probability": 0.90 },
+                        { "value": "normal", "probability": 0.10 }
+                    ],
+                    "confidence": 0.85
+                },
+                { "type": "predicate", "name": "likely_stale", "probability": 0.93 },
+                { "type": "predicate", "name": "routine_completed_work", "probability": 0.05 }
+            ],
+            "usage": {
+                "input_tokens": 360,
+                "output_tokens": 0,
+                "total_tokens": 360
+            }
+        });
+        let (oai_url, oai_server) =
+            spawn_mock_http_server("200 OK", oai_mock_resp.to_string()).await;
+        let oai_outcome = triage_inbox_entry_with_decisions_at_endpoint(
+            &oai,
+            &input,
+            &oai_url,
+            "oai-test-key",
+            false,
+        )
+        .await;
+        let raw_oai_req = oai_server.await.unwrap();
+        assert!(
+            raw_oai_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer oai-test-key")
+        );
+        match oai_outcome {
+            InboxPreTriageOutcome::Judged(j) => {
+                assert_eq!(j.model, "openai-decisions/gpt-6-luna");
+                assert_eq!(j.attention_level, InboxAttentionLevel::Informational);
+                assert_eq!(j.recommended_severity, InboxSeverity::Low);
+                assert!(j.likely_stale_prob > 0.9);
+                assert!(j.routine_completed_prob < 0.2);
+                assert_eq!(j.input_tokens, 360);
+            }
+            other => panic!("expected OpenAI Decisions Judged outcome, got {other:?}"),
         }
     }
 }

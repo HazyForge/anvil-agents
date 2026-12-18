@@ -260,7 +260,11 @@ pub fn quota_pool_for_model_spec(raw_spec: &str) -> Option<&'static str> {
     if lower.starts_with("codex/") || lower.starts_with("master/") {
         return Some("openai-codex");
     }
-    if lower.starts_with("openai/") {
+    if lower.starts_with("openai/")
+        || lower.starts_with("openai-decisions/")
+        || lower == "openai-decisions"
+        || lower.starts_with("decisions/gpt-")
+    {
         return Some("openai-api");
     }
     if lower.starts_with("anthropic/") {
@@ -336,6 +340,7 @@ pub fn quota_pool_for_harness_and_model(harness: &str, model: Option<&str>) -> O
         && (matches!(
             m_lower.split('/').next().unwrap_or(""),
             "decisions"
+                | "openai-decisions"
                 | "jev"
                 | "typesafe"
                 | "local"
@@ -387,9 +392,16 @@ pub fn quota_pool_for_harness_and_model(harness: &str, model: Option<&str>) -> O
                 Some("openai-codex")
             }
         }
-        "openai" => Some("openai-api"),
+        "openai" | "openai-decisions" => Some("openai-api"),
         "anthropic" => Some("anthropic-api"),
-        "gemini" | "decisions" => Some("google-gemini-api"),
+        "decisions" => {
+            if m_lower.starts_with("gpt-") {
+                Some("openai-api")
+            } else {
+                Some("google-gemini-api")
+            }
+        }
+        "gemini" => Some("google-gemini-api"),
         "jev" | "typesafe" => Some("typesafe-jev"),
         "local" | "ollama" => Some("local-llm"),
         _ => {
@@ -452,6 +464,8 @@ mod tests {
         assert_eq!(quota_pool_for_model_spec("anthropic/claude-sonnet-5-5"), Some("anthropic-api"));
         assert_eq!(quota_pool_for_model_spec("claude-cli/sonnet"), Some("anthropic-claude"));
         assert_eq!(quota_pool_for_model_spec("decisions/gemini-decision-2"), Some("google-gemini-api"));
+        assert_eq!(quota_pool_for_model_spec("openai-decisions/gpt-6-luna"), Some("openai-api"));
+        assert_eq!(quota_pool_for_model_spec("decisions/gpt-6-luna"), Some("openai-api"));
         assert_eq!(quota_pool_for_model_spec("jev/jev-latest"), Some("typesafe-jev"));
         assert_eq!(quota_pool_for_model_spec("local/qwen2.5:7b"), Some("local-llm"));
     }
@@ -481,6 +495,8 @@ mod tests {
 
         // SystemOne, FastRouter, and Hydrogen/Flash fast models ARE lightweight.
         assert!(is_lightweight_model_spec("decisions/gemini-decision-2"));
+        assert!(is_lightweight_model_spec("openai-decisions/gpt-6-luna"));
+        assert!(is_lightweight_model_spec("decisions/gpt-6-luna"));
         assert!(is_lightweight_model_spec("jev/jev-latest"));
         assert!(is_lightweight_model_spec("local/qwen2.5:3b"));
         assert!(is_lightweight_model_spec("agy/gemini-4-hydrogen-medium"));

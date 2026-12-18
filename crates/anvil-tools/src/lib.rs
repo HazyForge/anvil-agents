@@ -1241,7 +1241,7 @@ pub enum QuotaStrategistTool {
         row = 3,
         col = 0,
         mutates_stack = true,
-        desc = "Update ANY control-plane LLM building's model across any configured provider (pi/, agy/, codex/, openai/, claude-cli/, gemini/, anthropic/, decisions/, jev/, local/). Runtime enforces slot intelligence floors — lateral frontier swaps succeed autonomously; downgrading a high-intelligence slot requires operator approval."
+        desc = "Update ANY control-plane LLM building's model across any configured provider (pi/, agy/, codex/, openai/, claude-cli/, gemini/, anthropic/, openai-decisions/, decisions/, jev/, local/). Runtime enforces slot intelligence floors — lateral frontier swaps succeed autonomously; downgrading a high-intelligence slot requires operator approval."
     )]
     UpdateBuildingModel,
     #[tool(

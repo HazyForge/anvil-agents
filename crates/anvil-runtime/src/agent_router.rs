@@ -808,6 +808,32 @@ async fn try_decisions_agent_pick(
     );
 
     let (url, gemini_key, bearer_key, body) = match backend {
+        DecisionsBackend::OpenAiDecisions { model } => {
+            let key = anvil_cli_runtime::read_secret_or_env("OPENAI_API_KEY")?;
+            let url = anvil_cli_runtime::read_secret_or_env("OPENAI_DECISIONS_URL")
+                .unwrap_or_else(|| "https://api.openai.com/v1/decisions".to_string());
+            let choice_items: Vec<serde_json::Value> = candidates
+                .iter()
+                .take(16)
+                .map(|e| {
+                    json!({
+                        "value": e.entity_id,
+                        "description": format!("{} — {}", e.display_name, e.description),
+                    })
+                })
+                .collect();
+            let body = json!({
+                "model": model,
+                "input": context,
+                "questions": [{
+                    "type": "choice",
+                    "name": "target_entity",
+                    "instructions": "Which single Anvil agent entity is best suited to handle this inter-agent request?",
+                    "choices": choice_items
+                }]
+            });
+            (url, None::<String>, Some(key), body)
+        }
         DecisionsBackend::GeminiDecisions { model } => {
             let key = anvil_cli_runtime::read_secret_or_env("GEMINI_API_KEY")
                 .or_else(|| anvil_cli_runtime::read_secret_or_env("GOOGLE_API_KEY"))?;

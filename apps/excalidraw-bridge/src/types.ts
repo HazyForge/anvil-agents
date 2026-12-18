@@ -2769,6 +2769,7 @@ export interface InboxStewardConfigDto {
   max_entries_per_pass: number;
   allow_auto_approve_reviews: boolean;
   topic_reask_cooldown_hours: number;
+  pre_triage_model?: string | null;
 }
 
 export interface InboxStewardStatusDto {

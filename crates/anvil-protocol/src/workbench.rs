@@ -845,9 +845,10 @@ pub struct InboxStewardConfigDto {
     /// Hours during which an identical answered/dismissed `(project_id, topic_key, fingerprint)` is suppressed from re-asking.
     #[serde(default = "default_topic_reask_cooldown_hours")]
     pub topic_reask_cooldown_hours: u64,
-    /// Optional System One / Decisions API pre-triage model (`jev/jev-latest` or
-    /// `decisions/gemini-decision-2`). When `None`, auto-uses Jev or Gemini Decisions API if
-    /// credentials are configured, otherwise proceeds directly to the generative Steward pass.
+    /// Optional System One / Decisions API pre-triage model (`openai-decisions/gpt-6-luna`,
+    /// `jev/jev-latest`, or `decisions/gemini-decision-2`). When `None`, auto-uses Jev, Gemini
+    /// Decisions API, or OpenAI Decisions API if credentials are configured, otherwise proceeds
+    /// directly to the generative Steward pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_triage_model: Option<String>,
 }

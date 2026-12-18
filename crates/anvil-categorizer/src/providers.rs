@@ -313,6 +313,17 @@ pub fn detect_available_building_providers() -> Vec<AvailableProviderInfo> {
             example_models: vec!["claude-cli/opus".into(), "claude-cli/sonnet".into()],
         },
         AvailableProviderInfo {
+            provider_prefix: "openai-decisions/".to_string(),
+            quota_pool: "openai-api".to_string(),
+            configured: has_openai_key,
+            source: if has_openai_key {
+                "OPENAI_API_KEY (/v1/decisions)".into()
+            } else {
+                "Set OPENAI_API_KEY in ~/.config/anvil-agents/secrets.env".into()
+            },
+            example_models: vec!["openai-decisions/gpt-6-luna".into()],
+        },
+        AvailableProviderInfo {
             provider_prefix: "decisions/".to_string(),
             quota_pool: "google-gemini-api".to_string(),
             configured: has_gemini_key,

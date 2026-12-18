@@ -1471,13 +1471,16 @@ pub async fn run_inbox_steward_pass(
     let span_id = format!("steward-{}", &Uuid::new_v4().simple().to_string()[..10]);
     let started_at = Utc::now();
 
-    // Layer 2: Optional System One (TypeSafe Jev / Gemini Decisions API) fast pre-triage
-    // producing calibrated `attention_level`, `recommended_severity`, and `likely_stale_prob`
-    // hints for the Steward LLM (skipped cleanly with 0 errors when no credentials exist).
-    let (pre_triage_hints, pre_triage_tokens) = if use_system_one_pre_triage {
-        run_system_one_inbox_pre_triage(runtime, &cfg, &raw_entries, &recent_resolved, now).await
+    // Layer 2: Optional System One (OpenAI Decisions / TypeSafe Jev / Gemini Decisions API)
+    // fast pre-triage producing calibrated `attention_level`, `recommended_severity`, and
+    // `likely_stale_prob` hints for the Steward LLM (skipped cleanly with 0 errors when no
+    // credentials exist).
+    let (pre_triage_hints, pre_triage_tokens, pre_triage_model_used) = if use_system_one_pre_triage
+    {
+        run_system_one_inbox_pre_triage(runtime, &cfg, &raw_entries, &recent_resolved, now, force)
+            .await
     } else {
-        (HashMap::new(), 0)
+        (HashMap::new(), 0, None)
     };
 
     let res = run_steward_harness(
@@ -1543,9 +1546,17 @@ pub async fn run_inbox_steward_pass(
                 source_message_ids: Vec::new(),
                 status: "completed".to_string(),
                 input_text: format!(
-                    "Trigger: {trigger_reason} ({} raw open entries, {} recent answers)",
+                    "Trigger: {trigger_reason} ({} raw open entries, {} recent answers{})",
                     raw_entries.len(),
-                    recent_resolved.len()
+                    recent_resolved.len(),
+                    match pre_triage_model_used.as_deref() {
+                        Some(m) if !pre_triage_hints.is_empty() => format!(
+                            ", System One pre-triaged {} via {m} ({pre_triage_tokens} in)",
+                            pre_triage_hints.len()
+                        ),
+                        Some(m) => format!(", System One pre-triage ({m}): 0 entries scored"),
+                        None => String::new(),
+                    }
                 ),
                 output_text: pass_out.summary.clone(),
                 actual_prompt: prompt_preview,
@@ -1633,19 +1644,22 @@ pub async fn run_inbox_steward_pass(
     }
 }
 
-/// Layer 2 System One pre-triage: fast zero-output-token scoring via TypeSafe Jev or Google
-/// Gemini Decisions API across uncurated open inbox entries to guide the generative Steward.
+/// Layer 2 System One pre-triage: fast zero-output-token scoring via OpenAI Decisions API,
+/// TypeSafe Jev, or Google Gemini Decisions API across open inbox entries to guide the generative
+/// Steward.
 async fn run_system_one_inbox_pre_triage(
     runtime: &AnvilRuntime,
     cfg: &InboxStewardConfigDto,
     raw_entries: &[InboxEntryDto],
     recent_resolved: &[QuestionPromptDto],
     now: DateTime<Utc>,
-) -> (HashMap<String, InboxPreTriageJudgment>, u64) {
+    force: bool,
+) -> (HashMap<String, InboxPreTriageJudgment>, u64, Option<String>) {
     let Some(backend) = resolve_auto_inbox_pre_triage_backend(cfg.pre_triage_model.as_deref())
     else {
-        return (HashMap::new(), 0);
+        return (HashMap::new(), 0, None);
     };
+    let backend_name = backend.display_name();
 
     let all_curations = runtime
         .store()
@@ -1657,13 +1671,16 @@ async fn run_system_one_inbox_pre_triage(
         .map(|c| c.entry_id.as_str())
         .collect();
 
-    let candidates: Vec<&InboxEntryDto> = raw_entries
+    let mut candidates: Vec<&InboxEntryDto> = raw_entries
         .iter()
         .filter(|e| !curated_ids.contains(e.id.as_str()))
         .take(16)
         .collect();
+    if candidates.is_empty() && force {
+        candidates = raw_entries.iter().take(16).collect();
+    }
     if candidates.is_empty() {
-        return (HashMap::new(), 0);
+        return (HashMap::new(), 0, Some(backend_name));
     }
 
     // Gather compact per-project active/recent completed titles once for all candidates.
@@ -1749,7 +1766,7 @@ async fn run_system_one_inbox_pre_triage(
             break;
         }
     }
-    (out, total_tokens)
+    (out, total_tokens, Some(backend_name))
 }
 
 #[allow(clippy::too_many_arguments)]

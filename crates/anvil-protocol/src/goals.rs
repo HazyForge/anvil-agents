@@ -1642,7 +1642,7 @@ impl ModelIntelligenceTier {
 
 /// Infer the canonical [`ModelIntelligenceTier`] of any model identifier (supporting provider
 /// prefixes `pi/`, `agy/`, `codex/`, `openai/`, `claude-cli/`, `anthropic/`, `gemini/`,
-/// `decisions/`, `jev/`, `local/`, `ollama/` and reasoning suffixes `:xhigh`, `-xhigh`, etc.).
+/// `decisions/`, `openai-decisions/`, `jev/`, `local/`, `ollama/` and reasoning suffixes `:xhigh`, `-xhigh`, etc.).
 pub fn infer_model_intelligence_tier(model_spec: &str) -> ModelIntelligenceTier {
     let m = model_spec.trim().to_ascii_lowercase();
     if m.is_empty() {
@@ -1660,6 +1660,8 @@ pub fn infer_model_intelligence_tier(model_spec: &str) -> ModelIntelligenceTier 
         };
     }
     if m.starts_with("decisions/")
+        || m.starts_with("openai-decisions/")
+        || m == "openai-decisions"
         || m.starts_with("jev/")
         || m.contains("gemini-decision")
         || m.contains("jev-")
@@ -1983,7 +1985,7 @@ impl ModelExpertiseKbDto {
 pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
     ModelExpertiseKbDto {
         operator_philosophy: "Prove before promoting: Quota Strategist has full authority to update models across buildings, builders, and Agent Hall profiles ONLY after gathering real empirical proof (direct single-provider probe, shadow comparison against the incumbent, or verified production telemetry) showing the candidate model works reliably for that exact role. Prefer the best frontier models at extra high (xhigh) for coding builders, complex Project Managers, and deep architectural reasoning. NEVER blindly put weak/dumb models into builders or critical reasoning slots. Always ask the operator via Chat/Inbox before lowering intelligence below any slot's floor, attaching your empirical proof numbers.".to_string(),
-        playbook_markdown: "## Live Model Operations Playbook\n- **Coding Builders (`project_builder:*`):** Frontier floor (`frontier_high` / `frontier_xhigh`). Safe lateral swaps: `pi` + `google-ai-ultra/gemini-4-neon` (unmetered monthly external pool, ~92% cached), `agy` + `gemini-4-neon-xhigh` (Gemini weekly pool), `agy` + `claude-opus-5-5-high` (Antigravity 3P weekly pool), `codex` + `gpt-6.3-astra:xhigh` (Codex 7-day pool). Reserve `master` multi-agent driver strictly for explicit flagship passes so it does not silently drain Codex.\n- **Project Managers & System Ops (`project_manager`, `system_ops`):** Keep at `frontier_high`+ (e.g. `pi/google-ai-ultra/gemini-4-neon`, `agy/claude-opus-5-5-high`, `agy/claude-sonnet-5-5-high`, or cached `codex/gpt-6.3-astra`). Never downgrade to `gpt-6-luna` or `flash-lite` without operator sign-off.\n- **Control-Plane Strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`):** `balanced`+ tier works reliably (`pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-hydrogen`, `agy/claude-sonnet-5-5-high`). Moving these off Codex eliminates tens of millions of uncached weekly Codex tokens.\n- **Router & Curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`):** Ideal candidates for System One zero-output-token primitives (`decisions/gemini-decision-2` / `decisions/gemini-decision-1` with `GEMINI_API_KEY`, `jev/jev-latest` with `TYPESAFE_API_KEY`) on `categorizer`, or fast low-overhead `pi/google-ai-ultra/gemini-4-hydrogen` / `agy/claude-sonnet-5-5-low`.".to_string(),
+        playbook_markdown: "## Live Model Operations Playbook\n- **Coding Builders (`project_builder:*`):** Frontier floor (`frontier_high` / `frontier_xhigh`). Safe lateral swaps: `pi` + `google-ai-ultra/gemini-4-neon` (unmetered monthly external pool, ~92% cached), `agy` + `gemini-4-neon-xhigh` (Gemini weekly pool), `agy` + `claude-opus-5-5-high` (Antigravity 3P weekly pool), `codex` + `gpt-6.3-astra:xhigh` (Codex 7-day pool). Reserve `master` multi-agent driver strictly for explicit flagship passes so it does not silently drain Codex.\n- **Project Managers & System Ops (`project_manager`, `system_ops`):** Keep at `frontier_high`+ (e.g. `pi/google-ai-ultra/gemini-4-neon`, `agy/claude-opus-5-5-high`, `agy/claude-sonnet-5-5-high`, or cached `codex/gpt-6.3-astra`). Never downgrade to `gpt-6-luna` or `flash-lite` without operator sign-off.\n- **Control-Plane Strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`):** `balanced`+ tier works reliably (`pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-hydrogen`, `agy/claude-sonnet-5-5-high`). Moving these off Codex eliminates tens of millions of uncached weekly Codex tokens.\n- **Router & Curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`):** Ideal candidates for System One zero-output-token primitives (`openai-decisions/gpt-6-luna` with `OPENAI_API_KEY`, `decisions/gemini-decision-2` / `decisions/gemini-decision-1` with `GEMINI_API_KEY`, `jev/jev-latest` with `TYPESAFE_API_KEY`) on `categorizer` and Inbox Steward pre-triage, or fast low-overhead `pi/google-ai-ultra/gemini-4-hydrogen` / `agy/claude-sonnet-5-5-low`.".to_string(),
         models: vec![
             ModelExpertiseEntryDto {
                 model_id: "codex/gpt-6.3-astra:xhigh".to_string(),
@@ -2073,6 +2075,19 @@ pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
                 quota_characteristics: "Separate Antigravity 3P Claude & GPT weekly pool — fast (~1.5s) and high intelligence.".to_string(),
                 caching_notes: "Reports cache_read_tokens (~50%+ cached).".to_string(),
                 operational_tips: "Great high-intelligence control-plane option using the abundant Antigravity 3P pool.".to_string(),
+                verified_runs: 0,
+                updated_at: now,
+            },
+            ModelExpertiseEntryDto {
+                model_id: "openai-decisions/gpt-6-luna".to_string(),
+                provider_pool: "openai-api".to_string(),
+                harness: "openai-decisions".to_string(),
+                intelligence_tier: ModelIntelligenceTier::SystemOne,
+                best_for: vec!["categorizer".into(), "intent_routing".into(), "triage_gating".into(), "inbox_pre_triage".into()],
+                avoid_for: vec!["coding_builder".into(), "project_manager".into(), "prose_generation".into()],
+                quota_characteristics: "OpenAI Decisions API (POST /v1/decisions, OPENAI_API_KEY): evaluates parallel choice/predicate judgments in 1 pass with ZERO output tokens and calibrated probabilities.".to_string(),
+                caching_notes: "Single forward pass over shared input; ideal for Categorizer routing and Inbox Steward pre-triage when OPENAI_API_KEY is configured.".to_string(),
+                operational_tips: "Preferred OpenAI System One backend for Categorizer and Inbox Steward pre-triage when OPENAI_API_KEY is available.".to_string(),
                 verified_runs: 0,
                 updated_at: now,
             },
@@ -2200,7 +2215,7 @@ pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
                 min_intelligence_tier: ModelIntelligenceTier::SystemOne,
                 autonomous_lateral_swap_allowed: true,
                 downgrade_requires_operator_approval: false,
-                notes: "Supports Gemini Decisions API (decisions/gemini-decision-2, decisions/gemini-decision-1), TypeSafe Jev (jev/jev-latest) with automatic fallback escalation, or fast/balanced LLMs.".to_string(),
+                notes: "Supports OpenAI Decisions API (openai-decisions/gpt-6-luna), Gemini Decisions API (decisions/gemini-decision-2, decisions/gemini-decision-1), TypeSafe Jev (jev/jev-latest) with automatic fallback escalation, or fast/balanced LLMs.".to_string(),
             },
             SlotIntelligencePolicyDto {
                 slot_key: "outbound_composer".to_string(),
@@ -2685,6 +2700,14 @@ mod tests {
         );
         assert_eq!(
             infer_model_intelligence_tier("decisions/gemini-decision-1"),
+            ModelIntelligenceTier::SystemOne
+        );
+        assert_eq!(
+            infer_model_intelligence_tier("openai-decisions/gpt-6-luna"),
+            ModelIntelligenceTier::SystemOne
+        );
+        assert_eq!(
+            infer_model_intelligence_tier("decisions/gpt-6-luna"),
             ModelIntelligenceTier::SystemOne
         );
         assert_eq!(
