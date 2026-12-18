@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19-alpine
     container_name: anvil-postgres
     restart: unless-stopped
     network_mode: bridge
@@ -26,7 +26,7 @@ services:
       - -c
       - synchronous_commit=on
     volumes:
-      - anvil_postgres_data:/var/lib/postgresql/data
+      - anvil_postgres_pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${ANVIL_PG_USER:-anvil} -d ${ANVIL_PG_DB:-anvil}"]
       interval: 5s
@@ -34,5 +34,5 @@ services:
       retries: 20
 
 volumes:
-  anvil_postgres_data:
-    name: anvil_postgres_data
+  anvil_postgres_pgdata:
+    name: anvil_postgres_pgdata

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Provision & start the dedicated Docker PostgreSQL 16 server for Anvil Agents prod (`ubuntu-wsl`),
+# Provision & start the dedicated Docker PostgreSQL 19 server for Anvil Agents prod (`ubuntu-wsl`),
 # persist credentials + `ANVIL_DATABASE_URL` into `~/.config/anvil-agents/secrets.env` (0600),
 # and optionally migrate all 41 existing SQLite tables and switch prod to PostgreSQL.
 #
@@ -119,7 +119,7 @@ upsert_secret "ANVIL_PG_PORT" "$PG_PORT"
 
 DB_URL="postgres://${PG_USER}:${PG_PASS}@127.0.0.1:${PG_PORT}/${PG_DB}"
 
-echo "[1/3] Starting Docker PostgreSQL 16 container (127.0.0.1:${PG_PORT}, db=${PG_DB})..."
+echo "[1/3] Starting Docker PostgreSQL 19 container (127.0.0.1:${PG_PORT}, db=${PG_DB})..."
 ANVIL_PG_USER="$PG_USER" \
 ANVIL_PG_PASSWORD="$PG_PASS" \
 ANVIL_PG_DB="$PG_DB" \
@@ -148,7 +148,7 @@ if [[ "$READY" -ne 1 ]]; then
   run_docker logs --tail 30 anvil-postgres >&2 || true
   exit 1
 fi
-echo "PostgreSQL 16 is ready on 127.0.0.1:${PG_PORT}."
+echo "PostgreSQL 19 is ready on 127.0.0.1:${PG_PORT}."
 
 if [[ "$DO_MIGRATE" -eq 1 ]]; then
   if [[ ! -x "$BIN_PATH" ]]; then
@@ -188,7 +188,7 @@ if [[ "$DO_MIGRATE" -eq 1 ]]; then
   fi
   echo "$HEALTH_JSON" | python3 -m json.tool
   echo ""
-  echo "Done! Prod Leader is now running on PostgreSQL 16."
+  echo "Done! Prod Leader is now running on PostgreSQL 19."
 else
   echo "[3/3] Postgres is up and ready. Next, run:"
   echo "  ./scripts/setup-postgres.sh --migrate"
