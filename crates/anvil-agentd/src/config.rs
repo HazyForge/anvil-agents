@@ -51,6 +51,7 @@ impl DaemonAuthMode {
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub data_dir: Option<PathBuf>,
+    pub database_url: Option<String>,
     pub socket_path: Option<PathBuf>,
     pub http_bind: Option<SocketAddr>,
     pub advertise_addr: Option<String>,
@@ -88,6 +89,10 @@ impl Default for DaemonConfig {
         let socket_path = default_socket_path(Some(&data_dir));
         Self {
             data_dir: Some(data_dir),
+            database_url: std::env::var("ANVIL_DATABASE_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             socket_path: Some(socket_path),
             http_bind: Some(SocketAddr::from(([127, 0, 0, 1], DEFAULT_HTTP_PORT))),
             advertise_addr: None,
@@ -190,6 +195,7 @@ impl DaemonConfig {
     pub fn to_runtime_config(&self, resolved_advertise: Option<String>) -> AnvilRuntimeConfig {
         AnvilRuntimeConfig {
             data_dir: self.data_dir.clone(),
+            database_url: self.database_url.clone(),
             node_id: self.node_id.clone(),
             node_label: self.node_label.clone(),
             advertise_addr: resolved_advertise,

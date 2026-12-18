@@ -6,17 +6,20 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["sqlite"]
+default = ["sqlite", "postgres"]
 sqlite = ["dep:rusqlite"]
+postgres = ["dep:tokio-postgres", "dep:deadpool-postgres"]
 
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+deadpool-postgres = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-postgres = { workspace = true, optional = true }
 uuid.workspace = true
 
 [dev-dependencies]

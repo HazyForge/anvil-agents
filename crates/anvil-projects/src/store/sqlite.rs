@@ -22,7 +22,7 @@ use crate::types::{
 /// Deserialize a persisted [`ScheduledTask`] JSON blob, transparently migrating any legacy
 /// `target.kind == "run_human_trier"` rows stored in existing SQLite DBs into the unified
 /// `target.kind == "run_agent"` representation (`profile_id = "human-trier"` by default).
-fn deserialize_scheduled_task_json(raw: &str) -> Result<ScheduledTask> {
+pub(crate) fn deserialize_scheduled_task_json(raw: &str) -> Result<ScheduledTask> {
     if let Ok(task) = serde_json::from_str::<ScheduledTask>(raw) {
         return Ok(task);
     }
@@ -62,35 +62,35 @@ fn deserialize_scheduled_task_json(raw: &str) -> Result<ScheduledTask> {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-struct WorkItemMetadata {
+pub(crate) struct WorkItemMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    original_request: Option<String>,
+    pub(crate) original_request: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    creation_reason: Option<String>,
+    pub(crate) creation_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    depends_on: Vec<WorkItemId>,
+    pub(crate) depends_on: Vec<WorkItemId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    assigned_machine: Option<String>,
+    pub(crate) assigned_machine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    assigned_thread_id: Option<String>,
+    pub(crate) assigned_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    files_modified: Vec<String>,
+    pub(crate) files_modified: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    verification_evidence: Vec<WorkVerificationEvidence>,
+    pub(crate) verification_evidence: Vec<WorkVerificationEvidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    lifecycle_history: Vec<WorkLifecycleEntry>,
+    pub(crate) lifecycle_history: Vec<WorkLifecycleEntry>,
     #[serde(default)]
-    review_status: WorkReviewStatus,
+    pub(crate) review_status: WorkReviewStatus,
     #[serde(default)]
-    reopen_count: u32,
+    pub(crate) reopen_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_reopen_reason: Option<String>,
+    pub(crate) last_reopen_reason: Option<String>,
     #[serde(default)]
-    delivery_kind: WorkDeliveryKind,
+    pub(crate) delivery_kind: WorkDeliveryKind,
 }
 
 impl WorkItemMetadata {
-    fn from_item(item: &WorkItem) -> Self {
+    pub(crate) fn from_item(item: &WorkItem) -> Self {
         Self {
             original_request: item.original_request.clone(),
             creation_reason: item.creation_reason.clone(),
@@ -2480,6 +2480,33 @@ impl ProjectStore for SqliteProjectStore {
         })
         .await
     }
+
+    async fn clear_all(&self) -> Result<()> {
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            for table in [
+                "projects",
+                "project_leases",
+                "project_agent_profiles",
+                "harness_events",
+                "project_threads",
+                "work_item_counters",
+                "work_items",
+                "scheduled_tasks",
+                "composable_contexts",
+                "project_watermarks",
+                "project_artifacts",
+            ] {
+                tx.execute(&format!("DELETE FROM {table}"), [])
+                    .map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 fn get_project_sync(conn: &Connection, project_id: &str) -> Result<Option<Project>> {
@@ -2777,7 +2804,7 @@ fn map_work_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WorkIte
     })())
 }
 
-fn parse_status(raw: &str) -> Result<WorkItemStatus> {
+pub(crate) fn parse_status(raw: &str) -> Result<WorkItemStatus> {
     match raw {
         "queued" => Ok(WorkItemStatus::Queued),
         "active" => Ok(WorkItemStatus::Active),
@@ -2790,11 +2817,11 @@ fn parse_status(raw: &str) -> Result<WorkItemStatus> {
     }
 }
 
-fn format_ts(dt: &DateTime<Utc>) -> String {
+pub(crate) fn format_ts(dt: &DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
-fn parse_ts(raw: &str) -> Result<DateTime<Utc>> {
+pub(crate) fn parse_ts(raw: &str) -> Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|e| ProjectError::Store(format!("invalid RFC3339 timestamp '{raw}': {e}")))

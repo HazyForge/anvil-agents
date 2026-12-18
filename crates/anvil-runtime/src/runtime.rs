@@ -35,7 +35,7 @@ use anvil_categorizer::{
 };
 use anvil_messages::{
     BurstConfig, ChatStackSummary, HistoryStore, InMemoryHistoryStore, InboundMessage,
-    IngressEvent, MessageIngress, Sender, SqliteHistoryStore, StoredMessage,
+    IngressEvent, MessageIngress, PostgresHistoryStore, Sender, SqliteHistoryStore, StoredMessage,
 };
 use anvil_project_manager::{
     AgentQuestionAdmission, HarnessProjectOrganizer, ProjectArtifactFeedbackRequest,
@@ -52,9 +52,10 @@ use anvil_projects::{
     InMemoryProjectStore, KnowledgeBase, LeaseAccess, LeaseState, LocalGitLogReader, MarkdownKb,
     MasterHarnessSpec, NewHarnessEvent, NewWorkItem, Project, ProjectArtifact, ProjectEvent,
     ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore,
-    ProviderBackoffState, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind, ScheduleTarget, ScheduledTask,
-    SqliteProjectStore, StackLease, ThreadStatus, TrackedThread, WorkItem, WorkItemId,
-    WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica, sanitize_profile_id,
+    PostgresProjectStore, ProviderBackoffState, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind,
+    ScheduleTarget, ScheduledTask, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread,
+    WorkItem, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica,
+    sanitize_profile_id,
 };
 use anvil_protocol::{
     ActiveSessionDto, ArtifactGalleryDto, ArtifactGalleryItemDto, AuthScope, BrowserBackendKind,
@@ -135,6 +136,10 @@ use crate::system_ops::{
 #[derive(Debug, Clone)]
 pub struct AnvilRuntimeConfig {
     pub data_dir: Option<PathBuf>,
+    /// Optional PostgreSQL connection URL (`postgres://...`). When set, `HistoryStore`,
+    /// `ProjectStore`, and `DaemonStore` all run against PostgreSQL instead of local SQLite files
+    /// (while `data_dir` still stores Markdown KB docs, profile/snapshot JSONs, and node identity).
+    pub database_url: Option<String>,
     pub node_id: Option<String>,
     pub node_label: Option<String>,
     pub advertise_addr: Option<String>,
@@ -170,6 +175,7 @@ impl Default for AnvilRuntimeConfig {
     fn default() -> Self {
         Self {
             data_dir: None,
+            database_url: None,
             node_id: None,
             node_label: None,
             advertise_addr: None,
@@ -346,6 +352,7 @@ impl Drop for ScheduleInFlightGuard {
 pub struct AnvilRuntime {
     identity: NodeIdentity,
     data_dir: Option<PathBuf>,
+    database_url: Option<String>,
     default_peer_port: u16,
     enable_live_llm: bool,
     extra_capabilities: Vec<String>,
@@ -423,27 +430,58 @@ impl AnvilRuntime {
             config.node_label.as_deref(),
         )?;
 
-        let daemon_store = Arc::new(match &config.data_dir {
-            Some(dir) => DaemonStore::open(dir.join("daemon.db"))?,
-            None => DaemonStore::open_in_memory()?,
-        });
+        let database_url = config
+            .database_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let (daemon_store, history, project_store): (
+            Arc<DaemonStore>,
+            Arc<dyn HistoryStore>,
+            Arc<dyn ProjectStore>,
+        ) = if let Some(ref db_url) = database_url {
+            let pg_pool = anvil_messages::store::postgres::build_pg_pool(db_url, 20)
+                .map_err(|e| RuntimeError::Storage(format!("connect postgres pool: {e}")))?;
+            let ds = Arc::new(DaemonStore::open_postgres(db_url)?);
+            let hs: Arc<dyn HistoryStore> = Arc::new(
+                PostgresHistoryStore::from_pool(pg_pool.clone())
+                    .await
+                    .map_err(|e| {
+                        RuntimeError::Storage(format!("init postgres history store: {e}"))
+                    })?,
+            );
+            let ps: Arc<dyn ProjectStore> = Arc::new(
+                PostgresProjectStore::from_pool(pg_pool)
+                    .await
+                    .map_err(|e| {
+                        RuntimeError::Storage(format!("init postgres project store: {e}"))
+                    })?,
+            );
+            (ds, hs, ps)
+        } else {
+            let ds = Arc::new(match &config.data_dir {
+                Some(dir) => DaemonStore::open(dir.join("daemon.db"))?,
+                None => DaemonStore::open_in_memory()?,
+            });
+            let hs: Arc<dyn HistoryStore> = match &config.data_dir {
+                Some(dir) => Arc::new(
+                    SqliteHistoryStore::open(dir.join("messages.db"))
+                        .map_err(|e| RuntimeError::Storage(format!("open messages.db: {e}")))?,
+                ),
+                None => Arc::new(InMemoryHistoryStore::new()),
+            };
+            let ps: Arc<dyn ProjectStore> = match &config.data_dir {
+                Some(dir) => Arc::new(
+                    SqliteProjectStore::open(dir.join("projects.db"))
+                        .map_err(|e| RuntimeError::Storage(format!("open projects.db: {e}")))?,
+                ),
+                None => Arc::new(InMemoryProjectStore::new()),
+            };
+            (ds, hs, ps)
+        };
         let profiles = Arc::new(ProfileCatalogStore::open(config.data_dir.as_deref())?);
-
-        let history: Arc<dyn HistoryStore> = match &config.data_dir {
-            Some(dir) => Arc::new(
-                SqliteHistoryStore::open(dir.join("messages.db"))
-                    .map_err(|e| RuntimeError::Storage(format!("open messages.db: {e}")))?,
-            ),
-            None => Arc::new(InMemoryHistoryStore::new()),
-        };
-
-        let project_store: Arc<dyn ProjectStore> = match &config.data_dir {
-            Some(dir) => Arc::new(
-                SqliteProjectStore::open(dir.join("projects.db"))
-                    .map_err(|e| RuntimeError::Storage(format!("open projects.db: {e}")))?,
-            ),
-            None => Arc::new(InMemoryProjectStore::new()),
-        };
 
         let kb: Arc<dyn KnowledgeBase> = match &config.data_dir {
             Some(dir) => Arc::new(MarkdownKb::new(dir)),
@@ -706,6 +744,7 @@ impl AnvilRuntime {
         let runtime = Self {
             identity: identity.clone(),
             data_dir: config.data_dir,
+            database_url,
             default_peer_port: config.default_peer_port,
             enable_live_llm: config.enable_live_llm,
             extra_capabilities: config.extra_capabilities,
@@ -1661,42 +1700,66 @@ impl AnvilRuntime {
         // 2. Clear conversational ledger tables while keeping identity, paired devices, and hooks.
         self.daemon_store.clear_runtime_tables()?;
 
-        // 3. Remove durable runtime DBs & Markdown KB before reopening clean stores.
+        // 3. Reset durable runtime stores & Markdown KB before reopening clean stores.
         //    (Never touches git repo files or workspaces/ on disk.)
-        if let Some(ref dir) = self.data_dir {
-            for rel in [
-                "messages.db",
-                "messages.db-wal",
-                "messages.db-shm",
-                "projects.db",
-                "projects.db-wal",
-                "projects.db-shm",
-            ] {
-                let p = dir.join(rel);
-                if p.exists() {
-                    let _ = std::fs::remove_file(&p);
+        let (history, project_store): (Arc<dyn HistoryStore>, Arc<dyn ProjectStore>) =
+            if self.database_url.is_some() {
+                let (cur_history, cur_project_store) = {
+                    let g = self.core.read().expect("runtime core lock");
+                    (Arc::clone(&g.history), Arc::clone(g.registry.store()))
+                };
+                cur_history
+                    .clear_all()
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("clear postgres history: {e}")))?;
+                cur_project_store
+                    .clear_all()
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("clear postgres projects: {e}")))?;
+                if let Some(ref dir) = self.data_dir {
+                    let kb_projects = dir.join("projects");
+                    if kb_projects.exists() {
+                        let _ = std::fs::remove_dir_all(&kb_projects);
+                    }
                 }
-            }
-            let kb_projects = dir.join("projects");
-            if kb_projects.exists() {
-                let _ = std::fs::remove_dir_all(&kb_projects);
-            }
-        }
+                (cur_history, cur_project_store)
+            } else {
+                if let Some(ref dir) = self.data_dir {
+                    for rel in [
+                        "messages.db",
+                        "messages.db-wal",
+                        "messages.db-shm",
+                        "projects.db",
+                        "projects.db-wal",
+                        "projects.db-shm",
+                    ] {
+                        let p = dir.join(rel);
+                        if p.exists() {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                    let kb_projects = dir.join("projects");
+                    if kb_projects.exists() {
+                        let _ = std::fs::remove_dir_all(&kb_projects);
+                    }
+                }
 
-        let history: Arc<dyn HistoryStore> = match &self.data_dir {
-            Some(dir) => Arc::new(
-                SqliteHistoryStore::open(dir.join("messages.db"))
-                    .map_err(|e| RuntimeError::Storage(format!("reopen messages.db: {e}")))?,
-            ),
-            None => Arc::new(InMemoryHistoryStore::new()),
-        };
-        let project_store: Arc<dyn ProjectStore> = match &self.data_dir {
-            Some(dir) => Arc::new(
-                SqliteProjectStore::open(dir.join("projects.db"))
-                    .map_err(|e| RuntimeError::Storage(format!("reopen projects.db: {e}")))?,
-            ),
-            None => Arc::new(InMemoryProjectStore::new()),
-        };
+                let h: Arc<dyn HistoryStore> = match &self.data_dir {
+                    Some(dir) => Arc::new(
+                        SqliteHistoryStore::open(dir.join("messages.db"))
+                            .map_err(|e| RuntimeError::Storage(format!("reopen messages.db: {e}")))?,
+                    ),
+                    None => Arc::new(InMemoryHistoryStore::new()),
+                };
+                let ps: Arc<dyn ProjectStore> = match &self.data_dir {
+                    Some(dir) => Arc::new(
+                        SqliteProjectStore::open(dir.join("projects.db"))
+                            .map_err(|e| RuntimeError::Storage(format!("reopen projects.db: {e}")))?,
+                    ),
+                    None => Arc::new(InMemoryProjectStore::new()),
+                };
+                (h, ps)
+            };
         let kb: Arc<dyn KnowledgeBase> = match &self.data_dir {
             Some(dir) => Arc::new(MarkdownKb::new(dir)),
             None => Arc::new(InMemoryKnowledgeBase::new()),
@@ -1918,8 +1981,12 @@ impl AnvilRuntime {
         let parsed_completion_notifs = snapshot.completion_notifications_json;
         let parsed_conflicts = snapshot.workspace_sync_conflicts;
 
+        let using_postgres = self.database_url.is_some();
+
         // 1. Stage new SQLite/KB stores BEFORE stopping/deleting live stores so any hydration failure
         //    leaves the currently active runtime 100% untouched.
+        //    When backed by PostgreSQL, stage Markdown KB files first and hydrate the pooled PG
+        //    tables cleanly right after live loops pause in step 3.
         let staging_dir = if let Some(ref dir) = self.data_dir {
             let sdir = dir.join(format!(".restore-staging-{}", uuid::Uuid::new_v4().simple()));
             std::fs::create_dir_all(&sdir)?;
@@ -1928,7 +1995,25 @@ impl AnvilRuntime {
             None
         };
 
-        let staged_hydration: Result<(Arc<dyn HistoryStore>, ProjectRegistry)> = async {
+        let staged_hydration: Result<Option<(Arc<dyn HistoryStore>, ProjectRegistry)>> = if using_postgres {
+            // Stage Markdown KB docs onto disk first; DB tables are hydrated after loops pause.
+            if let Some(ref sdir) = staging_dir {
+                let kb: Arc<dyn KnowledgeBase> = Arc::new(MarkdownKb::new(sdir));
+                for proj in &parsed_projects {
+                    kb.ensure_project_kb(proj)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(format!("stage project kb: {e}")))?;
+                }
+                for doc in &snapshot.kb_docs {
+                    let pid = ProjectId::new(doc.project_id.clone());
+                    kb.write_doc(&pid, &doc.slug, &doc.title, &doc.content)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(format!("stage kb doc: {e}")))?;
+                }
+            }
+            Ok(None)
+        } else {
+            async {
             let history: Arc<dyn HistoryStore> = match &staging_dir {
                 Some(sdir) => Arc::new(
                     SqliteHistoryStore::open(sdir.join("messages.db"))
@@ -1952,7 +2037,7 @@ impl AnvilRuntime {
 
             // Bulk-restore messages in one atomic transaction preserving exact `seq`.
             history
-                .bulk_restore(parsed_msgs)
+                .bulk_restore(parsed_msgs.clone())
                 .await
                 .map_err(|e| RuntimeError::Storage(format!("restore messages: {e}")))?;
             let restored_msg_count = history
@@ -1964,7 +2049,7 @@ impl AnvilRuntime {
                     "restored message count mismatch: expected {expected_msgs}, got {restored_msg_count}"
                 )));
             }
-            for chat in parsed_chats {
+            for chat in &parsed_chats {
                 let title = if chat.title.trim().is_empty() {
                     None
                 } else {
@@ -1975,36 +2060,36 @@ impl AnvilRuntime {
                     .await
                     .map_err(|e| RuntimeError::Storage(format!("restore chat_stack: {e}")))?;
             }
-            for proj in parsed_projects {
+            for proj in &parsed_projects {
                 registry
                     .store()
-                    .upsert_project(&proj)
+                    .upsert_project(proj)
                     .await
                     .map_err(|e| RuntimeError::Storage(format!("restore project: {e}")))?;
                 registry
                     .kb()
-                    .ensure_project_kb(&proj)
+                    .ensure_project_kb(proj)
                     .await
                     .map_err(|e| RuntimeError::Storage(format!("restore project kb: {e}")))?;
             }
-            for wi in parsed_work_items {
+            for wi in &parsed_work_items {
                 registry
                     .store()
-                    .upsert_work_item(&wi)
+                    .upsert_work_item(wi)
                     .await
                     .map_err(|e| RuntimeError::Storage(format!("restore work_item: {e}")))?;
             }
-            for lease in parsed_leases {
+            for lease in &parsed_leases {
                 registry
                     .store()
-                    .upsert_lease_replicated(&lease)
+                    .upsert_lease_replicated(lease)
                     .await
                     .map_err(|e| RuntimeError::Storage(format!("restore lease: {e}")))?;
             }
-            for thread in parsed_threads {
+            for thread in &parsed_threads {
                 registry
                     .store()
-                    .upsert_thread(&thread)
+                    .upsert_thread(thread)
                     .await
                     .map_err(|e| RuntimeError::Storage(format!("restore thread: {e}")))?;
             }
@@ -2013,47 +2098,48 @@ impl AnvilRuntime {
                 .upsert_harness_events_batch(&parsed_harness_events)
                 .await
                 .map_err(|e| RuntimeError::Storage(format!("restore harness_events: {e}")))?;
-            for profile in parsed_agent_profiles {
+            for profile in &parsed_agent_profiles {
                 registry
                     .store()
-                    .upsert_agent_profile(&profile)
+                    .upsert_agent_profile(profile)
                     .await
                     .map_err(|e| RuntimeError::Storage(format!("restore agent_profile: {e}")))?;
             }
-            for task in parsed_schedules {
+            for task in &parsed_schedules {
                 registry
                     .store()
-                    .upsert_scheduled_task(&task)
+                    .upsert_scheduled_task(task)
                     .await
                     .map_err(|e| RuntimeError::Storage(format!("restore schedule: {e}")))?;
             }
-            for ctx in parsed_contexts {
+            for ctx in &parsed_contexts {
                 registry
                     .store()
-                    .upsert_composable_context(&ctx)
+                    .upsert_composable_context(ctx)
                     .await
                     .map_err(|e| RuntimeError::Storage(format!("restore context: {e}")))?;
             }
-            for (pid, wid) in snapshot.watermarks {
+            for (pid, wid) in &snapshot.watermarks {
                 registry
                     .store()
-                    .set_stack_drain_watermark(&ProjectId::new(pid), &wid)
+                    .set_stack_drain_watermark(&ProjectId::new(pid.clone()), wid)
                     .await
                     .map_err(|e| RuntimeError::Storage(format!("restore watermark: {e}")))?;
             }
-            for doc in snapshot.kb_docs {
-                let pid = ProjectId::new(doc.project_id);
+            for doc in &snapshot.kb_docs {
+                let pid = ProjectId::new(doc.project_id.clone());
                 registry
                     .kb()
                     .write_doc(&pid, &doc.slug, &doc.title, &doc.content)
                     .await
                     .map_err(|e| RuntimeError::Storage(format!("restore kb doc: {e}")))?;
             }
-            Ok((history, registry))
-        }
-        .await;
+            Ok(Some((history, registry)))
+            }
+            .await
+        };
 
-        let (staged_history, staged_registry) = match staged_hydration {
+        let staged_pair = match staged_hydration {
             Ok(pair) => pair,
             Err(err) => {
                 if let Some(ref sdir) = staging_dir {
@@ -2132,73 +2218,194 @@ impl AnvilRuntime {
             conflicts.clear();
         }
 
-        // Drop staged handles before moving staged SQLite files on disk.
-        let (history, registry, rollback_dir) = if let (Some(dir), Some(sdir)) =
-            (&self.data_dir, &staging_dir)
-        {
-            drop(staged_history);
-            drop(staged_registry);
-            let rdir = dir.join(format!(".restore-rollback-{}", uuid::Uuid::new_v4().simple()));
-            std::fs::create_dir_all(&rdir)?;
-            let move_files = |src_root: &std::path::Path, dst_root: &std::path::Path| -> std::io::Result<()> {
-                for rel in [
-                    "messages.db",
-                    "messages.db-wal",
-                    "messages.db-shm",
-                    "projects.db",
-                    "projects.db-wal",
-                    "projects.db-shm",
-                    "projects",
-                ] {
-                    let src = src_root.join(rel);
-                    let dst = dst_root.join(rel);
-                    if src.exists() {
-                        if dst.exists() {
-                            if dst.is_dir() {
-                                let _ = std::fs::remove_dir_all(&dst);
-                            } else {
-                                let _ = std::fs::remove_file(&dst);
-                            }
-                        }
-                        std::fs::rename(&src, &dst)?;
-                    }
+        // Drop staged handles before moving staged files on disk (or hydrate live Postgres tables).
+        let (history, registry, rollback_dir) = if using_postgres {
+            let rdir_opt = if let (Some(dir), Some(sdir)) = (&self.data_dir, &staging_dir) {
+                let rdir = dir.join(format!(".restore-rollback-{}", uuid::Uuid::new_v4().simple()));
+                std::fs::create_dir_all(&rdir)?;
+                let cur_kb = dir.join("projects");
+                let bak_kb = rdir.join("projects");
+                if cur_kb.exists() {
+                    let _ = std::fs::rename(&cur_kb, &bak_kb);
                 }
-                Ok(())
-            };
-            move_files(dir, &rdir)?;
-            if let Err(swap_err) = move_files(sdir, dir) {
-                let _ = move_files(&rdir, dir);
-                let _ = std::fs::remove_dir_all(&rdir);
+                let staged_kb = sdir.join("projects");
+                if staged_kb.exists() {
+                    std::fs::rename(&staged_kb, &cur_kb)?;
+                }
                 let _ = std::fs::remove_dir_all(sdir);
+                Some(rdir)
+            } else {
+                if let Some(ref sdir) = staging_dir {
+                    let _ = std::fs::remove_dir_all(sdir);
+                }
+                None
+            };
+
+            let pg_history = self.history();
+            let pg_project_store = Arc::clone(old_registry.store());
+            let kb: Arc<dyn KnowledgeBase> = match &self.data_dir {
+                Some(dir) => Arc::new(MarkdownKb::new(dir)),
+                None => Arc::new(InMemoryKnowledgeBase::new()),
+            };
+            let git = Arc::new(LocalGitLogReader::new());
+            let reg = ProjectRegistry::new(Arc::clone(&pg_project_store), kb, git);
+
+            pg_history
+                .clear_all()
+                .await
+                .map_err(|e| RuntimeError::Storage(format!("clear postgres history: {e}")))?;
+            pg_history
+                .bulk_restore(parsed_msgs)
+                .await
+                .map_err(|e| RuntimeError::Storage(format!("restore postgres messages: {e}")))?;
+            let restored_msg_count = pg_history
+                .count()
+                .await
+                .map_err(|e| RuntimeError::Storage(format!("verify postgres messages: {e}")))?;
+            if restored_msg_count as usize != expected_msgs {
                 return Err(RuntimeError::Storage(format!(
-                    "atomic snapshot swap failed (previous state restored): {swap_err}"
+                    "restored message count mismatch: expected {expected_msgs}, got {restored_msg_count}"
                 )));
             }
-            let _ = std::fs::remove_dir_all(sdir);
-
-            let open_res: Result<(Arc<dyn HistoryStore>, ProjectRegistry)> = (|| {
-                let h: Arc<dyn HistoryStore> = Arc::new(
-                    SqliteHistoryStore::open(dir.join("messages.db"))
-                        .map_err(|e| RuntimeError::Storage(format!("reopen messages.db: {e}")))?,
-                );
-                let ps: Arc<dyn ProjectStore> = Arc::new(
-                    SqliteProjectStore::open(dir.join("projects.db"))
-                        .map_err(|e| RuntimeError::Storage(format!("reopen projects.db: {e}")))?,
-                );
-                let kb: Arc<dyn KnowledgeBase> = Arc::new(MarkdownKb::new(dir));
-                let git = Arc::new(LocalGitLogReader::new());
-                Ok((h, ProjectRegistry::new(ps, kb, git)))
-            })();
-            match open_res {
-                Ok((h, reg)) => (h, reg, Some(rdir)),
-                Err(open_err) => {
+            for chat in parsed_chats {
+                let title = if chat.title.trim().is_empty() {
+                    None
+                } else {
+                    Some(chat.title.as_str())
+                };
+                pg_history
+                    .register_chat_stack(&chat.destination, title)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore postgres chat_stack: {e}")))?;
+            }
+            pg_project_store
+                .clear_all()
+                .await
+                .map_err(|e| RuntimeError::Storage(format!("clear postgres projects: {e}")))?;
+            for proj in &parsed_projects {
+                pg_project_store
+                    .upsert_project(proj)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore postgres project: {e}")))?;
+            }
+            for wi in &parsed_work_items {
+                pg_project_store
+                    .upsert_work_item(wi)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore postgres work_item: {e}")))?;
+            }
+            for lease in &parsed_leases {
+                pg_project_store
+                    .upsert_lease_replicated(lease)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore postgres lease: {e}")))?;
+            }
+            for thread in &parsed_threads {
+                pg_project_store
+                    .upsert_thread(thread)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore postgres thread: {e}")))?;
+            }
+            pg_project_store
+                .upsert_harness_events_batch(&parsed_harness_events)
+                .await
+                .map_err(|e| RuntimeError::Storage(format!("restore postgres harness_events: {e}")))?;
+            for profile in &parsed_agent_profiles {
+                pg_project_store
+                    .upsert_agent_profile(profile)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore postgres agent_profile: {e}")))?;
+            }
+            for task in &parsed_schedules {
+                pg_project_store
+                    .upsert_scheduled_task(task)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore postgres schedule: {e}")))?;
+            }
+            for ctx in &parsed_contexts {
+                pg_project_store
+                    .upsert_composable_context(ctx)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore postgres context: {e}")))?;
+            }
+            for (pid, wid) in &snapshot.watermarks {
+                pg_project_store
+                    .set_stack_drain_watermark(&ProjectId::new(pid.clone()), wid)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore postgres watermark: {e}")))?;
+            }
+            (pg_history, reg, rdir_opt)
+        } else {
+            let (staged_history, staged_registry) = staged_pair.ok_or_else(|| {
+                RuntimeError::Internal(
+                    "unexpected empty staging state during snapshot restore".into(),
+                )
+            })?;
+            if let (Some(dir), Some(sdir)) = (&self.data_dir, &staging_dir) {
+                drop(staged_history);
+                drop(staged_registry);
+                let rdir = dir.join(format!(".restore-rollback-{}", uuid::Uuid::new_v4().simple()));
+                std::fs::create_dir_all(&rdir)?;
+                let move_files = |src_root: &std::path::Path, dst_root: &std::path::Path| -> std::io::Result<()> {
+                    for rel in [
+                        "messages.db",
+                        "messages.db-wal",
+                        "messages.db-shm",
+                        "projects.db",
+                        "projects.db-wal",
+                        "projects.db-shm",
+                        "projects",
+                    ] {
+                        let src = src_root.join(rel);
+                        let dst = dst_root.join(rel);
+                        if src.exists() {
+                            if dst.exists() {
+                                if dst.is_dir() {
+                                    let _ = std::fs::remove_dir_all(&dst);
+                                } else {
+                                    let _ = std::fs::remove_file(&dst);
+                                }
+                            }
+                            std::fs::rename(&src, &dst)?;
+                        }
+                    }
+                    Ok(())
+                };
+                move_files(dir, &rdir)?;
+                if let Err(swap_err) = move_files(sdir, dir) {
                     let _ = move_files(&rdir, dir);
                     let _ = std::fs::remove_dir_all(&rdir);
-                    return Err(open_err);
+                    let _ = std::fs::remove_dir_all(sdir);
+                    return Err(RuntimeError::Storage(format!(
+                        "atomic snapshot swap failed (previous state restored): {swap_err}"
+                    )));
                 }
+                let _ = std::fs::remove_dir_all(sdir);
+
+                let open_res: Result<(Arc<dyn HistoryStore>, ProjectRegistry)> = (|| {
+                    let h: Arc<dyn HistoryStore> = Arc::new(
+                        SqliteHistoryStore::open(dir.join("messages.db"))
+                            .map_err(|e| RuntimeError::Storage(format!("reopen messages.db: {e}")))?,
+                    );
+                    let ps: Arc<dyn ProjectStore> = Arc::new(
+                        SqliteProjectStore::open(dir.join("projects.db"))
+                            .map_err(|e| RuntimeError::Storage(format!("reopen projects.db: {e}")))?,
+                    );
+                    let kb: Arc<dyn KnowledgeBase> = Arc::new(MarkdownKb::new(dir));
+                    let git = Arc::new(LocalGitLogReader::new());
+                    Ok((h, ProjectRegistry::new(ps, kb, git)))
+                })();
+                match open_res {
+                    Ok((h, reg)) => (h, reg, Some(rdir)),
+                    Err(open_err) => {
+                        let _ = move_files(&rdir, dir);
+                        let _ = std::fs::remove_dir_all(&rdir);
+                        return Err(open_err);
+                    }
+                }
+            } else {
+                (staged_history, staged_registry, None)
             }
-        } else {
-            (staged_history, staged_registry, None)
         };
 
         // 4. Hydrate daemon_store tables (rolling back everything cleanly if any error occurs).
@@ -2319,28 +2526,36 @@ impl AnvilRuntime {
                 }
                 let _ = std::fs::remove_dir_all(rdir);
             }
-            let prev_history: Arc<dyn HistoryStore> = match &self.data_dir {
-                Some(dir) => Arc::new(
-                    SqliteHistoryStore::open(dir.join("messages.db")).unwrap_or_else(|_| {
-                        SqliteHistoryStore::in_memory().expect("fallback history")
-                    }),
-                ),
-                None => self.history(),
-            };
-            let prev_reg = match &self.data_dir {
-                Some(dir) => {
-                    let ps: Arc<dyn ProjectStore> = Arc::new(
-                        SqliteProjectStore::open(dir.join("projects.db")).unwrap_or_else(|_| {
-                            SqliteProjectStore::in_memory().expect("fallback projects")
+            let prev_history: Arc<dyn HistoryStore> = if using_postgres {
+                self.history()
+            } else {
+                match &self.data_dir {
+                    Some(dir) => Arc::new(
+                        SqliteHistoryStore::open(dir.join("messages.db")).unwrap_or_else(|_| {
+                            SqliteHistoryStore::in_memory().expect("fallback history")
                         }),
-                    );
-                    ProjectRegistry::new(
-                        ps,
-                        Arc::new(MarkdownKb::new(dir)),
-                        Arc::new(LocalGitLogReader::new()),
-                    )
+                    ),
+                    None => self.history(),
                 }
-                None => old_registry.clone(),
+            };
+            let prev_reg = if using_postgres {
+                old_registry.clone()
+            } else {
+                match &self.data_dir {
+                    Some(dir) => {
+                        let ps: Arc<dyn ProjectStore> = Arc::new(
+                            SqliteProjectStore::open(dir.join("projects.db")).unwrap_or_else(|_| {
+                                SqliteProjectStore::in_memory().expect("fallback projects")
+                            }),
+                        );
+                        ProjectRegistry::new(
+                            ps,
+                            Arc::new(MarkdownKb::new(dir)),
+                            Arc::new(LocalGitLogReader::new()),
+                        )
+                    }
+                    None => old_registry.clone(),
+                }
             };
             if let Ok((rb_ingress, rb_burst_rx)) =
                 MessageIngress::spawn(Arc::clone(&prev_history), default_burst.clone())
@@ -2979,6 +3194,20 @@ impl AnvilRuntime {
 
     pub fn is_non_voting(&self) -> bool {
         self.sandbox || self.worker_only
+    }
+
+    /// True when this runtime's durable control-plane stores are backed by PostgreSQL.
+    pub fn is_postgres(&self) -> bool {
+        self.database_url.is_some()
+    }
+
+    /// Human-readable storage backend name (`"postgres"` or `"sqlite"`).
+    pub fn storage_backend_name(&self) -> &'static str {
+        if self.database_url.is_some() {
+            "postgres"
+        } else {
+            "sqlite"
+        }
     }
 
     pub fn sandbox_root(&self) -> Option<&std::path::Path> {

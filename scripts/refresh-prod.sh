@@ -157,7 +157,55 @@ stop_prod_services() {
   sleep 0.4
 }
 
+pg_url_is_ready() {
+  local db_url="$1"
+  if command -v pg_isready >/dev/null 2>&1 && pg_isready -d "$db_url" >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v docker >/dev/null 2>&1 && docker exec anvil-postgres pg_isready -U "${ANVIL_PG_USER:-anvil}" -d "${ANVIL_PG_DB:-anvil}" >/dev/null 2>&1; then
+    return 0
+  fi
+  python3 -c '
+import socket, sys, urllib.parse
+u = urllib.parse.urlparse(sys.argv[1])
+host = u.hostname or "127.0.0.1"
+port = u.port or 5432
+s = socket.create_connection((host, port), 1.0)
+s.close()
+' "$db_url" >/dev/null 2>&1
+}
+
+ensure_postgres_ready_if_configured() {
+  local db_url=""
+  db_url="$(grep '^ANVIL_DATABASE_URL=' "$SECRETS_FILE" 2>/dev/null | head -n1 | cut -d= -f2- || true)"
+  if [[ -z "$db_url" ]]; then
+    return 0
+  fi
+  echo "Detected ANVIL_DATABASE_URL in $SECRETS_FILE — verifying PostgreSQL readiness..."
+  if pg_url_is_ready "$db_url"; then
+    return 0
+  fi
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && [[ -f "$REPO_ROOT/docker/postgres/docker-compose.yml" ]]; then
+    echo "Starting Docker PostgreSQL container via docker/postgres/docker-compose.yml..."
+    set -a
+    # shellcheck disable=SC1090
+    source "$SECRETS_FILE"
+    set +a
+    docker compose -f "$REPO_ROOT/docker/postgres/docker-compose.yml" up -d >/dev/null
+    for _ in $(seq 1 40); do
+      if pg_url_is_ready "$db_url"; then
+        return 0
+      fi
+      sleep 0.5
+    done
+  fi
+  echo "ERROR: ANVIL_DATABASE_URL is configured in $SECRETS_FILE, but PostgreSQL is not reachable." >&2
+  echo "Start Postgres (e.g. ./scripts/setup-postgres.sh) or remove ANVIL_DATABASE_URL to fall back to SQLite." >&2
+  return 1
+}
+
 restart_prod_services() {
+  ensure_postgres_ready_if_configured
   stop_prod_services
   systemctl --user daemon-reload
   systemctl --user enable anvil-agentd.service anvil-viz-server.service >/dev/null 2>&1 || true
@@ -519,11 +567,17 @@ fi
 echo "[6/6] Checking archlinux peer refresh..."
 refresh_archlinux_peer
 
+STORAGE_MODE="SQLite ($DATA_DIR)"
+if grep -q '^ANVIL_DATABASE_URL=.' "$SECRETS_FILE" 2>/dev/null; then
+  STORAGE_MODE="PostgreSQL (ANVIL_DATABASE_URL in $SECRETS_FILE)"
+fi
+
 echo ""
 echo "=== PROD INSTANCE STATUS (commit $COMMIT_SHORT) ==="
 echo "  Leader binary:  $BIN_DIR/anvil-agentd (release, backup: .prev)"
 echo "  Viz binary:     $BIN_DIR/anvil-viz-server (release, backup: .prev)"
 echo "  Studio UI:      $PROD_UI_DIR"
+echo "  Storage:        $STORAGE_MODE"
 echo "  Leader data:    $DATA_DIR (persisted)"
 echo "  Recordings:     $VIZ_RECORDINGS_DIR (persisted)"
 echo "  Event Archives: $VIZ_ARCHIVES_DIR (persisted)"

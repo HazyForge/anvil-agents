@@ -30,6 +30,7 @@ pub mod push;
 pub mod quota_strategist;
 pub mod readiness;
 pub mod runtime;
+pub(crate) mod sql_backend;
 pub mod system_ops;
 pub mod telemetry;
 pub mod worktree_hygiene;

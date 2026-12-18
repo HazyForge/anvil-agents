@@ -406,6 +406,31 @@ impl HistoryStore for SqliteHistoryStore {
         .await
     }
 
+    async fn clear_all(&self) -> Result<()> {
+        let fts_enabled = self.fts_enabled;
+        self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            tx.execute("DELETE FROM history_messages", [])
+                .map_err(sqlite_err)?;
+            tx.execute("DELETE FROM chat_stacks", [])
+                .map_err(sqlite_err)?;
+            let _ = tx.execute(
+                "DELETE FROM sqlite_sequence WHERE name = 'history_messages'",
+                [],
+            );
+            if fts_enabled {
+                tx.execute(
+                    "INSERT INTO history_messages_fts(history_messages_fts) VALUES('rebuild')",
+                    [],
+                )
+                .map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn register_chat_stack(
         &self,
         destination: &str,

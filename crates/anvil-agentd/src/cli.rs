@@ -67,6 +67,7 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "pair" => cmd_pair(rest).await,
         "devices" => cmd_devices(rest).await,
         "push" => cmd_push(rest).await,
+        "migrate-to-postgres" => cmd_migrate_to_postgres(rest).await,
         "systemd-unit" => cmd_systemd_unit(rest),
         other => Err(format!(
             "unknown subcommand '{other}'. Run `anvil-agentd --help` for usage."
@@ -146,6 +147,9 @@ fn print_subcommand_help(cmd: &str, sub: Option<&str>) {
         ("update" | "updates", _) => println!(
             "Usage:\n  anvil-agentd update <status|rollout|rollback|policy|stage> [options] [conn-opts]\n  anvil-agentd update status [--json] [conn-opts]\n  anvil-agentd update rollout [--node HOST] [--force] [--allow-downgrade] [conn-opts]\n  anvil-agentd update rollback --node HOST [--force] [conn-opts]\n  anvil-agentd update policy [--auto on|off] [--drain-timeout SECS] [--verify-timeout SECS] [--cooldown SECS] [conn-opts]\n  anvil-agentd update stage <BINARY_PATH> --target <TRIPLE> [--data-dir PATH] [--version V] [--git-sha SHA]"
         ),
+        ("migrate-to-postgres", _) => println!(
+            "Usage:\n  anvil-agentd migrate-to-postgres [--data-dir PATH] [--database-url URL] [--truncate] [--batch-size N] [--allow-live]\n\nImports all 41 SQLite tables (messages.db, projects.db, daemon.db) into PostgreSQL in read-only mode,\nsynchronizes PostgreSQL sequences, verifies exact per-table row counts, and preserves the original SQLite files as backups."
+        ),
         _ => print_help(),
     }
 }
@@ -167,6 +171,8 @@ DAEMON COMMANDS:
   quotas [--refresh]        Show live remaining quota percentages across all AI subscriptions
   resources [--node NAME]   Show live CPU, load, RAM, disk, and active builders per cluster node
   systemd-unit [options]    Print a ready-to-install systemd --user unit file
+  migrate-to-postgres [options]
+                            Migrate existing SQLite DBs (41 tables) to PostgreSQL with row-count verification
 
 MESSAGE & CLIENT COMMANDS:
   send "<msg>" [--node HOST] [--wait]
@@ -208,6 +214,7 @@ COMMON CONNECTION OPTIONS:
 
 COMMON DAEMON RUN/START OPTIONS:
   --data-dir PATH           Persistent state directory (messages.db, projects.db, daemon.db, kb/)
+  --database-url URL        PostgreSQL URL (or ANVIL_DATABASE_URL) to back all control-plane stores instead of SQLite
   --http-bind ADDR          HTTP/WS bind address (default: 127.0.0.1:4180; `none` disables HTTP)
   --mesh-bind               Bind HTTP/WS directly to the discovered NetBird/Tailscale overlay IP
   --mesh PROVIDER           Mesh network adapter: auto | netbird | tailscale | static (default: auto)
@@ -251,6 +258,16 @@ fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
                 if !explicit_socket {
                     cfg.socket_path = Some(default_socket_path(cfg.data_dir.as_ref()));
                 }
+            }
+            "--database-url" => {
+                i += 1;
+                let v = args.get(i).ok_or("--database-url requires a value")?;
+                let trimmed = v.trim();
+                cfg.database_url = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
             }
             "--socket" => {
                 i += 1;
@@ -480,6 +497,7 @@ async fn cmd_run(args: Vec<String>) -> Result<(), String> {
     if let Some(ref b) = health.build {
         println!("  build: {} [{}]", b.short_label(), b.target_triple);
     }
+    println!("  db:   {}", daemon.runtime.storage_backend_name());
     if let Some(ref sock) = daemon.socket_path {
         println!("  uds:  {}", sock.display());
     }
@@ -4789,6 +4807,80 @@ async fn cmd_update(args: Vec<String>) -> Result<(), String> {
             "unknown `update` subcommand '{other}' (expected status|rollout|rollback|policy|stage)"
         )),
     }
+}
+
+async fn cmd_migrate_to_postgres(args: Vec<String>) -> Result<(), String> {
+    let mut data_dir = default_data_dir();
+    let mut database_url = std::env::var("ANVIL_DATABASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut truncate_first = false;
+    let mut batch_size = 500usize;
+    let mut allow_live = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                i += 1;
+                let v = args.get(i).ok_or("--data-dir requires a value")?;
+                data_dir = PathBuf::from(v);
+            }
+            "--database-url" => {
+                i += 1;
+                let v = args.get(i).ok_or("--database-url requires a value")?;
+                database_url = Some(v.trim().to_string());
+            }
+            "--truncate" => {
+                truncate_first = true;
+            }
+            "--batch-size" => {
+                i += 1;
+                let v = args.get(i).ok_or("--batch-size requires a value")?;
+                batch_size = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --batch-size '{v}': {e}"))?;
+            }
+            "--allow-live" => {
+                allow_live = true;
+            }
+            other => {
+                return Err(format!(
+                    "unrecognized `migrate-to-postgres` option '{other}'. Run `anvil-agentd migrate-to-postgres --help`."
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let database_url = database_url.ok_or_else(|| {
+        "missing PostgreSQL target URL: pass --database-url postgres://... or set ANVIL_DATABASE_URL"
+            .to_string()
+    })?;
+
+    let report = crate::pg_migrate::run_sqlite_to_postgres_migration(
+        crate::pg_migrate::MigrateToPostgresOptions {
+            data_dir: data_dir.clone(),
+            database_url,
+            truncate_first,
+            batch_size,
+            allow_live,
+        },
+    )
+    .await?;
+
+    println!(
+        "\nMigration verified across all {} tables: sqlite_total={} rows, postgres_total={} rows.",
+        report.tables.len(),
+        report.total_sqlite_rows,
+        report.total_postgres_rows
+    );
+    println!(
+        "Original SQLite files under {} were left untouched as read-only backups.",
+        data_dir.display()
+    );
+    Ok(())
 }
 
 async fn wait_for_shutdown_signal() {

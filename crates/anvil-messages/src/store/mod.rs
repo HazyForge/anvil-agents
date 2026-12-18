@@ -1,4 +1,6 @@
 pub mod memory;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
@@ -40,6 +42,9 @@ pub trait HistoryStore: Send + Sync {
     /// advancing the sequence counter past the highest restored `seq`.
     async fn bulk_restore(&self, messages: Vec<StoredMessage>) -> Result<()>;
 
+    /// Clear all stored messages and chat stack metadata (used by `ResetRuntime` and snapshot restore).
+    async fn clear_all(&self) -> Result<()>;
+
     /// Register (or update the title of) a persistent chat stack (`destination`) so starting a new
     /// chat immediately isolates its active stack while older chats remain queryable.
     async fn register_chat_stack(
@@ -63,6 +68,8 @@ pub trait HistoryStore: Send + Sync {
 }
 
 pub use memory::InMemoryHistoryStore;
+#[cfg(feature = "postgres")]
+pub use postgres::PostgresHistoryStore;
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteHistoryStore;
 

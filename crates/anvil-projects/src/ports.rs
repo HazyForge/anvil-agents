@@ -272,6 +272,10 @@ pub trait ProjectStore: Send + Sync {
     ) -> Result<bool> {
         Ok(false)
     }
+
+    /// Clear all project, work-item, thread, lease, harness-event, profile, context, schedule,
+    /// watermark, and artifact tables (used by `ResetRuntime` and transactional snapshot restore).
+    async fn clear_all(&self) -> Result<()>;
 }
 
 /// Swappable adapter for per-project knowledge base documents (local `.md` files first).

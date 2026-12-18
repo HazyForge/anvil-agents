@@ -328,6 +328,10 @@ impl ProjectStore for InMemoryProjectStore {
     ) -> Result<bool> {
         self.inner.delete_artifact(project_id, artifact_id).await
     }
+
+    async fn clear_all(&self) -> Result<()> {
+        self.inner.clear_all().await
+    }
 }
 
 pub(crate) fn build_stack(items: Vec<WorkItem>, recent_terminal_limit: usize) -> ProjectStack {

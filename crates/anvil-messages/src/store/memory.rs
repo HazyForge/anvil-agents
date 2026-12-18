@@ -230,6 +230,15 @@ impl HistoryStore for InMemoryHistoryStore {
         Ok(())
     }
 
+    async fn clear_all(&self) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        guard.next_seq = 0;
+        guard.messages.clear();
+        guard.by_id.clear();
+        guard.chat_stacks.clear();
+        Ok(())
+    }
+
     async fn register_chat_stack(
         &self,
         destination: &str,

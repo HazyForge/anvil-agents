@@ -20,6 +20,8 @@ pub use kb::{InMemoryKnowledgeBase, MarkdownKb};
 pub use ports::{GitLogReader, KnowledgeBase, ProjectStore};
 pub use registry::{AgentProjectHandle, BuilderPolicyUpdate, ProjectRegistry};
 pub use store::InMemoryProjectStore;
+#[cfg(feature = "postgres")]
+pub use store::PostgresProjectStore;
 #[cfg(feature = "sqlite")]
 pub use store::SqliteProjectStore;
 pub use types::{

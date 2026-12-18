@@ -14,6 +14,8 @@ pub use burst::{BurstConfig, BurstHandle};
 pub use error::{MessageError, Result};
 pub use ingress::MessageIngress;
 pub use store::{HistoryStore, InMemoryHistoryStore};
+#[cfg(feature = "postgres")]
+pub use store::PostgresHistoryStore;
 #[cfg(feature = "sqlite")]
 pub use store::SqliteHistoryStore;
 pub use types::{
