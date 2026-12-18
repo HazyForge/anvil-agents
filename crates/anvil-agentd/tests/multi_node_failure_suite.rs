@@ -83,6 +83,7 @@ fn node_cfg(
     let sock = data_dir.join("daemon.sock");
     DaemonConfig {
         data_dir: Some(data_dir),
+        database_url: None,
         socket_path: Some(sock),
         http_bind: Some(SocketAddr::from(([127, 0, 0, 1], port))),
         advertise_addr: Some(format!("http://127.0.0.1:{port}")),
@@ -104,6 +105,20 @@ fn node_cfg(
         enable_live_llm: false,
         ..DaemonConfig::default()
     }
+}
+
+/// Bound concurrent multi-node failure simulations inside `multi_node_failure_suite` so default
+/// `cargo test` parallelism on high-core hosts never oversubscribes daemon forks and election timers.
+async fn acquire_failure_suite_slot() -> tokio::sync::OwnedSemaphorePermit {
+    use std::sync::OnceLock;
+    use tokio::sync::Semaphore;
+
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let sem = SLOTS.get_or_init(|| Arc::new(Semaphore::new(4)));
+    Arc::clone(sem)
+        .acquire_owned()
+        .await
+        .expect("failure suite concurrency semaphore closed")
 }
 
 fn init_git_workspace(dir: &Path, seed_content: &str) {
@@ -499,6 +514,7 @@ async fn assert_control_unaffected(
 // ============================================================================
 #[tokio::test]
 async fn aa017_01_leader_shutdown_during_active_execution() {
+    let _slot = acquire_failure_suite_slot().await;
     let root = isolated_dir("s01-leader-down");
     let p_u = free_port();
     let p_a = free_port();
@@ -632,6 +648,7 @@ async fn aa017_01_leader_shutdown_during_active_execution() {
 // ============================================================================
 #[tokio::test]
 async fn aa017_02_follower_shutdown_during_active_execution() {
+    let _slot = acquire_failure_suite_slot().await;
     let root = isolated_dir("s02-follower-down");
     let p_u = free_port();
     let p_a = free_port();
@@ -737,6 +754,7 @@ async fn aa017_02_follower_shutdown_during_active_execution() {
 // ============================================================================
 #[tokio::test]
 async fn aa017_03_temporary_network_partition() {
+    let _slot = acquire_failure_suite_slot().await;
     let root = isolated_dir("s03-partition");
     let p_u = free_port();
     let p_a = free_port();
@@ -833,6 +851,7 @@ async fn aa017_03_temporary_network_partition() {
 // ============================================================================
 #[tokio::test]
 async fn aa017_04_reconnection_with_missed_events() {
+    let _slot = acquire_failure_suite_slot().await;
     let root = isolated_dir("s04-missed-events");
     let p_u = free_port();
     let p_a = free_port();
@@ -939,6 +958,7 @@ async fn aa017_04_reconnection_with_missed_events() {
 // ============================================================================
 #[tokio::test]
 async fn aa017_05_low_disk_space_and_unavailable_toolchains() {
+    let _slot = acquire_failure_suite_slot().await;
     let root = isolated_dir("s05-disk-toolchains");
     let p_u = free_port();
     let tok = format!("tok-{}", Uuid::new_v4().simple());
@@ -1053,6 +1073,7 @@ async fn aa017_05_low_disk_space_and_unavailable_toolchains() {
 // ============================================================================
 #[tokio::test]
 async fn aa017_06_remote_builder_crash() {
+    let _slot = acquire_failure_suite_slot().await;
     let root = isolated_dir("s06-builder-crash");
     let p_u = free_port();
     let p_a = free_port();
@@ -1177,6 +1198,7 @@ async fn aa017_06_remote_builder_crash() {
 // ============================================================================
 #[tokio::test]
 async fn aa017_07_simultaneous_conflicting_workspace_changes() {
+    let _slot = acquire_failure_suite_slot().await;
     let root = isolated_dir("s07-conflict");
     let p_u = free_port();
     let p_a = free_port();
@@ -1293,6 +1315,7 @@ async fn aa017_07_simultaneous_conflicting_workspace_changes() {
 // ============================================================================
 #[tokio::test]
 async fn aa017_08_interrupted_synchronization() {
+    let _slot = acquire_failure_suite_slot().await;
     let root = isolated_dir("s08-interrupted-sync");
     let p_u = free_port();
     let tok = format!("tok-{}", Uuid::new_v4().simple());
@@ -1351,6 +1374,7 @@ async fn aa017_08_interrupted_synchronization() {
 // ============================================================================
 #[tokio::test]
 async fn aa017_09_duplicate_event_delivery() {
+    let _slot = acquire_failure_suite_slot().await;
     let root = isolated_dir("s09-dup-events");
     let p_u = free_port();
     let tok = format!("tok-{}", Uuid::new_v4().simple());
@@ -1437,6 +1461,7 @@ async fn aa017_09_duplicate_event_delivery() {
 // ============================================================================
 #[tokio::test]
 async fn aa017_10_repeated_leadership_changes() {
+    let _slot = acquire_failure_suite_slot().await;
     let root = isolated_dir("s10-repeated-failover");
     let p_u = free_port();
     let p_a = free_port();

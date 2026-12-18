@@ -33,6 +33,19 @@ fn temp_dir(prefix: &str) -> PathBuf {
 }
 
 fn free_port() -> u16 {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static CLAIMED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let claimed = CLAIMED.get_or_init(|| Mutex::new(HashSet::new()));
+    for _ in 0..64 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        if claimed.lock().unwrap().insert(port) {
+            return port;
+        }
+    }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port");
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -50,6 +63,7 @@ fn base_cfg(
     let sock = data_dir.join("daemon.sock");
     DaemonConfig {
         data_dir: Some(data_dir),
+        database_url: None,
         socket_path: Some(sock),
         http_bind: Some(SocketAddr::from(([127, 0, 0, 1], port))),
         advertise_addr: Some(format!("http://127.0.0.1:{port}")),

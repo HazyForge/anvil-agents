@@ -610,6 +610,7 @@ async fn aa018_complete_operator_journey_chat_placement_studio_controls_and_fail
 
     let mk_cfg = |dir: PathBuf, id: &str, port: u16, peers: Vec<String>| DaemonConfig {
         data_dir: Some(dir.clone()),
+        database_url: None,
         socket_path: Some(dir.join("daemon.sock")),
         http_bind: Some(SocketAddr::from(([127, 0, 0, 1], port))),
         advertise_addr: Some(format!("http://127.0.0.1:{port}")),

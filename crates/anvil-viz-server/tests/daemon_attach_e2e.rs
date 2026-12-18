@@ -17,6 +17,7 @@ async fn viz_server_attaches_to_anvil_agentd_streams_events_seeds_and_resets() {
 
     let cfg = DaemonConfig {
         data_dir: Some(dir.clone()),
+        database_url: None,
         socket_path: Some(sock.clone()),
         http_bind: None,
         advertise_addr: None,
@@ -322,6 +323,7 @@ async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
 
     let cfg = DaemonConfig {
         data_dir: Some(dir.clone()),
+        database_url: None,
         socket_path: Some(sock.clone()),
         http_bind: None,
         advertise_addr: None,
@@ -567,6 +569,7 @@ async fn studio_profiles_and_snapshots_atomic_ws_reload() {
 
     let cfg = DaemonConfig {
         data_dir: Some(dir.clone()),
+        database_url: None,
         socket_path: Some(sock.clone()),
         http_bind: None,
         node_id: Some("viz-profiles-node".into()),
@@ -726,6 +729,7 @@ async fn anv01_pre_reset_recovery_snapshot_and_simulation_isolation() {
 
     let cfg = DaemonConfig {
         data_dir: Some(dir.clone()),
+        database_url: None,
         socket_path: Some(sock.clone()),
         http_bind: None,
         advertise_addr: None,
@@ -869,6 +873,7 @@ async fn anv05_studio_authoritative_project_controls_and_error_propagation() {
 
     let cfg = DaemonConfig {
         data_dir: Some(dir.clone()),
+        database_url: None,
         socket_path: Some(sock.clone()),
         http_bind: None,
         advertise_addr: None,
@@ -1040,6 +1045,7 @@ async fn event_archive_compacts_live_snapshot_persists_across_restarts_and_can_r
 
     let cfg = DaemonConfig {
         data_dir: Some(dir.clone()),
+        database_url: None,
         socket_path: Some(sock.clone()),
         http_bind: None,
         advertise_addr: None,

@@ -79,6 +79,7 @@ fn node_cfg(
     let sock = data_dir.join("daemon.sock");
     DaemonConfig {
         data_dir: Some(data_dir),
+        database_url: None,
         socket_path: Some(sock),
         http_bind: Some(SocketAddr::from(([127, 0, 0, 1], port))),
         advertise_addr: Some(format!("http://127.0.0.1:{port}")),

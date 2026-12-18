@@ -245,8 +245,8 @@ COMMON DAEMON RUN/START OPTIONS:
     );
 }
 
-fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
-    let mut cfg = DaemonConfig::default();
+pub(crate) fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
+    let mut cfg = DaemonConfig::from_env();
     let mut explicit_socket = false;
     let mut i = 0;
     while i < args.len() {

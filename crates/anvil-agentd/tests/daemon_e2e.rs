@@ -44,6 +44,7 @@ fn fast_node_config(
     let sock = data_dir.join("daemon.sock");
     DaemonConfig {
         data_dir: Some(data_dir),
+        database_url: None,
         socket_path: Some(sock),
         http_bind: Some(SocketAddr::from(([127, 0, 0, 1], port))),
         advertise_addr: Some(format!("http://127.0.0.1:{port}")),
@@ -67,8 +68,70 @@ fn fast_node_config(
     }
 }
 
+/// Limit concurrent multi-daemon E2E tests running inside the `daemon_e2e` binary.
+///
+/// Each test spawns 1-3 full `DaemonServer` instances (Axum HTTP/WS, UDS, 3 SQLite WAL DBs,
+/// heartbeat/election/replication loops, and startup toolchain probes) plus `git`/ops subprocesses.
+/// Under default `cargo test` parallelism on high-core hosts (24+ threads), launching 50+ daemons
+/// simultaneously oversubscribes OS subprocess forks and starves 450ms election timers and async
+/// remote-ops streams. Bounding concurrent clusters to 4 keeps total suite runtime fast while
+/// eliminating fork/CPU starvation.
+async fn acquire_e2e_slot() -> tokio::sync::OwnedSemaphorePermit {
+    use std::sync::{Arc, OnceLock};
+    use tokio::sync::Semaphore;
+
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let sem = SLOTS.get_or_init(|| Arc::new(Semaphore::new(4)));
+    Arc::clone(sem)
+        .acquire_owned()
+        .await
+        .expect("e2e concurrency semaphore closed")
+}
+
+/// Poll `predicate` at `poll_interval` until it returns `true` or `timeout` elapses.
+async fn wait_until<F, Fut>(timeout: Duration, poll_interval: Duration, mut predicate: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if predicate().await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+/// Wait until `leader` is a writable leader, `follower` has settled into `NodeRole::Follower`,
+/// and `leader` reports `follower_label` online in its cluster view.
+async fn wait_for_leader_and_follower(
+    leader: &anvil_agentd::RunningDaemon,
+    follower: &anvil_agentd::RunningDaemon,
+    follower_label: &str,
+    timeout: Duration,
+) -> bool {
+    wait_until(timeout, Duration::from_millis(50), || async {
+        let cluster = leader.runtime.cluster_status().await;
+        leader.runtime.leadership().is_writable_leader()
+            && matches!(
+                follower.runtime.leadership().role(),
+                anvil_protocol::NodeRole::Follower { .. }
+            )
+            && cluster
+                .peers
+                .iter()
+                .any(|p| p.label == follower_label && p.online)
+    })
+    .await
+}
+
 #[tokio::test]
 async fn uds_message_passing_topic_filtering_and_gapless_cursor_replay() {
+    let _e2e_slot = acquire_e2e_slot().await;
     let dir = temp_dir("uds");
     let port = free_local_port();
     let cfg = fast_node_config(dir.clone(), "solo-uds", port, vec![], None);
@@ -179,6 +242,7 @@ async fn uds_message_passing_topic_filtering_and_gapless_cursor_replay() {
 
 #[tokio::test]
 async fn mobile_pairing_bearer_auth_ws_chat_slice_and_revocation() {
+    let _e2e_slot = acquire_e2e_slot().await;
     let dir = temp_dir("mobile");
     let port = free_local_port();
     let mut cfg = fast_node_config(dir.clone(), "node-mobile", port, vec![], None);
@@ -312,6 +376,7 @@ async fn mobile_pairing_bearer_auth_ws_chat_slice_and_revocation() {
 
 #[tokio::test]
 async fn two_node_peer_cluster_election_forwarding_replication_failover_and_rejoin() {
+    let _e2e_slot = acquire_e2e_slot().await;
     let dir_a = temp_dir("cluster2-a");
     let dir_b = temp_dir("cluster2-b");
     let port_a = free_local_port();
@@ -573,6 +638,7 @@ async fn two_node_peer_cluster_election_forwarding_replication_failover_and_rejo
 
 #[tokio::test]
 async fn three_node_quorum_cluster_elects_leader_and_fails_over() {
+    let _e2e_slot = acquire_e2e_slot().await;
     let dir_1 = temp_dir("q3-1");
     let dir_2 = temp_dir("q3-2");
     let dir_3 = temp_dir("q3-3");
@@ -654,6 +720,7 @@ async fn three_node_quorum_cluster_elects_leader_and_fails_over() {
 
 #[tokio::test]
 async fn leader_executes_remote_worker_rpc_on_follower_host() {
+    let _e2e_slot = acquire_e2e_slot().await;
     let dir_leader = temp_dir("remote-worker-leader");
     let dir_worker = temp_dir("remote-worker-peer");
     let remote_repo = dir_worker.join("arch-repo");
@@ -764,6 +831,7 @@ async fn leader_executes_remote_worker_rpc_on_follower_host() {
 
 #[tokio::test]
 async fn system_ops_gate_diagnoses_connects_archlinux_and_checks_ios_mac_capability_placement() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_categorizer::{SystemOpsAgent, SystemOpsRequest};
     use anvil_runtime::HarnessSystemOpsAgent;
     use harness::adapters::MockModel;
@@ -933,8 +1001,18 @@ async fn system_ops_gate_diagnoses_connects_archlinux_and_checks_ios_mac_capabil
     // Capability-aware smooth auto placement:
     // - iOS/Xcode has NO macOS node -> returns UnsatisfiedRequirement (never silently runs on Linux!)
     // - Explicit archlinux target -> selects archlinux cleanly!
+    // Normalize host disk telemetry on the placement snapshot so tight developer host disks
+    // (<5% free) do not inject an unrelated low-disk advisory into this capability test.
+    let mut placement_nodes = gctx.nodes.clone();
+    for node in &mut placement_nodes {
+        node.telemetry.disk_available_mib = Some(200 * 1024);
+        node.telemetry.disk_total_mib = Some(500 * 1024);
+        node.telemetry.disk_available_tenths_pct = Some(400);
+        node.telemetry.disk_available_bytes = Some(200 * 1024 * 1024 * 1024);
+        node.telemetry.disk_total_bytes = Some(500 * 1024 * 1024 * 1024);
+    }
     let ios_decision = anvil_projects::resolve_node_placement(
-        &gctx.nodes,
+        &placement_nodes,
         None,
         "Archive iOS SwiftUI app with xcodebuild",
     );
@@ -946,7 +1024,7 @@ async fn system_ops_gate_diagnoses_connects_archlinux_and_checks_ios_mac_capabil
         "iOS workload without online Mac must return UnsatisfiedRequirement, got {ios_decision:?}"
     );
     let arch_decision = anvil_projects::resolve_node_placement(
-        &gctx.nodes,
+        &placement_nodes,
         Some("archlinux"),
         "Build Rust CLI tool",
     );
@@ -1002,6 +1080,7 @@ async fn system_ops_gate_diagnoses_connects_archlinux_and_checks_ios_mac_capabil
 
 #[tokio::test]
 async fn jit_peer_to_peer_project_replication_roundtrips_dirty_edits_and_replicates_control_plane() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use tokio::process::Command;
 
     async fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
@@ -1285,6 +1364,7 @@ async fn jit_peer_to_peer_project_replication_roundtrips_dirty_edits_and_replica
 
 #[tokio::test]
 async fn follower_falls_back_to_configured_peer_when_leader_advertise_unresolvable() {
+    let _e2e_slot = acquire_e2e_slot().await;
     let dir_wsl = temp_dir("fallback-wsl");
     let dir_arch = temp_dir("fallback-arch");
     let port_wsl = free_local_port();
@@ -1310,22 +1390,16 @@ async fn follower_falls_back_to_configured_peer_when_leader_advertise_unresolvab
     cfg_arch.failover_policy = FailoverPolicy::Availability;
 
     let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
-    assert!(daemon_wsl.runtime.leadership().is_leader());
+    assert!(daemon_wsl.runtime.leadership().is_writable_leader());
     let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch follower");
 
-    let mut peered = false;
-    for _ in 0..80 {
-        let cluster = daemon_wsl.runtime.cluster_status().await;
-        let arch_is_follower = matches!(
-            daemon_arch.runtime.leadership().role(),
-            anvil_protocol::NodeRole::Follower { .. }
-        );
-        if arch_is_follower && cluster.peers.iter().any(|p| p.label == "archlinux" && p.online) {
-            peered = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(60)).await;
-    }
+    let peered = wait_for_leader_and_follower(
+        &daemon_wsl,
+        &daemon_arch,
+        "archlinux",
+        Duration::from_secs(10),
+    )
+    .await;
     assert!(peered, "archlinux must peer cleanly even when leader advertise_addr is unresolvable");
 
     // Mutation sent to follower must transparently forward via reachable `--peer` fallback!
@@ -1344,15 +1418,15 @@ async fn follower_falls_back_to_configured_peer_when_leader_advertise_unresolvab
         .await
         .expect("follower forward should fall back to reachable --peer URL");
 
-    let mut replicated = false;
-    for _ in 0..60 {
-        let projs = arch_client.list_projects().await.unwrap_or_default();
-        if projs.iter().any(|p| p.project_id == "dns-fallback-app") {
-            replicated = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let replicated = wait_until(Duration::from_secs(8), Duration::from_millis(50), || async {
+        arch_client
+            .list_projects()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|p| p.project_id == "dns-fallback-app")
+    })
+    .await;
     assert!(replicated, "follower must replicate registered project via reachable fallback URL");
 
     // ResetRuntime on Leader must propagate cleanly to Follower (fresh start)!
@@ -1360,16 +1434,21 @@ async fn follower_falls_back_to_configured_peer_when_leader_advertise_unresolvab
         .call(ClientRequest::ResetRuntime, None)
         .await
         .expect("leader reset_runtime");
-    let mut follower_reset = false;
-    for _ in 0..60 {
-        let projs = arch_client.list_projects().await.unwrap_or_default();
-        if projs.is_empty() {
-            follower_reset = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(60)).await;
-    }
-    assert!(follower_reset, "follower must reset to empty fresh slate after leader ResetRuntime");
+    let follower_reset = wait_until(Duration::from_secs(10), Duration::from_millis(50), || async {
+        arch_client
+            .list_projects()
+            .await
+            .is_ok_and(|projs| projs.is_empty())
+    })
+    .await;
+    assert!(
+        follower_reset,
+        "follower must reset to empty fresh slate after leader ResetRuntime (arch role={:?}, epoch={}, leader epoch={}, projs={:?})",
+        daemon_arch.runtime.leadership().role(),
+        daemon_arch.runtime.state_epoch(),
+        daemon_wsl.runtime.state_epoch(),
+        arch_client.list_projects().await.unwrap_or_default()
+    );
 
     daemon_arch.shutdown().await;
     daemon_wsl.shutdown().await;
@@ -1379,6 +1458,7 @@ async fn follower_falls_back_to_configured_peer_when_leader_advertise_unresolvab
 
 #[tokio::test]
 async fn ops_code_streams_across_leader_and_peer_with_follower_relay_and_authorizer() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_categorizer::{SystemOpsAgent, SystemOpsRequest};
     use anvil_protocol::{
         OpsCallerPrincipal, OpsCodeExecRequest, OpsCodeLanguage, OpsStreamKind,
@@ -1417,33 +1497,18 @@ async fn ops_code_streams_across_leader_and_peer_with_follower_relay_and_authori
     cfg_arch.failover_policy = FailoverPolicy::Availability;
 
     let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
-    assert!(daemon_wsl.runtime.leadership().is_leader());
+    assert!(daemon_wsl.runtime.leadership().is_writable_leader());
     let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch peer");
 
     // Wait for peering & leader election.
-    let mut ready = false;
-    for _ in 0..80 {
-        let cluster = daemon_wsl.runtime.cluster_status().await;
-        let arch_is_follower = matches!(
-            daemon_arch.runtime.leadership().role(),
-            anvil_protocol::NodeRole::Follower { .. }
-        );
-        if daemon_wsl.runtime.leadership().is_leader()
-            && arch_is_follower
-            && cluster
-                .peers
-                .iter()
-                .any(|p| p.label == "archlinux" && p.online)
-        {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(60)).await;
-    }
+    let ready = wait_for_leader_and_follower(
+        &daemon_wsl,
+        &daemon_arch,
+        "archlinux",
+        Duration::from_secs(10),
+    )
+    .await;
     assert!(ready, "cluster must elect wsl leader and connect archlinux follower");
-
-    // Give the follower ops chunk relay WS a moment to connect to the leader.
-    tokio::time::sleep(Duration::from_millis(450)).await;
 
     let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
     let arch_client = DaemonClient::unix(daemon_arch.socket_path.as_ref().unwrap());
@@ -1468,6 +1533,41 @@ async fn ops_code_streams_across_leader_and_peer_with_follower_relay_and_authori
         )
         .await
         .expect("subscribe arch follower cluster stream");
+
+    // Deterministically verify the follower's `/v1/peer/ops/events/ws` relay is connected and
+    // forwarding ephemeral `OpsCodeChunk` frames instead of using a blind fixed sleep.
+    let probe_exec_id = "ops-relay-ready-probe";
+    let mut relay_ready = false;
+    let relay_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut probe_seq = 0u64;
+    while tokio::time::Instant::now() < relay_deadline && !relay_ready {
+        probe_seq += 1;
+        let _ = daemon_wsl.runtime.emit_event(DaemonEvent::OpsCodeChunk {
+            exec_id: probe_exec_id.to_string(),
+            target_node_id: daemon_wsl.runtime.identity().node_id.clone(),
+            target_node_label: "ubuntu-wsl".to_string(),
+            stream: OpsStreamKind::Stdout,
+            seq: probe_seq,
+            data: "RELAY_READY_PROBE".to_string(),
+        });
+        let probe_window = tokio::time::Instant::now() + Duration::from_millis(120);
+        while tokio::time::Instant::now() < probe_window {
+            let rem = probe_window.saturating_duration_since(tokio::time::Instant::now());
+            if let Some(env) = DaemonClient::collect_next_event(&mut arch_stream, rem).await
+                && matches!(
+                    env.event,
+                    DaemonEvent::OpsCodeChunk { ref exec_id, .. } if exec_id == probe_exec_id
+                )
+            {
+                relay_ready = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        relay_ready,
+        "follower ops event relay WS must connect and forward live OpsCodeChunk frames before running ops"
+    );
 
     // 1. Drive HarnessSystemOpsAgent with `run_ops_code` targeting `all` (ubuntu-wsl + archlinux in parallel).
     let model = MockModel::new();
@@ -1513,7 +1613,7 @@ async fn ops_code_streams_across_leader_and_peer_with_follower_relay_and_authori
     let mut leader_chunk_nodes = std::collections::HashSet::new();
     let mut leader_finished_nodes = std::collections::HashSet::new();
     let mut saw_stderr_chunk = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     while tokio::time::Instant::now() < deadline
         && (leader_chunk_nodes.len() < 2 || leader_finished_nodes.len() < 2 || !saw_stderr_chunk)
     {
@@ -1559,7 +1659,7 @@ async fn ops_code_streams_across_leader_and_peer_with_follower_relay_and_authori
 
     // Verify Follower client ALSO received live relayed OpsCodeChunk frames from the Leader!
     let mut follower_chunk_nodes = std::collections::HashSet::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     while tokio::time::Instant::now() < deadline && follower_chunk_nodes.len() < 2 {
         if let Some(env) =
             DaemonClient::collect_next_event(&mut arch_stream, Duration::from_millis(300)).await
@@ -1745,6 +1845,7 @@ async fn ops_code_streams_across_leader_and_peer_with_follower_relay_and_authori
 
 #[tokio::test]
 async fn auth_mode_local_allows_frictionless_access_while_strict_requires_token() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_agentd::DaemonAuthMode;
 
     let dir_local = temp_dir("auth-local");
@@ -1808,6 +1909,7 @@ async fn auth_mode_local_allows_frictionless_access_while_strict_requires_token(
 
 #[tokio::test]
 async fn project_manager_delegates_archlinux_env_blocker_to_system_ops_sync_and_async_packet() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_categorizer::{
         CategorizerEvent, ProjectOrganizeRequest, ProjectStackOrganizer, SystemOpsAgent,
     };
@@ -1847,25 +1949,18 @@ async fn project_manager_delegates_archlinux_env_blocker_to_system_ops_sync_and_
     cfg_arch.failover_policy = FailoverPolicy::Availability;
 
     let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
-    assert!(daemon_wsl.runtime.leadership().is_leader());
+    assert!(daemon_wsl.runtime.leadership().is_writable_leader());
     let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch peer");
 
     // Wait for peering.
-    let mut ready = false;
-    for _ in 0..80 {
-        let cluster = daemon_wsl.runtime.cluster_status().await;
-        if cluster
-            .peers
-            .iter()
-            .any(|p| p.label == "archlinux" && p.online)
-            && daemon_arch.runtime.leadership().leader_addr().is_some()
-        {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(60)).await;
-    }
-    assert!(ready, "archlinux peer must connect online");
+    let ready = wait_for_leader_and_follower(
+        &daemon_wsl,
+        &daemon_arch,
+        "archlinux",
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(ready, "archlinux peer must connect online as follower");
 
     // Register HazyTrade project cleanly.
     let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
@@ -2068,7 +2163,7 @@ async fn project_manager_delegates_archlinux_env_blocker_to_system_ops_sync_and_
     assert!(async_report.dispatched_async);
 
     let mut saw_arch_async_chunk = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline && !saw_arch_async_chunk {
         if let Some(env) =
             DaemonClient::collect_next_event(&mut wsl_cluster_stream, Duration::from_millis(250))
@@ -2098,6 +2193,7 @@ async fn project_manager_delegates_archlinux_env_blocker_to_system_ops_sync_and_
 
 #[tokio::test]
 async fn system_ops_peer_browser_rpc_live_handoff_and_oauth_callback_relay_across_cluster() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_protocol::{
         BrowserBackendKind, BrowserHandoffStatus, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
     };
@@ -2260,6 +2356,7 @@ async fn system_ops_peer_browser_rpc_live_handoff_and_oauth_callback_relay_acros
 
 #[tokio::test]
 async fn sync_path_between_nodes_transfers_git_repo_and_tar_gz_dir_across_cluster() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_projects::WorkerId;
     use tokio::process::Command;
 
@@ -2405,6 +2502,7 @@ async fn sync_path_between_nodes_transfers_git_repo_and_tar_gz_dir_across_cluste
 
 #[tokio::test]
 async fn profile_switch_and_snapshot_restore_replicate_to_follower_via_state_epoch() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_protocol::{DEFAULT_PROFILE_ID, ProfileSeedMode};
 
     let dir_wsl = temp_dir("profile-repl-wsl");
@@ -2539,6 +2637,7 @@ async fn profile_switch_and_snapshot_restore_replicate_to_follower_via_state_epo
 
 #[tokio::test]
 async fn leader_inspects_remote_follower_fs_tree_and_file_diff_over_peer_rpc() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_projects::{ProjectId, WorkerId, WorkspaceBinding};
 
     async fn git_cmd(repo: &std::path::Path, args: &[&str]) {
@@ -2787,6 +2886,7 @@ async fn leader_inspects_remote_follower_fs_tree_and_file_diff_over_peer_rpc() {
 
 #[tokio::test]
 async fn anv04_scoped_remote_auth_active_sessions_and_disconnect() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_agentd::DaemonAuthMode;
     use anvil_protocol::{AuthScope, ClientResponsePayload};
 
@@ -3026,6 +3126,7 @@ async fn anv04_scoped_remote_auth_active_sessions_and_disconnect() {
 
 #[tokio::test]
 async fn anv08_complete_paginated_event_delivery_exceeds_2000_events_and_gap_recovery() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_protocol::{DaemonEventEnvelope, NodeId};
 
     let dir = temp_dir("anv08-2507-events");
@@ -3179,6 +3280,7 @@ async fn anv08_complete_paginated_event_delivery_exceeds_2000_events_and_gap_rec
 
 #[tokio::test]
 async fn anv10_remote_worker_carries_and_enforces_readonly_permissions_and_refuses_unenforceable() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_projects::{HarnessKind, LeaseAccess, ProjectId, WorkerId, WorkspaceBinding};
     use anvil_workers::{BuilderLaunchScope, CodexLocalAdapter};
     use std::os::unix::fs::PermissionsExt;
@@ -3328,6 +3430,7 @@ for raw in sys.stdin:
 
 #[tokio::test]
 async fn aa001_and_aa005_bidirectional_conflict_protection_and_dual_replica_metadata_parity_across_failover() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_projects::{Project, ProjectId, WorkerId, WorkspaceBinding};
     use anvil_protocol::NodeRole;
     use tokio::process::Command;
@@ -3741,6 +3844,7 @@ async fn aa001_and_aa005_bidirectional_conflict_protection_and_dual_replica_meta
 
 #[tokio::test]
 async fn aa002_replicates_execution_leases_idempotently_across_incremental_events_snapshots_and_failover() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_projects::{
         HarnessKind, LeaseAccess, LeaseState, NewWorkItem, Project, ProjectId, StackLease,
         WorkerId, WorkItemId,
@@ -3998,6 +4102,7 @@ async fn aa002_replicates_execution_leases_idempotently_across_incremental_event
 
 #[tokio::test]
 async fn aa003_and_aa007_active_failover_fences_obsolete_leader_recovers_interrupted_work_and_reconciles_reconnect() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_projects::{
         HarnessKind, NewWorkItem, Project, ProjectId, StackLease, WorkItemStatus, WorkerId,
         WorkspaceBinding,
@@ -4416,6 +4521,7 @@ async fn aa003_and_aa007_active_failover_fences_obsolete_leader_recovers_interru
 
 #[tokio::test]
 async fn aa004_remote_builder_activity_transitions_0_2_1_0_consistently_across_all_surfaces() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use anvil_projects::{
@@ -4859,6 +4965,7 @@ async fn aa004_remote_builder_activity_transitions_0_2_1_0_consistently_across_a
 
 #[tokio::test]
 async fn aa006_and_aa009_doctor_detects_zero_lag_divergence_reconciles_safely_and_agrees_on_disk() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_projects::{
         HarnessKind, LeaseState, NewWorkItem, Project, ProjectId, StackLease, WorkItemId,
         WorkerId, WorkspaceBinding, WorkspaceReplica,
@@ -5127,8 +5234,9 @@ async fn aa006_and_aa009_doctor_detects_zero_lag_divergence_reconciles_safely_an
 
 #[tokio::test]
 async fn aa008_safe_replica_recovery_validates_freshness_integrity_toolchains_promotes_and_syncs_back() {
-    use anvil_projects::{Project, ProjectId, WorkerId, WorkspaceBinding};
-    use anvil_protocol::{ClientResponsePayload, NodeRole};
+    let _e2e_slot = acquire_e2e_slot().await;
+    use anvil_projects::ProjectId;
+    use anvil_protocol::ClientResponsePayload;
 
     async fn run_git(dir: &std::path::Path, args: &[&str]) {
         let out = tokio::process::Command::new("git")
@@ -5183,6 +5291,10 @@ async fn aa008_safe_replica_recovery_validates_freshness_integrity_toolchains_pr
     cfg_arch.failover_policy = FailoverPolicy::Availability;
 
     let daemon_wsl = DaemonServer::start(cfg_wsl.clone()).await.expect("start wsl");
+    assert!(
+        daemon_wsl.runtime.leadership().is_writable_leader(),
+        "ubuntu-wsl must be writable leader before peering"
+    );
     let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch");
 
     // Simulate Arch lacking `python` while supporting `rust` (just like the real review host!)
@@ -5192,41 +5304,62 @@ async fn aa008_safe_replica_recovery_validates_freshness_integrity_toolchains_pr
         .await
         .unwrap();
 
-    for _ in 0..80 {
-        let cluster = daemon_wsl.runtime.cluster_status().await;
-        if matches!(daemon_arch.runtime.leadership().role(), NodeRole::Follower { .. })
-            && cluster.peers.iter().any(|p| p.label == "archlinux" && p.online)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let peered = wait_for_leader_and_follower(
+        &daemon_wsl,
+        &daemon_arch,
+        "archlinux",
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        peered,
+        "AA-008: ubuntu-wsl must remain writable leader and peer with archlinux follower (wsl={:?}, arch={:?})",
+        daemon_wsl.runtime.leadership().role(),
+        daemon_arch.runtime.leadership().role()
+    );
 
     let pid_mj = ProjectId::new("minutejar");
     let pid_py = ProjectId::new("py-helper");
-    daemon_wsl.runtime.registry().register_project(Project::new(pid_mj.clone(), "Minutejar")).await.unwrap();
-    daemon_wsl
-        .runtime
-        .registry()
-        .bind_workspace(
-            &pid_mj,
-            WorkspaceBinding::on_worker(WorkerId::new("node-ubuntu-8"), wsl_mj.to_string_lossy().to_string()),
-        )
-        .await
-        .unwrap();
-    daemon_wsl.runtime.registry().register_project(Project::new(pid_py.clone(), "Py Helper")).await.unwrap();
-    daemon_wsl
-        .runtime
-        .registry()
-        .bind_workspace(
-            &pid_py,
-            WorkspaceBinding::on_worker(WorkerId::new("node-ubuntu-8"), wsl_py.to_string_lossy().to_string()),
-        )
-        .await
-        .unwrap();
+    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    // Register & bind BOTH projects via leader RPC so durable events replicate cleanly.
+    for (id, name, path) in [
+        ("minutejar", "Minutejar", &wsl_mj),
+        ("py-helper", "Py Helper", &wsl_py),
+    ] {
+        let reg = wsl_client
+            .call(
+                ClientRequest::RegisterProject {
+                    id: id.into(),
+                    name: Some(name.into()),
+                    summary: None,
+                    aliases: vec![],
+                },
+                None,
+            )
+            .await
+            .expect("register project via leader RPC");
+        assert!(
+            matches!(reg, DaemonWireFrame::Response { ok: true, .. }),
+            "register {id} failed: {reg:?}"
+        );
+        let bind = wsl_client
+            .call(
+                ClientRequest::BindWorkspace {
+                    project_id: id.into(),
+                    path: path.to_string_lossy().to_string(),
+                    worker_id: Some("node-ubuntu-8".into()),
+                },
+                None,
+            )
+            .await
+            .expect("bind workspace via leader RPC");
+        assert!(
+            matches!(bind, DaemonWireFrame::Response { ok: true, .. }),
+            "bind workspace {id} failed: {bind:?}"
+        );
+    }
 
     // Sync BOTH projects from Ubuntu -> Arch
-    let wsl_client = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
     let mj_sync = wsl_client
         .sync_project_workspace("minutejar", "archlinux", Some("ubuntu-wsl".into()), None, false)
         .await
@@ -5237,7 +5370,7 @@ async fn aa008_safe_replica_recovery_validates_freshness_integrity_toolchains_pr
         .await
         .expect("sync py-helper to arch");
 
-    for _ in 0..120 {
+    let synced = wait_until(Duration::from_secs(10), Duration::from_millis(50), || async {
         let mj_ok = daemon_arch
             .runtime
             .registry()
@@ -5245,7 +5378,9 @@ async fn aa008_safe_replica_recovery_validates_freshness_integrity_toolchains_pr
             .await
             .ok()
             .flatten()
-            .is_some_and(|p| p.properties.workspace_replicas.len() >= 2 && p.properties.git_repo.is_acquired());
+            .is_some_and(|p| {
+                p.properties.workspace_replicas.len() >= 2 && p.properties.git_repo.is_acquired()
+            });
         let py_ok = daemon_arch
             .runtime
             .registry()
@@ -5253,22 +5388,26 @@ async fn aa008_safe_replica_recovery_validates_freshness_integrity_toolchains_pr
             .await
             .ok()
             .flatten()
-            .is_some_and(|p| p.properties.workspace_replicas.len() >= 2 && p.properties.git_repo.is_acquired());
-        if mj_ok && py_ok && daemon_arch.runtime.head_cursor().seq >= daemon_wsl.runtime.head_cursor().seq {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+            .is_some_and(|p| {
+                p.properties.workspace_replicas.len() >= 2 && p.properties.git_repo.is_acquired()
+            });
+        mj_ok
+            && py_ok
+            && daemon_arch.runtime.head_cursor().seq >= daemon_wsl.runtime.head_cursor().seq
+    })
+    .await;
+    assert!(
+        synced,
+        "AA-008: archlinux follower must replicate both synced projects before failover"
+    );
 
     // 2. Shut down Ubuntu so Arch promotes to Leader and Ubuntu primary is offline
     daemon_wsl.shutdown().await;
-    for _ in 0..100 {
-        if daemon_arch.runtime.leadership().is_writable_leader() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(daemon_arch.runtime.leadership().is_writable_leader());
+    let promoted = wait_until(Duration::from_secs(10), Duration::from_millis(50), || async {
+        daemon_arch.runtime.leadership().is_writable_leader()
+    })
+    .await;
+    assert!(promoted, "AA-008: archlinux must promote to writable leader after ubuntu shutdown");
     let arch_client = DaemonClient::unix(daemon_arch.socket_path.as_ref().unwrap());
 
     // 3. Negative Gate C (Missing required toolchain): py-helper requires `python`, which Arch lacks!
@@ -5390,13 +5529,17 @@ async fn aa008_safe_replica_recovery_validates_freshness_integrity_toolchains_pr
     let mut cfg_wsl_back = cfg_wsl;
     cfg_wsl_back.peers = vec![addr_arch];
     let daemon_wsl_back = DaemonServer::start(cfg_wsl_back).await.expect("restart wsl");
-    for _ in 0..100 {
-        let cluster = daemon_arch.runtime.cluster_status().await;
-        if cluster.peers.iter().any(|p| p.label == "ubuntu-wsl" && p.online) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let rejoined = wait_for_leader_and_follower(
+        &daemon_arch,
+        &daemon_wsl_back,
+        "ubuntu-wsl",
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        rejoined,
+        "AA-008: restarted ubuntu-wsl must rejoin archlinux leader as online follower"
+    );
 
     let sync_back = arch_client
         .sync_project_workspace("minutejar", "ubuntu-wsl", Some("archlinux".into()), None, true)
@@ -5434,6 +5577,7 @@ async fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
 
 #[tokio::test]
 async fn cn1_remote_checkpoints_capture_owner_node_repo_and_surface_unavailable_when_offline() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_projects::{ProjectId, WorkerId, WorkspaceBinding};
 
     let dir_wsl = temp_dir("cn1-ckpt-wsl");
@@ -5591,6 +5735,7 @@ async fn cn1_remote_checkpoints_capture_owner_node_repo_and_surface_unavailable_
 
 #[tokio::test]
 async fn anv27_28_29_cn2_3_6_7_complete_state_replication_conflicts_replicas_and_active_failover() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_projects::{
         HarnessKind, LeaseAccess, LeaseState, NewWorkItem, ProjectId, StackLease, WorkItemStatus,
         WorkReviewStatus, WorkVerificationEvidence, WorkerId, WorkspaceBinding,
@@ -6030,6 +6175,7 @@ async fn anv27_28_29_cn2_3_6_7_complete_state_replication_conflicts_replicas_and
 
 #[tokio::test]
 async fn anv30_cn4_simultaneous_builders_2_1_0_consistent_across_resources_capacity_doctor_and_offline() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use std::collections::HashMap;
     use std::sync::Arc;
     use anvil_projects::{HarnessKind, ProjectId, TrackedThread, WorkerId, WorkspaceBinding};
@@ -6315,6 +6461,7 @@ async fn anv30_cn4_simultaneous_builders_2_1_0_consistent_across_resources_capac
 
 #[tokio::test]
 async fn anv27_snapshot_recovery_and_active_build_failover_countable_side_effect() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use std::collections::HashMap;
     use std::sync::{
         Arc,
@@ -6700,6 +6847,7 @@ async fn anv27_snapshot_recovery_and_active_build_failover_countable_side_effect
 
 #[tokio::test]
 async fn leader_pushed_drain_safe_peer_auto_update_rollout_and_rollback() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_agentd::PeerUpdateOverrides;
     use anvil_agentd::peer_update::{hash_file_sha256, prev_backup_path};
     use anvil_protocol::{
@@ -6952,6 +7100,7 @@ async fn leader_pushed_drain_safe_peer_auto_update_rollout_and_rollback() {
 #[cfg(unix)]
 #[tokio::test]
 async fn uds_handles_malformed_json_live_socket_collision_cancel_safe_partial_frames_and_drop_cleanup() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_protocol::ClientRequestFrame;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
@@ -7147,6 +7296,7 @@ async fn uds_handles_malformed_json_live_socket_collision_cancel_safe_partial_fr
 
 #[tokio::test]
 async fn gzip_peer_snapshot_and_clean_leader_shutdown_flushes_to_follower() {
+    let _e2e_slot = acquire_e2e_slot().await;
     use anvil_protocol::{PeerRuntimeSnapshot, ReconciliationStrategy};
 
     let dir_a = temp_dir("gzip-shutdown-a");
