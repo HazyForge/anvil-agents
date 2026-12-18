@@ -20,7 +20,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use chrono::{DateTime, Utc};
 use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -64,6 +64,16 @@ struct LoadedApnsCredentials {
     bundle_id: String,
     default_environment: ApnsEnvironment,
     key_pair: Arc<EcdsaKeyPair>,
+    public_key_bytes: Vec<u8>,
+}
+
+fn build_apns_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 struct CachedJwt {
@@ -98,7 +108,7 @@ pub struct ApnsSendOutcome {
 #[derive(Clone)]
 pub struct InboxPushCoordinator {
     data_dir: Option<PathBuf>,
-    http: reqwest::Client,
+    http: Arc<RwLock<reqwest::Client>>,
     rng: Arc<SystemRandom>,
     credentials: Arc<RwLock<Option<LoadedApnsCredentials>>>,
     jwt_cache: Arc<Mutex<Option<CachedJwt>>>,
@@ -109,12 +119,7 @@ pub struct InboxPushCoordinator {
 
 impl InboxPushCoordinator {
     pub fn new(data_dir: Option<PathBuf>) -> Self {
-        let http = reqwest::Client::builder()
-            .use_rustls_tls()
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = Arc::new(RwLock::new(build_apns_http_client()));
         let rng = Arc::new(SystemRandom::new());
         let initial_creds = load_apns_credentials_from_env_or_disk(data_dir.as_deref(), &rng);
         if let Some(ref creds) = initial_creds {
@@ -139,6 +144,21 @@ impl InboxPushCoordinator {
                 .ok()
                 .map(|s| s.trim().trim_end_matches('/').to_string())
                 .filter(|s| !s.is_empty()),
+        }
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        self.http
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| build_apns_http_client())
+    }
+
+    /// Replace the HTTP/2 connection pool so APNs opens a fresh connection instead of reusing a
+    /// persistent connection bound to a previous provider JWT (`TooManyProviderTokenUpdates`).
+    fn reset_http_client(&self) {
+        if let Ok(mut guard) = self.http.write() {
+            *guard = build_apns_http_client();
         }
     }
 
@@ -204,6 +224,7 @@ impl InboxPushCoordinator {
 
         // Parse & cryptographically validate the ES256 PKCS#8 private key before persisting!
         let key_pair = parse_apns_p8_pem(&pem, &self.rng)?;
+        let public_key_bytes = key_pair.public_key().as_ref().to_vec();
 
         if let Some(dir) = self.data_dir.as_deref() {
             let persisted = PersistedApnsConfig {
@@ -216,6 +237,19 @@ impl InboxPushCoordinator {
             write_persisted_apns_config(dir, &persisted)?;
         }
 
+        let signing_identity_changed = self
+            .credentials
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|prev| {
+                    prev.key_id != key_id
+                        || prev.team_id != team_id
+                        || prev.public_key_bytes != public_key_bytes
+                })
+            })
+            .unwrap_or(true);
+
         let loaded = LoadedApnsCredentials {
             source: if self.data_dir.is_some() {
                 "persisted_config".to_string()
@@ -227,13 +261,19 @@ impl InboxPushCoordinator {
             bundle_id,
             default_environment: input.default_environment,
             key_pair: Arc::new(key_pair),
+            public_key_bytes,
         };
 
         if let Ok(mut guard) = self.credentials.write() {
             *guard = Some(loaded);
         }
-        if let Ok(mut cache) = self.jwt_cache.lock() {
-            *cache = None;
+        if signing_identity_changed {
+            if let Ok(mut cache) = self.jwt_cache.lock() {
+                *cache = None;
+            }
+            // Drop any pooled HTTP/2 connection bound to the previous APNs provider token so
+            // Apple does not reject the new key's JWT with `429 TooManyProviderTokenUpdates`.
+            self.reset_http_client();
         }
         if let Ok(mut tel) = self.telemetry.write() {
             tel.last_delivery_error = None;
@@ -344,47 +384,67 @@ impl InboxPushCoordinator {
             device.bundle_id.as_str()
         };
 
-        let mut req = self
-            .http
-            .post(&url)
-            .bearer_auth(&jwt)
-            .header("apns-topic", topic)
-            .header("apns-push-type", push_type)
-            .header("apns-priority", priority.to_string())
-            .json(payload);
+        for attempt in 0..2 {
+            let mut req = self
+                .http_client()
+                .post(&url)
+                .bearer_auth(&jwt)
+                .header("apns-topic", topic)
+                .header("apns-push-type", push_type)
+                .header("apns-priority", priority.to_string())
+                .json(payload);
 
-        if let Some(cid) = collapse_id.filter(|s| !s.is_empty()) {
-            let clipped: String = cid.chars().take(64).collect();
-            req = req.header("apns-collapse-id", clipped);
-        }
+            if let Some(cid) = collapse_id.filter(|s| !s.is_empty()) {
+                let clipped: String = cid.chars().take(64).collect();
+                req = req.header("apns-collapse-id", clipped);
+            }
 
-        match req.send().await {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                if resp.status().is_success() {
-                    let now = Utc::now();
-                    if let Ok(mut tel) = self.telemetry.write() {
-                        tel.last_delivery_at = Some(now);
-                        tel.last_delivery_error = None;
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if resp.status().is_success() {
+                        let now = Utc::now();
+                        if let Ok(mut tel) = self.telemetry.write() {
+                            tel.last_delivery_at = Some(now);
+                            tel.last_delivery_error = None;
+                        }
+                        return ApnsSendOutcome {
+                            delivered: true,
+                            status_code: status,
+                            apns_reason: None,
+                            invalidate_token: false,
+                            error_message: None,
+                        };
                     }
-                    ApnsSendOutcome {
-                        delivered: true,
-                        status_code: status,
-                        apns_reason: None,
-                        invalidate_token: false,
-                        error_message: None,
-                    }
-                } else {
+
                     let body = resp.text().await.unwrap_or_default();
                     let reason = serde_json::from_str::<Value>(&body)
                         .ok()
                         .and_then(|v| v.get("reason").and_then(Value::as_str).map(ToString::to_string));
+
+                    if reason.as_deref() == Some("TooManyProviderTokenUpdates") && attempt == 0 {
+                        // A pooled HTTP/2 connection can remain pinned to a prior provider JWT after
+                        // a key rotation. Reset the pool and retry once with the exact same cached JWT.
+                        self.reset_http_client();
+                        continue;
+                    }
+                    if reason.as_deref() == Some("ExpiredProviderToken")
+                        && let Ok(mut cache) = self.jwt_cache.lock()
+                    {
+                        *cache = None;
+                    }
+
                     let invalidate = status == 410
                         || matches!(
                             reason.as_deref(),
                             Some("Unregistered" | "BadDeviceToken")
                         );
-                    let msg = match &reason {
+                    let msg = match reason.as_deref() {
+                        Some("TopicDisallowed") => format!(
+                            "APNs HTTP {status}: TopicDisallowed (verify APNs key '{}' permits topic '{topic}' for environment '{}')",
+                            creds.key_id,
+                            device.environment.as_str()
+                        ),
                         Some(r) => format!("APNs HTTP {status}: {r}"),
                         None if !body.trim().is_empty() => format!("APNs HTTP {status}: {}", body.trim()),
                         None => format!("APNs HTTP {status}"),
@@ -392,28 +452,36 @@ impl InboxPushCoordinator {
                     if let Ok(mut tel) = self.telemetry.write() {
                         tel.last_delivery_error = Some(msg.clone());
                     }
-                    ApnsSendOutcome {
+                    return ApnsSendOutcome {
                         delivered: false,
                         status_code: status,
                         apns_reason: reason,
                         invalidate_token: invalidate,
                         error_message: Some(msg),
+                    };
+                }
+                Err(err) => {
+                    let msg = format!("APNs request failed: {err}");
+                    if let Ok(mut tel) = self.telemetry.write() {
+                        tel.last_delivery_error = Some(msg.clone());
                     }
+                    return ApnsSendOutcome {
+                        delivered: false,
+                        status_code: 0,
+                        apns_reason: None,
+                        invalidate_token: false,
+                        error_message: Some(msg),
+                    };
                 }
             }
-            Err(err) => {
-                let msg = format!("APNs request failed: {err}");
-                if let Ok(mut tel) = self.telemetry.write() {
-                    tel.last_delivery_error = Some(msg.clone());
-                }
-                ApnsSendOutcome {
-                    delivered: false,
-                    status_code: 0,
-                    apns_reason: None,
-                    invalidate_token: false,
-                    error_message: Some(msg),
-                }
-            }
+        }
+
+        ApnsSendOutcome {
+            delivered: false,
+            status_code: 0,
+            apns_reason: None,
+            invalidate_token: false,
+            error_message: Some("APNs delivery exhausted retry attempts".to_string()),
         }
     }
 
@@ -1039,6 +1107,7 @@ fn load_apns_credentials_from_env_or_disk(
                         .ok()
                         .and_then(|raw| ApnsEnvironment::parse_loose(&raw))
                         .unwrap_or(ApnsEnvironment::Production);
+                    let public_key_bytes = key_pair.public_key().as_ref().to_vec();
                     return Some(LoadedApnsCredentials {
                         source: "env".to_string(),
                         key_id,
@@ -1046,6 +1115,7 @@ fn load_apns_credentials_from_env_or_disk(
                         bundle_id,
                         default_environment,
                         key_pair: Arc::new(key_pair),
+                        public_key_bytes,
                     });
                 }
                 Err(err) => {
@@ -1066,18 +1136,22 @@ fn load_apns_credentials_from_env_or_disk(
         }
     };
     match parse_apns_p8_pem(&cfg.private_key_pem, rng) {
-        Ok(key_pair) => Some(LoadedApnsCredentials {
-            source: "persisted_config".to_string(),
-            key_id: cfg.key_id,
-            team_id: cfg.team_id,
-            bundle_id: if cfg.bundle_id.trim().is_empty() {
-                default_bundle_id()
-            } else {
-                cfg.bundle_id
-            },
-            default_environment: cfg.default_environment,
-            key_pair: Arc::new(key_pair),
-        }),
+        Ok(key_pair) => {
+            let public_key_bytes = key_pair.public_key().as_ref().to_vec();
+            Some(LoadedApnsCredentials {
+                source: "persisted_config".to_string(),
+                key_id: cfg.key_id,
+                team_id: cfg.team_id,
+                bundle_id: if cfg.bundle_id.trim().is_empty() {
+                    default_bundle_id()
+                } else {
+                    cfg.bundle_id
+                },
+                default_environment: cfg.default_environment,
+                key_pair: Arc::new(key_pair),
+                public_key_bytes,
+            })
+        }
         Err(err) => {
             warn!(path = %path.display(), "invalid persisted APNs .p8 key: {err}");
             None
@@ -1322,5 +1396,166 @@ mod tests {
         assert!(first_lower.contains("apns-push-type: alert"));
         assert!(reqs[0].contains("inbox_reels"));
         assert!(reqs[0].contains("question:qp-42"));
+    }
+
+    #[test]
+    fn configure_apns_preserves_jwt_for_same_key_and_clears_on_rotation() {
+        let coord = InboxPushCoordinator::new(None);
+        let pem1 = generate_test_p8_pem();
+        let pem2 = generate_test_p8_pem();
+
+        coord
+            .configure_apns(ApnsConfigInputDto {
+                key_id: "KEY1111111".to_string(),
+                team_id: "CS54B27626".to_string(),
+                bundle_id: DEFAULT_IOS_BUNDLE_ID.to_string(),
+                private_key_pem: Some(pem1.clone()),
+                private_key_path: None,
+                default_environment: ApnsEnvironment::Production,
+            })
+            .expect("initial configure");
+        let (jwt1, _) = coord.bearer_jwt().expect("mint jwt1");
+
+        // Re-configuring with identical signing key keeps the cached JWT (avoids APNs 429).
+        coord
+            .configure_apns(ApnsConfigInputDto {
+                key_id: "KEY1111111".to_string(),
+                team_id: "CS54B27626".to_string(),
+                bundle_id: "io.hazyforge.other".to_string(),
+                private_key_pem: Some(pem1),
+                private_key_path: None,
+                default_environment: ApnsEnvironment::Sandbox,
+            })
+            .expect("idempotent reconfigure");
+        let (jwt_same, _) = coord.bearer_jwt().expect("reuse jwt1");
+        assert_eq!(jwt1, jwt_same, "same signing identity must preserve cached JWT");
+
+        // Rotating to a different key clears cached JWT.
+        coord
+            .configure_apns(ApnsConfigInputDto {
+                key_id: "KEY2222222".to_string(),
+                team_id: "CS54B27626".to_string(),
+                bundle_id: DEFAULT_IOS_BUNDLE_ID.to_string(),
+                private_key_pem: Some(pem2),
+                private_key_path: None,
+                default_environment: ApnsEnvironment::Production,
+            })
+            .expect("rotate key");
+        let (jwt2, _) = coord.bearer_jwt().expect("mint jwt2");
+        assert_ne!(jwt1, jwt2, "key rotation must mint a fresh JWT");
+    }
+
+    #[tokio::test]
+    async fn apns_retries_once_on_too_many_provider_token_updates_with_same_jwt() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            for idx in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                captured_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = match idx {
+                    0 => {
+                        let body = r#"{"reason":"TooManyProviderTokenUpdates"}"#;
+                        format!(
+                            "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    1 => "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string(),
+                    _ => {
+                        let body = r#"{"reason":"TopicDisallowed"}"#;
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut coord = InboxPushCoordinator::new(None);
+        coord.override_apns_base_url = Some(format!("http://{addr}"));
+        coord
+            .configure_apns(ApnsConfigInputDto {
+                key_id: "TESTKEY429".to_string(),
+                team_id: "CS54B27626".to_string(),
+                bundle_id: DEFAULT_IOS_BUNDLE_ID.to_string(),
+                private_key_pem: Some(generate_test_p8_pem()),
+                private_key_path: None,
+                default_environment: ApnsEnvironment::Production,
+            })
+            .expect("configure test APNs");
+
+        let device = StoredPushDevice {
+            device_id: "dev-test-2".to_string(),
+            device_label: "iPhone".to_string(),
+            platform: anvil_protocol::PushPlatform::Apns,
+            push_token: "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
+                .to_string(),
+            bundle_id: DEFAULT_IOS_BUNDLE_ID.to_string(),
+            environment: ApnsEnvironment::Production,
+            preferences: PushPreferencesDto::default(),
+            registered_at: Utc::now(),
+            updated_at: Utc::now(),
+            last_pushed_at: None,
+            last_error: None,
+            invalidated_at: None,
+            last_badge_count: None,
+        };
+
+        let e1 = make_entry(
+            "question:qp-99",
+            InboxCategory::QuestionAwaitingAnswer,
+            InboxSeverity::Critical,
+            "Approve?",
+        );
+        let (payload, prio, collapse) = build_inbox_apns_payload(&[&e1], 1);
+
+        let res = coord
+            .send_raw_to_device(&device, &payload, "alert", prio, Some(&collapse))
+            .await;
+        assert!(res.delivered, "should recover on fresh HTTP pool retry: {res:?}");
+
+        let disallowed = coord
+            .send_raw_to_device(&device, &payload, "alert", prio, Some(&collapse))
+            .await;
+        assert!(!disallowed.delivered);
+        assert_eq!(disallowed.apns_reason.as_deref(), Some("TopicDisallowed"));
+        let err_msg = disallowed.error_message.unwrap_or_default();
+        assert!(
+            err_msg.contains("TESTKEY429") && err_msg.contains("io.hazyforge.anvilchat"),
+            "TopicDisallowed error should include actionable key/topic hint, got: {err_msg}"
+        );
+
+        let _ = server.await;
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        let auth_header = |raw: &str| {
+            raw.lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .map(|l| l.trim().to_string())
+        };
+        assert_eq!(
+            auth_header(&reqs[0]),
+            auth_header(&reqs[1]),
+            "retry on TooManyProviderTokenUpdates must reuse the exact same JWT"
+        );
     }
 }
