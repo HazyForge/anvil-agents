@@ -689,19 +689,9 @@ impl MobileChatStore {
                         attached = true;
                     }
                 }
-                if !attached {
-                    // Attach to the most recent user message if IDs weren't loaded yet, and surface banner error.
-                    if let Some(latest_user) = self
-                        .messages_by_id
-                        .values_mut()
-                        .filter(|m| m.sender_kind == MobileSenderKind::User)
-                        .max_by_key(|m| (m.seq, m.created_at_epoch_ms))
-                    {
-                        latest_user.processing_error = Some(error.clone());
-                        latest_user.failed_stage = Some(stage_str.clone());
-                        latest_user.actionable_hint = Some(actionable_hint.clone());
-                        latest_user.retryable = *retryable;
-                    }
+                // Never fall back to attaching empty/unmatched failures onto an unrelated user
+                // message; only surface a banner error if real user message_ids weren't loaded yet.
+                if !attached && !message_ids.is_empty() {
                     self.last_error = Some(format!("[{stage_str}] {error} — {actionable_hint}"));
                 }
                 true
@@ -1738,5 +1728,52 @@ mod tests {
         };
         assert!(store.apply_event(&res_env));
         assert!(store.snapshot().pending_replies.is_empty());
+    }
+
+    #[test]
+    fn empty_message_processing_failed_never_taints_unrelated_user_message() {
+        let mut store = MobileChatStore::new(Some("local_chat".into()));
+        let user_env = DaemonEventEnvelope {
+            cursor: EventCursor::new(1, 1),
+            origin_node: NodeId::new("wsl-leader"),
+            timestamp: Utc::now(),
+            topic: SubscriptionTopic::Chat,
+            destination: Some("local_chat".into()),
+            event: DaemonEvent::UserMessageAccepted {
+                message_id: "msg-user-1".into(),
+                history_seq: 1,
+                sender: "user".into(),
+                destination: "local_chat".into(),
+                content: "Discard it after the backup".into(),
+                idempotency_key: None,
+                source_surface: None,
+                bypasses_burst_crate: true,
+                reply_context: None,
+            },
+        };
+        assert!(store.apply_event(&user_env));
+
+        let bg_fail = DaemonEventEnvelope {
+            cursor: EventCursor::new(1, 2),
+            origin_node: NodeId::new("wsl-leader"),
+            timestamp: Utc::now(),
+            topic: SubscriptionTopic::Chat,
+            destination: Some("local_chat".into()),
+            event: DaemonEvent::MessageProcessingFailed {
+                message_ids: vec![],
+                burst_id: Some("burst-bg".into()),
+                destination: "local_chat".into(),
+                stage: anvil_protocol::ChatProcessingStage::Responder,
+                error: "harness runtime error: maximum turns (12) exceeded".into(),
+                actionable_hint: "hint".into(),
+                retryable: true,
+                failed_at: Utc::now(),
+            },
+        };
+        assert!(store.apply_event(&bg_fail));
+        let snap = store.snapshot();
+        assert_eq!(snap.messages.len(), 1);
+        assert!(snap.messages[0].processing_error.is_none());
+        assert!(snap.last_error.is_none());
     }
 }

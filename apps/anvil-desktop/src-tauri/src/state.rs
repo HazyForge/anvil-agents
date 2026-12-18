@@ -1454,27 +1454,16 @@ impl DesktopStateStore {
                 let tl = self.timelines.entry(destination).or_default();
                 tl.activity = ChatActivityState::Idle;
                 let stage_str = stage.as_str().to_string();
-                let mut attached = false;
+                // Only attach processing failures to explicitly referenced user message IDs.
+                // Never fall back to mutating the latest unrelated user message when
+                // `message_ids` is empty (e.g. historical background checkpoint failures).
                 for mid in &message_ids {
                     if let Some(msg) = tl.messages_by_id.get_mut(mid) {
                         msg.processing_error = Some(error.clone());
                         msg.failed_stage = Some(stage_str.clone());
                         msg.actionable_hint = Some(actionable_hint.clone());
                         msg.retryable = retryable;
-                        attached = true;
                     }
-                }
-                if !attached
-                    && let Some(latest_user) = tl
-                        .messages_by_id
-                        .values_mut()
-                        .filter(|m| m.sender_kind == SenderKind::User)
-                        .max_by_key(|m| (m.seq, m.created_at_ms))
-                {
-                    latest_user.processing_error = Some(error);
-                    latest_user.failed_stage = Some(stage_str);
-                    latest_user.actionable_hint = Some(actionable_hint);
-                    latest_user.retryable = retryable;
                 }
             }
             DaemonEvent::MessageProcessingRetrying {
@@ -2558,5 +2547,66 @@ mod tests {
         let zero_summary = store.attention_summary();
         assert_eq!(zero_summary.total_attention_count, 0);
         assert_eq!(zero_summary.tray_mood, TrayMood::Online);
+    }
+
+    #[test]
+    fn empty_or_unmatched_message_processing_failed_never_taints_unrelated_user_message() {
+        let mut store = DesktopStateStore::new(DesktopConfig::default());
+        let _ = store.apply_envelope(make_env(
+            1,
+            DaemonEvent::UserMessageAccepted {
+                message_id: "msg-hazy-trade".into(),
+                history_seq: 1,
+                sender: "user".into(),
+                destination: "local_chat".into(),
+                content: "Discard it after the backup".into(),
+                idempotency_key: None,
+                source_surface: None,
+                bypasses_burst_crate: true,
+                reply_context: None,
+            },
+        ));
+
+        // Background checkpoint failure with empty `message_ids` must NOT attach to the user bubble.
+        let _ = store.apply_envelope(make_env(
+            2,
+            DaemonEvent::MessageProcessingFailed {
+                message_ids: vec![],
+                burst_id: Some("burst-bg-checkpoint".into()),
+                destination: "local_chat".into(),
+                stage: anvil_protocol::ChatProcessingStage::Responder,
+                error: "harness runtime error: maximum turns (12) exceeded".into(),
+                actionable_hint: "hint".into(),
+                retryable: true,
+                failed_at: Utc::now(),
+            },
+        ));
+
+        let snap = store.snapshot();
+        assert_eq!(snap.messages.len(), 1);
+        assert!(
+            snap.messages[0].processing_error.is_none(),
+            "empty message_ids failure must never taint an unrelated user message"
+        );
+
+        // Explicit matching message_id MUST still attach cleanly.
+        let _ = store.apply_envelope(make_env(
+            3,
+            DaemonEvent::MessageProcessingFailed {
+                message_ids: vec!["msg-hazy-trade".into()],
+                burst_id: Some("burst-real".into()),
+                destination: "local_chat".into(),
+                stage: anvil_protocol::ChatProcessingStage::Responder,
+                error: "explicit failure".into(),
+                actionable_hint: "retry hint".into(),
+                retryable: true,
+                failed_at: Utc::now(),
+            },
+        ));
+        let snap2 = store.snapshot();
+        assert_eq!(
+            snap2.messages[0].processing_error.as_deref(),
+            Some("explicit failure")
+        );
     }
 }

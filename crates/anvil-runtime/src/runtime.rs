@@ -19712,16 +19712,24 @@ impl AnvilRuntime {
                     project_id: None,
                     activity: ChatActivityState::Idle,
                 });
-                let _ = self.emit_event(DaemonEvent::MessageProcessingFailed {
-                    message_ids: ids,
-                    burst_id: Some(burst_id.to_string()),
-                    destination: dest,
-                    stage: anvil_protocol::ChatProcessingStage::Categorization,
-                    actionable_hint: actionable_hint_for_llm_error(error),
-                    error: error.clone(),
-                    retryable: true,
-                    failed_at: Utc::now(),
-                });
+                if !ids.is_empty() {
+                    let _ = self.emit_event(DaemonEvent::MessageProcessingFailed {
+                        message_ids: ids,
+                        burst_id: Some(burst_id.to_string()),
+                        destination: dest,
+                        stage: anvil_protocol::ChatProcessingStage::Categorization,
+                        actionable_hint: actionable_hint_for_llm_error(error),
+                        error: error.clone(),
+                        retryable: true,
+                        failed_at: Utc::now(),
+                    });
+                } else {
+                    tracing::warn!(
+                        burst_id = %burst_id,
+                        error = %error,
+                        "suppressing MessageProcessingFailed for background categorization without user message_ids"
+                    );
+                }
             }
             CategorizerEvent::ResponderStarted {
                 burst_id,
@@ -19764,16 +19772,29 @@ impl AnvilRuntime {
                     project_id: project_id.clone(),
                     activity: ChatActivityState::Idle,
                 });
-                let _ = self.emit_event(DaemonEvent::MessageProcessingFailed {
-                    message_ids: ids,
-                    burst_id: Some(burst_id.to_string()),
-                    destination: dest,
-                    stage: anvil_protocol::ChatProcessingStage::Responder,
-                    actionable_hint: actionable_hint_for_llm_error(error),
-                    error: error.clone(),
-                    retryable: true,
-                    failed_at: Utc::now(),
-                });
+                // Only emit user-chat `MessageProcessingFailed` when actual user `message_ids`
+                // triggered this responder run. Background checkpoints / feeders (`message_ids: []`)
+                // already record a durable failed `ExecutionSpanRecorded` and must never attach
+                // errors or Retry buttons onto unrelated user chat messages.
+                if !ids.is_empty() {
+                    let _ = self.emit_event(DaemonEvent::MessageProcessingFailed {
+                        message_ids: ids,
+                        burst_id: Some(burst_id.to_string()),
+                        destination: dest,
+                        stage: anvil_protocol::ChatProcessingStage::Responder,
+                        actionable_hint: actionable_hint_for_llm_error(error),
+                        error: error.clone(),
+                        retryable: true,
+                        failed_at: Utc::now(),
+                    });
+                } else {
+                    tracing::warn!(
+                        burst_id = %burst_id,
+                        project_id = ?project_id,
+                        error = %error,
+                        "background responder failed with no triggering user message_ids; recorded in ExecutionSpanRecorded only"
+                    );
+                }
             }
             CategorizerEvent::FactoryCapabilityStarted {
                 factory_id,
@@ -24369,6 +24390,8 @@ fn actionable_hint_for_llm_error(err: &str) -> String {
         || lower.contains("exhausted")
     {
         "Provider rate limit or quota reached — wait briefly or switch to another model/provider, then tap Retry.".to_string()
+    } else if lower.contains("maximum turns") || lower.contains("max turns") {
+        "The agent hit its turn limit while running tools (not a provider outage). Inspect the execution span trace or narrow the request before retrying.".to_string()
     } else if lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("connection refused")
@@ -24385,6 +24408,94 @@ fn actionable_hint_for_llm_error(err: &str) -> String {
 #[cfg(test)]
 mod builder_error_tests {
     use super::*;
+
+    #[test]
+    fn actionable_hint_for_max_turns_does_not_blame_provider_outage() {
+        let hint = actionable_hint_for_llm_error("harness runtime error: maximum turns (12) exceeded");
+        assert!(hint.contains("turn limit"));
+        assert!(!hint.to_ascii_lowercase().contains("resolve the underlying provider issue"));
+    }
+
+    #[tokio::test]
+    async fn background_responder_failed_without_message_ids_does_not_emit_message_processing_failed() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-bg-resp-fail-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+        let mut rx = rt.subscribe();
+
+        // Background checkpoint failure (`message_ids: []`) must NOT emit MessageProcessingFailed.
+        rt.forward_categorizer_event(CategorizerEvent::ResponderFailed {
+            call_id: "floor-chk-anvil-agents-test".into(),
+            burst_id: anvil_messages::BurstId::generate(),
+            lane: "project".into(),
+            project_id: Some("anvil-agents".into()),
+            error: "harness runtime error: maximum turns (12) exceeded".into(),
+            model: Some("agy/gemini-4-neon-xhigh".into()),
+            destination: Some("local_chat".into()),
+            message_ids: Vec::new(),
+        });
+
+        let mut saw_bg_msg_failed = false;
+        let mut saw_failed_span = false;
+        while let Ok(env) = rx.try_recv() {
+            match env.event {
+                DaemonEvent::MessageProcessingFailed { .. } => saw_bg_msg_failed = true,
+                DaemonEvent::ExecutionSpanRecorded { span } if span.status == "failed" => {
+                    saw_failed_span = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !saw_bg_msg_failed,
+            "background ResponderFailed with empty message_ids must NOT emit MessageProcessingFailed"
+        );
+        assert!(
+            saw_failed_span,
+            "background ResponderFailed must still persist ExecutionSpanRecorded(status=failed)"
+        );
+
+        // User-triggered ResponderFailed (non-empty `message_ids`) MUST still emit MessageProcessingFailed.
+        rt.forward_categorizer_event(CategorizerEvent::ResponderFailed {
+            call_id: "floor-user-test".into(),
+            burst_id: anvil_messages::BurstId::generate(),
+            lane: "project".into(),
+            project_id: Some("hazy-trade".into()),
+            error: "harness runtime error: maximum turns (12) exceeded".into(),
+            model: Some("agy/gemini-4-neon-xhigh".into()),
+            destination: Some("local_chat".into()),
+            message_ids: vec!["msg-user-42".into()],
+        });
+
+        let mut saw_user_msg_failed = false;
+        while let Ok(env) = rx.try_recv() {
+            if let DaemonEvent::MessageProcessingFailed {
+                message_ids,
+                actionable_hint,
+                ..
+            } = env.event
+            {
+                assert_eq!(message_ids, vec!["msg-user-42".to_string()]);
+                assert!(actionable_hint.contains("turn limit"));
+                saw_user_msg_failed = true;
+            }
+        }
+        assert!(
+            saw_user_msg_failed,
+            "user-triggered ResponderFailed MUST emit MessageProcessingFailed"
+        );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn builder_error_deduper_suppresses_back_to_back_duplicate_and_allows_new_thread_or_later_retry() {

@@ -7776,3 +7776,110 @@ async fn wake_shared_agent_preserves_quiet_noop_and_assigns_distinct_delivery_id
         pkt1.signal_id
     );
 }
+
+#[tokio::test]
+async fn read_thread_entries_enforces_output_budget_and_duplicate_read_loop_guard() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("budget-proj");
+    registry
+        .register_project(Project::new("budget-proj", "Budget Proj").with_summary("Test"))
+        .await
+        .unwrap();
+
+    let big_payload = "A".repeat(3_000);
+    for idx in 1..=20 {
+        registry
+            .append_harness_event(NewHarnessEvent {
+                project_id: pid.clone(),
+                thread_id: "agy-thr-1".into(),
+                worker_id: WorkerId::local(),
+                harness_kind: HarnessKind::Agy,
+                lease_id: Some("lease-1".into()),
+                stack_revision: 1,
+                event_type: "step.tool.done".into(),
+                summary: format!("step {idx} done"),
+                raw_json: json!({"step": idx, "stdout": big_payload}).to_string(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let mock = MockModel::new();
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-r1",
+            "read_thread_entries",
+            json!({"from_seq": 0, "limit": 20}),
+        )],
+    ))
+    .push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-r2",
+            "read_thread_entries",
+            json!({"from_seq": 0, "limit": 20}),
+        )],
+    ))
+    .push_response(ModelResponse::text("Done inspecting."));
+
+    let organizer = HarnessProjectOrganizer::new(mock.clone());
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+    let out = organizer
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid.clone(),
+                reason: "budget_test".into(),
+                delta_text: String::new(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap()
+        .expect("checkpoint ran");
+    assert_eq!(out.tool_calls_executed, 2);
+
+    // Verify 1st read_thread_entries output was capped within budget and emitted a continuation cursor,
+    // and 2nd identical read_thread_entries was short-circuited with STOP LOOPING.
+    let mut saw_dup_guard = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            tool_call_id,
+            result_summary,
+            ..
+        } = ev
+            && tool_call_id == "tc-r2"
+            && result_summary.contains("STOP LOOPING")
+        {
+            saw_dup_guard = true;
+        }
+    }
+    assert!(
+        saw_dup_guard,
+        "identical second read_thread_entries call must short-circuit with STOP LOOPING"
+    );
+
+    // Inspect the actual ToolOutput delivered to the model on Turn 2 via recorded requests.
+    let recorded = mock.recorded_requests();
+    assert!(recorded.len() >= 2);
+    let first_tool_output = recorded[1]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("tc-r1"))
+        .map(|m| m.content.as_str())
+        .expect("turn 2 must see tc-r1 tool output");
+    assert!(
+        first_tool_output.len() <= 20_000,
+        "read_thread_entries output must respect aggregate ~18KB budget, got {} bytes",
+        first_tool_output.len()
+    );
+    assert!(
+        first_tool_output.contains("output budget reached"),
+        "truncated read_thread_entries output must include continuation cursor"
+    );
+}

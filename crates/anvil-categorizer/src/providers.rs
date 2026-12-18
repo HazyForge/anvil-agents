@@ -623,7 +623,7 @@ impl CachingOpenAiResponsesModel {
         self
     }
 
-    fn build_request_body(&self, request: &ModelRequest) -> Value {
+    fn build_request_body(&self, request: &ModelRequest) -> (Value, String) {
         let mut input_items: Vec<Value> = Vec::new();
         for msg in &request.messages {
             match msg.role {
@@ -680,6 +680,16 @@ impl CachingOpenAiResponsesModel {
             }
         }
 
+        let cache_key = request
+            .metadata
+            .get(META_PROMPT_CACHE_KEY)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.default_cache_key.clone())
+            .unwrap_or_else(|| format!("anvil:ctrl:{}", self.wire_model));
+
         let mut body = json!({
             "model": self.wire_model,
             "store": false,
@@ -697,16 +707,7 @@ impl CachingOpenAiResponsesModel {
             if let Some(effort) = &self.reasoning_effort {
                 obj.insert("reasoning".into(), json!({ "effort": effort }));
             }
-            let cache_key = request
-                .metadata
-                .get(META_PROMPT_CACHE_KEY)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| self.default_cache_key.clone())
-                .unwrap_or_else(|| format!("anvil:ctrl:{}", self.wire_model));
-            obj.insert("prompt_cache_key".into(), Value::String(cache_key));
+            obj.insert("prompt_cache_key".into(), Value::String(cache_key.clone()));
 
             if !request.tools.is_empty() {
                 let tools: Vec<Value> = request
@@ -742,12 +743,13 @@ impl CachingOpenAiResponsesModel {
                 );
             }
         }
-        body
+        (body, cache_key)
     }
 
     async fn send_once(
         &self,
         body: &Value,
+        session_affinity: &str,
         force_refresh: bool,
     ) -> HarnessResult<(StatusCode, String, Vec<u8>)> {
         let (bearer, account_id) = match &self.auth {
@@ -760,6 +762,12 @@ impl CachingOpenAiResponsesModel {
         let mut req = self.client.post(&self.endpoint).bearer_auth(&bearer).json(body);
         if let Some(aid) = account_id {
             req = req.header("ChatGPT-Account-ID", aid);
+        }
+        if !session_affinity.trim().is_empty() && matches!(self.auth, CachingOpenAiAuth::OAuthFile(_))
+        {
+            req = req
+                .header("session-id", session_affinity)
+                .header("x-client-request-id", session_affinity);
         }
         if self.stream {
             req = req.header("Accept", "text/event-stream");
@@ -797,19 +805,25 @@ impl Model for CachingOpenAiResponsesModel {
     async fn complete(
         &self,
         request: ModelRequest,
-        _ctx: &RunContext,
+        ctx: &RunContext,
     ) -> HarnessResult<ModelResponse> {
         check_provider_not_exhausted(
             self.pool,
             self.respect_exhaustion_latch,
             &format!("OpenAI ({})", self.display_model),
         )?;
-        let body = self.build_request_body(&request);
-        let (mut status, mut content_type, mut bytes) = self.send_once(&body, false).await?;
+        let (body, cache_key) = self.build_request_body(&request);
+        let session_affinity = if !cache_key.trim().is_empty() {
+            cache_key.as_str()
+        } else {
+            ctx.session_id()
+        };
+        let (mut status, mut content_type, mut bytes) =
+            self.send_once(&body, session_affinity, false).await?;
 
         if status == StatusCode::UNAUTHORIZED && matches!(self.auth, CachingOpenAiAuth::OAuthFile(_))
         {
-            let (rs, rct, rb) = self.send_once(&body, true).await?;
+            let (rs, rct, rb) = self.send_once(&body, session_affinity, true).await?;
             status = rs;
             content_type = rct;
             bytes = rb;
@@ -1094,54 +1108,346 @@ fn render_cli_system_prompt(request: &ModelRequest) -> String {
     out
 }
 
+/// Hard character budget for any single CLI user prompt, kept safely below `agy` CLI's
+/// ~191,771-char single-message tail-truncation cliff so newest tool results and the trailing
+/// JSON-envelope instruction are never silently lopped off.
+const CLI_PROMPT_MAX_CHARS: usize = 140_000;
+const CLI_SINGLE_TOOL_RESULT_MAX_CHARS: usize = 36_000;
+const CLI_COMPACT_OLD_TOOL_RESULT_MAX_CHARS: usize = 1_600;
+const MAX_TRACKED_CLI_SESSIONS: usize = 64;
+
+struct TempSessionDirGuard(PathBuf);
+
+impl TempSessionDirGuard {
+    fn create(prefix: &str) -> std::io::Result<Self> {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempSessionDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone)]
+struct CliConversationEntry {
+    conversation_id: String,
+    session_dir: Option<Arc<TempSessionDirGuard>>,
+    prefix_fingerprint: u64,
+    synced_messages: usize,
+    last_used_seq: u64,
+}
+
+#[derive(Default)]
+struct CliConversationTrackerInner {
+    seq: u64,
+    entries: std::collections::HashMap<String, CliConversationEntry>,
+}
+
+/// Per-`Harness` state container tracking provider conversation / session IDs across turns
+/// (`agy --conversation`, `claude --resume`, `pi --session-dir --session-id`) so Turns 2..N send
+/// only incremental deltas and hit server-side prompt caches.
+#[derive(Clone, Default)]
+struct CliConversationTracker {
+    inner: Arc<std::sync::Mutex<CliConversationTrackerInner>>,
+}
+
+impl CliConversationTracker {
+    fn for_ctx(ctx: &RunContext) -> Self {
+        if let Some(existing) = ctx.state().get_cloned::<Self>() {
+            return existing;
+        }
+        let created = Self::default();
+        ctx.state().insert(created.clone());
+        created
+    }
+
+    fn session_key(provider: &str, model: &str, harness_session_id: &str) -> String {
+        format!("{provider}:{model}:{harness_session_id}")
+    }
+
+    fn lookup_resumable(
+        &self,
+        key: &str,
+        prefix_fingerprint: u64,
+        msg_count: usize,
+    ) -> Option<CliConversationEntry> {
+        let guard = self.inner.lock().ok()?;
+        let entry = guard.entries.get(key)?;
+        if entry.prefix_fingerprint == prefix_fingerprint
+            && entry.synced_messages > 0
+            && msg_count > entry.synced_messages
+            && !entry.conversation_id.trim().is_empty()
+        {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    fn upsert(&self, key: String, mut entry: CliConversationEntry) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.seq = guard.seq.saturating_add(1);
+            entry.last_used_seq = guard.seq;
+            guard.entries.insert(key, entry);
+            while guard.entries.len() > MAX_TRACKED_CLI_SESSIONS {
+                if let Some(oldest_key) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used_seq)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.entries.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn remove(&self, key: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.entries.remove(key);
+        }
+    }
+}
+
+fn cli_conversation_prefix_fingerprint(request: &ModelRequest) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    if let Some(sys) = &request.system_prompt {
+        feed(sys.as_bytes());
+    }
+    for t in &request.tools {
+        feed(t.name.as_bytes());
+    }
+    if let Some(first) = request.messages.first() {
+        feed(format!("{:?}", first.role).as_bytes());
+        feed(first.content.as_bytes());
+    }
+    h
+}
+
+fn is_quota_or_rate_limit_error(err: &HarnessError) -> bool {
+    let s = err.to_string();
+    s.contains("HTTP 429") || classify_quota_exhaustion_error(&s).is_some()
+}
+
+fn truncate_head_tail_with_notice(text: &str, max_chars: usize, label: &str) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return text.to_string();
+    }
+    if max_chars < 160 {
+        return text.chars().take(max_chars).collect();
+    }
+    let notice_budget = 140usize;
+    let keep = max_chars.saturating_sub(notice_budget);
+    let head_chars = (keep * 65) / 100;
+    let tail_chars = keep.saturating_sub(head_chars);
+    let omitted = total_chars.saturating_sub(head_chars + tail_chars);
+    let head: String = text.chars().take(head_chars).collect();
+    let tail: String = text
+        .chars()
+        .skip(total_chars.saturating_sub(tail_chars))
+        .collect();
+    format!(
+        "{head}\n...[{label}: omitted {omitted} chars to stay within CLI prompt budget; query a smaller/more targeted slice if needed]...\n{tail}"
+    )
+}
+
+fn format_cli_message_entry(msg: &Message, tool_max_chars: Option<usize>) -> String {
+    match msg.role {
+        Role::System => format!("[SYSTEM]\n{}\n\n", msg.content),
+        Role::User => format!("[USER]\n{}\n\n", msg.content),
+        Role::Assistant => {
+            let mut out = String::new();
+            if !msg.content.trim().is_empty() {
+                out.push_str(&format!("[ASSISTANT]\n{}\n", msg.content));
+            }
+            if !msg.tool_calls.is_empty() {
+                let calls_json = serde_json::to_string(&msg.tool_calls).unwrap_or_default();
+                out.push_str(&format!("[ASSISTANT_TOOL_CALLS]\n{calls_json}\n"));
+            }
+            out.push('\n');
+            out
+        }
+        Role::Tool => {
+            let name = msg.name.as_deref().unwrap_or("tool");
+            let call_id = msg.tool_call_id.as_deref().unwrap_or("");
+            let status = if msg.is_error { "ERROR" } else { "OK" };
+            let body = match tool_max_chars {
+                Some(cap) => truncate_head_tail_with_notice(&msg.content, cap, name),
+                None => msg.content.clone(),
+            };
+            format!("[TOOL_RESULT name={name} call_id={call_id} status={status}]\n{body}\n\n")
+        }
+    }
+}
+
+/// Render ONLY the incremental messages appended since `from_idx` for a resumed CLI conversation
+/// (`agy --conversation`, `claude --resume`, `pi --session-id`), always budgeting tool outputs so
+/// the trailing JSON-envelope reminder is never truncated.
+fn render_cli_delta_prompt(request: &ModelRequest, from_idx: usize, max_chars: usize) -> String {
+    let slice = &request.messages[from_idx.min(request.messages.len())..];
+    let header = "## New Turn Updates\n";
+    let suffix = if !request.tools.is_empty() {
+        "Respond now with ONLY the strict JSON envelope (`tool_calls` or `final`).\n"
+    } else {
+        ""
+    };
+    let fixed_chars = header.chars().count() + suffix.chars().count();
+    let body_budget = max_chars.saturating_sub(fixed_chars).max(1_024);
+
+    let mut per_tool_cap = CLI_SINGLE_TOOL_RESULT_MAX_CHARS.min(body_budget);
+    for _ in 0..4 {
+        let mut body = String::new();
+        for msg in slice {
+            let cap = (msg.role == Role::Tool).then_some(per_tool_cap);
+            body.push_str(&format_cli_message_entry(msg, cap));
+        }
+        let body_chars = body.chars().count();
+        if body_chars <= body_budget {
+            return format!("{header}{body}{suffix}");
+        }
+        let tool_count = slice.iter().filter(|m| m.role == Role::Tool).count();
+        if tool_count == 0 {
+            let trimmed = truncate_head_tail_with_notice(&body, body_budget, "turn_delta");
+            return format!("{header}{trimmed}\n{suffix}");
+        }
+        let next_cap = (body_budget / tool_count).saturating_sub(180).max(400);
+        if next_cap >= per_tool_cap {
+            let trimmed = truncate_head_tail_with_notice(&body, body_budget, "turn_delta");
+            return format!("{header}{trimmed}\n{suffix}");
+        }
+        per_tool_cap = next_cap;
+    }
+
+    let mut body = String::new();
+    for msg in slice {
+        let cap = (msg.role == Role::Tool).then_some(per_tool_cap);
+        body.push_str(&format_cli_message_entry(msg, cap));
+    }
+    let trimmed = truncate_head_tail_with_notice(&body, body_budget, "turn_delta");
+    format!("{header}{trimmed}\n{suffix}")
+}
+
 fn render_cli_conversation_prompt(request: &ModelRequest, include_system_inline: bool) -> String {
-    let mut out = String::new();
+    render_cli_conversation_prompt_budgeted(request, include_system_inline, CLI_PROMPT_MAX_CHARS)
+}
+
+fn render_cli_conversation_prompt_budgeted(
+    request: &ModelRequest,
+    include_system_inline: bool,
+    max_chars: usize,
+) -> String {
+    let mut prefix = String::new();
     if include_system_inline {
         let sys = render_cli_system_prompt(request);
         if !sys.trim().is_empty() {
-            out.push_str("<SYSTEM_INSTRUCTIONS>\n");
-            out.push_str(sys.trim());
-            out.push_str("\n</SYSTEM_INSTRUCTIONS>\n\n");
+            prefix.push_str("<SYSTEM_INSTRUCTIONS>\n");
+            prefix.push_str(sys.trim());
+            prefix.push_str("\n</SYSTEM_INSTRUCTIONS>\n\n");
         }
     }
     if request.messages.len() == 1 && request.messages[0].role == Role::User {
-        out.push_str(&request.messages[0].content);
-        return out;
+        let prefix_chars = prefix.chars().count();
+        let avail = max_chars.saturating_sub(prefix_chars).max(2_048);
+        let user_text = truncate_head_tail_with_notice(
+            &request.messages[0].content,
+            avail,
+            "initial_user_prompt",
+        );
+        prefix.push_str(&user_text);
+        return prefix;
     }
-    out.push_str("## Conversation Transcript\n");
-    for msg in &request.messages {
-        match msg.role {
-            Role::System => {
-                out.push_str(&format!("[SYSTEM]\n{}\n\n", msg.content));
-            }
-            Role::User => {
-                out.push_str(&format!("[USER]\n{}\n\n", msg.content));
-            }
-            Role::Assistant => {
-                if !msg.content.trim().is_empty() {
-                    out.push_str(&format!("[ASSISTANT]\n{}\n", msg.content));
-                }
-                if !msg.tool_calls.is_empty() {
-                    let calls_json = serde_json::to_string(&msg.tool_calls).unwrap_or_default();
-                    out.push_str(&format!("[ASSISTANT_TOOL_CALLS]\n{calls_json}\n"));
-                }
-                out.push('\n');
-            }
-            Role::Tool => {
-                let name = msg.name.as_deref().unwrap_or("tool");
-                let call_id = msg.tool_call_id.as_deref().unwrap_or("");
-                let status = if msg.is_error { "ERROR" } else { "OK" };
-                out.push_str(&format!(
-                    "[TOOL_RESULT name={name} call_id={call_id} status={status}]\n{}\n\n",
-                    msg.content
-                ));
-            }
+
+    prefix.push_str("## Conversation Transcript\n");
+    let suffix = if !request.tools.is_empty() {
+        "Respond now with ONLY the strict JSON envelope (`tool_calls` or `final`).\n"
+    } else {
+        ""
+    };
+    let fixed_chars = prefix.chars().count() + suffix.chars().count();
+    let body_budget = max_chars.saturating_sub(fixed_chars).max(2_048);
+
+    // Preserve the most recent turn's tool results (everything after the last assistant message)
+    // at high fidelity while compacting older tool results first if the transcript exceeds budget.
+    let last_assistant_idx = request
+        .messages
+        .iter()
+        .rposition(|m| m.role == Role::Assistant);
+
+    let render_with_caps = |old_tool_cap: usize, recent_tool_cap: usize| -> String {
+        let mut body = String::new();
+        for (idx, msg) in request.messages.iter().enumerate() {
+            let cap = if msg.role == Role::Tool {
+                let is_old = last_assistant_idx.is_some_and(|la| idx < la);
+                Some(if is_old { old_tool_cap } else { recent_tool_cap })
+            } else {
+                None
+            };
+            body.push_str(&format_cli_message_entry(msg, cap));
+        }
+        body
+    };
+
+    // Pass 1: generous per-tool cap across all turns.
+    let body = render_with_caps(
+        CLI_SINGLE_TOOL_RESULT_MAX_CHARS,
+        CLI_SINGLE_TOOL_RESULT_MAX_CHARS,
+    );
+    if body.chars().count() <= body_budget {
+        return format!("{prefix}{body}{suffix}");
+    }
+
+    // Pass 2: compact earlier turns' tool results first, keeping the newest turn intact.
+    for old_cap in [CLI_COMPACT_OLD_TOOL_RESULT_MAX_CHARS, 500, 220] {
+        let body = render_with_caps(old_cap, CLI_SINGLE_TOOL_RESULT_MAX_CHARS);
+        if body.chars().count() <= body_budget {
+            return format!("{prefix}{body}{suffix}");
         }
     }
-    if !request.tools.is_empty() {
-        out.push_str("Respond now with ONLY the strict JSON envelope (`tool_calls` or `final`).\n");
+
+    // Pass 3: still over budget (e.g. many huge tool outputs in the newest turn itself) —
+    // proportionally budget the newest turn's tool outputs so every recent result remains visible.
+    let recent_tool_count = request
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(idx, m)| {
+            m.role == Role::Tool && last_assistant_idx.is_none_or(|la| *idx > la)
+        })
+        .count()
+        .max(1);
+    let mut recent_cap = (body_budget / recent_tool_count)
+        .saturating_sub(256)
+        .clamp(600, CLI_SINGLE_TOOL_RESULT_MAX_CHARS);
+    for _ in 0..3 {
+        let body = render_with_caps(220, recent_cap);
+        if body.chars().count() <= body_budget {
+            return format!("{prefix}{body}{suffix}");
+        }
+        recent_cap = (recent_cap / 2).max(400);
     }
-    out
+
+    let body = render_with_caps(220, recent_cap);
+    let trimmed = truncate_head_tail_with_notice(&body, body_budget, "conversation_transcript");
+    format!("{prefix}{trimmed}\n{suffix}")
 }
 
 /// Parse an assistant response produced under our JSON Tool-Protocol Envelope into a
@@ -1443,27 +1749,35 @@ impl PiCliModel {
         self.respect_exhaustion_latch = false;
         self
     }
-}
 
-#[async_trait]
-impl Model for PiCliModel {
-    fn name(&self) -> &str {
-        &self.display_name
+    #[cfg(test)]
+    fn with_binary_for_test(pi_bin: PathBuf, raw_spec: &str) -> Self {
+        let trimmed = raw_spec.trim();
+        let pi_model_arg = trimmed.strip_prefix("pi/").unwrap_or(trimmed).trim().to_string();
+        let display_name = if trimmed.starts_with("pi/") {
+            trimmed.to_string()
+        } else {
+            format!("pi/{pi_model_arg}")
+        };
+        let pool = pool_for_model_spec(&display_name).unwrap_or("google-ai-ultra-external");
+        Self {
+            pi_bin,
+            display_name,
+            pi_model_arg,
+            pool,
+            timeout: Duration::from_secs(30),
+            respect_exhaustion_latch: false,
+        }
     }
 
-    async fn complete(
+    async fn run_pi_once(
         &self,
-        request: ModelRequest,
-        _ctx: &RunContext,
+        sys_prompt: &str,
+        user_prompt: &str,
+        session: Option<(&Path, &str)>,
+        tools: &[ToolSpec],
+        expect_json_schema: bool,
     ) -> HarnessResult<ModelResponse> {
-        check_provider_not_exhausted(
-            self.pool,
-            self.respect_exhaustion_latch,
-            &format!("pi CLI ({})", self.pi_model_arg),
-        )?;
-        let sys_prompt = render_cli_system_prompt(&request);
-        let user_prompt = render_cli_conversation_prompt(&request, false);
-
         let mut cmd = Command::new(&self.pi_bin);
         cmd.arg("--model")
             .arg(&self.pi_model_arg)
@@ -1474,23 +1788,35 @@ impl Model for PiCliModel {
             .arg("--no-themes")
             .arg("--no-context-files")
             .arg("--no-mcp")
-            .arg("--no-session")
             .arg("--mode")
             .arg("json");
-        if !sys_prompt.trim().is_empty() {
-            cmd.arg("--system-prompt").arg(&sys_prompt);
+        if let Some((session_dir, session_id)) = session {
+            cmd.arg("--session-dir")
+                .arg(session_dir)
+                .arg("--session-id")
+                .arg(session_id);
+        } else {
+            cmd.arg("--no-session");
         }
+        if !sys_prompt.trim().is_empty() {
+            cmd.arg("--system-prompt").arg(sys_prompt);
+        }
+        // Always pipe the user prompt over stdin (`-p` with no positional message arg) so
+        // large multi-turn control-plane prompts never hit Linux MAX_ARG_STRLEN.
         cmd.arg("-p")
-            .arg(&user_prompt)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         configure_process_group(&mut cmd);
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| HarnessError::Model(format!("failed spawning pi CLI: {e}")))?;
         let mut pg_guard = ProcessGroupKillGuard::new(child.id());
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(user_prompt.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
         let output = tokio::time::timeout(self.timeout, child.wait_with_output())
             .await
             .map_err(|_| HarnessError::Model(format!("pi CLI timed out after {:?}", self.timeout)))?
@@ -1520,12 +1846,111 @@ impl Model for PiCliModel {
         clear_provider_quota_exhausted(self.pool);
         Ok(parse_cli_model_response(
             &text,
-            &request.tools,
-            request.metadata.contains_key(META_JSON_SCHEMA),
+            tools,
+            expect_json_schema,
             &self.display_name,
             usage,
             cached,
         ))
+    }
+}
+
+#[async_trait]
+impl Model for PiCliModel {
+    fn name(&self) -> &str {
+        &self.display_name
+    }
+
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        ctx: &RunContext,
+    ) -> HarnessResult<ModelResponse> {
+        check_provider_not_exhausted(
+            self.pool,
+            self.respect_exhaustion_latch,
+            &format!("pi CLI ({})", self.pi_model_arg),
+        )?;
+        let sys_prompt = render_cli_system_prompt(&request);
+        let expect_json_schema = request.metadata.contains_key(META_JSON_SCHEMA);
+        let tracker = CliConversationTracker::for_ctx(ctx);
+        let key = CliConversationTracker::session_key("pi", &self.display_name, ctx.session_id());
+        let fp = cli_conversation_prefix_fingerprint(&request);
+
+        if let Some(existing) = tracker.lookup_resumable(&key, fp, request.messages.len())
+            && let Some(dir_guard) = existing.session_dir.clone()
+        {
+            let delta = render_cli_delta_prompt(&request, existing.synced_messages, CLI_PROMPT_MAX_CHARS);
+            match self
+                .run_pi_once(
+                    &sys_prompt,
+                    &delta,
+                    Some((dir_guard.path(), &existing.conversation_id)),
+                    &request.tools,
+                    expect_json_schema,
+                )
+                .await
+            {
+                Ok(resp) => {
+                    tracker.upsert(
+                        key,
+                        CliConversationEntry {
+                            conversation_id: existing.conversation_id,
+                            session_dir: Some(dir_guard),
+                            prefix_fingerprint: fp,
+                            synced_messages: request.messages.len() + 1,
+                            last_used_seq: 0,
+                        },
+                    );
+                    return Ok(resp);
+                }
+                Err(err) if is_quota_or_rate_limit_error(&err) => return Err(err),
+                Err(err) => {
+                    tracing::debug!(
+                        model = %self.display_name,
+                        session_id = %existing.conversation_id,
+                        error = %err,
+                        "pi CLI session resume failed; retrying with fresh session"
+                    );
+                    tracker.remove(&key);
+                }
+            }
+        }
+
+        let user_prompt = render_cli_conversation_prompt(&request, false);
+        let should_persist = !request.tools.is_empty() || request.messages.len() > 1;
+        let fresh_session = if should_persist {
+            TempSessionDirGuard::create("anvil-pi-ctrl")
+                .ok()
+                .map(|g| (Arc::new(g), uuid::Uuid::new_v4().to_string()))
+        } else {
+            None
+        };
+        let session_ref = fresh_session
+            .as_ref()
+            .map(|(g, sid)| (g.path(), sid.as_str()));
+        let resp = self
+            .run_pi_once(
+                &sys_prompt,
+                &user_prompt,
+                session_ref,
+                &request.tools,
+                expect_json_schema,
+            )
+            .await?;
+        if let Some((dir_guard, sid)) = fresh_session {
+            tracker.upsert(
+                key,
+                CliConversationEntry {
+                    conversation_id: sid,
+                    session_dir: Some(dir_guard),
+                    prefix_fingerprint: fp,
+                    synced_messages: request.messages.len() + 1,
+                    last_used_seq: 0,
+                },
+            );
+        }
+        Ok(resp)
     }
 }
 
@@ -1670,36 +2095,37 @@ impl AgyCliModel {
         self.respect_exhaustion_latch = false;
         self
     }
-}
 
-#[async_trait]
-impl Model for AgyCliModel {
-    fn name(&self) -> &str {
-        &self.display_name
+    #[cfg(test)]
+    fn with_binary_for_test(agy_bin: PathBuf, raw_spec: &str) -> Self {
+        let trimmed = raw_spec.trim();
+        let agy_model = trimmed.strip_prefix("agy/").unwrap_or(trimmed).trim().to_string();
+        let display_name = format!("agy/{agy_model}");
+        let pool = pool_for_model_spec(&display_name).unwrap_or("google-ai-ultra");
+        Self {
+            agy_bin,
+            display_name,
+            agy_model,
+            pool,
+            timeout: Duration::from_secs(30),
+            respect_exhaustion_latch: false,
+        }
     }
 
-    async fn complete(
+    async fn run_agy_once(
         &self,
-        request: ModelRequest,
-        _ctx: &RunContext,
-    ) -> HarnessResult<ModelResponse> {
-        check_provider_not_exhausted(
-            self.pool,
-            self.respect_exhaustion_latch,
-            &format!("agy CLI ({})", self.agy_model),
-        )?;
-        let prompt = render_cli_conversation_prompt(&request, true);
-        let schema_opt: Option<String> = if !request.tools.is_empty() {
-            Some(tool_envelope_json_schema().to_string())
-        } else {
-            request
-                .metadata
-                .get(META_JSON_SCHEMA)
-                .and_then(|s| s.get("schema"))
-                .map(|s| s.to_string())
-        };
-
+        prompt: &str,
+        conversation_id: Option<&str>,
+        schema_opt: Option<&str>,
+        tools: &[ToolSpec],
+        expect_json_schema: bool,
+    ) -> HarnessResult<(ModelResponse, Option<String>)> {
         let mut cmd = Command::new(&self.agy_bin);
+        if let Some(cid) = conversation_id
+            && !cid.trim().is_empty()
+        {
+            cmd.arg("--conversation").arg(cid);
+        }
         cmd.arg("--output-format")
             .arg("stream-json")
             .arg("--input-format")
@@ -1707,13 +2133,11 @@ impl Model for AgyCliModel {
             .arg("--disable-slash-commands")
             .arg("--model")
             .arg(&self.agy_model);
-        if let Some(ref schema_json) = schema_opt {
+        if let Some(schema_json) = schema_opt {
             cmd.arg("--json-schema").arg(schema_json);
         }
         // Always pass the prompt via NDJSON stdin (`--input-format stream-json`) so arbitrarily
-        // large multi-turn control-plane prompts (>96KB, e.g. Project Manager / Quota Strategist)
-        // never hit Linux MAX_ARG_STRLEN or `agy --print` flag-argument errors!
-        let expect_json_schema = request.metadata.contains_key(META_JSON_SCHEMA);
+        // large multi-turn control-plane prompts never hit Linux MAX_ARG_STRLEN or `--print` errors.
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1739,15 +2163,139 @@ impl Model for AgyCliModel {
             })?
             .map_err(|e| HarnessError::Model(format!("agy CLI wait failed: {e}")))?;
         pg_guard.disarm();
-        parse_agy_cli_output(
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let returned_conv_id = extract_agy_conversation_id_from_stdout(&stdout)
+            .or_else(|| conversation_id.map(str::to_string));
+        let resp = parse_agy_cli_output(
             &output,
             self.pool,
             &self.agy_model,
             &self.display_name,
-            &request.tools,
+            tools,
             expect_json_schema,
-        )
+        )?;
+        Ok((resp, returned_conv_id))
     }
+}
+
+#[async_trait]
+impl Model for AgyCliModel {
+    fn name(&self) -> &str {
+        &self.display_name
+    }
+
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        ctx: &RunContext,
+    ) -> HarnessResult<ModelResponse> {
+        check_provider_not_exhausted(
+            self.pool,
+            self.respect_exhaustion_latch,
+            &format!("agy CLI ({})", self.agy_model),
+        )?;
+        let schema_opt: Option<String> = if !request.tools.is_empty() {
+            Some(tool_envelope_json_schema().to_string())
+        } else {
+            request
+                .metadata
+                .get(META_JSON_SCHEMA)
+                .and_then(|s| s.get("schema"))
+                .map(|s| s.to_string())
+        };
+        let expect_json_schema = request.metadata.contains_key(META_JSON_SCHEMA);
+        let tracker = CliConversationTracker::for_ctx(ctx);
+        let key = CliConversationTracker::session_key("agy", &self.display_name, ctx.session_id());
+        let fp = cli_conversation_prefix_fingerprint(&request);
+
+        if let Some(existing) = tracker.lookup_resumable(&key, fp, request.messages.len()) {
+            let delta =
+                render_cli_delta_prompt(&request, existing.synced_messages, CLI_PROMPT_MAX_CHARS);
+            match self
+                .run_agy_once(
+                    &delta,
+                    Some(&existing.conversation_id),
+                    schema_opt.as_deref(),
+                    &request.tools,
+                    expect_json_schema,
+                )
+                .await
+            {
+                Ok((resp, cid)) => {
+                    if let Some(cid) = cid {
+                        tracker.upsert(
+                            key,
+                            CliConversationEntry {
+                                conversation_id: cid,
+                                session_dir: None,
+                                prefix_fingerprint: fp,
+                                synced_messages: request.messages.len() + 1,
+                                last_used_seq: 0,
+                            },
+                        );
+                    }
+                    return Ok(resp);
+                }
+                Err(err) if is_quota_or_rate_limit_error(&err) => return Err(err),
+                Err(err) => {
+                    tracing::debug!(
+                        model = %self.display_name,
+                        conversation_id = %existing.conversation_id,
+                        error = %err,
+                        "agy CLI conversation resume failed; retrying with fresh conversation"
+                    );
+                    tracker.remove(&key);
+                }
+            }
+        }
+
+        let prompt = render_cli_conversation_prompt(&request, true);
+        let (resp, cid) = self
+            .run_agy_once(
+                &prompt,
+                None,
+                schema_opt.as_deref(),
+                &request.tools,
+                expect_json_schema,
+            )
+            .await?;
+        if let Some(cid) = cid {
+            tracker.upsert(
+                key,
+                CliConversationEntry {
+                    conversation_id: cid,
+                    session_dir: None,
+                    prefix_fingerprint: fp,
+                    synced_messages: request.messages.len() + 1,
+                    last_used_seq: 0,
+                },
+            );
+        }
+        Ok(resp)
+    }
+}
+
+fn extract_agy_conversation_id_from_stdout(stdout: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(cid) = v
+            .get("conversation_id")
+            .or_else(|| v.pointer("/result/conversation_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            found = Some(cid.to_string());
+        }
+    }
+    found
 }
 
 fn extract_agy_result_payload(stdout: &str) -> Option<Value> {
@@ -1921,44 +2469,58 @@ impl ClaudeCliModel {
         self.respect_exhaustion_latch = false;
         self
     }
-}
 
-#[async_trait]
-impl Model for ClaudeCliModel {
-    fn name(&self) -> &str {
-        &self.display_name
+    #[cfg(test)]
+    fn with_binary_for_test(claude_bin: PathBuf, raw_spec: &str) -> Self {
+        let trimmed = raw_spec.trim();
+        let claude_model = trimmed
+            .strip_prefix("claude-cli/")
+            .unwrap_or(trimmed)
+            .trim()
+            .to_string();
+        Self {
+            claude_bin,
+            display_name: format!("claude-cli/{claude_model}"),
+            claude_model,
+            timeout: Duration::from_secs(30),
+            respect_exhaustion_latch: false,
+        }
     }
 
-    async fn complete(
+    async fn run_claude_once(
         &self,
-        request: ModelRequest,
-        _ctx: &RunContext,
-    ) -> HarnessResult<ModelResponse> {
-        check_provider_not_exhausted(
-            "anthropic-claude",
-            self.respect_exhaustion_latch,
-            &format!("claude CLI ({})", self.claude_model),
-        )?;
-        let sys_prompt = render_cli_system_prompt(&request);
-        let user_prompt = render_cli_conversation_prompt(&request, false);
-
+        sys_prompt: &str,
+        user_prompt: &str,
+        resume_session_id: Option<&str>,
+        persist_session: bool,
+        tools: &[ToolSpec],
+        expect_json_schema: bool,
+    ) -> HarnessResult<(ModelResponse, Option<String>)> {
         let mut cmd = Command::new(&self.claude_bin);
         cmd.arg("-p")
             .arg("--output-format")
             .arg("json")
             .arg("--tools")
             .arg("")
-            .arg("--no-session-persistence")
             .arg("--strict-mcp-config")
             .arg("--model")
-            .arg(&self.claude_model)
-            .arg("--system-prompt")
-            .arg(if sys_prompt.trim().is_empty() {
+            .arg(&self.claude_model);
+        if let Some(sid) = resume_session_id
+            && !sid.trim().is_empty()
+        {
+            // Resuming reuses the Turn-1 system prompt verbatim so Anthropic hits ~99% cache.
+            cmd.arg("--resume").arg(sid);
+        } else {
+            if !persist_session {
+                cmd.arg("--no-session-persistence");
+            }
+            cmd.arg("--system-prompt").arg(if sys_prompt.trim().is_empty() {
                 "You are a concise, precise Anvil Agents control-plane assistant."
             } else {
-                sys_prompt.as_str()
-            })
-            .stdin(Stdio::piped())
+                sys_prompt
+            });
+        }
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         configure_process_group(&mut cmd);
@@ -2008,6 +2570,13 @@ impl Model for ClaudeCliModel {
             ));
         }
         clear_provider_quota_exhausted("anthropic-claude");
+        let returned_session_id = parsed
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| resume_session_id.map(str::to_string));
         let result_text = parsed
             .get("result")
             .and_then(Value::as_str)
@@ -2038,14 +2607,107 @@ impl Model for ClaudeCliModel {
             }
             None => (None, 0),
         };
-        Ok(parse_cli_model_response(
+        let resp = parse_cli_model_response(
             &result_text,
-            &request.tools,
-            request.metadata.contains_key(META_JSON_SCHEMA),
+            tools,
+            expect_json_schema,
             &self.display_name,
             usage,
             cached,
-        ))
+        );
+        Ok((resp, returned_session_id))
+    }
+}
+
+#[async_trait]
+impl Model for ClaudeCliModel {
+    fn name(&self) -> &str {
+        &self.display_name
+    }
+
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        ctx: &RunContext,
+    ) -> HarnessResult<ModelResponse> {
+        check_provider_not_exhausted(
+            "anthropic-claude",
+            self.respect_exhaustion_latch,
+            &format!("claude CLI ({})", self.claude_model),
+        )?;
+        let sys_prompt = render_cli_system_prompt(&request);
+        let expect_json_schema = request.metadata.contains_key(META_JSON_SCHEMA);
+        let tracker = CliConversationTracker::for_ctx(ctx);
+        let key = CliConversationTracker::session_key("claude", &self.display_name, ctx.session_id());
+        let fp = cli_conversation_prefix_fingerprint(&request);
+
+        if let Some(existing) = tracker.lookup_resumable(&key, fp, request.messages.len()) {
+            let delta =
+                render_cli_delta_prompt(&request, existing.synced_messages, CLI_PROMPT_MAX_CHARS);
+            match self
+                .run_claude_once(
+                    &sys_prompt,
+                    &delta,
+                    Some(&existing.conversation_id),
+                    true,
+                    &request.tools,
+                    expect_json_schema,
+                )
+                .await
+            {
+                Ok((resp, sid)) => {
+                    if let Some(sid) = sid {
+                        tracker.upsert(
+                            key,
+                            CliConversationEntry {
+                                conversation_id: sid,
+                                session_dir: None,
+                                prefix_fingerprint: fp,
+                                synced_messages: request.messages.len() + 1,
+                                last_used_seq: 0,
+                            },
+                        );
+                    }
+                    return Ok(resp);
+                }
+                Err(err) if is_quota_or_rate_limit_error(&err) => return Err(err),
+                Err(err) => {
+                    tracing::debug!(
+                        model = %self.display_name,
+                        session_id = %existing.conversation_id,
+                        error = %err,
+                        "claude CLI session resume failed; retrying with fresh session"
+                    );
+                    tracker.remove(&key);
+                }
+            }
+        }
+
+        let user_prompt = render_cli_conversation_prompt(&request, false);
+        let persist_session = !request.tools.is_empty() || request.messages.len() > 1;
+        let (resp, sid) = self
+            .run_claude_once(
+                &sys_prompt,
+                &user_prompt,
+                None,
+                persist_session,
+                &request.tools,
+                expect_json_schema,
+            )
+            .await?;
+        if persist_session && let Some(sid) = sid {
+            tracker.upsert(
+                key,
+                CliConversationEntry {
+                    conversation_id: sid,
+                    session_dir: None,
+                    prefix_fingerprint: fp,
+                    synced_messages: request.messages.len() + 1,
+                    last_used_seq: 0,
+                },
+            );
+        }
+        Ok(resp)
     }
 }
 
@@ -2146,15 +2808,23 @@ impl Model for GeminiHttpModel {
                     } else {
                         json!({ "result": resp_obj })
                     };
-                    contents.push(json!({
-                        "role": "user",
-                        "parts": [{
-                            "functionResponse": {
-                                "name": name,
-                                "response": resp_map
-                            }
-                        }]
-                    }));
+                    let part = json!({
+                        "functionResponse": {
+                            "name": name,
+                            "response": resp_map
+                        }
+                    });
+                    if let Some(last) = contents.last_mut()
+                        && last.get("role").and_then(Value::as_str) == Some("user")
+                        && let Some(parts) = last.get_mut("parts").and_then(Value::as_array_mut)
+                    {
+                        parts.push(part);
+                    } else {
+                        contents.push(json!({
+                            "role": "user",
+                            "parts": [part]
+                        }));
+                    }
                 }
             }
         }
@@ -2401,18 +3071,29 @@ impl Model for AnthropicHttpModel {
                 }
                 Role::Tool => {
                     let id = msg.tool_call_id.as_deref().unwrap_or("call_0");
-                    messages.push(json!({
-                        "role": "user",
-                        "content": [{
-                            "type": "tool_result",
-                            "tool_use_id": id,
-                            "content": msg.content,
-                            "is_error": msg.is_error
-                        }]
-                    }));
+                    let block = json!({
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": msg.content,
+                        "is_error": msg.is_error
+                    });
+                    if let Some(last) = messages.last_mut()
+                        && last.get("role").and_then(Value::as_str) == Some("user")
+                        && let Some(blocks) = last.get_mut("content").and_then(Value::as_array_mut)
+                    {
+                        blocks.push(block);
+                    } else {
+                        messages.push(json!({
+                            "role": "user",
+                            "content": [block]
+                        }));
+                    }
                 }
             }
         }
+        // Attach a rolling ephemeral cache breakpoint to the last user/tool turn so multi-turn
+        // Anthropic API runs read all prior turns from prompt cache (within Anthropic's 4-breakpoint cap).
+        apply_anthropic_rolling_cache_breakpoint(&mut messages);
 
         let mut body = json!({
             "model": self.wire_model,
@@ -2551,6 +3232,38 @@ impl Model for AnthropicHttpModel {
             stop_reason,
             usage,
         })
+    }
+}
+
+fn apply_anthropic_rolling_cache_breakpoint(messages: &mut [Value]) {
+    let Some(last_user) = messages
+        .iter_mut()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+    else {
+        return;
+    };
+    let Some(obj) = last_user.as_object_mut() else {
+        return;
+    };
+    match obj.get_mut("content") {
+        Some(Value::Array(blocks)) => {
+            if let Some(last_block) = blocks.last_mut().and_then(Value::as_object_mut) {
+                last_block.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+            }
+        }
+        Some(Value::String(text)) if !text.is_empty() => {
+            let owned = std::mem::take(text);
+            obj.insert(
+                "content".into(),
+                json!([{
+                    "type": "text",
+                    "text": owned,
+                    "cache_control": { "type": "ephemeral" }
+                }]),
+            );
+        }
+        _ => {}
     }
 }
 
@@ -2934,5 +3647,306 @@ mod tests {
             Some("typesafe-jev")
         );
         assert_eq!(pool_for_model_spec("jev-latest"), Some("typesafe-jev"));
+    }
+
+    #[test]
+    fn cli_prompt_budget_compacts_older_tool_results_and_preserves_newest_turn_and_envelope() {
+        let huge_old = "OLD_BLOB_".repeat(12_000); // ~108k chars
+        let recent_payload = "RECENT_CRITICAL_EVIDENCE_4242";
+        let req = ModelRequest {
+            system_prompt: Some("You are the Project Manager.".into()),
+            messages: vec![
+                Message::user("Reconcile wi-25."),
+                Message::assistant_with_tool_calls(
+                    "Reading old entries",
+                    vec![ToolCall::new("call_1", "read_thread_entries", json!({"from_seq": 1}))],
+                ),
+                Message::tool_result(
+                    "call_1",
+                    "read_thread_entries",
+                    harness::prelude::ToolOutput::text(huge_old),
+                ),
+                Message::assistant_with_tool_calls(
+                    "Reading final entry",
+                    vec![ToolCall::new("call_2", "read_thread_entries", json!({"from_seq": 8680}))],
+                ),
+                Message::tool_result(
+                    "call_2",
+                    "read_thread_entries",
+                    harness::prelude::ToolOutput::text(recent_payload),
+                ),
+            ],
+            tools: vec![ToolSpec::new("read_thread_entries", "Read entries", json!({"type":"object"}))],
+            metadata: Default::default(),
+        };
+
+        let rendered = render_cli_conversation_prompt_budgeted(&req, true, 12_000);
+        assert!(
+            rendered.chars().count() <= 12_200,
+            "prompt must stay within budget, got {} chars",
+            rendered.chars().count()
+        );
+        assert!(
+            rendered.contains(recent_payload),
+            "newest turn tool result MUST be preserved verbatim"
+        );
+        assert!(
+            rendered.contains("omitted"),
+            "older huge tool result must include an explicit omission marker"
+        );
+        assert!(
+            rendered.ends_with(
+                "Respond now with ONLY the strict JSON envelope (`tool_calls` or `final`).\n"
+            ),
+            "trailing JSON envelope instruction MUST never be clipped off"
+        );
+    }
+
+    #[test]
+    fn cli_delta_prompt_includes_only_new_messages_and_budgets_oversized_outputs() {
+        let req = ModelRequest {
+            system_prompt: Some("System instructions".into()),
+            messages: vec![
+                Message::user("OLD_USER_PROMPT_SHOULD_NOT_APPEAR"),
+                Message::assistant_with_tool_calls(
+                    "calling tool",
+                    vec![ToolCall::new("c1", "read_thread_entries", json!({}))],
+                ),
+                Message::tool_result(
+                    "c1",
+                    "read_thread_entries",
+                    harness::prelude::ToolOutput::text("X".repeat(25_000)),
+                ),
+            ],
+            tools: vec![ToolSpec::new("read_thread_entries", "Read entries", json!({"type":"object"}))],
+            metadata: Default::default(),
+        };
+
+        let delta = render_cli_delta_prompt(&req, 2, 6_000);
+        assert!(!delta.contains("OLD_USER_PROMPT_SHOULD_NOT_APPEAR"));
+        assert!(!delta.contains("System instructions"));
+        assert!(delta.contains("[TOOL_RESULT name=read_thread_entries call_id=c1 status=OK]"));
+        assert!(delta.chars().count() <= 6_200);
+        assert!(delta.ends_with(
+            "Respond now with ONLY the strict JSON envelope (`tool_calls` or `final`).\n"
+        ));
+    }
+
+    #[test]
+    fn anthropic_rolling_cache_breakpoint_marks_last_user_and_tool_result() {
+        let mut msgs = vec![
+            json!({"role": "user", "content": "first turn"}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "r1", "is_error": false},
+                {"type": "tool_result", "tool_use_id": "t2", "content": "r2", "is_error": false}
+            ]}),
+        ];
+        apply_anthropic_rolling_cache_breakpoint(&mut msgs);
+        assert_eq!(msgs[2]["content"][1]["cache_control"]["type"], "ephemeral");
+        assert!(msgs[2]["content"][0].get("cache_control").is_none());
+
+        let mut single = vec![json!({"role": "user", "content": "hello"})];
+        apply_anthropic_rolling_cache_breakpoint(&mut single);
+        assert_eq!(single[0]["content"][0]["text"], "hello");
+        assert_eq!(single[0]["content"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[cfg(unix)]
+    fn write_mock_cli_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, body).expect("write mock cli script");
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+        p
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_cli_reuses_conversation_id_across_turns_and_falls_back_on_resume_error() {
+        let tmp = TempSessionDirGuard::create("anvil-test-agy-conv").unwrap();
+        let log_file = tmp.path().join("invocations.log");
+        let fail_flag = tmp.path().join("fail-once");
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+STDIN_CONTENT="$(cat)"
+CONV=""
+args=("$@")
+for ((i=0; i<${{#args[@]}}; i++)); do
+  if [[ "${{args[$i]}}" == "--conversation" ]]; then
+    CONV="${{args[$((i+1))]}}"
+  fi
+done
+printf 'CONV=%s|STDIN=%s\n' "$CONV" "$STDIN_CONTENT" >> "{log}"
+if [[ -n "$CONV" && -f "{fail_flag}" ]]; then
+  rm -f "{fail_flag}"
+  echo '{{"event":"result","result":{{"status":"ERROR","error":"conversation not found"}}}}'
+  exit 0
+fi
+if [[ -z "$CONV" ]]; then
+  if [[ "$STDIN_CONTENT" == *"TOOL_RESULT"* ]]; then
+    echo '{{"event":"init","conversation_id":"agy-conv-fallback"}}'
+    echo '{{"event":"result","result":{{"conversation_id":"agy-conv-fallback","status":"SUCCESS","structured_output":{{"type":"final","content":"recovered_fresh"}},"usage":{{"input_tokens":100,"output_tokens":10,"cache_read_tokens":0}}}}}}'
+  else
+    echo '{{"event":"init","conversation_id":"agy-conv-1"}}'
+    echo '{{"event":"result","result":{{"conversation_id":"agy-conv-1","status":"SUCCESS","structured_output":{{"type":"tool_calls","content":"calling ping","tool_calls":[{{"id":"call_1","name":"ping","arguments":{{}}}}]}},"usage":{{"input_tokens":100,"output_tokens":10,"cache_read_tokens":0}}}}}}'
+  fi
+else
+  echo '{{"event":"init","conversation_id":"'"$CONV"'"}}'
+  echo '{{"event":"result","result":{{"conversation_id":"'"$CONV"'","status":"SUCCESS","structured_output":{{"type":"final","content":"done_resumed"}},"usage":{{"input_tokens":20,"output_tokens":10,"cache_read_tokens":90}}}}}}'
+fi
+"#,
+            log = log_file.display(),
+            fail_flag = fail_flag.display(),
+        );
+        let bin = write_mock_cli_script(tmp.path(), "mock-agy", &script);
+        let model = AgyCliModel::with_binary_for_test(bin, "agy/gemini-4-neon-xhigh");
+
+        // 1. Happy path: Turn 1 captures `agy-conv-1`, Turn 2 resumes with `--conversation agy-conv-1` and delta-only stdin!
+        let h = harness::prelude::Harness::builder(model.clone())
+            .system_prompt("UNIQUE_SYS_PROMPT_AGY")
+            .max_turns(4)
+            .tool_fn(
+                ToolSpec::new("ping", "Ping", json!({"type":"object"})),
+                |_args: Value, _ctx: RunContext| async {
+                    Ok(harness::prelude::ToolOutput::text("PONG_RESULT_123"))
+                },
+            )
+            .build()
+            .unwrap();
+        let out = h.run("INITIAL_USER_TASK_AGY").await.unwrap();
+        assert_eq!(out.final_message.content, "done_resumed");
+
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "expected exactly 2 CLI invocations: {log}");
+        assert!(lines[0].starts_with("CONV=|"));
+        assert!(lines[0].contains("UNIQUE_SYS_PROMPT_AGY"));
+        assert!(lines[1].starts_with("CONV=agy-conv-1|"));
+        assert!(
+            !lines[1].contains("UNIQUE_SYS_PROMPT_AGY"),
+            "resumed turn must send ONLY delta, not re-send system prompt"
+        );
+        assert!(lines[1].contains("PONG_RESULT_123"));
+
+        // 2. Fallback path: if `--conversation` returns a non-quota error, transparently retries fresh!
+        std::fs::write(&fail_flag, "1").unwrap();
+        let _ = std::fs::write(&log_file, "");
+        let h2 = harness::prelude::Harness::builder(model)
+            .system_prompt("UNIQUE_SYS_PROMPT_AGY")
+            .max_turns(4)
+            .tool_fn(
+                ToolSpec::new("ping", "Ping", json!({"type":"object"})),
+                |_args: Value, _ctx: RunContext| async {
+                    Ok(harness::prelude::ToolOutput::text("PONG_FALLBACK_456"))
+                },
+            )
+            .build()
+            .unwrap();
+        let out2 = h2.run("INITIAL_USER_TASK_AGY").await.unwrap();
+        assert_eq!(out2.final_message.content, "recovered_fresh");
+        let log2 = std::fs::read_to_string(&log_file).unwrap();
+        let lines2: Vec<&str> = log2.lines().collect();
+        assert_eq!(lines2.len(), 3, "expected Turn 1 + failed resume + fresh retry: {log2}");
+        assert!(lines2[1].starts_with("CONV=agy-conv-1|"));
+        assert!(lines2[2].starts_with("CONV=|"));
+        assert!(lines2[2].contains("PONG_FALLBACK_456"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_and_pi_cli_reuse_session_ids_across_multi_turn_runs() {
+        let tmp = TempSessionDirGuard::create("anvil-test-claude-pi-conv").unwrap();
+
+        // Mock Claude CLI
+        let claude_log = tmp.path().join("claude.log");
+        let claude_script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+STDIN_CONTENT="$(cat)"
+printf '===TURN===\nARGS=%s\nSTDIN=%s\n' "$*" "$STDIN_CONTENT" >> "{log}"
+if [[ "$*" == *"--resume"* ]]; then
+  echo '{{"session_id":"claude-sid-99","is_error":false,"result":"{{\"type\":\"final\",\"content\":\"claude_resumed_ok\"}}","usage":{{"input_tokens":5,"cache_read_input_tokens":3900,"cache_creation_input_tokens":10,"output_tokens":8}}}}'
+else
+  echo '{{"session_id":"claude-sid-99","is_error":false,"result":"{{\"type\":\"tool_calls\",\"content\":\"calling\",\"tool_calls\":[{{\"id\":\"c1\",\"name\":\"ping\",\"arguments\":{{}}}}]}}","usage":{{"input_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":3900,"output_tokens":12}}}}'
+fi
+"#,
+            log = claude_log.display(),
+        );
+        let claude_bin = write_mock_cli_script(tmp.path(), "mock-claude", &claude_script);
+        let claude = ClaudeCliModel::with_binary_for_test(claude_bin, "claude-cli/sonnet");
+        let hc = harness::prelude::Harness::builder(claude)
+            .system_prompt("CLAUDE_SYS_PROMPT")
+            .max_turns(4)
+            .tool_fn(
+                ToolSpec::new("ping", "Ping", json!({"type":"object"})),
+                |_args: Value, _ctx: RunContext| async {
+                    Ok(harness::prelude::ToolOutput::text("CLAUDE_PONG"))
+                },
+            )
+            .build()
+            .unwrap();
+        let out_c = hc.run("CLAUDE_INIT_MSG").await.unwrap();
+        assert_eq!(out_c.final_message.content, "claude_resumed_ok");
+        let clog = std::fs::read_to_string(&claude_log).unwrap();
+        let cturns: Vec<&str> = clog.split("===TURN===\n").filter(|s| !s.is_empty()).collect();
+        assert_eq!(cturns.len(), 2, "expected 2 claude turns: {clog}");
+        assert!(!cturns[0].contains("--no-session-persistence"));
+        assert!(cturns[0].contains("--system-prompt"));
+        assert!(cturns[1].contains("--resume claude-sid-99"));
+        assert!(!cturns[1].contains("--system-prompt"));
+        assert!(cturns[1].contains("CLAUDE_PONG"));
+        assert!(!cturns[1].contains("CLAUDE_INIT_MSG"));
+
+        // Mock Pi CLI
+        let pi_log = tmp.path().join("pi.log");
+        let pi_script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+STDIN_CONTENT="$(cat)"
+printf '===TURN===\nARGS=%s\nSTDIN=%s\n' "$*" "$STDIN_CONTENT" >> "{log}"
+if [[ "$STDIN_CONTENT" == *"PI_PONG"* ]]; then
+  echo '{{"type":"agent_end","messages":[{{"role":"assistant","content":[{{"type":"text","text":"{{\"type\":\"final\",\"content\":\"pi_resumed_ok\"}}"}}],"usage":{{"input":20,"output":8,"cacheRead":1500,"cacheWrite":0}}}}]}}'
+else
+  echo '{{"type":"agent_end","messages":[{{"role":"assistant","content":[{{"type":"text","text":"{{\"type\":\"tool_calls\",\"content\":\"calling\",\"tool_calls\":[{{\"id\":\"p1\",\"name\":\"ping\",\"arguments\":{{}}}}]}}"}}],"usage":{{"input":1500,"output":10,"cacheRead":0,"cacheWrite":0}}}}]}}'
+fi
+"#,
+            log = pi_log.display(),
+        );
+        let pi_bin = write_mock_cli_script(tmp.path(), "mock-pi", &pi_script);
+        let pi = PiCliModel::with_binary_for_test(pi_bin, "pi/google-ai-ultra/gemini-4-neon");
+        let hp = harness::prelude::Harness::builder(pi)
+            .system_prompt("PI_SYS_PROMPT")
+            .max_turns(4)
+            .tool_fn(
+                ToolSpec::new("ping", "Ping", json!({"type":"object"})),
+                |_args: Value, _ctx: RunContext| async {
+                    Ok(harness::prelude::ToolOutput::text("PI_PONG"))
+                },
+            )
+            .build()
+            .unwrap();
+        let out_p = hp.run("PI_INIT_MSG").await.unwrap();
+        assert_eq!(out_p.final_message.content, "pi_resumed_ok");
+        let plog = std::fs::read_to_string(&pi_log).unwrap();
+        let pturns: Vec<&str> = plog.split("===TURN===\n").filter(|s| !s.is_empty()).collect();
+        assert_eq!(pturns.len(), 2, "expected 2 pi turns: {plog}");
+        assert!(pturns[0].contains("--session-dir "));
+        assert!(pturns[0].contains("--session-id "));
+        assert!(!pturns[0].contains("--no-session"));
+        assert!(pturns[1].contains("--session-id "));
+        assert!(pturns[1].contains("PI_PONG"));
+        assert!(!pturns[1].contains("PI_INIT_MSG"));
+        // Verify the exact same session-id was passed on both turns!
+        let extract_sid = |turn: &str| -> String {
+            let args_line = turn.lines().next().unwrap();
+            let parts: Vec<&str> = args_line.split_whitespace().collect();
+            let pos = parts.iter().position(|p| *p == "--session-id").unwrap();
+            parts[pos + 1].to_string()
+        };
+        assert_eq!(extract_sid(pturns[0]), extract_sid(pturns[1]));
     }
 }

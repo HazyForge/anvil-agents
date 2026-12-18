@@ -45,6 +45,9 @@ use crate::specialist::{
 const MAX_NEGOTIATION_ROUNDS: u8 = 2;
 const PROJECT_FLOOR_MAX_TURNS: usize = 12;
 const MAX_INSPECT_CALLS_PER_RUN: usize = 2;
+const MAX_READ_THREAD_ENTRIES_PER_RUN: usize = 6;
+const READ_THREAD_ENTRIES_MAX_OUTPUT_CHARS: usize = 18_000;
+const READ_THREAD_ENTRY_RAW_JSON_MAX_CHARS: usize = 2_000;
 const MAX_SYSTEM_OPS_CONSULTS_PER_RUN: usize = 2;
 const MAX_HUMAN_TRIER_DISPATCHES_PER_RUN: usize = 2;
 
@@ -399,6 +402,8 @@ struct ProjectAgentVizHook {
     published_to_outbound: Arc<AtomicBool>,
     dispatched_in_run: Arc<AtomicBool>,
     inspect_calls_in_run: Arc<AtomicUsize>,
+    read_entries_calls_in_run: Arc<AtomicUsize>,
+    seen_readonly_calls: Arc<Mutex<std::collections::HashSet<String>>>,
     last_action_summary: Arc<Mutex<Option<String>>>,
     accumulated_input_tokens: Arc<AtomicU64>,
     accumulated_output_tokens: Arc<AtomicU64>,
@@ -514,20 +519,59 @@ impl Hook for ProjectAgentVizHook {
             arguments_summary: summarize_tool_args(&call.arguments),
         });
 
-        if ProjectManagerTool::from_name(&call.name)
-            == Some(ProjectManagerTool::InspectWorkingThread)
-        {
-            let prev_inspects = self.inspect_calls_in_run.fetch_add(1, Ordering::SeqCst);
-            if self.dispatched_in_run.load(Ordering::SeqCst) {
-                return Ok(ToolHookAction::ShortCircuit(ToolOutput::text(
-                    "STOP POLLING: You already dispatched work asynchronously to the builder during this run. The builder runs in the background and Anvil will automatically trigger a fresh `agent_settled` checkpoint run when it finishes. End your turn now with a concise 1-sentence confirmation of what you dispatched.",
-                )));
+        match ProjectManagerTool::from_name(&call.name) {
+            Some(ProjectManagerTool::InspectWorkingThread) => {
+                let prev_inspects = self.inspect_calls_in_run.fetch_add(1, Ordering::SeqCst);
+                if self.dispatched_in_run.load(Ordering::SeqCst) {
+                    return Ok(ToolHookAction::ShortCircuit(ToolOutput::text(
+                        "STOP POLLING: You already dispatched work asynchronously to the builder during this run. The builder runs in the background and Anvil will automatically trigger a fresh `agent_settled` checkpoint run when it finishes. End your turn now with a concise 1-sentence confirmation of what you dispatched.",
+                    )));
+                }
+                if prev_inspects >= MAX_INSPECT_CALLS_PER_RUN {
+                    return Ok(ToolHookAction::ShortCircuit(ToolOutput::text(
+                        "STOP POLLING: You already inspected the working thread twice during this run. Do not busy-poll a running builder—use Stage 2 (`read_thread_entries` / `inspect_workspace_diff`) if you need deeper evidence, or call `leave_undisturbed` and finish your turn now.",
+                    )));
+                }
             }
-            if prev_inspects >= MAX_INSPECT_CALLS_PER_RUN {
-                return Ok(ToolHookAction::ShortCircuit(ToolOutput::text(
-                    "STOP POLLING: You already inspected the working thread twice during this run. Do not busy-poll a running builder—use Stage 2 (`read_thread_entries` / `inspect_workspace_diff`) if you need deeper evidence, or call `leave_undisturbed` and finish your turn now.",
-                )));
+            Some(ProjectManagerTool::ReadThreadEntries) => {
+                let from_seq = call.arguments["from_seq"].as_u64().unwrap_or(0);
+                let limit = call.arguments["limit"].as_u64().unwrap_or(10).clamp(1, 25);
+                let key = format!("read_thread_entries:from={from_seq}:limit={limit}");
+                let is_dup = self
+                    .seen_readonly_calls
+                    .lock()
+                    .map(|mut set| !set.insert(key))
+                    .unwrap_or(false);
+                if is_dup {
+                    return Ok(ToolHookAction::ShortCircuit(ToolOutput::text(
+                        "STOP LOOPING: You already called `read_thread_entries` with this exact `(from_seq, limit)` earlier in this run. Do NOT re-read identical entries—act on the evidence you already have (`sync_work_status`, `feed_builder`, `publish_update`, or `leave_undisturbed`) and finish your turn now.",
+                    )));
+                }
+                let prev_reads = self.read_entries_calls_in_run.fetch_add(1, Ordering::SeqCst);
+                if prev_reads >= MAX_READ_THREAD_ENTRIES_PER_RUN {
+                    return Ok(ToolHookAction::ShortCircuit(ToolOutput::text(
+                        "STOP LOOPING: You already called `read_thread_entries` 6 times in this run. Stop scanning history—reconcile the work item or finish your turn now with the evidence already gathered.",
+                    )));
+                }
             }
+            Some(ProjectManagerTool::InspectWorkspaceDiff) => {
+                let wt = call.arguments["worktree_path"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or("");
+                let key = format!("inspect_workspace_diff:wt={wt}");
+                let is_dup = self
+                    .seen_readonly_calls
+                    .lock()
+                    .map(|mut set| !set.insert(key))
+                    .unwrap_or(false);
+                if is_dup {
+                    return Ok(ToolHookAction::ShortCircuit(ToolOutput::text(
+                        "STOP LOOPING: You already inspected this exact workspace diff earlier in this run. Act on what you observed and finish your turn now.",
+                    )));
+                }
+            }
+            _ => {}
         }
 
         Ok(ToolHookAction::Continue)
@@ -946,6 +990,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         let completed_work_in_run = Arc::new(AtomicBool::new(false));
         let dispatched_in_run = Arc::new(AtomicBool::new(false));
         let inspect_calls_in_run = Arc::new(AtomicUsize::new(0));
+        let read_entries_calls_in_run = Arc::new(AtomicUsize::new(0));
+        let seen_readonly_calls = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let ops_consults_in_run = Arc::new(AtomicUsize::new(0));
         let trier_dispatches_in_run = Arc::new(AtomicUsize::new(0));
         let last_action_summary = Arc::new(Mutex::new(None));
@@ -967,6 +1013,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             published_to_outbound: Arc::clone(&published_to_outbound),
             dispatched_in_run: Arc::clone(&dispatched_in_run),
             inspect_calls_in_run: Arc::clone(&inspect_calls_in_run),
+            read_entries_calls_in_run: Arc::clone(&read_entries_calls_in_run),
+            seen_readonly_calls: Arc::clone(&seen_readonly_calls),
             last_action_summary: Arc::clone(&last_action_summary),
             accumulated_input_tokens: Arc::clone(&accumulated_input_tokens),
             accumulated_output_tokens: Arc::clone(&accumulated_output_tokens),
@@ -1789,16 +1837,31 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     ));
                                 }
                                 let mut out = String::new();
+                                let mut emitted = 0usize;
+                                let mut last_seq = from_seq;
+                                let total_fetched = entries.len();
                                 for ev in entries {
-                                    out.push_str(&format!(
+                                    let chunk = format!(
                                         "--- #{} [{}] lease={} r{} ({}) ---\n{}\n",
                                         ev.seq,
                                         ev.event_type,
                                         ev.lease_id.as_deref().unwrap_or("-"),
                                         ev.stack_revision,
-                                        ev.summary,
-                                        truncate_str(&ev.raw_json, 3500)
-                                    ));
+                                        truncate_str(&ev.summary, 400),
+                                        truncate_str(&ev.raw_json, READ_THREAD_ENTRY_RAW_JSON_MAX_CHARS)
+                                    );
+                                    if emitted > 0
+                                        && out.len().saturating_add(chunk.len())
+                                            > READ_THREAD_ENTRIES_MAX_OUTPUT_CHARS
+                                    {
+                                        out.push_str(&format!(
+                                            "... [output budget reached after {emitted}/{total_fetched} entries at #{last_seq}; pass from_seq={last_seq} only if later entries are still needed]\n"
+                                        ));
+                                        break;
+                                    }
+                                    out.push_str(&chunk);
+                                    emitted += 1;
+                                    last_seq = ev.seq;
                                 }
                                 Ok(ToolOutput::text(out))
                             }
