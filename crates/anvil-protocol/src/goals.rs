@@ -1229,6 +1229,10 @@ pub struct ProjectQuotaAllocationInput {
     pub recent_project_tokens: u64,
     /// Timestamp of the project's most recent non-vetoed Goal Director dispatch (if any).
     pub last_goal_dispatch_at: Option<DateTime<Utc>>,
+    /// Optional 1-based operator focus importance rank (`1` = highest focus priority).
+    pub focus_rank: Option<u32>,
+    /// True when the project's builders are paused by the operator (receives 0% active share).
+    pub builder_paused: bool,
 }
 
 /// Live soft quota-priority allocation & anti-starvation insight for one project.
@@ -1272,6 +1276,12 @@ pub struct ProjectQuotaAllocationInsightDto {
     /// Whether Goal Director may offer read-only/specialist quota opportunities while coding items are queued.
     #[serde(default = "default_true")]
     pub allow_specialist_when_queued: bool,
+    /// Operator-configured 1-based focus importance rank (`1` = top priority), if ordered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_rank: Option<u32>,
+    /// True when this project is currently paused by the operator (excluded from active quota share).
+    #[serde(default)]
+    pub builder_paused: bool,
 }
 
 /// Canonical soft quota allocation & anti-starvation ranker shared by Goal Director, UI, and CLI.
@@ -1316,34 +1326,109 @@ pub fn compute_project_quota_allocations_with_profiles(
     };
     let n = projects.len();
 
+    let active_indices: Vec<usize> = projects
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.builder_paused)
+        .map(|(i, _)| i)
+        .collect();
+    let active_count = active_indices.len();
+    let any_active_ranked = active_indices
+        .iter()
+        .any(|&i| projects[i].focus_rank.is_some());
+
+    // Build deterministic 0-based active focus positions when at least one active project is ranked.
+    let mut active_focus_pos: Vec<Option<usize>> = vec![None; n];
+    if any_active_ranked {
+        let mut sorted_active = active_indices.clone();
+        sorted_active.sort_by(|&a, &b| {
+            projects[a]
+                .focus_rank
+                .unwrap_or(u32::MAX)
+                .cmp(&projects[b].focus_rank.unwrap_or(u32::MAX))
+                .then_with(|| projects[a].project_id.cmp(&projects[b].project_id))
+        });
+        for (pos, idx) in sorted_active.into_iter().enumerate() {
+            active_focus_pos[idx] = Some(pos);
+        }
+    }
+
     let configured_vec: Vec<Option<f64>> = projects
         .iter()
         .map(|p| sanitized.get(&p.project_id.trim().to_ascii_lowercase()).copied())
         .collect();
 
-    let unconfigured_count = configured_vec.iter().filter(|v| v.is_none()).count();
-    let configured_sum: f64 = configured_vec.iter().flatten().sum();
+    let active_unconfigured_count = active_indices
+        .iter()
+        .filter(|&&i| configured_vec[i].is_none())
+        .count();
+    let active_configured_sum: f64 = active_indices
+        .iter()
+        .filter_map(|&i| configured_vec[i])
+        .sum();
 
-    let raw_weights: Vec<f64> = if unconfigured_count == n {
-        // No overrides configured -> equal soft split.
-        vec![100.0 / (n as f64); n]
-    } else if unconfigured_count == 0 {
-        if configured_sum > 0.0 {
-            configured_vec.iter().map(|v| v.unwrap_or(0.0)).collect()
-        } else {
-            vec![100.0 / (n as f64); n]
-        }
-    } else if configured_sum < 100.0 {
-        // Explicit overrides total < 100% -> split remaining headroom evenly across unconfigured projects.
-        let rem = (100.0 - configured_sum) / (unconfigured_count as f64);
-        configured_vec.iter().map(|v| v.unwrap_or(rem)).collect()
-    } else {
-        // Explicit overrides already >= 100% -> give unconfigured projects a fair equal baseline
-        // and renormalize proportionally so newly added projects are never silently starved at 0%.
-        let fair_baseline = 100.0 / (n as f64);
-        configured_vec
+    let raw_weights: Vec<f64> = if active_count == 0 {
+        vec![0.0; n]
+    } else if active_unconfigured_count == active_count {
+        // No explicit shares configured on active projects: use smooth importance-rank weighting
+        // when the operator has ordered projects, otherwise preserve equal soft split.
+        projects
             .iter()
-            .map(|v| v.unwrap_or(fair_baseline))
+            .enumerate()
+            .map(|(idx, p)| {
+                if p.builder_paused {
+                    0.0
+                } else if let Some(pos) = active_focus_pos[idx] {
+                    ((active_count.saturating_sub(pos)) as f64) + 1.0
+                } else {
+                    100.0 / (active_count as f64)
+                }
+            })
+            .collect()
+    } else if active_unconfigured_count == 0 {
+        projects
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                if p.builder_paused {
+                    0.0
+                } else if active_configured_sum > 0.0 {
+                    configured_vec[idx].unwrap_or(0.0)
+                } else if let Some(pos) = active_focus_pos[idx] {
+                    ((active_count.saturating_sub(pos)) as f64) + 1.0
+                } else {
+                    100.0 / (active_count as f64)
+                }
+            })
+            .collect()
+    } else if active_configured_sum < 100.0 {
+        // Explicit overrides total < 100% -> split remaining headroom across unconfigured active projects.
+        let rem = (100.0 - active_configured_sum) / (active_unconfigured_count as f64);
+        projects
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                if p.builder_paused {
+                    0.0
+                } else {
+                    configured_vec[idx].unwrap_or(rem)
+                }
+            })
+            .collect()
+    } else {
+        // Explicit overrides already >= 100% -> give unconfigured active projects a fair baseline
+        // and renormalize proportionally so newly added projects are never silently starved at 0%.
+        let fair_baseline = 100.0 / (active_count as f64);
+        projects
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                if p.builder_paused {
+                    0.0
+                } else {
+                    configured_vec[idx].unwrap_or(fair_baseline)
+                }
+            })
             .collect()
     };
 
@@ -1354,13 +1439,13 @@ pub fn compute_project_quota_allocations_with_profiles(
             .map(|w| ((*w / weight_sum) * 1000.0).round() / 10.0)
             .collect()
     } else {
-        vec![((1000.0 / (n as f64)).round()) / 10.0; n]
+        vec![0.0; n]
     };
 
     // Absorb tiny 0.1 rounding residue onto the largest positive target so displayed targets sum to 100.0%.
     let rounded_sum: f64 = effective_targets.iter().sum();
     let residue = ((100.0 - rounded_sum) * 10.0).round() / 10.0;
-    if residue.abs() >= 0.05 && residue.abs() <= 1.0 {
+    if weight_sum > 0.0 && residue.abs() >= 0.05 && residue.abs() <= 1.0 {
         if let Some((idx, _)) = effective_targets
             .iter()
             .enumerate()
@@ -1405,10 +1490,12 @@ pub fn compute_project_quota_allocations_with_profiles(
             });
 
             // Gentle anti-starvation boost ensures smaller-share projects still rotate in rather
-            // than getting starved forever, while 0%-configured projects rank last as soft fallback.
-            // During late-week cram, Unlimited / High absorption projects get a smooth priority lift
-            // so heavy expiring quota routes into high-value token sinks without busywork.
-            let rank_score = if effective_target <= 0.0 {
+            // than getting starved forever, while paused or 0%-configured projects rank last.
+            // Operator focus importance (`focus_rank`) adds a clear monotonic lift so top-focus
+            // projects win scarce attention and dispatches first.
+            let rank_score = if p.builder_paused {
+                -500.0
+            } else if effective_target <= 0.0 {
                 deficit - 100.0
             } else {
                 let starvation_boost = if p.recent_goal_dispatches == 0 && total_goal_dispatches >= 2 {
@@ -1425,7 +1512,14 @@ pub fn compute_project_quota_allocations_with_profiles(
                     ProjectQuotaAbsorption::High => 12.0 * cram_intensity,
                     ProjectQuotaAbsorption::Standard => 0.0,
                 };
-                deficit + starvation_boost + cram_absorption_boost
+                let focus_boost = match active_focus_pos[idx] {
+                    Some(pos) if active_count > 1 => {
+                        let denom = (active_count - 1) as f64;
+                        (((active_count - 1 - pos) as f64) / denom) * 18.0
+                    }
+                    _ => 0.0,
+                };
+                deficit + starvation_boost + cram_absorption_boost + focus_boost
             };
 
             (
@@ -1446,14 +1540,21 @@ pub fn compute_project_quota_allocations_with_profiles(
                     absorption: profile.absorption,
                     emphasis: profile.emphasis,
                     allow_specialist_when_queued: profile.allow_specialist_when_queued,
+                    focus_rank: p.focus_rank,
+                    builder_paused: p.builder_paused,
                 },
             )
         })
         .collect();
 
-    // Sort descending by soft rank score, then effective target %, then project_id for stability.
+    // Sort descending by soft rank score, then operator focus_rank ascending, then effective target %, then project_id.
     scored.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
+            .then_with(|| {
+                a.1.focus_rank
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.1.focus_rank.unwrap_or(u32::MAX))
+            })
             .then_with(|| {
                 b.1.effective_target_percent
                     .total_cmp(&a.1.effective_target_percent)
@@ -2165,7 +2266,36 @@ mod tests {
             recent_project_runs: goal_runs,
             recent_project_tokens: goal_runs * 1000,
             last_goal_dispatch_at: last_hours_ago.map(|h| now - ChronoDuration::hours(h)),
+            focus_rank: None,
+            builder_paused: false,
         }
+    }
+
+    #[test]
+    fn focus_order_weights_default_shares_and_paused_projects_get_zero() {
+        let now = Utc::now();
+        let mut a = proj("client-dashboard", 0, None, now);
+        a.focus_rank = Some(1);
+        let mut b = proj("world-economy", 0, None, now);
+        b.focus_rank = Some(2);
+        let mut c = proj("wishlist", 0, None, now);
+        c.focus_rank = Some(3);
+        let mut d = proj("scout", 0, None, now);
+        d.focus_rank = Some(4);
+        d.builder_paused = true;
+
+        let out = compute_project_quota_allocations(&[d, c, b, a], &BTreeMap::new(), now);
+        assert_eq!(out[0].project_id, "client-dashboard");
+        assert_eq!(out[0].focus_rank, Some(1));
+        assert_eq!(out[1].project_id, "world-economy");
+        assert_eq!(out[2].project_id, "wishlist");
+        assert_eq!(out[3].project_id, "scout");
+        assert!(out[3].builder_paused);
+        assert_eq!(out[3].effective_target_percent, 0.0);
+        assert!(out[0].effective_target_percent > out[1].effective_target_percent);
+        assert!(out[1].effective_target_percent > out[2].effective_target_percent);
+        let active_sum: f64 = out.iter().map(|i| i.effective_target_percent).sum();
+        assert!((active_sum - 100.0).abs() < 0.2, "targets sum to 100%, got {active_sum}");
     }
 
     #[test]

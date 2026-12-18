@@ -357,6 +357,8 @@ export interface ProjectOverviewDto {
   preferred_harness: string;
   preferred_model: string;
   builder_paused: boolean;
+  machine_locked?: boolean;
+  focus_rank?: number | null;
   stack_revision: number;
   active_work_title?: string | null;
   queued_count: number;
@@ -582,6 +584,8 @@ export interface ProjectQuotaAllocationInsightDto {
   absorption?: ProjectQuotaAbsorption;
   emphasis?: string;
   allow_specialist_when_queued?: boolean;
+  focus_rank?: number | null;
+  builder_paused?: boolean;
 }
 
 export interface GoalDispatchDto {

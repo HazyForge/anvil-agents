@@ -8,7 +8,7 @@ use anvil_protocol::{
     ClusterStatus, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, EventCursor,
     ExecutionInboxDto, GoalDirectorOverviewDto, GoalDispatchStatus, NodeRole, PendingReplyItem,
     PmInboxItemDto, ProfileCatalogDto, ProjectOverviewDto, QuestionPromptDto, ReplyContextDto,
-    SubscriptionQuotasSnapshot, WorkspaceHostStatus,
+    SubscriptionQuotasSnapshot,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -916,6 +916,7 @@ impl DesktopStateStore {
                 preferred_model,
                 builder_paused,
                 stack_revision,
+                properties_json,
                 ..
             } => {
                 let existing = self.projects.get(&project_id);
@@ -923,6 +924,18 @@ impl DesktopStateStore {
                 let queued_count = existing.map(|p| p.queued_count).unwrap_or(0);
                 let replicas = existing.map(|p| p.replicas.clone()).unwrap_or_default();
                 let recovery_assessment = existing.and_then(|p| p.recovery_assessment.clone());
+                let machine_locked = properties_json
+                    .as_ref()
+                    .and_then(|v| v.get("machine_locked").and_then(|b| b.as_bool()))
+                    .unwrap_or_else(|| existing.map(|p| p.machine_locked).unwrap_or(true));
+                let focus_rank = properties_json
+                    .as_ref()
+                    .map(|v| {
+                        v.get("focus_rank")
+                            .and_then(|r| r.as_u64())
+                            .map(|r| r as u32)
+                    })
+                    .unwrap_or_else(|| existing.and_then(|p| p.focus_rank));
                 self.projects.insert(
                     project_id.clone(),
                     ProjectOverviewDto {
@@ -936,6 +949,8 @@ impl DesktopStateStore {
                         preferred_harness,
                         preferred_model,
                         builder_paused,
+                        machine_locked,
+                        focus_rank,
                         stack_revision,
                         active_work_title,
                         queued_count,
@@ -1661,7 +1676,14 @@ impl DesktopStateStore {
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
 
-        let projects: Vec<ProjectOverviewDto> = self.projects.values().cloned().collect();
+        let mut projects: Vec<ProjectOverviewDto> = self.projects.values().cloned().collect();
+        projects.sort_by(|a, b| {
+            a.focus_rank
+                .unwrap_or(u32::MAX)
+                .cmp(&b.focus_rank.unwrap_or(u32::MAX))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| a.project_id.cmp(&b.project_id))
+        });
         let mut work_items_by_project: BTreeMap<String, Vec<DesktopWorkItem>> = BTreeMap::new();
         for (pid, map) in &self.work_items {
             let mut list: Vec<DesktopWorkItem> = map.values().cloned().collect();

@@ -909,6 +909,10 @@ fn default_non_coding_flexible() -> bool {
     true
 }
 
+fn default_machine_locked() -> bool {
+    true
+}
+
 /// Time-bounded or reset-bounded temporary coding builder override layered over a project's
 /// permanent `preferred_harness` / `preferred_model` (preserving `strict_model_lock` & baseline).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -969,6 +973,17 @@ pub struct ProjectProperties {
     /// When `true`, the Project Floor Agent will not dispatch new prompts to the builder until resumed.
     #[serde(default)]
     pub builder_paused: bool,
+    /// When `true` (default), this project stays strictly locked to its primary bound machine
+    /// (`git_repo.worker_id`) — preventing silent cross-node replication or spillover unless
+    /// unlocked for dual-machine work/testing, explicitly targeted by the operator, or moved
+    /// automatically due to disk pressure on the locked host.
+    #[serde(default = "default_machine_locked")]
+    pub machine_locked: bool,
+    /// Optional 1-based operator focus importance rank (`1` = highest priority project to focus on).
+    /// Drives project ordering across UI surfaces, Quota Strategist / Goal Director prioritization,
+    /// and default soft quota-share weighting when explicit shares are not overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_rank: Option<u32>,
     /// Soft desired maximum number of git worktrees (main + linked) the Project Manager aims to stay
     /// at or under. Coordinated by the Project Manager LLM rather than a hard binary error.
     #[serde(default = "default_desired_worktree_limit")]
@@ -1114,6 +1129,8 @@ impl Default for ProjectProperties {
             non_coding_flexible: true,
             temporary_model_override: None,
             builder_paused: false,
+            machine_locked: default_machine_locked(),
+            focus_rank: None,
             desired_worktree_limit: default_desired_worktree_limit(),
             consecutive_worktree_overrides: 0,
             last_worktree_override_reason: None,

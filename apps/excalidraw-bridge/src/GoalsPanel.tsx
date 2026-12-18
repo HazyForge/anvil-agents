@@ -123,6 +123,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
   const [profileDraft, setProfileDraft] = useState<Record<string, ProjectQuotaProfileDto>>({});
   const [sharesDirty, setSharesDirty] = useState(false);
   const [savingShares, setSavingShares] = useState(false);
+  const [savingFocusOrder, setSavingFocusOrder] = useState(false);
   const sharesDirtyRef = useRef(false);
   useEffect(() => {
     sharesDirtyRef.current = sharesDirty;
@@ -438,6 +439,28 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
       onToast(`Save shares failed: ${String(err)}`);
     } finally {
       setSavingShares(false);
+    }
+  };
+
+  const handleMoveFocusOrder = async (
+    orderedIds: string[],
+    index: number,
+    delta: -1 | 1
+  ) => {
+    const target = index + delta;
+    if (target < 0 || target >= orderedIds.length) return;
+    const next = [...orderedIds];
+    const [moved] = next.splice(index, 1);
+    next.splice(target, 0, moved);
+    setSavingFocusOrder(true);
+    try {
+      await bridgeApi.setProjectFocusOrder(next);
+      onToast(`Updated focus priority: ${moved} → #${target + 1}`);
+      await loadOverview();
+    } catch (err) {
+      onToast(`Update focus order failed: ${String(err)}`);
+    } finally {
+      setSavingFocusOrder(false);
     }
   };
 
@@ -959,7 +982,16 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
 
       {/* Soft Project Quota Priority Shares */}
       {allocations.length > 0 && (() => {
-        const ordered = [...allocations].sort((a, b) => a.project_id.localeCompare(b.project_id));
+        const ordered = [...allocations].sort((a, b) => {
+          const ra = a.focus_rank ?? Number.MAX_SAFE_INTEGER;
+          const rb = b.focus_rank ?? Number.MAX_SAFE_INTEGER;
+          if (ra !== rb) return ra - rb;
+          return (
+            a.project_name.localeCompare(b.project_name) ||
+            a.project_id.localeCompare(b.project_id)
+          );
+        });
+        const orderedIds = ordered.map((a) => a.project_id);
         const draftSum = ordered.reduce(
           (acc, a) => acc + Math.max(0, shareDraft[a.project_id] ?? a.effective_target_percent),
           0
@@ -1021,8 +1053,9 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                 const color = SHARE_PALETTE[idx % SHARE_PALETTE.length];
                 const rawVal = shareDraft[a.project_id] ?? a.effective_target_percent;
                 const normPct = effectivePreview(a);
-                const statusBadge =
-                  a.deficit_percent >= 5
+                const statusBadge = a.builder_paused
+                  ? { bg: "#fee2e2", fg: "#991b1b", label: "PAUSED · 0%" }
+                  : a.deficit_percent >= 5
                     ? { bg: "#dcfce7", fg: "#166534", label: `+${a.deficit_percent.toFixed(0)}% due` }
                     : a.deficit_percent <= -5
                     ? { bg: "#fef3c7", fg: "#92400e", label: `${a.deficit_percent.toFixed(0)}% ahead` }
@@ -1034,7 +1067,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                       border: "1px solid #e2e8f0",
                       borderRadius: 7,
                       padding: "6px 8px",
-                      background: "#f8fafc",
+                      background: a.builder_paused ? "#f1f5f9" : "#f8fafc",
+                      opacity: a.builder_paused ? 0.78 : 1,
                       fontSize: 11,
                     }}
                   >
@@ -1047,7 +1081,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                         marginBottom: 4,
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
                         <span
                           style={{
                             width: 8,
@@ -1057,12 +1091,41 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                             flexShrink: 0,
                           }}
                         />
+                        <span
+                          className="badge"
+                          style={{
+                            fontSize: 9.5,
+                            background: a.focus_rank ? "#e0e7ff" : "#f1f5f9",
+                            color: a.focus_rank ? "#3730a3" : "#475569",
+                            fontWeight: 700,
+                          }}
+                          title="Focus importance order (#1 = highest priority)"
+                        >
+                          #{a.focus_rank ?? idx + 1}
+                        </span>
                         <strong style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
                           {a.project_name}
                         </strong>
-                        <span className="badge" style={{ fontSize: 9.5 }}>
-                          #{a.priority_rank}
-                        </span>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          style={{ padding: "0 4px", fontSize: 10 }}
+                          disabled={!connected || savingFocusOrder || idx === 0}
+                          onClick={() => void handleMoveFocusOrder(orderedIds, idx, -1)}
+                          title="Move higher in Focus Priority Order"
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          style={{ padding: "0 4px", fontSize: 10 }}
+                          disabled={!connected || savingFocusOrder || idx === ordered.length - 1}
+                          onClick={() => void handleMoveFocusOrder(orderedIds, idx, 1)}
+                          title="Move lower in Focus Priority Order"
+                        >
+                          ↓
+                        </button>
                       </div>
                       <span
                         className="badge"

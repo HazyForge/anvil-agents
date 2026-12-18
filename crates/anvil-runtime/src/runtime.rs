@@ -4864,6 +4864,8 @@ impl AnvilRuntime {
                     recent_project_runs: runs,
                     recent_project_tokens: tokens,
                     last_goal_dispatch_at: last_dispatch_at,
+                    focus_rank: p.focus_rank,
+                    builder_paused: p.builder_paused,
                 }
             })
             .collect();
@@ -10545,6 +10547,8 @@ impl AnvilRuntime {
             | ClientRequest::GetProjectLeases { .. }
             | ClientRequest::WriteKbDoc { .. }
             | ClientRequest::SetBuilderPaused { .. }
+            | ClientRequest::SetProjectMachineLock { .. }
+            | ClientRequest::SetProjectFocusOrder { .. }
             | ClientRequest::SetBuilderHarness { .. }
             | ClientRequest::ListHarnesses
             | ClientRequest::SetHarnessPersistSessions { .. }
@@ -12521,6 +12525,29 @@ impl AnvilRuntime {
                         req_id,
                         ClientResponsePayload::Project(self.project_overview(&saved).await),
                     ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::SetProjectMachineLock { project_id, locked } => {
+                let pid = ProjectId::new(project_id);
+                match self.set_project_machine_lock(&pid, locked).await {
+                    Ok(overview) => {
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::Project(overview))
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::SetProjectFocusOrder { project_ids } => {
+                match self.set_project_focus_order(&project_ids).await {
+                    Ok(projects) => {
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::Projects { projects })
+                    }
                     Err(err) => DaemonWireFrame::err(
                         req_id,
                         WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
@@ -14999,6 +15026,33 @@ impl AnvilRuntime {
         }
     }
 
+    /// Lock or unlock a project to its bound primary machine (`machine_locked = true` by default).
+    pub async fn set_project_machine_lock(
+        &self,
+        project_id: &ProjectId,
+        locked: bool,
+    ) -> Result<ProjectOverviewDto> {
+        let saved = self
+            .registry()
+            .set_machine_locked(project_id, locked)
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        Ok(self.project_overview(&saved).await)
+    }
+
+    /// Atomically update operator focus importance ordering (`#1..#N`) across tracked projects.
+    pub async fn set_project_focus_order(
+        &self,
+        ordered_project_ids: &[String],
+    ) -> Result<Vec<ProjectOverviewDto>> {
+        let _ = self
+            .registry()
+            .set_project_focus_order(ordered_project_ids)
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        self.list_project_overviews().await
+    }
+
     pub async fn list_project_overviews(&self) -> Result<Vec<ProjectOverviewDto>> {
         let projects = self
             .registry()
@@ -15009,6 +15063,13 @@ impl AnvilRuntime {
         for p in &projects {
             out.push(self.project_overview(p).await);
         }
+        out.sort_by(|a, b| {
+            a.focus_rank
+                .unwrap_or(u32::MAX)
+                .cmp(&b.focus_rank.unwrap_or(u32::MAX))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| a.project_id.cmp(&b.project_id))
+        });
         Ok(out)
     }
 
@@ -15072,6 +15133,8 @@ impl AnvilRuntime {
             preferred_harness: p.properties.preferred_harness.to_string(),
             preferred_model: p.properties.preferred_model.clone(),
             builder_paused: p.properties.builder_paused,
+            machine_locked: p.properties.machine_locked,
+            focus_rank: p.properties.focus_rank,
             stack_revision: p.stack_revision,
             active_work_title,
             queued_count,
@@ -21956,6 +22019,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::RerouteWork { .. }
         | ClientRequest::WriteKbDoc { .. }
         | ClientRequest::SetBuilderPaused { .. }
+        | ClientRequest::SetProjectMachineLock { .. }
+        | ClientRequest::SetProjectFocusOrder { .. }
         | ClientRequest::SetBuilderHarness { .. }
         | ClientRequest::AbortBuilder { .. }
         | ClientRequest::TriggerFeeder { .. }
@@ -22113,6 +22178,8 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::DismissGitRepo { .. }
             | ClientRequest::WriteKbDoc { .. }
             | ClientRequest::SetBuilderPaused { .. }
+            | ClientRequest::SetProjectMachineLock { .. }
+            | ClientRequest::SetProjectFocusOrder { .. }
             | ClientRequest::SetBuilderHarness { .. }
             | ClientRequest::SetHarnessPersistSessions { .. }
             | ClientRequest::GetBuildingModels

@@ -9302,16 +9302,72 @@ export default function App() {
                           or seed empty tracked projects below.
                         </div>
                       ) : (
-                        globalContext.projects.map(({ project, stack }) => {
-                          const openCount = (stack.active ? 1 : 0) + stack.queued.length;
-                          return (
+                        (() => {
+                          const orderedProjects = [...globalContext.projects].sort((a, b) => {
+                            const ra = a.project.properties?.focus_rank ?? Number.MAX_SAFE_INTEGER;
+                            const rb = b.project.properties?.focus_rank ?? Number.MAX_SAFE_INTEGER;
+                            if (ra !== rb) return ra - rb;
+                            return (
+                              a.project.name.localeCompare(b.project.name) ||
+                              a.project.id.localeCompare(b.project.id)
+                            );
+                          });
+                          const orderedIds = orderedProjects.map((entry) => entry.project.id);
+                          const moveFocus = (idx: number, delta: -1 | 1) => {
+                            const target = idx + delta;
+                            if (target < 0 || target >= orderedIds.length) return;
+                            const next = [...orderedIds];
+                            const [moved] = next.splice(idx, 1);
+                            next.splice(target, 0, moved);
+                            void runServerAction(async () => {
+                              await bridgeApi.setProjectFocusOrder(next);
+                              showToast(`Focus order: ${moved} → #${target + 1}`);
+                            });
+                          };
+                          return orderedProjects.map(({ project, stack }, projIdx) => {
+                            const openCount = (stack.active ? 1 : 0) + stack.queued.length;
+                            const focusRank = project.properties?.focus_rank ?? null;
+                            return (
                             <div className="stack-project-card" key={project.id}>
                               <div className="stack-project-head">
                                 <div className="stack-project-title">
+                                  <span
+                                    className="badge"
+                                    style={{
+                                      fontSize: 9.5,
+                                      background: focusRank ? "#e0e7ff" : "#f1f5f9",
+                                      color: focusRank ? "#3730a3" : "#475569",
+                                      fontWeight: 700,
+                                    }}
+                                    title="Focus importance order (#1 = highest priority)"
+                                  >
+                                    #{focusRank ?? projIdx + 1}
+                                  </span>
                                   <strong>{project.name}</strong>
                                   <span className="stack-project-id">{project.id}</span>
                                 </div>
                                 <div className="row" style={{ gap: 4 }}>
+                                  <button
+                                    className="mini-btn"
+                                    style={{ padding: "0 4px" }}
+                                    disabled={!connectedToRustServer || projIdx === 0}
+                                    onClick={() => moveFocus(projIdx, -1)}
+                                    title="Move project up in Focus Order"
+                                  >
+                                    ↑
+                                  </button>
+                                  <button
+                                    className="mini-btn"
+                                    style={{ padding: "0 4px" }}
+                                    disabled={
+                                      !connectedToRustServer ||
+                                      projIdx === orderedProjects.length - 1
+                                    }
+                                    onClick={() => moveFocus(projIdx, 1)}
+                                    title="Move project down in Focus Order"
+                                  >
+                                    ↓
+                                  </button>
                                   <span className="badge">
                                     {openCount === 0
                                       ? "idle"
@@ -9506,6 +9562,35 @@ export default function App() {
                                           >
                                             {paused ? "Resume" : "Pause"}
                                           </button>
+                                          {(() => {
+                                            const locked = props?.machine_locked !== false;
+                                            return (
+                                              <button
+                                                className={`mini-btn ${locked ? "" : "green"}`}
+                                                disabled={!connectedToRustServer}
+                                                onClick={() =>
+                                                  runServerAction(async () => {
+                                                    await bridgeApi.setProjectMachineLock(
+                                                      project.id,
+                                                      !locked
+                                                    );
+                                                    showToast(
+                                                      !locked
+                                                        ? `Locked ${project.name} to primary host (disk-pressure auto-move still allowed)`
+                                                        : `Unlocked ${project.name} for dual-machine work/testing`
+                                                    );
+                                                  })
+                                                }
+                                                title={
+                                                  locked
+                                                    ? "Locked to primary host (prevents silent cross-machine drift; disk-pressure auto-move still allowed). Click to unlock for dual-machine testing/work."
+                                                    : "Unlocked for dual-machine testing & work. Click to lock back to primary host."
+                                                }
+                                              >
+                                                {locked ? "🔒 Locked" : "🔓 Dual"}
+                                              </button>
+                                            );
+                                          })()}
                                           <button
                                             className="mini-btn red"
                                             disabled={!connectedToRustServer}
@@ -9818,7 +9903,8 @@ export default function App() {
                               </div>
                             </div>
                           );
-                        })
+                        });
+                        })()
                       )}
                     </div>
 
@@ -10740,6 +10826,35 @@ export default function App() {
                                       >
                                         {paused ? "Resume" : "Pause"}
                                       </button>
+                                      {(() => {
+                                        const locked = liveProps?.machine_locked !== false;
+                                        return (
+                                          <button
+                                            className={`mini-btn ${locked ? "" : "green"}`}
+                                            disabled={!connectedToRustServer}
+                                            onClick={() =>
+                                              runServerAction(async () => {
+                                                await bridgeApi.setProjectMachineLock(
+                                                  project.id,
+                                                  !locked
+                                                );
+                                                showToast(
+                                                  !locked
+                                                    ? `Locked ${project.name} to primary host`
+                                                    : `Unlocked ${project.name} for dual-machine work/testing`
+                                                );
+                                              })
+                                            }
+                                            title={
+                                              locked
+                                                ? "Locked to primary host (disk-pressure auto-move still allowed). Click to unlock for dual-machine work."
+                                                : "Unlocked for dual-machine testing/work. Click to lock back to primary host."
+                                            }
+                                          >
+                                            {locked ? "🔒 Locked" : "🔓 Dual"}
+                                          </button>
+                                        );
+                                      })()}
                                       <button
                                         className="mini-btn red"
                                         disabled={!connectedToRustServer}

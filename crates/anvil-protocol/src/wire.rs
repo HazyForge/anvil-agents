@@ -202,6 +202,13 @@ pub struct ProjectOverviewDto {
     pub preferred_harness: String,
     pub preferred_model: String,
     pub builder_paused: bool,
+    /// When `true` (default), project stays locked to its primary bound machine unless unlocked
+    /// for dual-machine work/testing, explicitly targeted by the user, or moved for disk pressure.
+    #[serde(default = "default_true")]
+    pub machine_locked: bool,
+    /// Optional 1-based operator focus importance rank (`1` = highest priority project to focus on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_rank: Option<u32>,
     pub stack_revision: u64,
     pub active_work_title: Option<String>,
     pub queued_count: usize,
@@ -707,6 +714,15 @@ pub enum ClientRequest {
     SetBuilderPaused {
         project_id: String,
         paused: bool,
+    },
+    /// Lock or unlock a project to its bound primary machine (`locked = true` by default).
+    SetProjectMachineLock {
+        project_id: String,
+        locked: bool,
+    },
+    /// Atomically set the operator's importance/focus ordering across projects (`#1..#N`).
+    SetProjectFocusOrder {
+        project_ids: Vec<String>,
     },
     SetBuilderHarness {
         project_id: String,

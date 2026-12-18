@@ -3353,12 +3353,14 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
         Arc::new(LocalGitLogReader::new()),
     );
     let pid = ProjectId::new("ios-demo");
-    let proj = Project::new("ios-demo", "iOS Demo")
+    let mut proj = Project::new("ios-demo", "iOS Demo")
         .with_preferred_harness(HarnessKind::Codex, "gpt-6.2-sol")
         .with_workspace(
             WorkspaceBinding::on_worker("node-wsl", "/home/dev/workspaces/ios-demo")
                 .with_git_verified(true),
         );
+    // Explicitly unlock cross-node dual-machine work so iOS builds can JIT-sync to mac-studio.
+    proj.properties.machine_locked = false;
     registry.register_project(proj).await.unwrap();
 
     let workers = WorkerRegistry::new(std::env::temp_dir().join("anvil-pm-jit-test"));
@@ -3515,6 +3517,503 @@ async fn project_manager_auto_triggers_jit_replication_for_ios_build_on_mac_node
     let disp = dispatched.lock().unwrap().clone();
     assert_eq!(disp.len(), 1);
     assert_eq!(disp[0].0, "node-mac");
+}
+
+#[tokio::test]
+async fn machine_lock_keeps_project_on_bound_host_allows_disk_pressure_move_and_pm_can_pause_idle_project() {
+    use anvil_projects::{
+        ClusterNodeSummary, GlobalProjectContext, HarnessKind, NodePlacementTelemetry,
+        ThreadOwnership, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding,
+    };
+    use anvil_workers::{
+        CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
+        RawHarnessEmit, ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult,
+        WorkspaceEvidence, WorkspaceReplicationPort, WorkspaceReplicationReport,
+    };
+    use async_trait::async_trait;
+
+    struct StubNodeBuilder {
+        worker_id: WorkerId,
+        dispatched_on: Arc<std::sync::Mutex<Vec<String>>>,
+        ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+        last_scope: std::sync::Mutex<Option<anvil_workers::BuilderLaunchScope>>,
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for StubNodeBuilder {
+        fn worker_id(&self) -> &WorkerId {
+            &self.worker_id
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            HarnessKind::Codex
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: HarnessKind::Codex,
+                transport: "stub".into(),
+                contract_injection: "stub".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "stub".into(),
+                default_model: "gpt-6.3-astra".into(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult {
+                exists: !path.is_empty(),
+                is_git_repo: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: path.to_string(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: Some("abc1234".into()),
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                recent_commits: Vec::new(),
+                worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::on_worker(self.worker_id.clone(), path).with_git_verified(true))
+        }
+        async fn sync_stack_contract(
+            &self,
+            _project_id: &ProjectId,
+            _contract_markdown: &str,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(
+            &self,
+            _project_id: &ProjectId,
+            scope: anvil_workers::BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            *self.last_scope.lock().unwrap() = Some(scope);
+            Ok(())
+        }
+        async fn consult_side_thread(
+            &self,
+            _binding: &WorkspaceBinding,
+            _model: &str,
+            _question: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("ok".into())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _project_id: &ProjectId,
+            _binding: &WorkspaceBinding,
+            _max_sessions: usize,
+        ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            project_id: &ProjectId,
+            binding: &WorkspaceBinding,
+            model: &str,
+        ) -> anvil_workers::Result<TrackedThread> {
+            let scope = self.last_scope.lock().unwrap().clone().unwrap_or_default();
+            Ok(TrackedThread {
+                thread_id: format!("thr-{}", self.worker_id),
+                project_id: project_id.clone(),
+                worker_id: self.worker_id.clone(),
+                harness_kind: HarnessKind::Codex,
+                session_ref: binding.path.clone(),
+                model: model.to_string(),
+                requested_model: Some(model.to_string()),
+                effective_permissions: Some(anvil_projects::EffectiveLaunchPermissions {
+                    requested_access: scope.access,
+                    effective_access: scope.access,
+                    sandbox_mode: "workspace-write".into(),
+                    permission_mode: "stub".into(),
+                    enforced_allowed_tools: scope.allowed_tools,
+                    enforced_disallowed_tools: scope.disallowed_tools,
+                    enforced_context_policy: scope.context_policy,
+                    enforced_owned_paths: scope.owned_paths,
+                    enforced_by_worker_id: self.worker_id.to_string(),
+                    acknowledged_at: chrono::Utc::now(),
+                }),
+                ownership: ThreadOwnership::Managed,
+                status: ThreadStatus::Idle,
+                active_tool: None,
+                active_turn_id: None,
+                provider_backoff: None,
+                paired_state: None,
+                cursor: 0,
+                rolling_summary: String::new(),
+                active_work_ids: Vec::new(),
+                updated_at: chrono::Utc::now(),
+            })
+        }
+        async fn dispatch(
+            &self,
+            _project_id: &ProjectId,
+            _mode: DispatchMode,
+            _message: &str,
+        ) -> anvil_workers::Result<String> {
+            self.dispatched_on
+                .lock()
+                .unwrap()
+                .push(self.worker_id.to_string());
+            Ok("dispatched".into())
+        }
+        async fn abort(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.ev_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+        async fn shutdown_project(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct RecordingRepl {
+        calls: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait]
+    impl WorkspaceReplicationPort for RecordingRepl {
+        async fn replicate_workspace_with_options(
+            &self,
+            project_id: &ProjectId,
+            source_worker: &WorkerId,
+            source_path: &str,
+            target_worker: &WorkerId,
+            _target_path: Option<&str>,
+            _options: anvil_workers::WorkspaceReplicationOptions,
+        ) -> anvil_workers::Result<WorkspaceReplicationReport> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((source_worker.to_string(), target_worker.to_string()));
+            Ok(WorkspaceReplicationReport {
+                project_id: project_id.to_string(),
+                source_worker: source_worker.clone(),
+                target_worker: target_worker.clone(),
+                target_label: target_worker.to_string(),
+                source_path: source_path.to_string(),
+                target_path: "/var/lib/anvil-agentd/workspaces/locked-demo".to_string(),
+                branch: Some("master".into()),
+                head_commit: Some("abc1234".into()),
+                sync_commit: Some("abc1234".into()),
+                working_tree_oid: Some("tree1234".into()),
+                has_dirty_snapshot: false,
+                incremental: false,
+                skipped_up_to_date: false,
+                skipped_no_op: false,
+                bytes_transferred: 512,
+                restored_files_count: 0,
+                backup_ref: None,
+                conflict: None,
+            })
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("locked-demo");
+    let proj = Project::new("locked-demo", "Locked Demo")
+        .with_preferred_harness(HarnessKind::Codex, "gpt-6.3-astra")
+        .with_workspace(
+            WorkspaceBinding::on_worker("node-wsl", "/home/dev/workspaces/locked-demo")
+                .with_git_verified(true),
+        );
+    assert!(proj.properties.machine_locked, "new projects default to machine_locked=true");
+    registry.register_project(proj).await.unwrap();
+
+    let workers = WorkerRegistry::new(std::env::temp_dir().join("anvil-pm-lock-test"));
+    let mut wsl_tel = NodePlacementTelemetry::default();
+    wsl_tel.disk_available_mib = Some(100 * 1024); // 100 GiB free (10% of 1000 GiB -> NOT under pressure)
+    wsl_tel.disk_total_mib = Some(1000 * 1024);
+    wsl_tel.disk_available_tenths_pct = Some(100);
+    let mut arch_tel = NodePlacementTelemetry::default();
+    arch_tel.disk_available_mib = Some(900 * 1024); // 900 GiB free (90% free -> higher raw score!)
+    arch_tel.disk_total_mib = Some(1000 * 1024);
+    arch_tel.disk_available_tenths_pct = Some(900);
+
+    workers
+        .register_worker_host_with_platform(
+            WorkerId::new("node-wsl"),
+            "ubuntu-wsl".into(),
+            true,
+            true,
+            "linux".into(),
+            "wsl".into(),
+            "x86_64".into(),
+            vec!["linux".into(), "wsl".into(), "rust".into()],
+        )
+        .await;
+    workers
+        .register_worker_host_with_platform(
+            WorkerId::new("node-arch"),
+            "archlinux".into(),
+            false,
+            true,
+            "linux".into(),
+            "wsl".into(),
+            "x86_64".into(),
+            vec!["linux".into(), "archlinux".into(), "rust".into()],
+        )
+        .await;
+
+    let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (ev_tx1, _) = broadcast::channel(16);
+    let (raw_tx1, _) = broadcast::channel(16);
+    let (ev_tx2, _) = broadcast::channel(16);
+    let (raw_tx2, _) = broadcast::channel(16);
+    workers
+        .register(Arc::new(StubNodeBuilder {
+            worker_id: WorkerId::new("node-wsl"),
+            dispatched_on: Arc::clone(&dispatched),
+            ev_tx: ev_tx1,
+            raw_tx: raw_tx1,
+            last_scope: std::sync::Mutex::new(None),
+        }))
+        .await;
+    workers
+        .register(Arc::new(StubNodeBuilder {
+            worker_id: WorkerId::new("node-arch"),
+            dispatched_on: Arc::clone(&dispatched),
+            ev_tx: ev_tx2,
+            raw_tx: raw_tx2,
+            last_scope: std::sync::Mutex::new(None),
+        }))
+        .await;
+    let rep_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    workers
+        .attach_workspace_replicator(Arc::new(RecordingRepl {
+            calls: Arc::clone(&rep_calls),
+        }))
+        .await;
+
+    let mk_nodes = |wsl_t: NodePlacementTelemetry, arch_t: NodePlacementTelemetry| {
+        vec![
+            ClusterNodeSummary {
+                node_id: "node-wsl".into(),
+                label: "ubuntu-wsl".into(),
+                role: "leader".into(),
+                online: true,
+                is_local: true,
+                os: "linux".into(),
+                environment: "wsl".into(),
+                arch: "x86_64".into(),
+                capabilities: vec!["linux".into(), "wsl".into(), "rust".into()],
+                harnesses: vec!["codex".into()],
+                advertise_addr: None,
+                sandbox: false,
+                sandbox_root: None,
+                telemetry: wsl_t,
+            },
+            ClusterNodeSummary {
+                node_id: "node-arch".into(),
+                label: "archlinux".into(),
+                role: "follower".into(),
+                online: true,
+                is_local: false,
+                os: "linux".into(),
+                environment: "wsl".into(),
+                arch: "x86_64".into(),
+                capabilities: vec!["linux".into(), "archlinux".into(), "rust".into()],
+                harnesses: vec!["codex".into()],
+                advertise_addr: None,
+                sandbox: false,
+                sandbox_root: None,
+                telemetry: arch_t,
+            },
+        ]
+    };
+
+    // 1. Healthy primary (100 GiB / 10% free) + locked project: MUST stay on node-wsl with ZERO replication!
+    let mock1 = MockModel::new();
+    mock1
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "tc-1",
+                "add_todo",
+                json!({ "title": "Fix API", "prompt": "Fix API endpoint" }),
+            )],
+        ))
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "tc-2",
+                "feed_builder",
+                json!({ "work_ids": ["wi-1"], "prompt": "Fix API endpoint" }),
+            )],
+        ))
+        .push_response(ModelResponse::text("Dispatched on locked host."));
+
+    let org1 = HarnessProjectOrganizer::new(mock1).with_workers(workers.clone());
+    let (ev_tx, _) = broadcast::channel(64);
+    let mut gctx1 = GlobalProjectContext::default();
+    gctx1.nodes = mk_nodes(wsl_tel.clone(), arch_tel.clone());
+    org1.organize(
+        ProjectOrganizeRequest {
+            call_id: "lock-1".into(),
+            burst_id: BurstId::generate(),
+            project_id: pid.clone(),
+            intent: ClauseIntent::NewWork,
+            title: "Fix API".into(),
+            directive: "Fix API endpoint".into(),
+            priority: 5,
+            target_work_id: None,
+            source_message_ids: vec![],
+            history_tail: vec![],
+            project_context: String::new(),
+            global_context: gctx1,
+        },
+        &registry,
+        &ev_tx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        rep_calls.lock().unwrap().is_empty(),
+        "locked project on healthy host MUST NOT replicate to archlinux"
+    );
+    assert_eq!(dispatched.lock().unwrap().as_slice(), &["node-wsl"]);
+
+    // 2. PM can pause an idle project cleanly via `set_builder_paused`!
+    let mock_pause = MockModel::new();
+    mock_pause
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "tc-p",
+                "set_builder_paused",
+                json!({ "paused": true, "reason": "operator wants it paused" }),
+            )],
+        ))
+        .push_response(ModelResponse::text("Paused locked-demo."));
+    let org_pause = HarnessProjectOrganizer::new(mock_pause).with_workers(workers.clone());
+    org_pause
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "pause-1".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::Cancel,
+                title: "Pause project".into(),
+                directive: "Please pause locked-demo".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+    assert!(
+        registry.get_project(&pid).await.unwrap().unwrap().properties.builder_paused,
+        "set_builder_paused must actually set builder_paused=true"
+    );
+
+    // Resume and release lease so we can test disk-pressure auto-move!
+    registry.set_builder_paused(&pid, false).await.unwrap();
+    for mut l in registry.list_active_leases(&pid).await.unwrap() {
+        l.state = anvil_projects::LeaseState::Released;
+        registry.upsert_lease(l).await.unwrap();
+    }
+
+    // 3. Disk pressure on locked primary (5 GiB / 4% free) -> automatically moves to healthy archlinux!
+    let mut pressured_wsl = NodePlacementTelemetry::default();
+    pressured_wsl.disk_available_mib = Some(5 * 1024);
+    pressured_wsl.disk_total_mib = Some(125 * 1024);
+    pressured_wsl.disk_available_tenths_pct = Some(40);
+
+    let mock_dp = MockModel::new();
+    mock_dp
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "tc-dp1",
+                "add_todo",
+                json!({ "title": "Heavy rust build", "prompt": "Compile full cargo release workspace" }),
+            )],
+        ))
+        .push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new(
+                "tc-dp2",
+                "feed_builder",
+                json!({ "work_ids": ["wi-2"], "prompt": "Compile full cargo release workspace" }),
+            )],
+        ))
+        .push_response(ModelResponse::text("Moved due to disk pressure."));
+
+    let org_dp = HarnessProjectOrganizer::new(mock_dp).with_workers(workers.clone());
+    let mut gctx_dp = GlobalProjectContext::default();
+    gctx_dp.nodes = mk_nodes(pressured_wsl, arch_tel);
+    org_dp
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "dp-1".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::NewWork,
+                title: "Heavy rust build".into(),
+                directive: "Compile full cargo release workspace".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: gctx_dp,
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rep_calls.lock().unwrap().as_slice(),
+        &[("node-wsl".to_string(), "node-arch".to_string())],
+        "disk pressure on locked primary MUST authorize automatic migration to healthy peer"
+    );
+    let moved_proj = registry.get_project(&pid).await.unwrap().unwrap();
+    assert_eq!(
+        moved_proj.properties.git_repo.as_acquired().unwrap().worker_id.as_str(),
+        "node-arch",
+        "disk-pressure move must promote healthy peer as primary"
+    );
 }
 
 #[tokio::test]
@@ -4571,7 +5070,7 @@ async fn cn8_and_anv31_pm_tool_scoping_tdd_filter_rw_suppression_incremental_del
         .iter()
         .filter(|&&t| PmToolScope::StackDispatch.includes(t))
         .count();
-    assert_eq!(full_count, 33);
+    assert_eq!(full_count, 35);
     assert!(checkpoint_count <= 22, "Checkpoint scope should cut unused tools, got {checkpoint_count}");
     assert!(stack_count <= 19, "StackDispatch scope should cut unused tools, got {stack_count}");
 

@@ -496,6 +496,16 @@ export const bridgeApi = {
     postJson("/api/projects/workspace/dismiss", { project_id }),
   setBuilderPaused: (project_id: string, paused: boolean) =>
     postJson("/api/projects/builder/pause", { project_id, paused }),
+  setProjectMachineLock: (project_id: string, locked: boolean) =>
+    postJson<{ ok: boolean; properties: ProjectPropertiesSnapshot }>(
+      "/api/projects/machine-lock",
+      { project_id, locked }
+    ),
+  setProjectFocusOrder: (project_ids: string[]) =>
+    postJson<{ ok: boolean; project_ids: string[] }>(
+      "/api/projects/focus-order",
+      { project_ids }
+    ),
   setBuilderHarness: (project_id: string, harness: string, model?: string) =>
     postJson<{ ok: boolean; properties: ProjectPropertiesSnapshot }>("/api/projects/builder/harness", {
       project_id,

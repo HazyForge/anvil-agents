@@ -26,8 +26,8 @@ pub use artifact::{
 pub use context::{
     ClusterNodeSummary, DetailedNodePlacement, GlobalProjectContext, NodePlacementDecision,
     NodePlacementTelemetry, ProjectSnapshot, ScoredNodeCandidate, WorkloadSizeClass,
-    classify_workload_size, infer_required_capabilities, resolve_node_placement,
-    resolve_node_placement_detailed,
+    classify_workload_size, infer_required_capabilities, node_is_healthy_disk_migration_target,
+    node_under_disk_pressure, resolve_node_placement, resolve_node_placement_detailed,
 };
 pub use event::ProjectEvent;
 pub use id::{ProjectId, WorkItemId};

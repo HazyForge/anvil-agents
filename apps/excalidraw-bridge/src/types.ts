@@ -831,6 +831,8 @@ export interface ProjectPropertiesSnapshot {
   preferred_harness: string;
   preferred_model: string;
   builder_paused: boolean;
+  machine_locked?: boolean;
+  focus_rank?: number | null;
   desired_worktree_limit?: number;
   consecutive_worktree_overrides?: number;
   last_worktree_override_reason?: string | null;
@@ -2170,6 +2172,8 @@ export interface ProjectQuotaAllocationInsightDto {
   deficit_percent: number;
   hours_since_last_goal_dispatch?: number | null;
   priority_rank: number;
+  focus_rank?: number | null;
+  builder_paused?: boolean;
   absorption?: ProjectQuotaAbsorption;
   emphasis?: string;
   allow_specialist_when_queued?: boolean;

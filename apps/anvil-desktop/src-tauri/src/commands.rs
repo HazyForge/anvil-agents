@@ -118,6 +118,25 @@ pub async fn set_builder_paused(
 }
 
 #[tauri::command]
+pub async fn set_project_machine_lock(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+    locked: bool,
+) -> Result<DesktopSnapshot, String> {
+    engine.set_project_machine_lock(&app, project_id, locked).await
+}
+
+#[tauri::command]
+pub async fn set_project_focus_order(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_ids: Vec<String>,
+) -> Result<DesktopSnapshot, String> {
+    engine.set_project_focus_order(&app, project_ids).await
+}
+
+#[tauri::command]
 pub async fn abort_builder(
     engine: State<'_, Arc<DesktopEngine>>,
     project_id: String,

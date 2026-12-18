@@ -7290,6 +7290,62 @@ impl LiveBridge {
         Ok(())
     }
 
+    /// Lock or unlock a project to its bound primary machine (`machine_locked = true` by default).
+    pub async fn set_project_machine_lock(
+        &self,
+        project_id: String,
+        locked: bool,
+    ) -> Result<serde_json::Value, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let resp = cli
+                .call(
+                    anvil_protocol::ClientRequest::SetProjectMachineLock { project_id, locked },
+                    None,
+                )
+                .await?;
+            return parse_daemon_response_json(resp, "SetProjectMachineLock");
+        }
+        let reg = self.inner.read().await.registry.clone();
+        let pid = ProjectId::new(project_id);
+        let saved = reg
+            .set_machine_locked(&pid, locked)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "project_id": saved.id.as_str(),
+            "machine_locked": saved.properties.machine_locked,
+            "focus_rank": saved.properties.focus_rank,
+        }))
+    }
+
+    /// Atomically update operator focus importance ordering (`#1..#N`) across projects.
+    pub async fn set_project_focus_order(
+        &self,
+        project_ids: Vec<String>,
+    ) -> Result<serde_json::Value, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let resp = cli
+                .call(
+                    anvil_protocol::ClientRequest::SetProjectFocusOrder { project_ids },
+                    None,
+                )
+                .await?;
+            return parse_daemon_response_json(resp, "SetProjectFocusOrder");
+        }
+        let reg = self.inner.read().await.registry.clone();
+        let saved = reg
+            .set_project_focus_order(&project_ids)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "projects": saved.iter().map(|p| serde_json::json!({
+                "project_id": p.id.as_str(),
+                "focus_rank": p.properties.focus_rank,
+                "machine_locked": p.properties.machine_locked,
+            })).collect::<Vec<_>>()
+        }))
+    }
+
     /// Abort the currently running turn on a project's managed builder thread (`pi --mode rpc`)
     /// and pause autonomous feeding so background checkpoints cannot restart it.
     pub async fn abort_builder(&self, project_id: String) -> Result<(), String> {

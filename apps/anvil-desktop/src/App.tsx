@@ -448,6 +448,14 @@ export const App: React.FC = () => {
           const next = await desktopApi.setBuilderPaused(pid, paused);
           setSnapshot(next);
         }}
+        onSetProjectMachineLock={async (pid, locked) => {
+          const next = await desktopApi.setProjectMachineLock(pid, locked);
+          setSnapshot(next);
+        }}
+        onSetProjectFocusOrder={async (projectIds) => {
+          const next = await desktopApi.setProjectFocusOrder(projectIds);
+          setSnapshot(next);
+        }}
         onAbortBuilder={(pid) => desktopApi.abortBuilder(pid)}
         onTriggerFeeder={(pid) => desktopApi.triggerFeeder(pid)}
         onSteerWork={(pid, wid, note) => desktopApi.steerWork(pid, wid, note)}
@@ -513,6 +521,10 @@ export const App: React.FC = () => {
         open={goalsOpen}
         overview={snapshot.goals_overview}
         projects={snapshot.projects}
+        onSetProjectFocusOrder={async (projectIds) => {
+          const next = await desktopApi.setProjectFocusOrder(projectIds);
+          setSnapshot(next);
+        }}
         onRefresh={async () => {
           const next = await desktopApi.refreshGoalsOverview(7);
           setSnapshot(next);

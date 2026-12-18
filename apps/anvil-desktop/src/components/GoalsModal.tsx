@@ -26,6 +26,7 @@ interface GoalsModalProps {
   onSweepNow: (force: boolean) => Promise<void>;
   onVetoDispatch: (dispatchId: string) => Promise<void>;
   onRunDispatchNow: (dispatchId: string) => Promise<void>;
+  onSetProjectFocusOrder?: (projectIds: string[]) => Promise<void>;
   onClose: () => void;
 }
 
@@ -72,6 +73,7 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
   onSweepNow,
   onVetoDispatch,
   onRunDispatchNow,
+  onSetProjectFocusOrder,
   onClose,
 }) => {
   const [refreshing, setRefreshing] = useState(false);
@@ -782,9 +784,12 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
 
                   {projects.length > 0 && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
-                      <div className="section-label">Per-Project Absorption Tiers</div>
-                      {projects.map((proj) => {
+                      <div className="section-label">
+                        Focus Priority Order &amp; Per-Project Absorption Tiers (#1 gets top focus)
+                      </div>
+                      {projects.map((proj, idx) => {
                         const key = proj.project_id.toLowerCase();
+                        const rank = proj.focus_rank ?? idx + 1;
                         const current: ProjectQuotaProfileDto =
                           policyDraft.project_quota_profiles?.[key] ?? {
                             absorption: "standard",
@@ -799,17 +804,66 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                               [key]: { ...current, ...patch },
                             },
                           });
+                        const moveOrder = (delta: -1 | 1) => {
+                          if (!onSetProjectFocusOrder) return;
+                          const ids = projects.map((p) => p.project_id);
+                          const targetIdx = idx + delta;
+                          if (targetIdx < 0 || targetIdx >= ids.length) return;
+                          const next = [...ids];
+                          const [moved] = next.splice(idx, 1);
+                          next.splice(targetIdx, 0, moved);
+                          void onSetProjectFocusOrder(next);
+                        };
                         return (
                           <div
                             key={proj.project_id}
                             style={{
                               display: "grid",
-                              gridTemplateColumns: "130px 150px 1fr",
+                              gridTemplateColumns: "68px 140px 150px 1fr",
                               gap: 6,
                               alignItems: "center",
                             }}
                           >
-                            <strong style={{ fontSize: 12 }}>{proj.name}</strong>
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                              <span
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  color: rank === 1 && !proj.builder_paused ? "#38bdf8" : "#94a3b8",
+                                  minWidth: 20,
+                                }}
+                              >
+                                #{rank}
+                              </span>
+                              {onSetProjectFocusOrder && projects.length > 1 && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn-ghost-xs"
+                                    style={{ padding: "1px 4px", fontSize: 10 }}
+                                    disabled={idx === 0}
+                                    title="Raise focus priority"
+                                    onClick={() => moveOrder(-1)}
+                                  >
+                                    ↑
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn-ghost-xs"
+                                    style={{ padding: "1px 4px", fontSize: 10 }}
+                                    disabled={idx === projects.length - 1}
+                                    title="Lower focus priority"
+                                    onClick={() => moveOrder(1)}
+                                  >
+                                    ↓
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                            <strong style={{ fontSize: 12 }}>
+                              {proj.name}
+                              {proj.builder_paused ? " (paused)" : ""}
+                            </strong>
                             <select
                               className="field-input"
                               value={current.absorption}

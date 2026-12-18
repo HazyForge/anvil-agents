@@ -366,6 +366,79 @@ impl ProjectRegistry {
         self.update_properties(project_id, props).await
     }
 
+    /// Lock or unlock a project to its bound primary machine (`machine_locked = true` by default).
+    /// When locked, cross-node replication/execution is blocked unless explicitly targeted by the
+    /// operator or triggered automatically by disk pressure on the primary host.
+    pub async fn set_machine_locked(
+        &self,
+        project_id: &ProjectId,
+        locked: bool,
+    ) -> Result<Project> {
+        let project = self
+            .store
+            .get_project(project_id)
+            .await?
+            .ok_or_else(|| ProjectError::ProjectNotFound(project_id.to_string()))?;
+        let mut props = project.properties;
+        props.machine_locked = locked;
+        self.update_properties(project_id, props).await
+    }
+
+    /// Atomically assign 1-based operator focus importance ranks (`focus_rank = Some(1..=N)`) across
+    /// tracked projects according to `ordered_project_ids`. Any tracked projects omitted from the
+    /// input list are preserved deterministically after the listed projects in their prior order.
+    pub async fn set_project_focus_order(
+        &self,
+        ordered_project_ids: &[String],
+    ) -> Result<Vec<Project>> {
+        let mut existing = self.store.list_projects().await?;
+        existing.sort_by(|a, b| {
+            a.properties
+                .focus_rank
+                .unwrap_or(u32::MAX)
+                .cmp(&b.properties.focus_rank.unwrap_or(u32::MAX))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+
+        let mut final_order: Vec<Project> = Vec::with_capacity(existing.len());
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for raw in ordered_project_ids {
+            let needle = raw.trim();
+            if needle.is_empty() {
+                continue;
+            }
+            if let Some(proj) = existing
+                .iter()
+                .find(|p| p.id.as_str().eq_ignore_ascii_case(needle))
+            {
+                let key = proj.id.as_str().to_ascii_lowercase();
+                if seen.insert(key) {
+                    final_order.push(proj.clone());
+                }
+            }
+        }
+        for proj in existing {
+            let key = proj.id.as_str().to_ascii_lowercase();
+            if seen.insert(key) {
+                final_order.push(proj);
+            }
+        }
+
+        let mut updated = Vec::with_capacity(final_order.len());
+        for (idx, proj) in final_order.into_iter().enumerate() {
+            let desired_rank = Some((idx + 1) as u32);
+            if proj.properties.focus_rank != desired_rank {
+                let mut props = proj.properties;
+                props.focus_rank = desired_rank;
+                updated.push(self.update_properties(&proj.id, props).await?);
+            } else {
+                updated.push(proj);
+            }
+        }
+        Ok(updated)
+    }
+
     /// Switch this project's preferred coding builder harness (`pi`, `codex`, `claude`, `agy`, `master`)
     /// and optionally its preferred model, emitting [`ProjectEvent::ProjectPropertiesUpdated`].
     pub async fn set_preferred_builder(

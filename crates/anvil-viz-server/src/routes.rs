@@ -273,6 +273,8 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/projects/workspace/sync", post(sync_workspace))
         .route("/api/projects/workspace/dismiss", post(dismiss_git_repo))
         .route("/api/projects/builder/pause", post(set_builder_paused))
+        .route("/api/projects/machine-lock", post(set_project_machine_lock))
+        .route("/api/projects/focus-order", post(set_project_focus_order))
         .route("/api/projects/builder/harness", post(set_builder_harness))
         .route("/api/projects/builder/abort", post(abort_builder))
         .route("/api/projects/builder/trigger", post(trigger_feeder))
@@ -1665,6 +1667,40 @@ async fn set_builder_paused(
 ) -> impl IntoResponse {
     match bridge.set_builder_paused(req.project_id, req.paused).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetProjectMachineLockReq {
+    project_id: String,
+    locked: bool,
+}
+
+async fn set_project_machine_lock(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<SetProjectMachineLockReq>,
+) -> impl IntoResponse {
+    match bridge
+        .set_project_machine_lock(req.project_id, req.locked)
+        .await
+    {
+        Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "project": val }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetProjectFocusOrderReq {
+    project_ids: Vec<String>,
+}
+
+async fn set_project_focus_order(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<SetProjectFocusOrderReq>,
+) -> impl IntoResponse {
+    match bridge.set_project_focus_order(req.project_ids).await {
+        Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
 }

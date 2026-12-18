@@ -364,6 +364,8 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                                 "non_coding_flexible": props.non_coding_flexible,
                                 "temporary_model_override": active_temp,
                                 "builder_paused": props.builder_paused,
+                                "machine_locked": props.machine_locked,
+                                "focus_rank": props.focus_rank,
                                 "active_work": ov.and_then(|o| o.active_work_title.clone()),
                                 "queued_count": ov.map(|o| o.queued_count).unwrap_or(0),
                             }));

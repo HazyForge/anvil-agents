@@ -744,6 +744,67 @@ impl DesktopEngine {
         Ok(self.snapshot())
     }
 
+    pub async fn set_project_machine_lock(
+        &self,
+        app: &AppHandle,
+        project_id: String,
+        locked: bool,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::SetProjectMachineLock { project_id, locked },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Ok(projects) =
+            transport::fetch_projects(&self.http, &conn.base_url, conn.bearer_token.as_deref())
+                .await
+        {
+            self.store.lock().unwrap().set_projects(projects);
+        }
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn set_project_focus_order(
+        &self,
+        app: &AppHandle,
+        project_ids: Vec<String>,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::SetProjectFocusOrder { project_ids },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Ok(projects) =
+            transport::fetch_projects(&self.http, &conn.base_url, conn.bearer_token.as_deref())
+                .await
+        {
+            self.store.lock().unwrap().set_projects(projects);
+        }
+        if let Ok(ov) = transport::fetch_goals_overview(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            7,
+        )
+        .await
+        {
+            self.store.lock().unwrap().set_goals_overview(ov);
+        }
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
     pub async fn abort_builder(&self, project_id: String) -> Result<(), String> {
         let conn = self.active_connection()?;
         transport::call_rpc(

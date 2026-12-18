@@ -255,25 +255,45 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="sidebar-section">
             <div className="sidebar-section-title">Projects</div>
             <ul className="sidebar-project-list">
-              {snapshot.projects.map((p) => {
+              {snapshot.projects.map((p, idx) => {
                 const isRunning = activeRunProjectIds.has(p.project_id);
                 const online = p.host_status.status !== "host_offline";
+                const rank = p.focus_rank ?? idx + 1;
+                const locked = p.machine_locked !== false;
                 return (
                   <li key={p.project_id}>
                     <button
                       type="button"
                       className="sidebar-project-item"
                       onClick={() => onSelectProject(p.project_id)}
-                      title={p.summary || p.project_id}
+                      title={`${p.summary || p.project_id}\nFocus #${rank} · ${locked ? "Machine locked" : "Dual-node unlocked"}${p.builder_paused ? " · PAUSED" : ""}`}
                     >
                       <span
                         className={`proj-dot ${
                           !online ? "offline" : isRunning ? "running" : "online"
                         }`}
                       />
+                      <span
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 600,
+                          opacity: p.focus_rank != null ? 0.9 : 0.45,
+                          color: rank === 1 && !p.builder_paused ? "#38bdf8" : undefined,
+                          minWidth: 18,
+                          textAlign: "left",
+                        }}
+                      >
+                        #{rank}
+                      </span>
                       <span className="sidebar-project-name">{p.name}</span>
-                      {p.queued_count > 0 && (
-                        <span className="sidebar-project-meta">{p.queued_count}q</span>
+                      {p.builder_paused ? (
+                        <span className="sidebar-project-meta" style={{ color: "#f59e0b" }}>
+                          paused
+                        </span>
+                      ) : (
+                        p.queued_count > 0 && (
+                          <span className="sidebar-project-meta">{p.queued_count}q</span>
+                        )
                       )}
                     </button>
                   </li>

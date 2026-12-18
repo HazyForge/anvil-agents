@@ -48,6 +48,7 @@ pub use types::{
     classify_workload_size, default_specialist_model_for_harness, infer_artifact_mime,
     infer_required_capabilities, infer_specialist_harness_from_model, infer_work_delivery_kind,
     is_human_trier_agent, is_valid_reasoning_effort, lease_scope_paths_overlap,
-    normalize_lease_scope_path, resolve_node_placement, resolve_node_placement_detailed,
+    node_is_healthy_disk_migration_target, node_under_disk_pressure, normalize_lease_scope_path,
+    resolve_node_placement, resolve_node_placement_detailed,
     resolve_project_agent_tuning, sanitize_profile_id, split_model_and_effort,
 };

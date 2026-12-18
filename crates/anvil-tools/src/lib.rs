@@ -636,6 +636,28 @@ pub enum ProjectManagerTool {
         desc = "Manage and share project media artifacts (images, videos, walkthrough recordings, documents) stored in the project's dedicated artifact storage: `publish` an interactive media gallery card directly into Chat (either existing stored `artifact_ids` or newly created local file paths), `list` stored artifacts with retention/expiry status, `pin`/`unpin` when the user asks to save an artifact permanently, or `purge` expired unpinned artifacts."
     )]
     ShareArtifact,
+    #[tool(
+        name = "set_builder_paused",
+        label = "pause",
+        group = Control,
+        target = BuilderWorkspace,
+        row = 5,
+        col = 4,
+        mutates_stack = true,
+        desc = "Explicitly pause (`paused=true`) or resume (`paused=false`) autonomous builder feeding, scheduled sweeps, and Goal Director / Quota Strategist dispatches on this project. ALWAYS call this when the operator asks to pause or hold a project (even if no builder is currently running)."
+    )]
+    SetBuilderPaused,
+    #[tool(
+        name = "set_project_machine_lock",
+        label = "mLock",
+        group = Steward,
+        target = ClusterMesh,
+        row = 5,
+        col = 5,
+        mutates_stack = true,
+        desc = "Lock (`locked=true`, default) or unlock (`locked=false`) this project to its primary bound machine. Locked projects stay strictly on their bound machine unless explicitly targeted by the user or relocated automatically due to disk pressure; unlocking enables cross-node dual work and dual testing."
+    )]
+    SetProjectMachineLock,
 }
 
 /// Authoritative capability catalog for the Cutter & Categorizer mini harness factory
@@ -1152,6 +1174,17 @@ pub enum QuotaStrategistTool {
         desc = "Tune Quota Strategist pacing mode (reset_ratio_ramp vs steady_daily), cram window, reserve floor taper, daily target, entropy ceiling, soft project shares, per-project absorption tiers/emphasis, or defer the next evaluation."
     )]
     UpdateQuotaStrategy,
+    #[tool(
+        name = "set_project_focus_order",
+        label = "focus",
+        group = Config,
+        target = RuntimeConfig,
+        row = 1,
+        col = 3,
+        mutates_stack = true,
+        desc = "Order tracked projects by operator importance (`#1` = top priority focus project, `#2` = next, ...). Updates durable `focus_rank` across UI surfaces, Quota Strategist dispatch ranking, and default soft quota shares."
+    )]
+    SetProjectFocusOrder,
 
     // Row 2 — Model Expertise Knowledge Base & Empirical Verification (4 cols)
     #[tool(
@@ -1683,7 +1716,7 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_labels_and_grid_slots() {
         assert_eq!(ProjectManagerTool::ALL.len(), ProjectManagerTool::CATALOG.len());
-        assert_eq!(ProjectManagerTool::ALL.len(), 33);
+        assert_eq!(ProjectManagerTool::ALL.len(), 35);
         assert_catalog_well_formed(ProjectManagerTool::CATALOG);
 
         for tool in ProjectManagerTool::ALL {
@@ -1814,7 +1847,7 @@ mod tests {
             QuotaStrategistTool::ALL.len(),
             QuotaStrategistTool::CATALOG.len()
         );
-        assert_eq!(QuotaStrategistTool::ALL.len(), 15);
+        assert_eq!(QuotaStrategistTool::ALL.len(), 16);
         assert_catalog_well_formed(QuotaStrategistTool::CATALOG);
         assert_eq!(
             HarnessFactoryId::parse("quota_strategist"),

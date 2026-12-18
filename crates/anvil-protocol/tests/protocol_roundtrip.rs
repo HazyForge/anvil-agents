@@ -470,6 +470,8 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
             deficit_percent: -35.7,
             hours_since_last_goal_dispatch: Some(0.5),
             priority_rank: 2,
+            focus_rank: Some(1),
+            builder_paused: false,
             absorption: ProjectQuotaAbsorption::Standard,
             emphasis: String::new(),
             allow_specialist_when_queued: true,

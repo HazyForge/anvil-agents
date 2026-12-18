@@ -39,8 +39,17 @@ impl ProjectSnapshot {
         } else {
             ""
         };
+        let focus_tag = match self.project.properties.focus_rank {
+            Some(rank) => format!(" | focus=#{rank}"),
+            None => String::new(),
+        };
+        let lock_tag = if self.project.properties.machine_locked {
+            " | machine_lock=locked"
+        } else {
+            " | machine_lock=unlocked(dual-node)"
+        };
         s.push_str(&format!(
-            "  WORKSPACE: git_repo={git_status} | builder={} ({}){paused} | stack_rev=r{}\n",
+            "  WORKSPACE: git_repo={git_status}{lock_tag}{focus_tag} | builder={} ({}){paused} | stack_rev=r{}\n",
             self.project.properties.preferred_harness,
             self.project.properties.preferred_model,
             self.project.stack_revision
@@ -592,6 +601,41 @@ pub fn resolve_node_placement(
     text_hint: &str,
 ) -> NodePlacementDecision {
     resolve_node_placement_detailed(nodes, explicit_target, text_hint, None, &[]).decision
+}
+
+/// Canonical disk-pressure check on a cluster node's live telemetry.
+///
+/// Returns `true` when the node has live disk telemetry showing tight available space
+/// (`< 10.0 GiB` or `< 8.0%` free — or `< 15.0 GiB` for heavy builds), authorizing automatic
+/// relocation of even a machine-locked project when a healthier online peer exists.
+pub fn node_under_disk_pressure(node: &ClusterNodeSummary, workload: WorkloadSizeClass) -> bool {
+    let gib = node.telemetry.disk_available_gib_exact();
+    let pct = node.telemetry.disk_available_percent_exact();
+    match workload {
+        WorkloadSizeClass::HeavyBuild => {
+            gib.is_some_and(|g| g < 15.0) || pct.is_some_and(|p| p < 8.0)
+        }
+        WorkloadSizeClass::Standard | WorkloadSizeClass::Lightweight => {
+            gib.is_some_and(|g| g < 10.0) || pct.is_some_and(|p| p < 8.0)
+        }
+    }
+}
+
+/// True when `candidate` is an online non-sandbox peer with materially healthier disk headroom
+/// suitable to accept an automatic disk-pressure move (`>= 20.0 GiB`, `>= 15.0%` free, and at
+/// least `10.0 GiB` more free space than `current_host`).
+pub fn node_is_healthy_disk_migration_target(
+    candidate: &ClusterNodeSummary,
+    current_host: &ClusterNodeSummary,
+) -> bool {
+    if !candidate.online || candidate.is_sandbox() {
+        return false;
+    }
+    let cand_gib = candidate.telemetry.disk_available_gib_exact();
+    let cand_pct = candidate.telemetry.disk_available_percent_exact();
+    let cur_gib = current_host.telemetry.disk_available_gib_exact().unwrap_or(0.0);
+    cand_gib.is_some_and(|g| g >= 20.0 && g >= cur_gib + 10.0)
+        && cand_pct.is_some_and(|p| p >= 15.0)
 }
 
 /// Canonical unified placement scorer returning BOTH the authoritative [`NodePlacementDecision`]

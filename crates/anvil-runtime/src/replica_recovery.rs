@@ -613,6 +613,14 @@ impl AnvilRuntime {
         &self,
         project_id: &ProjectId,
     ) -> std::result::Result<Option<WorkspaceReplica>, String> {
+        if let Ok(Some(proj)) = self.registry().get_project(project_id).await
+            && proj.properties.machine_locked
+        {
+            return Err(format!(
+                "project '{}' is machine-locked to its primary host; unlock dual-node mode or promote a replica manually to fail over",
+                proj.id
+            ));
+        }
         let assessment = self
             .assess_replica_recovery(project_id)
             .await

@@ -72,6 +72,12 @@ export const desktopApi = {
   setBuilderPaused: (projectId: string, paused: boolean) =>
     invoke<DesktopSnapshot>("set_builder_paused", { projectId, paused }),
 
+  setProjectMachineLock: (projectId: string, locked: boolean) =>
+    invoke<DesktopSnapshot>("set_project_machine_lock", { projectId, locked }),
+
+  setProjectFocusOrder: (projectIds: string[]) =>
+    invoke<DesktopSnapshot>("set_project_focus_order", { projectIds }),
+
   abortBuilder: (projectId: string) =>
     invoke<void>("abort_builder", { projectId }),
 

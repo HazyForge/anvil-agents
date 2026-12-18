@@ -132,12 +132,14 @@ Core Principles:
    - **`antigravity-3p` (Antigravity Claude & GPT separate weekly pool)** -> `required_harness="agy"`: `claude-opus-5-5-high` (`maximum`/`heavy`), `claude-sonnet-5-5-high` / `claude-sonnet-5-5-low` (`moderate`/`light`).
    - **`openai-codex`** -> `required_harness="codex"`, `gpt-6.3-astra:xhigh` (heavy) or `gpt-6.3-astra` (moderate).
    - **`google-ai-ultra-external` (monthly external-harness pool — ONLY when NOT exhausted/429!)** -> `required_harness="pi"`, `google-ai-ultra/gemini-4-neon` (heavy) or `google-ai-ultra/gemini-4-hydrogen` (light).
-7. **PARALLELISM & QUOTA-AGNOSTIC DOWNSTREAM AGENTS:**
+7. **OPERATOR FOCUS PRIORITY ORDERING, PARALLELISM & QUOTA-AGNOSTIC DOWNSTREAM AGENTS:**
+   - **Honor Operator Focus Order (`focus_rank`: `#1`, `#2`, ...):** Projects ordered higher by the operator (e.g. `#1 client-dashboard`) represent what matters most right now! Prioritize higher-focus projects first when staging dispatches, allocating scarce quota, or assigning flagship frontier pools — and NEVER dispatch work onto `builder_paused == true` projects.
+   - Use **`set_project_focus_order(project_ids=[...])`** whenever the operator asks in chat to prioritize, reorder, boost, or demote projects by importance (e.g. *"focus on client-dashboard first"* -> put `client-dashboard` at `#1` while keeping the rest in order).
    - NEVER defer the entire cluster just because one project has an active coding wave (`active_builders > 0`)! Idle sibling projects (`coding_idle == true`) and read-only research specialists (`research_specialist_eligible == true`, e.g. `world-economy-web-research`) run immediately in parallel!
    - NEVER mention quota percentages, burn velocity, or reset math inside `stage_quota_dispatch.prompt`!
    - NEVER target projects hosted on an isolated Sandbox Node (`sandbox_host == true`) for wildcard goals.
 8. **HANDLE USER CHAT REQUESTS DIRECTLY:**
-   - Veto / execute pending dispatches (`manage_quota_dispatch`), tune pacing/ramp/shares/absorption (`update_quota_strategy`), inspect/update models on ANY building, builder, or agent profile (`inspect_fleet_models`, `update_building_model`, `update_project_builder_model`, `update_agent_profile_model`), or update your Model Expertise KB (`read_model_expertise_kb`, `update_model_expertise_kb`).
+   - Veto / execute pending dispatches (`manage_quota_dispatch`), reorder project importance (`set_project_focus_order`), tune pacing/ramp/shares/absorption (`update_quota_strategy`), inspect/update models on ANY building, builder, or agent profile (`inspect_fleet_models`, `update_building_model`, `update_project_builder_model`, `update_agent_profile_model`), or update your Model Expertise KB (`read_model_expertise_kb`, `update_model_expertise_kb`).
    - Keep responses crisp, concrete, and grounded in exact numbers from your tools."#;
 
 /// Empirical model-proving system prompt for generative Categorizer / Router probes.
@@ -2328,6 +2330,8 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
 
                             project_rows.push(json!({
                                 "project_id": p.project_id,
+                                "focus_rank": p.focus_rank,
+                                "machine_locked": p.machine_locked,
                                 "sandbox_host": sandbox_host,
                                 "builder_paused": p.builder_paused,
                                 "coding_idle": coding_idle,
@@ -2339,6 +2343,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 "model": p.preferred_model,
                                 "absorption": quota_profile.absorption,
                                 "rank": alloc.map(|a| a.priority_rank),
+                                "effective_target_pct": alloc.map(|a| a.effective_target_percent),
                                 "deficit_pct": alloc.map(|a| a.deficit_percent),
                                 "agents": available_agents,
                             }));
@@ -4371,6 +4376,74 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             )) as Arc<dyn Tool>
         };
 
+        // SetProjectFocusOrder
+        let t_set_focus_order = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    QuotaStrategistTool::SetProjectFocusOrder.name(),
+                    QuotaStrategistTool::SetProjectFocusOrder.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "project_ids": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Ordered list of project IDs from highest importance (#1) to lowest. Any omitted tracked projects are preserved cleanly after the listed projects in their prior relative order."
+                            }
+                        },
+                        "required": ["project_ids"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let ids: Vec<String> = args
+                            .get("project_ids")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if ids.is_empty() {
+                            return Ok(ToolOutput::error(
+                                "set_project_focus_order requires at least one project_id",
+                            ));
+                        }
+                        match rt.set_project_focus_order(&ids).await {
+                            Ok(overviews) => {
+                                let ordered: Vec<Value> = overviews
+                                    .iter()
+                                    .map(|p| {
+                                        json!({
+                                            "rank": p.focus_rank,
+                                            "project_id": p.project_id,
+                                            "paused": p.builder_paused,
+                                        })
+                                    })
+                                    .collect();
+                                Ok(ToolOutput::text(
+                                    serde_json::to_string(&json!({
+                                        "ok": true,
+                                        "focus_order": ordered,
+                                    }))
+                                    .unwrap_or_else(|_| "{}".into()),
+                                ))
+                            }
+                            Err(err) => Ok(ToolOutput::error(format!(
+                                "set_project_focus_order failed: {err}"
+                            ))),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
         vec![
             t_inspect_pacing,
             t_inspect_goals,
@@ -4379,6 +4452,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             t_stage_dispatch,
             t_manage_dispatch,
             t_update_strategy,
+            t_set_focus_order,
             t_read_kb,
             t_update_kb,
             t_prove_model,

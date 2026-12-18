@@ -1024,6 +1024,44 @@ impl DaemonClient {
             .map_err(|e| format!("decode replica recovery assessment: {e}"))
     }
 
+    pub async fn set_project_machine_lock(
+        &self,
+        project_id: &str,
+        locked: bool,
+    ) -> Result<ProjectOverviewDto, String> {
+        self.call_expect(
+            ClientRequest::SetProjectMachineLock {
+                project_id: project_id.to_string(),
+                locked,
+            },
+            None,
+            "set_project_machine_lock",
+            true,
+            |p| match p {
+                ClientResponsePayload::Project(ov) => Ok(ov),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn set_project_focus_order(
+        &self,
+        project_ids: Vec<String>,
+    ) -> Result<Vec<ProjectOverviewDto>, String> {
+        self.call_expect(
+            ClientRequest::SetProjectFocusOrder { project_ids },
+            None,
+            "set_project_focus_order",
+            true,
+            |p| match p {
+                ClientResponsePayload::Projects { projects } => Ok(projects),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
     pub async fn promote_replica_for_recovery(
         &self,
         project_id: &str,

@@ -5339,7 +5339,25 @@ async fn aa008_safe_replica_recovery_validates_freshness_integrity_toolchains_pr
     // Verify ProjectOverviewDto surfaces recovery assessment before promotion
     let overviews = arch_client.list_projects().await.unwrap();
     let mj_ov = overviews.iter().find(|p| p.project_id == "minutejar").unwrap();
+    assert!(mj_ov.machine_locked, "projects default to machine_locked=true");
     assert!(mj_ov.recovery_assessment.as_ref().is_some_and(|a| a.recoverable));
+
+    // While machine_locked=true, automatic failover MUST hold rather than silently switching hosts.
+    let locked_trigger = arch_client
+        .call(ClientRequest::TriggerFeeder { project_id: "minutejar".into() }, None)
+        .await
+        .expect("trigger feeder while machine locked");
+    assert!(
+        matches!(locked_trigger, DaemonWireFrame::Response { ok: false, .. }),
+        "machine-locked project must refuse silent automatic replica failover, got: {locked_trigger:?}"
+    );
+
+    // Unlocking dual-node mode authorizes AA-008 automatic safe promotion onto the verified Arch replica.
+    let unlocked_ov = arch_client
+        .set_project_machine_lock("minutejar", false)
+        .await
+        .expect("unlock minutejar for cross-node failover");
+    assert!(!unlocked_ov.machine_locked);
 
     // TriggerFeeder safely auto-promotes Arch replica and dispatches!
     let trigger_resp = arch_client

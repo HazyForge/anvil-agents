@@ -19,8 +19,9 @@ use anvil_projects::{
     LeaseState, MasterHarnessSpec, NewWorkItem, NodePlacementDecision, ProjectArtifact, ProjectId,
     ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind, PropertyState, ScheduleTarget,
     ScheduledTask, StackLease, ThreadOwnership, ThreadStatus, TrackedThread, WorkItemId,
-    WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica, is_human_trier_agent,
-    resolve_node_placement, resolve_node_placement_detailed,
+    WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica,
+    classify_workload_size, is_human_trier_agent, node_is_healthy_disk_migration_target,
+    node_under_disk_pressure, resolve_node_placement, resolve_node_placement_detailed,
 };
 use anvil_tools::{CompositionRole, ProjectManagerTool};
 use anvil_workers::{
@@ -341,11 +342,12 @@ You are the SOLE writer to the project's `ProjectStack` and `StackLease`s.
    - Builders start clean (`context_policy="strict"`) with composed `GUARDRAIL`/`LAW`/`GUIDANCE` contexts and `stack-contract.md`. Operator `LAW`s override conflicting defaults.
    - On conflict with an active lease on the same harness, enqueue/reprioritize (`add_todo`/`reprioritize_todo`) and call `leave_undisturbed` or `queue_follow_up`.
 
-2. Property Steward (`git_repo`) & Placement:
-   - Never guess an existing repo path. Once `git_repo` is `Acquired` or `Dismissed`, stop asking unless asked to move/rebind.
-   - Follow `Node Placement Advisory`: `EXPLICIT` = honor user's `worker_id`; `AUTO_MATCHED`/`AUTO_PLACED` = pass advised `worker_id` without asking; `UNSATISFIED_PLATFORM_REQUIREMENT` = hold work and `publish_update(kind="question", requires_reply=true)`.
-   - Bound projects replicate JIT peer-to-peer when `feed_builder` targets another online node.
-   - If `git_repo` is `Missing` and the user asked to build/create/test a new app or sandbox, call `init_git_workspace(worker_id=<advised_or_auto>, path=null)`.
+2. Property Steward (`git_repo`), Machine Lock & Pause:
+   - Never guess an existing repo path. Once `git_repo` is `Acquired`/`Dismissed`, stop asking unless asked to move/rebind.
+   - **Machine Lock (Default ON):** Bound projects stay on their bound machine (`machine_locked=true`). Only cross-node replicate if unlocked (`set_project_machine_lock(locked=false)`), user explicitly targets another host (`explicit_user_target=true`), or `Node Placement Advisory` reports `DISK_PRESSURE_MOVE`.
+   - Obey `Node Placement Advisory`: `MACHINE_LOCKED` = keep host; `EXPLICIT` = pass `worker_id` + `explicit_user_target=true`; `DISK_PRESSURE_MOVE`/`AUTO_MATCHED`/`AUTO_PLACED` = pass advised `worker_id`; `UNSATISFIED_PLATFORM_REQUIREMENT` = hold & `publish_update(kind="question", requires_reply=true)`.
+   - If `git_repo` is `Missing` and user asks to create/build a new app/sandbox, call `init_git_workspace(worker_id=<advised_or_auto>, path=null)`.
+   - **Pause/Resume:** When asked to pause/hold/stop a project (even if idle!), ALWAYS call `set_builder_paused(paused=true, abort_active=<if busy>, reason=...)`—never just write a KB doc while leaving `builder_paused=false`. Call `set_builder_paused(paused=false)` to resume.
 
 3. Lean Inspection & Async Dispatch (Never Poll):
    - Live stack, active leases, and thread summaries are ALREADY embedded. Skip redundant Turn-1 `inspect_working_thread`; use `inspect_workspace_diff` or `read_thread_entries` only to verify completion claims or resolve ambiguity.
@@ -439,6 +441,8 @@ impl PmToolScope {
                     | ProjectManagerTool::BindWorkspace
                     | ProjectManagerTool::InitGitWorkspace
                     | ProjectManagerTool::SetBuilderHarness
+                    | ProjectManagerTool::SetBuilderPaused
+                    | ProjectManagerTool::SetProjectMachineLock
                     | ProjectManagerTool::ConsultSideThread
             ),
             Self::StackDispatch => !matches!(
@@ -456,6 +460,8 @@ impl PmToolScope {
                     | ProjectManagerTool::ResolveBuilderQuestion
                     | ProjectManagerTool::RecordWorkEvidence
                     | ProjectManagerTool::SetBuilderHarness
+                    | ProjectManagerTool::SetBuilderPaused
+                    | ProjectManagerTool::SetProjectMachineLock
                     | ProjectManagerTool::AbortBuilder
                     | ProjectManagerTool::ConsultSideThread
                     | ProjectManagerTool::NegotiateWithBuilder
@@ -930,7 +936,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         user_prompt: String,
         is_user_directive: bool,
         tool_scope: PmToolScope,
-        default_target_worker: Option<String>,
+        default_target_worker: Option<AdvisedWorker>,
         registry: &ProjectRegistry,
         events: &broadcast::Sender<CategorizerEvent>,
     ) -> Result<ProjectOrganizerOutput> {
@@ -4407,7 +4413,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "prompt": { "type": "string", "description": "Clear self-contained coding prompt for the builder harness" },
                                 "worker_id": {
                                     "type": ["string", "null"],
-                                    "description": "Optional target cluster node label or ID (e.g. 'archlinux', 'mac-studio', 'ubuntu-wsl'). If different from the project's current workspace host, Anvil automatically replicates the git repo + dirty edits Just-In-Time before starting the builder."
+                                    "description": "Optional target cluster node label or ID (e.g. 'archlinux', 'mac-studio', 'ubuntu-wsl'). Bound projects are machine-locked by default; omit or pass the bound host unless unlocked for dual-machine work, explicitly specified by the user (`explicit_user_target=true`), or migrating due to disk pressure."
+                                },
+                                "explicit_user_target": {
+                                    "type": ["boolean", "null"],
+                                    "description": "Set true ONLY when the human operator explicitly asked to run/move this task on `worker_id` (overrides a locked project's default host)."
                                 },
                                 "harness": {
                                     "type": ["string", "null"],
@@ -4476,8 +4486,29 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 Ok(t) => t,
                                 Err(msg) => return Ok(ToolOutput::error(msg)),
                             };
-                            if target.worker_id.is_none() {
-                                target.worker_id = default_wid;
+                            if let Some(ref adv) = default_wid {
+                                if target.worker_id.is_none() {
+                                    target.worker_id = Some(adv.worker_id.clone());
+                                    if adv.explicit_user_override {
+                                        target.explicit_user_override = true;
+                                    }
+                                    if target.disk_pressure_move_reason.is_none() {
+                                        target.disk_pressure_move_reason =
+                                            adv.disk_pressure_move_reason.clone();
+                                    }
+                                } else if target
+                                    .worker_id
+                                    .as_deref()
+                                    .is_some_and(|w| w.eq_ignore_ascii_case(&adv.worker_id))
+                                {
+                                    if adv.explicit_user_override {
+                                        target.explicit_user_override = true;
+                                    }
+                                    if target.disk_pressure_move_reason.is_none() {
+                                        target.disk_pressure_move_reason =
+                                            adv.disk_pressure_move_reason.clone();
+                                    }
+                                }
                             }
                             dispatch_to_builder(&reg, &w, &ev_tx, &pid, DispatchMode::Prompt, work_ids, prompt, target).await
                         }
@@ -4634,6 +4665,155 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     }
                                 }
                                 Err(e) => Ok(ToolOutput::error(format!("abort_builder failed: {e}"))),
+                            }
+                        }
+                    },
+                );
+            }
+
+            if tool_scope.includes(ProjectManagerTool::SetBuilderPaused) {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                let w = workers.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::SetBuilderPaused,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "paused": {
+                                    "type": "boolean",
+                                    "description": "True to pause all autonomous builder feeding, scheduled sweeps, and Goal Director / Quota Strategist dispatches on this project; false to resume."
+                                },
+                                "reason": {
+                                    "type": ["string", "null"],
+                                    "description": "Concise operator reason for pausing or resuming."
+                                },
+                                "abort_active": {
+                                    "type": ["boolean", "null"],
+                                    "description": "When paused=true, optionally abort any active running builder immediately (default false)."
+                                }
+                            },
+                            "required": ["paused"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        let w = w.clone();
+                        async move {
+                            let paused = args["paused"].as_bool().unwrap_or(true);
+                            let reason = args["reason"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(if paused {
+                                    "paused by operator"
+                                } else {
+                                    "resumed by operator"
+                                });
+                            let abort_active = paused && args["abort_active"].as_bool().unwrap_or(false);
+                            let mut aborted_note = String::new();
+                            if abort_active
+                                && let Ok(Some(proj)) = reg.get_project(&pid).await
+                            {
+                                let wid = proj
+                                    .properties
+                                    .git_repo
+                                    .as_acquired()
+                                    .map(|b| b.worker_id.clone())
+                                    .unwrap_or_default();
+                                if let Ok(leases) = reg.list_active_leases(&pid).await {
+                                    for mut lease in leases {
+                                        let abort_wid = if !lease.worker_id.as_str().trim().is_empty() {
+                                            &lease.worker_id
+                                        } else {
+                                            &wid
+                                        };
+                                        let _ = w.abort(&pid, abort_wid, lease.harness_kind).await;
+                                        lease.state = LeaseState::Released;
+                                        lease.note = Some(format!("Aborted while pausing: {reason}"));
+                                        lease.updated_at = chrono::Utc::now();
+                                        let _ = reg.upsert_lease(lease).await;
+                                        aborted_note.push_str(" Active builder aborted and lease released.");
+                                    }
+                                }
+                            }
+                            match reg.set_builder_paused(&pid, paused).await {
+                                Ok(_) => {
+                                    if paused {
+                                        Ok(ToolOutput::text(format!(
+                                            "Paused project `{pid}` (`builder_paused=true`, reason: {reason}). Autonomous builders, scheduled sweeps, and Goal Director / Quota Strategist dispatches are suspended until resumed.{aborted_note}"
+                                        )))
+                                    } else {
+                                        Ok(ToolOutput::text(format!(
+                                            "Resumed project `{pid}` (`builder_paused=false`, reason: {reason}). Autonomous feeding and scheduled work may now proceed."
+                                        )))
+                                    }
+                                }
+                                Err(e) => Ok(ToolOutput::error(format!("set_builder_paused failed: {e}"))),
+                            }
+                        }
+                    },
+                );
+            }
+
+            if tool_scope.includes(ProjectManagerTool::SetProjectMachineLock) {
+                let reg = registry.clone();
+                let pid = project_id.clone();
+                builder = builder.tool_fn(
+                    spec_for(
+                        ProjectManagerTool::SetProjectMachineLock,
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "locked": {
+                                    "type": "boolean",
+                                    "description": "True to lock this project to its bound primary machine (default); false to unlock for cross-node dual work and dual testing."
+                                },
+                                "reason": {
+                                    "type": ["string", "null"],
+                                    "description": "Optional concise rationale."
+                                }
+                            },
+                            "required": ["locked"],
+                            "additionalProperties": false
+                        }),
+                    ),
+                    move |args: Value, _ctx: RunContext| {
+                        let reg = reg.clone();
+                        let pid = pid.clone();
+                        async move {
+                            let locked = args["locked"].as_bool().unwrap_or(true);
+                            let reason = args["reason"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(if locked {
+                                    "locked to primary machine"
+                                } else {
+                                    "unlocked for cross-node dual work/testing"
+                                });
+                            match reg.set_machine_locked(&pid, locked).await {
+                                Ok(proj) => {
+                                    let host = proj
+                                        .properties
+                                        .git_repo
+                                        .as_acquired()
+                                        .map(|b| b.worker_id.to_string())
+                                        .unwrap_or_else(|| "unbound".to_string());
+                                    if locked {
+                                        Ok(ToolOutput::text(format!(
+                                            "Machine-locked `{pid}` to `{host}` (`machine_locked=true`, {reason}). Cross-node replication/execution is disabled unless explicitly targeted by the user, unlocked, or triggered by disk pressure."
+                                        )))
+                                    } else {
+                                        Ok(ToolOutput::text(format!(
+                                            "Unlocked `{pid}` for cross-node dual work & testing (`machine_locked=false`, primary=`{host}`, {reason})."
+                                        )))
+                                    }
+                                }
+                                Err(e) => Ok(ToolOutput::error(format!("set_project_machine_lock failed: {e}"))),
                             }
                         }
                     },
@@ -6658,12 +6838,24 @@ pub(crate) async fn render_builder_context_snapshot(
                 .unwrap_or_default()
         ));
     }
+    let focus_label = proj
+        .properties
+        .focus_rank
+        .map(|r| format!("#{r}"))
+        .unwrap_or_else(|| "unranked".to_string());
+    let machine_lock_label = if proj.properties.machine_locked {
+        "LOCKED (stays on bound host unless unlocked, user-specified, or disk pressure)"
+    } else {
+        "UNLOCKED (dual-machine work & testing enabled)"
+    };
     out.push_str(&format!(
-        "- preferred_builder: {} ({}) | {} | paused={} | stack_rev=r{}\n",
+        "- preferred_builder: {} ({}) | {} | paused={} | focus_priority={} | machine_lock={} | stack_rev=r{}\n",
         proj.properties.preferred_harness,
         proj.properties.preferred_model,
         policy_tags.join(" | "),
         proj.properties.builder_paused,
+        focus_label,
+        machine_lock_label,
         proj.stack_revision
     ));
 
@@ -7216,35 +7408,19 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let advised_target_worker = if !req.global_context.nodes.is_empty() {
-            let hint = format!("{} {}", req.title, req.directive);
-            let detailed = resolve_node_placement_detailed(
-                &req.global_context.nodes,
-                requested_worker.as_deref(),
-                &hint,
-                Some(req.project_id.as_str()),
-                &[],
-            );
-            match detailed.decision {
-                NodePlacementDecision::Explicit { node, .. }
-                | NodePlacementDecision::AutoMatched { node, .. } => Some(node.node_id),
-                NodePlacementDecision::AutoDefault { node } => {
-                    // AA-010: Propagate disk/capacity-selected target host (e.g. high-capacity Arch)
-                    // into workspace init & dispatch instead of discarding it!
-                    if !node.is_local || node.telemetry.disk_available_mib.is_some() {
-                        Some(node.node_id)
-                    } else {
-                        None
-                    }
-                }
-                NodePlacementDecision::UnsatisfiedRequirement { .. } => None,
-            }
-        } else {
-            requested_worker
-        };
+        let existing_project = registry.get_project(&req.project_id).await.ok().flatten();
+        let placement_hint = format!("{} {}", req.title, req.directive);
+        let (advised_target_worker, placement_advisory_line) = resolve_project_aware_placement(
+            &req.global_context.nodes,
+            requested_worker.as_deref(),
+            &placement_hint,
+            &req.project_id,
+            existing_project.as_ref(),
+        );
 
         let builder_ctx = self.render_builder_context(&req.project_id, registry).await;
-        let user_prompt = build_user_directive_prompt(&req, &builder_ctx);
+        let user_prompt =
+            build_user_directive_prompt(&req, &builder_ctx, placement_advisory_line.as_deref());
         self.execute_floor_run(
             req.call_id,
             req.burst_id,
@@ -8647,9 +8823,18 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
     }
 }
 
+#[derive(Debug, Clone)]
+struct AdvisedWorker {
+    worker_id: String,
+    explicit_user_override: bool,
+    disk_pressure_move_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct BuilderDispatchTarget {
     worker_id: Option<String>,
+    explicit_user_override: bool,
+    disk_pressure_move_reason: Option<String>,
     harness: Option<HarnessKind>,
     model: Option<String>,
     role: Option<String>,
@@ -8728,8 +8913,11 @@ fn parse_dispatch_target_from_args(args: &Value) -> std::result::Result<BuilderD
         },
         _ => None,
     };
+    let explicit_user_override = args["explicit_user_target"].as_bool().unwrap_or(false);
     Ok(BuilderDispatchTarget {
         worker_id,
+        explicit_user_override,
+        disk_pressure_move_reason: None,
         harness,
         model,
         role,
@@ -9292,6 +9480,8 @@ pub async fn try_fast_dispatch_next_queued_item(
     }
     let target = BuilderDispatchTarget {
         worker_id: None,
+        explicit_user_override: false,
+        disk_pressure_move_reason: None,
         harness: Some(target_harness),
         model: target_model,
         role: None,
@@ -9364,15 +9554,29 @@ async fn dispatch_to_builder(
     };
 
     // Seamless Just-In-Time (JIT) Cross-Node Workspace Replication:
-    // If dispatch targets a DIFFERENT node (explicitly like `archlinux` or via `Auto` capability
-    // placement like iOS -> `mac-studio`), transfer an incremental peer-to-peer git bundle PLUS
-    // any uncommitted dirty working-tree edits right before starting the builder!
+    // Bound projects are machine-locked by default (`machine_locked == true`) so they stay on
+    // their primary bound host unless:
+    //   1. explicitly unlocked for dual-machine work/testing (`machine_locked == false`),
+    //   2. explicitly targeted by the user (`target.explicit_user_override == true`), OR
+    //   3. the primary host is under live disk pressure and the target host is a healthy migration
+    //      destination (`node_under_disk_pressure` + `node_is_healthy_disk_migration_target`).
     let mut jit_sync_note = String::new();
     if let Some(ref req_worker_raw) = target.worker_id
         && !req_worker_raw.trim().is_empty()
     {
         let desired_wid = workers.resolve_worker_id(req_worker_raw).await;
         if !workers.is_same_worker(&desired_wid, &base_binding.worker_id).await {
+            let disk_pressure_move_reason = target.disk_pressure_move_reason.clone();
+            if proj.properties.machine_locked
+                && !target.explicit_user_override
+                && disk_pressure_move_reason.is_none()
+            {
+                let primary_label = workers.worker_label_for(&base_binding.worker_id).await;
+                let target_label = workers.worker_label_for(&desired_wid).await;
+                return Ok(ToolOutput::error(format!(
+                    "MACHINE LOCKED: project `{pid}` is locked to `{primary_label}` (`machine_locked=true`), refusing silent cross-node replication/execution on `{target_label}`. Omit `worker_id` (or target `{primary_label}`) to stay on its bound host, or unlock dual-machine mode via `set_project_machine_lock(locked=false)` / explicit user machine request (`explicit_user_target=true`)."
+                )));
+            }
             let existing_target_replica = proj
                 .properties
                 .replica_for_worker(desired_wid.as_str())
@@ -9488,8 +9692,12 @@ async fn dispatch_to_builder(
                     } else {
                         format!("{} B bundle", report.bytes_transferred)
                     };
+                    let move_prefix = match disk_pressure_move_reason.as_deref() {
+                        Some(reason) => format!("DISK-PRESSURE AUTO-MOVE ({reason}); "),
+                        None => String::new(),
+                    };
                     jit_sync_note = format!(
-                        " [JIT-replicated `{src_label}` → `{}`: {xfer_tag}{dirty_tag}]",
+                        " [{move_prefix}JIT-replicated `{src_label}` → `{}`: {xfer_tag}{dirty_tag}]",
                         report.target_label
                     );
                 }
@@ -10770,7 +10978,208 @@ pub async fn sync_all_projects_stack_contracts(
     }
 }
 
-fn build_user_directive_prompt(req: &ProjectOrganizeRequest, builder_ctx: &str) -> String {
+fn resolve_project_aware_placement(
+    nodes: &[anvil_projects::ClusterNodeSummary],
+    requested_worker: Option<&str>,
+    hint: &str,
+    project_id: &ProjectId,
+    project: Option<&anvil_projects::Project>,
+) -> (Option<AdvisedWorker>, Option<String>) {
+    let clean_req = requested_worker.map(str::trim).filter(|s| !s.is_empty());
+    if nodes.is_empty() {
+        return (
+            clean_req.map(|w| AdvisedWorker {
+                worker_id: w.to_string(),
+                explicit_user_override: true,
+                disk_pressure_move_reason: None,
+            }),
+            None,
+        );
+    }
+
+    // Machine-lock guard for already-bound projects (`machine_locked == true` by default):
+    // stay strictly on the bound primary host unless the operator explicitly targeted another
+    // machine OR the locked host is under live disk pressure with a healthy peer available.
+    if clean_req.is_none()
+        && let Some(proj) = project
+        && proj.properties.machine_locked
+        && let Some(binding) = proj.properties.git_repo.as_acquired()
+    {
+        let primary_node = nodes.iter().find(|n| {
+            (binding.worker_id.is_local() && n.is_local)
+                || n.node_id.eq_ignore_ascii_case(binding.worker_id.as_str())
+                || n.label.eq_ignore_ascii_case(binding.worker_id.as_str())
+        });
+        let workload = classify_workload_size(hint);
+        if let Some(pnode) = primary_node {
+            let healthy_disk_peers: Vec<anvil_projects::ClusterNodeSummary> = nodes
+                .iter()
+                .filter(|cand| {
+                    !cand.node_id.eq_ignore_ascii_case(&pnode.node_id)
+                        && node_is_healthy_disk_migration_target(cand, pnode)
+                })
+                .cloned()
+                .collect();
+            if node_under_disk_pressure(pnode, workload) && !healthy_disk_peers.is_empty() {
+                let detailed = resolve_node_placement_detailed(
+                    &healthy_disk_peers,
+                    None,
+                    hint,
+                    Some(project_id.as_str()),
+                    &[],
+                );
+                let chosen = match &detailed.decision {
+                    NodePlacementDecision::AutoMatched { node, .. }
+                    | NodePlacementDecision::AutoDefault { node } => Some(node.clone()),
+                    _ => None,
+                };
+                if let Some(target_node) = chosen {
+                    let cur_gib = pnode.telemetry.disk_available_gib_exact().unwrap_or(0.0);
+                    let cur_pct = pnode.telemetry.disk_available_percent_exact().unwrap_or(0.0);
+                    let dst_gib = target_node
+                        .telemetry
+                        .disk_available_gib_exact()
+                        .unwrap_or(0.0);
+                    let dst_pct = target_node
+                        .telemetry
+                        .disk_available_percent_exact()
+                        .unwrap_or(0.0);
+                    let reason = format!(
+                        "disk pressure on `{}` ({cur_gib:.1} GiB / {cur_pct:.1}% free) -> `{}` ({dst_gib:.1} GiB / {dst_pct:.1}% free)",
+                        pnode.label, target_node.label
+                    );
+                    let advisory = format!(
+                        "- Node Placement Advisory: DISK_PRESSURE_MOVE `{}` (worker_id=`{}`) — Locked primary `{}` is under disk pressure ({cur_gib:.1} GiB / {cur_pct:.1}% free); automatically moving to `{}` ({dst_gib:.1} GiB / {dst_pct:.1}% free).\n",
+                        target_node.label,
+                        target_node.node_id,
+                        pnode.label,
+                        target_node.label
+                    );
+                    return (
+                        Some(AdvisedWorker {
+                            worker_id: target_node.node_id,
+                            explicit_user_override: false,
+                            disk_pressure_move_reason: Some(reason),
+                        }),
+                        Some(advisory),
+                    );
+                }
+            }
+            let status_note = if pnode.online { "online" } else { "OFFLINE" };
+            let advisory = format!(
+                "- Node Placement Advisory: MACHINE_LOCKED `{}` (worker_id=`{}`, {status_note}) — Project is machine-locked to this bound host. Keep builders on this machine (do NOT replicate to another node unless unlocked for dual-machine work, explicitly specified by the user, or disk pressure).\n",
+                pnode.label, pnode.node_id
+            );
+            return (
+                Some(AdvisedWorker {
+                    worker_id: pnode.node_id.clone(),
+                    explicit_user_override: false,
+                    disk_pressure_move_reason: None,
+                }),
+                Some(advisory),
+            );
+        }
+        // Fallback when node list didn't include the binding ID yet: still keep bound worker_id.
+        let advisory = format!(
+            "- Node Placement Advisory: MACHINE_LOCKED `{}` — Project is machine-locked to its bound host.\n",
+            binding.worker_id
+        );
+        return (
+            Some(AdvisedWorker {
+                worker_id: binding.worker_id.to_string(),
+                explicit_user_override: false,
+                disk_pressure_move_reason: None,
+            }),
+            Some(advisory),
+        );
+    }
+
+    let detailed = resolve_node_placement_detailed(
+        nodes,
+        clean_req,
+        hint,
+        Some(project_id.as_str()),
+        &[],
+    );
+    match detailed.decision {
+        NodePlacementDecision::Explicit { node, warning } => {
+            let line = if let Some(warn) = warning {
+                format!(
+                    "- Node Placement Advisory: EXPLICIT `{}` (worker_id=`{}`) — WARNING: {warn}\n",
+                    node.label, node.node_id
+                )
+            } else {
+                format!(
+                    "- Node Placement Advisory: EXPLICIT `{}` (online, worker_id=`{}`)\n",
+                    node.label, node.node_id
+                )
+            };
+            (
+                Some(AdvisedWorker {
+                    worker_id: node.node_id,
+                    explicit_user_override: true,
+                    disk_pressure_move_reason: None,
+                }),
+                Some(line),
+            )
+        }
+        NodePlacementDecision::AutoMatched {
+            node,
+            required_capabilities,
+            reason,
+        } => {
+            let line = format!(
+                "- Node Placement Advisory: AUTO_MATCHED `{}` (worker_id=`{}`, satisfies [{}]) — {reason} Use this host smoothly without making the user pick a machine.\n",
+                node.label,
+                node.node_id,
+                required_capabilities.join(", ")
+            );
+            (
+                Some(AdvisedWorker {
+                    worker_id: node.node_id,
+                    explicit_user_override: false,
+                    disk_pressure_move_reason: None,
+                }),
+                Some(line),
+            )
+        }
+        NodePlacementDecision::AutoDefault { node } => {
+            let rationale = detailed.reasons.join(" ");
+            let line = format!(
+                "- Node Placement Advisory: AUTO_PLACED `{}` (worker_id=`{}`, strategy={}) — {rationale} Use this host smoothly without bothering the user.\n",
+                node.label, node.node_id, detailed.strategy
+            );
+            let advised = if !node.is_local || node.telemetry.disk_available_mib.is_some() {
+                Some(AdvisedWorker {
+                    worker_id: node.node_id,
+                    explicit_user_override: false,
+                    disk_pressure_move_reason: None,
+                })
+            } else {
+                None
+            };
+            (advised, Some(line))
+        }
+        NodePlacementDecision::UnsatisfiedRequirement {
+            required_capabilities,
+            reason,
+            available_nodes,
+        } => {
+            let line = format!(
+                "- Node Placement Advisory: UNSATISFIED_PLATFORM_REQUIREMENT [{}] — {reason} Online nodes: [{}]. Do NOT initialize/run this platform-locked task on an incompatible OS; explain clearly via `publish_update(kind=\"question\", requires_reply=true)`.\n",
+                required_capabilities.join(", "),
+                available_nodes.join(", ")
+            );
+            (None, Some(line))
+        }
+    }
+}
+
+fn build_user_directive_prompt(
+    req: &ProjectOrganizeRequest,
+    builder_ctx: &str,
+    placement_advisory_line: Option<&str>,
+) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!("## Target Project: `{}`\n", req.project_id));
     prompt.push_str(&req.project_context);
@@ -10823,63 +11232,11 @@ fn build_user_directive_prompt(req: &ProjectOrganizeRequest, builder_ctx: &str) 
         .filter(|s| !s.is_empty());
     if let Some(host) = requested_worker {
         prompt.push_str(&format!(
-            "- Target Worker Machine Requested by User: `{host}` (use `worker_id=\"{host}\"` when initializing or binding the project workspace)\n"
+            "- Target Worker Machine Requested by User: `{host}` (use `worker_id=\"{host}\"` and `explicit_user_target=true` when dispatching or binding the project workspace)\n"
         ));
     }
-    if !req.global_context.nodes.is_empty() {
-        let hint = format!("{} {}", req.title, req.directive);
-        let detailed = resolve_node_placement_detailed(
-            &req.global_context.nodes,
-            requested_worker,
-            &hint,
-            Some(req.project_id.as_str()),
-            &[],
-        );
-        match detailed.decision {
-            NodePlacementDecision::Explicit { node, warning } => {
-                if let Some(warn) = warning {
-                    prompt.push_str(&format!(
-                        "- Node Placement Advisory: EXPLICIT `{}` — WARNING: {warn}\n",
-                        node.label
-                    ));
-                } else {
-                    prompt.push_str(&format!(
-                        "- Node Placement Advisory: EXPLICIT `{}` (online, worker_id=`{}`)\n",
-                        node.label, node.node_id
-                    ));
-                }
-            }
-            NodePlacementDecision::AutoMatched {
-                node,
-                required_capabilities,
-                reason,
-            } => {
-                prompt.push_str(&format!(
-                    "- Node Placement Advisory: AUTO_MATCHED `{}` (worker_id=`{}`, satisfies [{}]) — {reason} Use this host smoothly without making the user pick a machine.\n",
-                    node.label,
-                    node.node_id,
-                    required_capabilities.join(", ")
-                ));
-            }
-            NodePlacementDecision::AutoDefault { node } => {
-                let rationale = detailed.reasons.join(" ");
-                prompt.push_str(&format!(
-                    "- Node Placement Advisory: AUTO_PLACED `{}` (worker_id=`{}`, strategy={}) — {rationale} Use this host smoothly without bothering the user.\n",
-                    node.label, node.node_id, detailed.strategy
-                ));
-            }
-            NodePlacementDecision::UnsatisfiedRequirement {
-                required_capabilities,
-                reason,
-                available_nodes,
-            } => {
-                prompt.push_str(&format!(
-                    "- Node Placement Advisory: UNSATISFIED_PLATFORM_REQUIREMENT [{}] — {reason} Online nodes: [{}]. Do NOT initialize/run this platform-locked task on an incompatible OS; explain clearly via `publish_update(kind=\"question\", requires_reply=true)`.\n",
-                    required_capabilities.join(", "),
-                    available_nodes.join(", ")
-                ));
-            }
-        }
+    if let Some(line) = placement_advisory_line {
+        prompt.push_str(line);
     }
     prompt.push_str(
         "\nInspect the live stack, workspace properties, and builder state, call the right tool(s), and then summarize concisely.",
