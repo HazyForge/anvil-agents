@@ -46,14 +46,45 @@ done
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 
-if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+DOCKER_BIN=""
+DOCKER_IS_WIN=0
+if command -v docker >/dev/null 2>&1 && timeout 5 docker info >/dev/null 2>&1; then
+  DOCKER_BIN="$(command -v docker)"
+elif [[ -x "/Docker/host/bin/docker.exe" ]] && timeout 8 /Docker/host/bin/docker.exe info </dev/null >/dev/null 2>&1; then
+  DOCKER_BIN="/Docker/host/bin/docker.exe"
+  DOCKER_IS_WIN=1
+elif command -v docker.exe >/dev/null 2>&1 && timeout 8 docker.exe info </dev/null >/dev/null 2>&1; then
+  DOCKER_BIN="$(command -v docker.exe)"
+  DOCKER_IS_WIN=1
+fi
+
+if [[ -z "$DOCKER_BIN" ]]; then
   MIGRATE_HINT=""
   [[ "$DO_MIGRATE" -eq 1 ]] && MIGRATE_HINT=" --migrate"
-  echo "ERROR: Docker is not accessible in this WSL distro yet." >&2
-  echo "Enable WSL integration for this distro in Docker Desktop (Settings -> Resources -> WSL Integration), then re-run:" >&2
+  echo "ERROR: Docker is not accessible (checked native docker and Windows docker.exe)." >&2
+  echo "Ensure Docker Desktop is running (or enable WSL integration in Settings -> Resources -> WSL Integration), then re-run:" >&2
   echo "  ./scripts/setup-postgres.sh${MIGRATE_HINT}" >&2
   exit 1
 fi
+
+run_docker() {
+  if [[ "$DOCKER_IS_WIN" -eq 1 ]]; then
+    "$DOCKER_BIN" "$@" </dev/null
+  else
+    "$DOCKER_BIN" "$@"
+  fi
+}
+
+run_docker_compose() {
+  local compose_arg="$COMPOSE_FILE"
+  if [[ "$DOCKER_IS_WIN" -eq 1 ]]; then
+    compose_arg="$(wslpath -w "$COMPOSE_FILE")"
+    WSLENV="${WSLENV:+$WSLENV:}ANVIL_PG_USER:ANVIL_PG_PASSWORD:ANVIL_PG_DB:ANVIL_PG_PORT" \
+      "$DOCKER_BIN" compose -f "$compose_arg" "$@" </dev/null
+  else
+    "$DOCKER_BIN" compose -f "$compose_arg" "$@"
+  fi
+}
 
 mkdir -p "$SECRETS_DIR"
 chmod 700 "$SECRETS_DIR"
@@ -93,13 +124,13 @@ ANVIL_PG_USER="$PG_USER" \
 ANVIL_PG_PASSWORD="$PG_PASS" \
 ANVIL_PG_DB="$PG_DB" \
 ANVIL_PG_PORT="$PG_PORT" \
-  docker compose -f "$COMPOSE_FILE" up -d
+  run_docker_compose up -d
 
 check_pg_ready() {
   if command -v pg_isready >/dev/null 2>&1; then
     pg_isready -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1 && return 0
   fi
-  docker exec anvil-postgres pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1 \
+  run_docker exec anvil-postgres pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1 \
     && python3 -c "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 1); s.close()" "$PG_PORT" >/dev/null 2>&1
 }
 
@@ -114,7 +145,7 @@ for _ in $(seq 1 60); do
 done
 if [[ "$READY" -ne 1 ]]; then
   echo "ERROR: PostgreSQL container did not become ready on 127.0.0.1:${PG_PORT}" >&2
-  docker logs --tail 30 anvil-postgres >&2 || true
+  run_docker logs --tail 30 anvil-postgres >&2 || true
   exit 1
 fi
 echo "PostgreSQL 16 is ready on 127.0.0.1:${PG_PORT}."

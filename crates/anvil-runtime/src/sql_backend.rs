@@ -696,11 +696,29 @@ impl PgSyncTx {
 /// Dedicated background Tokio runtime + `deadpool-postgres` pool enabling safe synchronous
 /// PostgreSQL access from any caller context (sync, `current_thread`, or `multi_thread`).
 pub struct PgSyncPool {
-    rt: tokio::runtime::Runtime,
+    rt: Option<tokio::runtime::Runtime>,
     pool: Pool,
 }
 
+impl Drop for PgSyncPool {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            // Never panic if a `DaemonStore` / `AnvilRuntime` is dropped inside an async context
+            // (e.g. `migrate-to-postgres`, tests, or graceful daemon shutdown).
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                drop(rt);
+            }
+        }
+    }
+}
+
 impl PgSyncPool {
+    fn rt(&self) -> &tokio::runtime::Runtime {
+        self.rt.as_ref().expect("PgSyncPool runtime alive")
+    }
+
     pub fn connect(database_url: &str, max_size: usize) -> DbResult<Self> {
         let pg_cfg = PgConfig::from_str(database_url)
             .map_err(|e| DbError::Message(format!("invalid postgres database URL: {e}")))?;
@@ -734,14 +752,14 @@ impl PgSyncPool {
         rx.recv()
             .map_err(|_| DbError::Message("postgres startup probe aborted".into()))??;
 
-        Ok(Self { rt, pool })
+        Ok(Self { rt: Some(rt), pool })
     }
 
     fn execute(&self, sql: &str, params: Vec<DbValue>) -> DbResult<usize> {
         let pg_sql = sql_placeholders_to_postgres(sql);
         let pool = self.pool.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.rt.spawn(async move {
+        self.rt().spawn(async move {
             let res: DbResult<usize> = async {
                 let client = pool.get().await?;
                 let stmt = client.prepare_cached(&pg_sql).await?;
@@ -761,7 +779,7 @@ impl PgSyncPool {
         let sql_owned = sql.to_string();
         let pool = self.pool.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.rt.spawn(async move {
+        self.rt().spawn(async move {
             let res: DbResult<()> = async {
                 let client = pool.get().await?;
                 client.batch_execute(&sql_owned).await?;
@@ -778,7 +796,7 @@ impl PgSyncPool {
         let pg_sql = sql_placeholders_to_postgres(sql);
         let pool = self.pool.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.rt.spawn(async move {
+        self.rt().spawn(async move {
             let res: DbResult<Vec<PgRow>> = async {
                 let client = pool.get().await?;
                 let stmt = client.prepare_cached(&pg_sql).await?;
@@ -799,7 +817,7 @@ impl PgSyncPool {
         let (op_tx, mut op_rx) = tokio_mpsc::unbounded_channel::<PgTxOp>();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<DbResult<()>>(1);
 
-        self.rt.spawn(async move {
+        self.rt().spawn(async move {
             let mut client = match pool.get().await {
                 Ok(c) => c,
                 Err(e) => {

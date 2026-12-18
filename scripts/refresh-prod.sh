@@ -157,12 +157,21 @@ stop_prod_services() {
   sleep 0.4
 }
 
+resolve_docker_cmd() {
+  if command -v docker >/dev/null 2>&1 && timeout 5 docker info >/dev/null 2>&1; then
+    echo "linux:$(command -v docker)"
+  elif [[ -x "/Docker/host/bin/docker.exe" ]] && timeout 8 /Docker/host/bin/docker.exe info </dev/null >/dev/null 2>&1; then
+    echo "win:/Docker/host/bin/docker.exe"
+  elif command -v docker.exe >/dev/null 2>&1 && timeout 8 docker.exe info </dev/null >/dev/null 2>&1; then
+    echo "win:$(command -v docker.exe)"
+  else
+    echo ""
+  fi
+}
+
 pg_url_is_ready() {
   local db_url="$1"
   if command -v pg_isready >/dev/null 2>&1 && pg_isready -d "$db_url" >/dev/null 2>&1; then
-    return 0
-  fi
-  if command -v docker >/dev/null 2>&1 && docker exec anvil-postgres pg_isready -U "${ANVIL_PG_USER:-anvil}" -d "${ANVIL_PG_DB:-anvil}" >/dev/null 2>&1; then
     return 0
   fi
   python3 -c '
@@ -185,13 +194,22 @@ ensure_postgres_ready_if_configured() {
   if pg_url_is_ready "$db_url"; then
     return 0
   fi
-  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && [[ -f "$REPO_ROOT/docker/postgres/docker-compose.yml" ]]; then
+  local docker_spec=""
+  docker_spec="$(resolve_docker_cmd)"
+  if [[ -n "$docker_spec" && -f "$REPO_ROOT/docker/postgres/docker-compose.yml" ]]; then
+    local docker_mode="${docker_spec%%:*}"
+    local docker_bin="${docker_spec#*:}"
     echo "Starting Docker PostgreSQL container via docker/postgres/docker-compose.yml..."
     set -a
     # shellcheck disable=SC1090
     source "$SECRETS_FILE"
     set +a
-    docker compose -f "$REPO_ROOT/docker/postgres/docker-compose.yml" up -d >/dev/null
+    if [[ "$docker_mode" == "win" ]]; then
+      WSLENV="${WSLENV:+$WSLENV:}ANVIL_PG_USER:ANVIL_PG_PASSWORD:ANVIL_PG_DB:ANVIL_PG_PORT" \
+        "$docker_bin" compose -f "$(wslpath -w "$REPO_ROOT/docker/postgres/docker-compose.yml")" up -d </dev/null >/dev/null
+    else
+      "$docker_bin" compose -f "$REPO_ROOT/docker/postgres/docker-compose.yml" up -d >/dev/null
+    fi
     for _ in $(seq 1 40); do
       if pg_url_is_ready "$db_url"; then
         return 0
